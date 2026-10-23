@@ -13,7 +13,12 @@ from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.default_request_handler import (
     DefaultRequestHandler,
 )
-from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskVersion
+from a2a.server.tasks import (
+    InMemoryTaskStore,
+    PushNotificationSender,
+    TaskStore,
+    TaskVersion,
+)
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -360,6 +365,7 @@ def make_replica(
     store: TaskStore,
     stream: TaskEventStream,
     agent: AgentExecutor,
+    push_sender: PushNotificationSender | None = None,
 ) -> DefaultRequestHandler:
     """Builds a handler ('replica') wired to a shared store and stream."""
     return DefaultRequestHandler(
@@ -367,6 +373,7 @@ def make_replica(
         task_store=store,
         agent_card=streaming_agent_card(),
         event_stream=stream,
+        push_sender=push_sender,
     )
 
 
