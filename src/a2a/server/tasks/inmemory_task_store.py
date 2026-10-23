@@ -15,7 +15,10 @@ from a2a.server.tasks.task_store import (
 from a2a.server.tasks.version import TaskVersion
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import Task
-from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
+from a2a.utils.constants import (
+    DEFAULT_LIST_TASKS_PAGE_SIZE,
+    TERMINAL_TASK_STATES,
+)
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
@@ -124,6 +127,8 @@ class InMemoryTaskStore(TaskStore):
                 new_version = 1
             else:
                 if existing is None or existing.version != expected:
+                    raise ConcurrentTaskModificationError(task.id)
+                if existing.task.status.state in TERMINAL_TASK_STATES:
                     raise ConcurrentTaskModificationError(task.id)
                 new_version = expected + 1
 

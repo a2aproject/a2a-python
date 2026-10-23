@@ -31,6 +31,46 @@ from a2a.types.a2a_pb2 import (
 # --- In-memory cluster doubles ----------------------------------------------
 
 
+class NonFinalInMemoryTaskStore(InMemoryTaskStore):
+    """Test double modeling a store that does not enforce terminal finality."""
+
+    async def save(
+        self,
+        task,
+        *,
+        event=None,
+        prev=None,
+        prev_version,
+        context,
+    ):
+        del event, prev
+        owner = self.owner_resolver(context)
+        from a2a.server.tasks.inmemory_task_store import (
+            _Entry,
+            _as_int,
+            _copy_task,
+        )
+        from a2a.server.tasks.task_store import ConcurrentTaskModificationError
+
+        task_copy = _copy_task(task)
+        expected = 0 if prev_version.is_missing else _as_int(prev_version)
+        with self.lock:
+            owner_entries = self._entries.get(owner)
+            existing = owner_entries.get(task.id) if owner_entries else None
+            if prev_version.is_missing:
+                if existing is not None:
+                    raise ConcurrentTaskModificationError(task.id)
+                new_version = 1
+            else:
+                if existing is None or existing.version != expected:
+                    raise ConcurrentTaskModificationError(task.id)
+                new_version = expected + 1
+            self._entries.setdefault(owner, {})[task.id] = _Entry(
+                task=task_copy, version=new_version
+            )
+            return TaskVersion(new_version)
+
+
 class InMemoryTaskEventStream(TaskEventStream):
     """`TaskEventStream` that fans out to in-process subscribers.
 

@@ -874,3 +874,48 @@ async def test_save_with_event_does_not_retain_event_log() -> None:
     assert list(store._entries[owner].keys()) == [task.id]  # noqa: SLF001
     entry = store._entries[owner][task.id]  # noqa: SLF001
     assert set(entry.__dict__.keys()) == {'task', 'version'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'next_state',
+    [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED],
+    ids=['non_terminal', 'same_terminal'],
+)
+async def test_write_on_top_of_terminal_state_raises_conflict(
+    next_state: TaskState,
+) -> None:
+    """InMemoryTaskStore enforces terminal-state finality just like DatabaseTaskStore."""
+    store = InMemoryTaskStore()
+    v1 = await store.save(
+        Task(
+            id='term-1',
+            context_id='ctx',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        ),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    v2 = await store.save(
+        Task(
+            id='term-1',
+            context_id='ctx',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        ),
+        prev_version=v1,
+        context=TEST_CONTEXT,
+    )
+    with pytest.raises(ConcurrentTaskModificationError):
+        await store.save(
+            Task(
+                id='term-1',
+                context_id='ctx',
+                status=TaskStatus(state=next_state),
+            ),
+            prev_version=v2,
+            context=TEST_CONTEXT,
+        )
+    stored = await store.get('term-1', TEST_CONTEXT)
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_COMPLETED
+    assert stored.version == v2
