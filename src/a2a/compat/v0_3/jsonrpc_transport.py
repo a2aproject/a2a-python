@@ -419,14 +419,7 @@ class CompatJsonRpcTransport(ClientTransport):
         return response_data
 
     def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
-        """Raises the A2A error carried by a non-2xx JSON-RPC response.
-
-        Some v0.3 servers send a JSON-RPC error object with a non-2xx status
-        (a2a-js uses 500 for internal errors). Only a JSON-RPC 2.0 error with a
-        known A2A code is mapped; any other body, such as a gateway's own
-        error, raises the generic HTTP error. Error bodies are mapped the same
-        way as in the 1.0 transport.
-        """
+        """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
         try:
             body = e.response.json()
         except ValueError:  # Not JSON, or not valid UTF-8.
