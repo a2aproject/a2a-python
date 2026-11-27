@@ -77,6 +77,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
 
 
 pytestmark = pytest.mark.httpx2
@@ -1449,8 +1450,8 @@ OTHER_METHOD_CALLS = [
 async def is_rejected_for_extensions(handler, method, params, context):
     """Calls one handler method and reports whether the extension check fired.
 
-    Any other outcome (a result, TaskNotFoundError, an unsupported push store)
-    is the method's own business and not what these tests look at.
+    Any other A2A error (TaskNotFoundError, an unsupported push store) is the
+    method's own outcome; anything else fails the test.
     """
     try:
         result = getattr(handler, method)(params, context)
@@ -1461,7 +1462,7 @@ async def is_rejected_for_extensions(handler, method, params, context):
             await result
     except ExtensionSupportRequiredError:
         return True
-    except Exception:  # noqa: BLE001
+    except A2AError:
         return False
     return False
 

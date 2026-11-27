@@ -82,6 +82,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
 from a2a.utils.push_url_validator import (
     validate_push_notification_url,
 )
@@ -1117,6 +1118,42 @@ async def test_on_message_send_required_extension_validation_is_opt_in(
 
 
 @pytest.mark.asyncio
+async def test_on_message_send_stream_rejects_missing_required_extension():
+    """The legacy stream path runs the same check as send."""
+    request_handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                streaming=True,
+                extensions=[
+                    AgentExtension(
+                        uri='https://example.com/ext/required/v1',
+                        required=True,
+                    )
+                ],
+            ),
+        ),
+        validate_required_extensions=True,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_hello',
+            parts=[Part(text='hello')],
+        )
+    )
+
+    with pytest.raises(ExtensionSupportRequiredError):
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('method', 'params'),
     [
@@ -1191,8 +1228,8 @@ async def test_other_methods_required_extension_validation(
             await result
     except ExtensionSupportRequiredError:
         rejected = True
-    except Exception:  # noqa: BLE001, S110
-        pass  # The method's own outcome is not what this test checks.
+    except A2AError:
+        pass  # The method's own A2A outcome; anything else fails the test.
 
     assert rejected is expect_rejection
 
