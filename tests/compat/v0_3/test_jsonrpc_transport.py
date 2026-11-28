@@ -763,3 +763,16 @@ class TestJsonRpcErrorWithNonSuccessStatus:
         async with transport:
             with pytest.raises(A2AClientError, match='HTTP Error: 502'):
                 await transport.get_task(GetTaskRequest(id='task-123'))
+
+    @pytest.mark.asyncio
+    async def test_streaming_other_body_keeps_the_http_error(self):
+        transport = self._transport(502, text='<html>Bad Gateway</html>')
+
+        async with transport:
+            with pytest.raises(A2AClientError, match='HTTP Error: 502'):
+                async for _ in transport.send_message_streaming(
+                    SendMessageRequest(
+                        message=Message(message_id='msg-1', role=Role.ROLE_USER)
+                    )
+                ):
+                    pass
