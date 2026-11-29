@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from a2a.server.context import ServerCallContext
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
+from a2a.server.routes.common import ServerCallContextBuilder
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -290,3 +292,50 @@ def test_route_creation_does_not_warn_for_complete_card(
     with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
         create_agent_card_routes(agent_card=_complete_agent_card())
     assert caplog.records == []
+
+
+def test_card_modifier_receives_call_context() -> None:
+    """card_modifier accepting (card, context) receives the ServerCallContext."""
+
+    async def modifier(
+        card: AgentCard, context: ServerCallContext
+    ) -> AgentCard:
+        modified = copy.deepcopy(card)
+        host = context.state.get('headers', {}).get('x-custom-host', 'default')
+        modified.name = f'agent-{host}'
+        return modified
+
+    client = card_client(
+        agent_card=AgentCard(name='base', version='1'),
+        card_modifier=modifier,
+    )
+    response = client.get(
+        '/.well-known/agent-card.json',
+        headers={'x-custom-host': 'example.org'},
+    )
+    assert response.status_code == 200
+    assert response.json()['name'] == 'agent-example.org'
+
+
+def test_card_modifier_uses_custom_context_builder() -> None:
+    """create_agent_card_routes uses a custom ServerCallContextBuilder when given."""
+
+    class CustomContextBuilder(ServerCallContextBuilder):
+        def build(self, request) -> ServerCallContext:
+            return ServerCallContext(state={'tenant': 'acme'})
+
+    async def modifier(
+        card: AgentCard, context: ServerCallContext
+    ) -> AgentCard:
+        modified = copy.deepcopy(card)
+        modified.name = f"tenant-{context.state.get('tenant')}"
+        return modified
+
+    client = card_client(
+        agent_card=AgentCard(name='base', version='1'),
+        card_modifier=modifier,
+        context_builder=CustomContextBuilder(),
+    )
+    response = client.get('/.well-known/agent-card.json')
+    assert response.status_code == 200
+    assert response.json()['name'] == 'tenant-acme'
