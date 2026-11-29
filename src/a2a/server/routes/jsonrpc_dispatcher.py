@@ -3,7 +3,7 @@
 import json
 import logging
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -131,6 +131,13 @@ class JsonRpcDispatcher:
         context_builder: ServerCallContextBuilder | None = None,
         enable_v0_3_compat: bool = False,
         shutdown_grace_period: float = 0,
+        custom_methods: (
+            Mapping[
+                str,
+                Callable[[dict[str, Any], ServerCallContext], Awaitable[Any]],
+            ]
+            | None
+        ) = None,
     ) -> None:
         """Initializes the JsonRpcDispatcher.
 
@@ -143,6 +150,8 @@ class JsonRpcDispatcher:
             enable_v0_3_compat: Whether to enable v0.3 backward compatibility on the same endpoint.
             shutdown_grace_period: Seconds to allow active SSE streams to
               finish before force-cancellation during shutdown.
+            custom_methods: Optional mapping of custom JSON-RPC method names
+              to async handlers ``(params, context) -> result``.
         """
         if not _package_starlette_installed:
             raise ImportError(
@@ -158,6 +167,13 @@ class JsonRpcDispatcher:
         self.enable_v0_3_compat = enable_v0_3_compat
         self._shutdown_grace_period = shutdown_grace_period
         self._v03_adapter: JSONRPC03Adapter | None = None
+        self._custom_methods: dict[
+            str,
+            Callable[[dict[str, Any], ServerCallContext], Awaitable[Any]],
+        ] = {}
+        if custom_methods:
+            for method_name, handler in custom_methods.items():
+                self.register_method(method_name, handler)
 
         if self.enable_v0_3_compat:
             self._v03_adapter = JSONRPC03Adapter(
@@ -165,6 +181,24 @@ class JsonRpcDispatcher:
                 context_builder=self._context_builder,
                 shutdown_grace_period=shutdown_grace_period,
             )
+
+    def register_method(
+        self,
+        method: str,
+        handler: Callable[[dict[str, Any], ServerCallContext], Awaitable[Any]],
+    ) -> None:
+        """Registers a custom JSON-RPC method handler.
+
+        Args:
+            method: The JSON-RPC method name (must not collide with core A2A methods).
+            handler: Async callable accepting ``(params, context)`` and returning
+              a JSON-serializable result.
+        """
+        if method in self.METHOD_TO_MODEL:
+            raise ValueError(
+                f'Cannot override built-in JSON-RPC method: {method}'
+            )
+        self._custom_methods[method] = handler
 
     def _generate_error_response(
         self,
@@ -297,6 +331,10 @@ class JsonRpcDispatcher:
 
             model_class = self.METHOD_TO_MODEL.get(method)
             if not model_class:
+                if method in self._custom_methods:
+                    return await self._handle_custom_method(
+                        request, request_id, method, body
+                    )
                 return self._generate_error_response(
                     request_id, MethodNotFoundError()
                 )
@@ -358,6 +396,30 @@ class JsonRpcDispatcher:
             return self._generate_error_response(
                 request_id, InternalError(message=str(e))
             )
+
+    async def _handle_custom_method(
+        self,
+        request: Request,
+        request_id: str | int | None,
+        method: str,
+        body: dict[str, Any],
+    ) -> Response:
+        """Dispatches a registered custom JSON-RPC method."""
+        handler = self._custom_methods[method]
+        call_context = self._context_builder.build(request)
+        call_context.state['method'] = method
+        call_context.state['request_id'] = request_id
+        params = body.get('params')
+        if params is None:
+            params = {}
+        try:
+            raw_result = await handler(params, call_context)
+            handler_result = JSONRPC20Response(
+                result=raw_result, _id=request_id
+            ).data
+        except A2AError as e:
+            handler_result = build_error_response(request_id, e)
+        return self._create_response(call_context, handler_result)
 
     @validate_version(constants.PROTOCOL_VERSION_1_0)
     async def _process_streaming_request(
