@@ -94,10 +94,12 @@ class BaseClient(Client):
         Yields:
             An async iterator of `StreamResponse`
         """
-        self._apply_client_config(request)
+        configured_request = SendMessageRequest()
+        configured_request.CopyFrom(request)
+        self._apply_client_config(configured_request)
         if not self._config.streaming or not self._card.capabilities.streaming:
             response = await self._execute_with_interceptors(
-                input_data=request,
+                input_data=configured_request,
                 method='send_message',
                 context=context,
                 transport_call=lambda req, ctx: self._transport.send_message(
@@ -122,7 +124,7 @@ class BaseClient(Client):
         # soon as the caller stops iterating.
         async with aclosing(
             self._execute_stream_with_interceptors(
-                input_data=request,
+                input_data=configured_request,
                 method='send_message_streaming',
                 context=context,
                 transport_call=lambda req, ctx: (
