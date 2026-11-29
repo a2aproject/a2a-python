@@ -18,6 +18,7 @@ except ImportError as e:
     ) from e
 
 
+from google.protobuf.message import DecodeError
 from google.rpc import (  # type: ignore[reportMissingModuleSource]
     error_details_pb2,
 )
@@ -60,7 +61,15 @@ def _map_grpc_error(e: grpc.aio.AioRpcError) -> NoReturn:
             raise exception_cls(error_message) from e
 
     # Other v0.3 servers (a2a-go) name the error in ErrorInfo.reason instead.
-    status = status_from_call(cast('grpc.Call', e))
+    try:
+        status = status_from_call(cast('grpc.Call', e))
+    except (ValueError, DecodeError):
+        # A malformed or inconsistent grpc-status-details-bin trailer must not
+        # replace the gRPC error with a raw parsing error.
+        logger.warning(
+            'Ignoring invalid grpc-status-details-bin trailer', exc_info=True
+        )
+        status = None
     if status is not None:
         for detail in status.details:
             # `.DESCRIPTOR` is typed as a py/C union; `.Is` wants a Descriptor.
