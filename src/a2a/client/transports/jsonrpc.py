@@ -6,6 +6,8 @@ from typing import Any, NoReturn
 from uuid import uuid4
 
 from google.protobuf import json_format
+from google.protobuf.json_format import ParseDict, ParseError
+from google.rpc import error_details_pb2
 from jsonrpc.jsonrpc2 import JSONRPC20Request
 
 from a2a.client.client import ClientCallContext
@@ -36,7 +38,10 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
-from a2a.utils.proto_utils import parse_lenient
+from a2a.utils.proto_utils import (
+    bad_request_to_validation_errors,
+    parse_lenient,
+)
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -46,6 +51,7 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
     code: error_type for error_type, code in JSON_RPC_ERROR_CODE_MAP.items()
 }
 _ERROR_INFO_TYPE = 'type.googleapis.com/google.rpc.ErrorInfo'
+_BAD_REQUEST_TYPE = 'type.googleapis.com/google.rpc.BadRequest'
 
 
 @trace_class(kind=SpanKind.CLIENT)
@@ -301,11 +307,36 @@ class JsonRpcTransport(ClientTransport):
         raw_data = error_dict.get('data')
 
         a2a_data: dict[str, Any] | None = None
+        validation_errors: list[Any] | None = None
         if isinstance(raw_data, list):
             for d in raw_data:
-                if isinstance(d, dict) and d.get('@type') == _ERROR_INFO_TYPE:
-                    a2a_data = d.get('metadata') or None
-                    break
+                if not isinstance(d, dict):
+                    continue
+                if d.get('@type') == _BAD_REQUEST_TYPE:
+                    # Field violations are the authoritative validation
+                    # details. Parse them the same way the REST and gRPC
+                    # transports do so all three expose one contract.
+                    try:
+                        bad_request = ParseDict(
+                            {'fieldViolations': d.get('fieldViolations', [])},
+                            error_details_pb2.BadRequest(),
+                            ignore_unknown_fields=True,
+                        )
+                    except ParseError:
+                        continue
+                    if bad_request.field_violations:
+                        validation_errors = bad_request_to_validation_errors(
+                            bad_request
+                        )
+                elif d.get('@type') == _ERROR_INFO_TYPE:
+                    if a2a_data is None:
+                        a2a_data = d.get('metadata') or None
+
+        if validation_errors is not None:
+            a2a_data = {
+                **(a2a_data if isinstance(a2a_data, dict) else {}),
+                'errors': validation_errors,
+            }
 
         if isinstance(code, int) and code in _JSON_RPC_ERROR_CODE_TO_A2A_ERROR:
             return _JSON_RPC_ERROR_CODE_TO_A2A_ERROR[code](
