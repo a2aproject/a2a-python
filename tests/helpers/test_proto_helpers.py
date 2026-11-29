@@ -471,15 +471,36 @@ def test_get_data_parts_empty() -> None:
     assert get_data_parts(parts) == []
 
 
-@pytest.mark.xfail(
-    reason='https://github.com/a2aproject/a2a-python/issues/1328',
-    strict=True,
-)
 def test_get_data_parts_keeps_whole_numbers_as_ints() -> None:
     result = get_data_parts([new_data_part({'id': 4326, 'items': [240]})])
     assert result == [{'id': 4326, 'items': [240]}]
     assert isinstance(result[0]['id'], int)
     assert isinstance(result[0]['items'][0], int)
+
+
+def test_get_data_parts_preserves_fractional_and_special_values() -> None:
+    from a2a.helpers import narrow_whole_numbers
+
+    data = {
+        'whole': 4326,
+        'zero': 0,
+        'negative': -5,
+        'ratio': 3.14,
+        'flag': True,
+        'nested': [{'count': 500, 'score': 1.25}],
+    }
+    result = get_data_parts([new_data_part(data)])
+    assert result == [data]
+    assert isinstance(result[0]['whole'], int)
+    assert isinstance(result[0]['zero'], int)
+    assert isinstance(result[0]['negative'], int)
+    assert isinstance(result[0]['ratio'], float)
+    assert isinstance(result[0]['flag'], bool)
+    assert isinstance(result[0]['nested'][0]['count'], int)
+    assert isinstance(result[0]['nested'][0]['score'], float)
+
+    assert narrow_whole_numbers(float('inf')) == float('inf')
+    assert narrow_whole_numbers('text') == 'text'
 
 
 def test_get_raw_parts() -> None:

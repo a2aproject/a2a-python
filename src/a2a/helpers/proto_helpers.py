@@ -406,16 +406,35 @@ def get_text_parts(parts: Sequence[Part]) -> list[str]:
     return [part.text for part in parts if part.HasField('text')]
 
 
+def narrow_whole_numbers(value: Any) -> Any:
+    """Recursively converts integral floats (e.g. ``4326.0``) to ``int``.
+
+    ``google.protobuf.Value`` stores all numbers as 64-bit floats, so
+    ``MessageToDict`` returns whole numbers as ``float`` values. This helper
+    narrows floats with no fractional part (``x.is_integer()``) back to
+    ``int`` while leaving fractional floats, booleans, strings, and non-finite
+    floats unchanged.
+    """
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if isinstance(value, list):
+        return [narrow_whole_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {k: narrow_whole_numbers(v) for k, v in value.items()}
+    return value
+
+
 def get_data_parts(parts: Sequence[Part]) -> list[Any]:
     """Extracts structured data from all data Parts.
 
     Each returned element is the Python object obtained by converting
-    the ``google.protobuf.Value`` back via ``MessageToDict``.
+    the ``google.protobuf.Value`` back via ``MessageToDict`` and narrowing
+    integral floats back to ``int`` via :func:`narrow_whole_numbers`.
 
     Note:
-        Whole numbers come back as floats (``4326`` becomes ``4326.0``)
-        because ``google.protobuf.Value`` stores numbers as doubles. For
-        fields you model as integers, narrow floats with ``is_integer()``.
+        ``google.protobuf.Value`` stores all numbers as doubles, so an input
+        float like ``1.0`` is indistinguishable from ``1`` and is also
+        narrowed to ``int``.
 
     Args:
         parts: A sequence of ``Part`` objects.
@@ -423,7 +442,11 @@ def get_data_parts(parts: Sequence[Part]) -> list[Any]:
     Returns:
         A list of deserialized Python objects from any data Parts found.
     """
-    return [MessageToDict(part.data) for part in parts if part.HasField('data')]
+    return [
+        narrow_whole_numbers(MessageToDict(part.data))
+        for part in parts
+        if part.HasField('data')
+    ]
 
 
 def get_raw_parts(parts: Sequence[Part]) -> list[bytes]:
