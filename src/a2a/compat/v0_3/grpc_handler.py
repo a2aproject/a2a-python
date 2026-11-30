@@ -4,8 +4,16 @@ import logging
 from collections.abc import AsyncIterable, Awaitable, Callable
 from typing import TypeVar
 
-import grpc
-import grpc.aio
+
+try:
+    import grpc  # type: ignore[reportMissingModuleSource]
+    import grpc.aio  # type: ignore[reportMissingModuleSource]
+except ImportError as e:
+    raise ImportError(
+        'CompatGrpcHandler requires grpcio and grpcio-tools to be installed. '
+        'Install with: '
+        "'pip install a2a-sdk[grpc]'"
+    ) from e
 
 from google.protobuf import empty_pb2
 
