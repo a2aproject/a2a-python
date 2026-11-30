@@ -235,6 +235,72 @@ class _FailCompletedSaveTaskStore(InMemoryTaskStore):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_start_allows_retry_of_interrupted_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = InMemoryTaskStore()
+    context = create_server_call_context()
+    task = Task(
+        id='pending',
+        context_id='conversation',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+    )
+    await store.save(task, context)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    entered = asyncio.Event()
+    original_get = store.get
+    reads = 0
+
+    async def gated_get(
+        task_id: str, context: ServerCallContext
+    ) -> Task | None:
+        nonlocal reads
+        reads += 1
+        if (
+            reads == 2
+        ):  # first the handler validates the ID, then ActiveTask starts
+            entered.set()
+            await asyncio.Event().wait()
+        return await original_get(task_id, context)
+
+    monkeypatch.setattr(store, 'get', gated_get)
+
+    def send(message_id: str) -> SendMessageRequest:
+        return SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                task_id=task.id,
+                message_id=message_id,
+                parts=[Part(text='continue')],
+            )
+        )
+
+    try:
+        first = asyncio.create_task(
+            handler.on_message_send(send('aborted'), context)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await original_get(task.id, context) == task
+        result = await asyncio.wait_for(
+            handler.on_message_send(send('retry'), context), timeout=2
+        )
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+        stored = await store.get(task.id, context)
+        assert stored is not None
+        assert [msg.message_id for msg in stored.history] == ['retry']
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
 async def test_failed_terminal_save_records_failed_task() -> None:
     store = _FailCompletedSaveTaskStore()
     handler = DefaultRequestHandlerV2(
