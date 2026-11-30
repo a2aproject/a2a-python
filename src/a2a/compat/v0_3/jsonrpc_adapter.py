@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from starlette.responses import JSONResponse
 
     from a2a.server.request_handlers.request_handler import RequestHandler
+    from a2a.server.routes.common import ServerCallContextBuilder
 
     _package_starlette_installed = True
 else:
@@ -38,11 +39,6 @@ from a2a.server.jsonrpc_models import (
 )
 from a2a.server.jsonrpc_models import (
     JSONRPCError as CoreJSONRPCError,
-)
-from a2a.server.routes.common import (
-    DefaultServerCallContextBuilder,
-    ServerCallContextBuilder,
-    create_event_source_response,
 )
 from a2a.utils import constants
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, A2AError
@@ -77,6 +73,12 @@ class JSONRPC03Adapter:
         self.handler = RequestHandler03(
             request_handler=http_handler,
         )
+        # Imported here: a2a.server.routes imports this module, so a
+        # module-level import would be circular when this module is imported first.
+        from a2a.server.routes.common import (  # noqa: PLC0415
+            DefaultServerCallContextBuilder,
+        )
+
         self._context_builder = V03ServerCallContextBuilder(
             context_builder or DefaultServerCallContextBuilder()
         )
@@ -304,6 +306,10 @@ class JSONRPC03Adapter:
                         by_alias=True, exclude_none=True
                     )
                 }
+
+        from a2a.server.routes.common import (  # noqa: PLC0415
+            create_event_source_response,
+        )
 
         return create_event_source_response(
             event_generator(stream_gen),
