@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, cast
 
 from a2a.plugins.manager import get_global
@@ -28,6 +29,7 @@ from a2a.server.request_handlers.request_handler import (
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
+from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -73,7 +75,12 @@ from a2a.utils.task import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+    )
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.active_task import ActiveTask
@@ -90,6 +97,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_LONG_POLL_TIMEOUT_S = 30.0
+# A held GetTask answers this long before the caller's gRPC deadline, so the
+# caller gets the task instead of DEADLINE_EXCEEDED.
+_DEADLINE_MARGIN_S = 0.5
+
+
+def _long_poll_done(task: Task, generation: int) -> bool:
+    # Terminal tasks never advance, so they are never held.
+    return (
+        task.generation > generation
+        or task.status.state in TERMINAL_TASK_STATES
+    )
 
 
 class DefaultRequestHandler(RequestHandler):
@@ -116,6 +136,11 @@ class DefaultRequestHandler(RequestHandler):
     ``push_url_validator=None`` (here and on ``BasePushNotificationSender``)
     to disable screening in local/private-network deployments.
 
+    ``long_poll_timeout`` caps how many seconds a `GetTask` with
+    ``current_generation`` waits for the task to change before it returns
+    the current state; it must be greater than 0. HTTP clients have their
+    own read timeout, which a long-polling caller has to raise above it.
+
     Parameters after ``agent_card`` are keyword-only.
     """
 
@@ -140,12 +165,17 @@ class DefaultRequestHandler(RequestHandler):
         interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
         validate_required_extensions: bool = True,
+        long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
     ) -> None:
         if (
             interrupted_task_timeout is not None
             and interrupted_task_timeout <= 0
         ):
             raise ValueError('interrupted_task_timeout must be greater than 0.')
+        if long_poll_timeout <= 0:
+            raise ValueError('long_poll_timeout must be greater than 0.')
+        self._long_poll_timeout = long_poll_timeout
+        self._change_notifier = TaskChangeNotifier()
         self._plugins: PluginManager = (
             plugins if plugins is not None else get_global()
         )
@@ -186,6 +216,7 @@ class DefaultRequestHandler(RequestHandler):
             event_stream=self._event_stream,
             interrupted_task_timeout=interrupted_task_timeout,
             plugins=self._plugins,
+            change_notifier=self._change_notifier,
         )
 
     @property
@@ -233,12 +264,103 @@ class DefaultRequestHandler(RequestHandler):
     ) -> Task | None:
         validate_history_length(params)
 
-        task_id = params.id
+        if not params.HasField('current_generation'):
+            stored = await self.task_store.get(params.id, context)
+            if stored is None:
+                raise TaskNotFoundError
+            return apply_history_length(stored.task, params)
+
+        # Long-polling: return once the task moves past current_generation,
+        # or with the current state when the wait times out.
+        task = await self._wait_for_generation(
+            params.id, params.current_generation, context
+        )
+        return apply_history_length(task, params)
+
+    async def _wait_for_generation(
+        self, task_id: str, generation: int, context: ServerCallContext
+    ) -> Task:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._hold_timeout(context)
+        task = await self._read_task(task_id, context)
+        if _long_poll_done(task, generation):
+            return task
+        with self._change_notifier.watch(task_id) as changed:
+            async with self._remote_change_watch(
+                task_id, generation, context
+            ) as remote_changed:
+                signals = [changed]
+                if remote_changed is not None:
+                    signals.append(remote_changed)
+                while True:
+                    # Re-armed before each read, so a write that lands
+                    # between the read and the wait still wakes us.
+                    for signal in signals:
+                        signal.clear()
+                    task = await self._read_task(task_id, context)
+                    remaining = deadline - loop.time()
+                    if _long_poll_done(task, generation) or remaining <= 0:
+                        return task
+                    waits = [
+                        asyncio.ensure_future(signal.wait())
+                        for signal in signals
+                    ]
+                    try:
+                        await asyncio.wait(
+                            waits,
+                            timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for waiter in waits:
+                            waiter.cancel()
+
+    async def _read_task(
+        self, task_id: str, context: ServerCallContext
+    ) -> Task:
         stored = await self.task_store.get(task_id, context)
         if stored is None:
             raise TaskNotFoundError
+        return stored.task
 
-        return apply_history_length(stored.task, params)
+    def _hold_timeout(self, context: ServerCallContext) -> float:
+        """Long-poll hold, ending before the caller's gRPC deadline."""
+        grpc_context = context.state.get('grpc_context')
+        remaining = (
+            grpc_context.time_remaining() if grpc_context is not None else None
+        )
+        if remaining is None:
+            return self._long_poll_timeout
+        return max(
+            0.0,
+            min(self._long_poll_timeout, remaining - _DEADLINE_MARGIN_S),
+        )
+
+    @asynccontextmanager
+    async def _remote_change_watch(
+        self, task_id: str, generation: int, context: ServerCallContext
+    ) -> AsyncIterator[asyncio.Event | None]:
+        """Watches the event stream for writes made by other replicas."""
+        stream = self._event_stream
+        if stream is None or not stream.tracks_generations:
+            yield None
+            return
+        changed = asyncio.Event()
+
+        async def _watch() -> None:
+            events = stream.subscribe_after_generation(
+                task_id, after_generation=generation, context=context
+            )
+            async with aclosing(events):
+                async for _ in events:
+                    changed.set()
+
+        watcher = asyncio.create_task(_watch())
+        try:
+            yield changed
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
 
     @server_plugin_hooks('list_tasks')
     @validate_request_params
@@ -360,6 +482,7 @@ class DefaultRequestHandler(RequestHandler):
     ) -> None:
         """Notifies everything TaskManager would after a write it did not make."""
         task_id = stored.task.id
+        self._change_notifier.notify(task_id)
         if self._plugins.has_task_hooks:
             await self._plugins.on_task_event(
                 TaskEventInfo(

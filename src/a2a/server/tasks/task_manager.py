@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
     from a2a.server.context import ServerCallContext
     from a2a.server.events.event_queue import Event, StoredEvent
+    from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
     from a2a.server.tasks.task_store import TaskStore
 
 
@@ -111,6 +112,7 @@ class TaskManager:
         initial_message: Message | None,
         context: ServerCallContext,
         plugins: PluginManager | None = None,
+        change_notifier: TaskChangeNotifier | None = None,
     ):
         """Initializes the TaskManager.
 
@@ -123,6 +125,7 @@ class TaskManager:
                              Used when creating a new task object.
             plugins: Plugin manager notified of every successful task write
                 via `on_task_event`. ``None`` disables the notifications.
+            change_notifier: Signaled after every successful task write.
         """
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')
@@ -140,6 +143,7 @@ class TaskManager:
         self._plugins = (
             plugins if plugins is not None and plugins.has_task_hooks else None
         )
+        self._change_notifier = change_notifier
         # Bumped on every change to the cached snapshot, so a store read that
         # finishes after a newer write does not replace it.
         self._cache_epoch = 0
@@ -432,6 +436,8 @@ class TaskManager:
             logger.info('New task created with id: %s', task.id)
             self.task_id = task.id
             self.context_id = task.context_id
+        if self._change_notifier is not None:
+            self._change_notifier.notify(task.id)
         from_state = self._persisted_state
         self._persisted_state = task.status.state
         if self._plugins is not None:

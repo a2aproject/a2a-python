@@ -165,6 +165,7 @@ swagger
 tagwords
 taskupdate
 testuuid
+threadsafe
 Tful
 tiangolo
 toctou

@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator
 
 
 try:
-    from sqlalchemy import Table, and_, select
+    from sqlalchemy import ColumnElement, Table, and_, select
     from sqlalchemy.exc import OperationalError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
@@ -85,6 +85,8 @@ def _logged_event(event_data: bytes, generation: int | None) -> StoredEvent:
 class DatabaseTaskEventStream(TaskEventStream):
     """`TaskEventStream` backed by polling the shared ``task_events`` table."""
 
+    tracks_generations = True
+
     _event_model: type[TaskEventModel]
     owner_resolver: OwnerResolver | None
 
@@ -159,6 +161,11 @@ class DatabaseTaskEventStream(TaskEventStream):
         result = (await session.execute(stmt)).scalar_one_or_none()
         return result or 0
 
+    def _owner(self, context: ServerCallContext) -> str | None:
+        if self.owner_resolver is None:
+            return None
+        return self.owner_resolver(context)
+
     async def subscribe(  # type: ignore[override]
         self,
         task_id: str,
@@ -168,22 +175,46 @@ class DatabaseTaskEventStream(TaskEventStream):
     ) -> AsyncGenerator[VersionedEvent, None]:
         """Polls the log for events of `task_id` newer than `after`."""
         await self._ensure_initialized()
-        owner = (
-            self.owner_resolver(context)
-            if self.owner_resolver is not None
-            else None
-        )
+        owner = self._owner(context)
         async with self._session_maker() as session:
             cursor = await self._seq_at_or_before_version(
                 session, task_id, after, owner
             )
+        async for versioned in self._poll(task_id, owner, cursor):
+            if versioned.version.is_after(after):
+                yield versioned
 
+    async def subscribe_after_generation(  # type: ignore[override]
+        self,
+        task_id: str,
+        *,
+        after_generation: int,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        """Replays and follows events of `task_id` past `after_generation`."""
+        await self._ensure_initialized()
+        async for versioned in self._poll(
+            task_id,
+            self._owner(context),
+            0,
+            self._event_model.generation > after_generation,
+        ):
+            yield versioned
+
+    async def _poll(
+        self,
+        task_id: str,
+        owner: str | None,
+        cursor: int,
+        *extra_conditions: ColumnElement[bool],
+    ) -> AsyncGenerator[VersionedEvent, None]:
         while True:
             try:
                 async with self._session_maker() as session:
                     conditions = [
                         self._event_model.task_id == task_id,
                         self._event_model.seq > cursor,
+                        *extra_conditions,
                     ]
                     if owner is not None:
                         conditions.append(self._event_model.owner == owner)
@@ -209,12 +240,9 @@ class DatabaseTaskEventStream(TaskEventStream):
 
             for seq, task_version, generation, event_data in rows:
                 cursor = seq
-                version = TaskVersion(task_version)
-                if not version.is_after(after):
-                    continue
                 yield VersionedEvent(
                     event=_logged_event(event_data, generation),
-                    version=version,
+                    version=TaskVersion(task_version),
                 )
 
             if not rows:
