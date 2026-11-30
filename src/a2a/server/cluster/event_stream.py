@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from a2a.server.cluster.version import TaskVersion
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 class VersionedEvent:
     """An event together with the task version produced by applying it."""
 
-    event: Event
+    event: StoredEvent
     version: TaskVersion
 
 
