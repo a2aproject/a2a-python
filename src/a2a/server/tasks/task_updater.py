@@ -1,4 +1,5 @@
 import asyncio
+import re
 
 from datetime import datetime, timezone
 from typing import Any
@@ -22,6 +23,26 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+
+
+_FRACTION_RE = re.compile(r'(?<=\d\d:\d\d:\d\d)\.(\d+)')
+
+
+def _parse_iso_timestamp(timestamp: str) -> datetime:
+    """Parses an ISO 8601 timestamp, accepting any number of fractional digits.
+
+    ``datetime.fromisoformat`` on Python 3.10 only accepts 3 or 6 fractional
+    digits. The fraction is padded, or truncated, to microseconds first, which
+    is what Python 3.11+ does for values it accepts.
+    """
+    value = timestamp.replace('Z', '+00:00')
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        value = _FRACTION_RE.sub(
+            lambda m: '.' + m.group(1)[:6].ljust(6, '0'), value, count=1
+        )
+        return datetime.fromisoformat(value)
 
 
 class TaskUpdater:
@@ -85,8 +106,7 @@ class TaskUpdater:
             ts = Timestamp()
             if timestamp:
                 # If timestamp string provided, parse it
-                dt = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-                ts.FromDatetime(dt)
+                ts.FromDatetime(_parse_iso_timestamp(timestamp))
             else:
                 ts.FromDatetime(datetime.now(timezone.utc))
 
