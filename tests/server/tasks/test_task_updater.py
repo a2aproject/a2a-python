@@ -140,6 +140,38 @@ async def test_timestamp_validation_failure_allows_terminal_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('timestamp', 'seconds', 'nanos'),
+    [
+        ('2026-01-01T00:00:00.5Z', 1767225600, 500_000_000),
+        ('2026-01-01T00:00:00.12345Z', 1767225600, 123_450_000),
+        ('2026-01-01T00:00:00.123Z', 1767225600, 123_000_000),
+        ('2026-01-01T00:00:00.123456Z', 1767225600, 123_456_000),
+        ('2026-01-01T00:00:00.123456789Z', 1767225600, 123_456_000),
+        ('2026-01-01T02:00:00.5+02:00', 1767225600, 500_000_000),
+        ('2026-01-01T00:00:00.5', 1767225600, 500_000_000),
+        ('2026-01-01T00:00:00Z', 1767225600, 0),
+        ('2026-01-01T00:00:00', 1767225600, 0),
+        ('2026-01-01 00:00:00', 1767225600, 0),
+    ],
+)
+async def test_update_status_accepts_iso_8601_timestamps(
+    task_updater: TaskUpdater,
+    event_queue: AsyncMock,
+    timestamp: str,
+    seconds: int,
+    nanos: int,
+) -> None:
+    await task_updater.update_status(
+        TaskState.TASK_STATE_WORKING, timestamp=timestamp
+    )
+
+    event = event_queue.enqueue_event.call_args.args[0]
+    assert event.status.timestamp.seconds == seconds
+    assert event.status.timestamp.nanos == nanos
+
+
+@pytest.mark.asyncio
 async def test_metadata_validation_failure_allows_terminal_retry(
     task_updater: TaskUpdater, event_queue: AsyncMock
 ) -> None:
