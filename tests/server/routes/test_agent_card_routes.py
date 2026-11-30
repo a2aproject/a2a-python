@@ -40,6 +40,79 @@ def test_get_agent_card_success(agent_card):
     assert response.json() == {}  # Empty card serializes to empty dict/json
 
 
+AGENT_CARD_MEDIA_TYPE = 'application/a2a-agent-card+json'
+
+
+@pytest.mark.parametrize(
+    ('accept', 'expected'),
+    [
+        pytest.param([], 'application/json', id='no-accept'),
+        pytest.param(['application/json'], 'application/json', id='json'),
+        pytest.param(['*/*'], 'application/json', id='wildcard'),
+        pytest.param(['text/html'], 'application/json', id='unsupported'),
+        pytest.param(
+            [AGENT_CARD_MEDIA_TYPE], AGENT_CARD_MEDIA_TYPE, id='agent-card'
+        ),
+        pytest.param(
+            [f'application/json, {AGENT_CARD_MEDIA_TYPE};q=0.9'],
+            'application/json',
+            id='json-preferred-by-q',
+        ),
+        pytest.param(
+            [f'{AGENT_CARD_MEDIA_TYPE}, application/json;q=0.9'],
+            AGENT_CARD_MEDIA_TYPE,
+            id='agent-card-preferred-by-q',
+        ),
+        pytest.param(
+            [f'application/json, {AGENT_CARD_MEDIA_TYPE}'],
+            AGENT_CARD_MEDIA_TYPE,
+            id='equal-q-picks-agent-card',
+        ),
+        pytest.param(
+            [f'{AGENT_CARD_MEDIA_TYPE};q=0'],
+            'application/json',
+            id='agent-card-refused',
+        ),
+        pytest.param(
+            [f'{AGENT_CARD_MEDIA_TYPE};q=0.5, application/json;q=2'],
+            AGENT_CARD_MEDIA_TYPE,
+            id='out-of-range-q-ignored',
+        ),
+        pytest.param(
+            [f'{AGENT_CARD_MEDIA_TYPE};q=abc'],
+            'application/json',
+            id='invalid-q-refused',
+        ),
+        pytest.param(
+            ['application/json', AGENT_CARD_MEDIA_TYPE],
+            AGENT_CARD_MEDIA_TYPE,
+            id='agent-card-in-second-header',
+        ),
+        pytest.param(
+            ['Application/A2A-Agent-Card+JSON; Q=1'],
+            AGENT_CARD_MEDIA_TYPE,
+            id='case-insensitive',
+        ),
+    ],
+)
+def test_agent_card_media_type_follows_accept(
+    agent_card: AgentCard, accept: list[str], expected: str
+) -> None:
+    client = TestClient(
+        Starlette(routes=create_agent_card_routes(agent_card=agent_card))
+    )
+    headers = [('accept', value) for value in accept]
+    if not accept:
+        # httpx sends `*/*` by default; drop it to test a missing header.
+        client.headers.pop('accept')
+
+    response = client.get('/.well-known/agent-card.json', headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers['content-type'] == expected
+    assert response.headers['vary'] == 'Accept'
+
+
 def test_get_agent_card_with_modifier(agent_card):
     """Tests that card_modifier is called and modifies the response."""
 
@@ -158,6 +231,7 @@ def test_matching_if_none_match_gets_304(make_header):
 
     assert response.status_code == 304
     assert response.content == b''
+    assert response.headers['vary'] == 'Accept'
 
 
 def test_stale_if_none_match_gets_the_card():

@@ -23,6 +23,7 @@ from a2a.types.a2a_pb2 import (
     AgentInterface,
 )
 from a2a.utils.constants import (
+    A2A_AGENT_CARD_MEDIA_TYPE,
     PROTOCOL_VERSION_0_3,
     PROTOCOL_VERSION_1_0,
     PROTOCOL_VERSION_CURRENT,
@@ -48,6 +49,8 @@ except ImportError:
     CompatGrpcTransport = None  # type: ignore # pyright: ignore
 
 logger = logging.getLogger(__name__)
+
+_AGENT_CARD_ACCEPT = f'{A2A_AGENT_CARD_MEDIA_TYPE}, application/json;q=0.9'
 
 
 TransportProducer = Callable[
@@ -318,6 +321,8 @@ class ClientFactory:
           A `Client` object.
         """
         httpx_client, is_shared_httpx = self._resolve_http_client()
+        if not is_shared_httpx:
+            httpx_client.headers['Accept'] = _AGENT_CARD_ACCEPT
         try:
             resolver = A2ACardResolver(httpx_client, url)
             card = await resolver.get_agent_card(

@@ -28,8 +28,44 @@ else:
 
 from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.types.a2a_pb2 import AgentCard
-from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+from a2a.utils.constants import (
+    A2A_AGENT_CARD_MEDIA_TYPE,
+    AGENT_CARD_WELL_KNOWN_PATH,
+)
 from a2a.utils.proto_utils import warn_on_missing_required_fields
+
+
+_JSON_MEDIA_TYPE = 'application/json'
+
+
+def _agent_card_media_type(request: 'Request') -> str:
+    """Returns the Agent Card media type if `Accept` prefers it, else JSON."""
+    q_values = {A2A_AGENT_CARD_MEDIA_TYPE: 0.0, _JSON_MEDIA_TYPE: 0.0}
+    for accept in request.headers.getlist('accept'):
+        for media_range in accept.split(','):
+            media_type, *params = media_range.split(';')
+            media_type = media_type.strip().lower()
+            if media_type in q_values:
+                q_values[media_type] = max(
+                    q_values[media_type], _q_value(params)
+                )
+    agent_card_q = q_values[A2A_AGENT_CARD_MEDIA_TYPE]
+    if agent_card_q > 0 and agent_card_q >= q_values[_JSON_MEDIA_TYPE]:
+        return A2A_AGENT_CARD_MEDIA_TYPE
+    return _JSON_MEDIA_TYPE
+
+
+def _q_value(params: list[str]) -> float:
+    """Returns the `q` parameter of a range [0,1]"""
+    for param in params:
+        name, _, value = param.partition('=')
+        if name.strip().lower() == 'q':
+            try:
+                q = float(value)
+            except ValueError:
+                return 0.0
+            return q if 0.0 <= q <= 1.0 else 0.0
+    return 1.0
 
 
 def _etag_for(card_dict: dict[str, Any]) -> str:
@@ -108,7 +144,7 @@ def create_agent_card_routes(
             card_to_serve = await card_modifier(card_to_serve)
 
         card_dict = agent_card_to_dict(card_to_serve)
-        headers = {'ETag': _etag_for(card_dict)}
+        headers = {'ETag': _etag_for(card_dict), 'Vary': 'Accept'}
         if cache_control:
             headers['Cache-Control'] = cache_control
 
@@ -118,7 +154,11 @@ def create_agent_card_routes(
         ):
             return Response(status_code=304, headers=headers)
 
-        return JSONResponse(card_dict, headers=headers)
+        return JSONResponse(
+            card_dict,
+            headers=headers,
+            media_type=_agent_card_media_type(request),
+        )
 
     return [
         Route(

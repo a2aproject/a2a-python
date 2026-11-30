@@ -16,6 +16,9 @@ MAX_LIST_TASKS_PAGE_SIZE = 100
 A2A_JSON_MEDIA_TYPE = 'application/a2a+json'
 """Media type for HTTP+JSON binding payloads."""
 
+A2A_AGENT_CARD_MEDIA_TYPE = 'application/a2a-agent-card+json'
+"""Media type for Agent Card documents."""
+
 
 class TransportProtocol(str, Enum):
     """Transport protocol string constants."""
