@@ -28,6 +28,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
 )
 from a2a.utils.errors import UnsupportedOperationError
+from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.proto_utils import validate_proto_required_fields
 
 
@@ -282,6 +283,49 @@ def validate_request_params(method: Callable) -> Callable:
     ) -> Any:
         if params is not None:
             validate_proto_required_fields(params)
+        return await method(self, params, context, *args, **kwargs)
+
+    return async_wrapper
+
+
+def check_required_extensions(method: Callable) -> Callable:
+    """Rejects a call missing a required extension when the handler enables the check."""
+
+    def _check(self: Any, context: ServerCallContext) -> None:
+        if getattr(self, '_validate_required_extensions', False):
+            validate_required_extensions(
+                context.requested_extensions, self._agent_card
+            )
+
+    if inspect.isasyncgenfunction(method):
+
+        @functools.wraps(method)
+        async def async_gen_wrapper(
+            self: Any,
+            params: ProtoMessage,
+            context: ServerCallContext,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            _check(self, context)
+            inner = method(self, params, context, *args, **kwargs)
+            try:
+                async for item in inner:
+                    yield item
+            finally:
+                await inner.aclose()
+
+        return async_gen_wrapper
+
+    @functools.wraps(method)
+    async def async_wrapper(
+        self: Any,
+        params: ProtoMessage,
+        context: ServerCallContext,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        _check(self, context)
         return await method(self, params, context, *args, **kwargs)
 
     return async_wrapper
