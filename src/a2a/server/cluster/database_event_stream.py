@@ -26,7 +26,7 @@ except ImportError as e:
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
@@ -52,7 +52,7 @@ def _as_int(version: TaskVersion) -> int:
     return value
 
 
-def stream_response_to_event(response: StreamResponse) -> Event:
+def stream_response_to_event(response: StreamResponse) -> StoredEvent:
     """Converts a `StreamResponse` proto back to an internal `Event`."""
     which = response.WhichOneof('payload')
     if which == 'task':
@@ -63,6 +63,8 @@ def stream_response_to_event(response: StreamResponse) -> Event:
         return response.status_update
     if which == 'artifact_update':
         return response.artifact_update
+    if which == 'message_update':
+        return response.message_update
     raise ValueError(f'StreamResponse has no known payload set: {which!r}')
 
 
