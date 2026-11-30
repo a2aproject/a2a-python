@@ -83,6 +83,7 @@ from a2a.utils.constants import (
 from a2a.utils.errors import (
     InternalError,
     InvalidAgentResponseError,
+    TaskGenerationMismatchError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -997,13 +998,17 @@ class ActiveTask:
             return cancelled
 
     async def append_client_message(
-        self, message: Message, call_context: ServerCallContext
+        self,
+        message: Message,
+        if_generation_match: int | None,
+        call_context: ServerCallContext,
     ) -> Task:
         """Adds a follow-up client message to the task as one change.
 
         The message is saved before its turn starts. Raises
-        `UnsupportedOperationError` if the task is terminal, in which case
-        nothing is saved.
+        `TaskGenerationMismatchError` if `if_generation_match` is set and
+        differs from the task's generation, and `UnsupportedOperationError`
+        if the task is terminal; in both cases nothing is saved.
         """
         for _ in range(_MAX_APPEND_ATTEMPTS):
             async with self._write_lock:
@@ -1018,6 +1023,13 @@ class ActiveTask:
                         raise TaskNotFoundError
                     terminal = task.status.state in TERMINAL_TASK_STATES
                     if not terminal:
+                        if (
+                            if_generation_match is not None
+                            and task.generation != if_generation_match
+                        ):
+                            raise TaskGenerationMismatchError.for_task(
+                                task.id, if_generation_match, task.generation
+                            )
                         try:
                             return (
                                 await self._task_manager.append_client_message(
