@@ -209,7 +209,9 @@ async def test_small_event_queue_capacity_completes_requests(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize('streaming', [False, True])
 async def test_evicted_send_returns_current_task_snapshot(
+    streaming: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resume_requester = asyncio.Event()
@@ -239,9 +241,23 @@ async def test_evicted_send_returns_current_task_snapshot(
         agent_card=_agent_card(),
         max_event_queue_size=1,
     )
-    request = asyncio.create_task(
-        handler.on_message_send(_send_request(), ServerCallContext())
-    )
+
+    async def send() -> Task | Message:
+        params = _send_request()
+        context = ServerCallContext()
+        if streaming:
+            events = [
+                event
+                async for event in handler.on_message_send_stream(
+                    params, context
+                )
+            ]
+            assert len(events) == 1
+            assert isinstance(events[0], Task)
+            return events[0]
+        return await handler.on_message_send(params, context)
+
+    request = asyncio.create_task(send())
     try:
         await requester_waiting.wait()
         # The internal request-start marker fills the tap; the Task evicts it.

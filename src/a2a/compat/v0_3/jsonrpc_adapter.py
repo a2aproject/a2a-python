@@ -3,23 +3,26 @@ import logging
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import TYPE_CHECKING, Any, get_args
 
-from sse_starlette.sse import EventSourceResponse
-from starlette.responses import JSONResponse
-
 
 if TYPE_CHECKING:
+    from sse_starlette.sse import EventSourceResponse
     from starlette.requests import Request
+    from starlette.responses import JSONResponse
 
     from a2a.server.request_handlers.request_handler import RequestHandler
 
     _package_starlette_installed = True
 else:
     try:
+        from sse_starlette.sse import EventSourceResponse
         from starlette.requests import Request
+        from starlette.responses import JSONResponse
 
         _package_starlette_installed = True
     except ImportError:
+        EventSourceResponse = Any
         Request = Any
+        JSONResponse = Any
 
         _package_starlette_installed = False
 
@@ -31,7 +34,7 @@ from a2a.server.jsonrpc_models import (
     InternalError as CoreInternalError,
 )
 from a2a.server.jsonrpc_models import (
-    InvalidRequestError as CoreInvalidRequestError,
+    InvalidParamsError as CoreInvalidParamsError,
 )
 from a2a.server.jsonrpc_models import (
     JSONRPCError as CoreJSONRPCError,
@@ -128,7 +131,7 @@ class JSONRPC03Adapter:
 
                 return self._generate_error_response(
                     request_id,
-                    CoreInvalidRequestError(data=str(e)),
+                    CoreInvalidParamsError(data=str(e)),
                 )
 
             call_context = self._context_builder.build(request)
@@ -240,11 +243,13 @@ class JSONRPC03Adapter:
         else:
             raise ValueError(f'Unsupported method {method}')
 
-        return JSONResponse(
-            content=result.model_dump(
-                mode='json', by_alias=True, exclude_none=True
-            )
+        content = result.model_dump(
+            mode='json', by_alias=True, exclude_none=True
         )
+        # exclude_none also drops the null result of a successful delete, but
+        # JSON-RPC 2.0 requires the result member in every success response.
+        content.setdefault('result', None)
+        return JSONResponse(content=content)
 
     @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def _process_streaming_request(

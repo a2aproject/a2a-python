@@ -6,7 +6,6 @@ from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
-import httpx
 import pytest
 
 from a2a.client.errors import A2AClientError
@@ -30,7 +29,12 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
     TaskState,
 )
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
+from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.errors import (
+    JSON_RPC_ERROR_CODE_MAP,
+    InternalError,
+    TaskNotFoundError,
+)
 from google.protobuf import json_format
 
 
@@ -44,11 +48,11 @@ async def async_iterable_from_list(
 
 @pytest.fixture
 def mock_httpx_client():
-    """Creates a mock httpx.AsyncClient."""
-    client = AsyncMock(spec=httpx.AsyncClient)
+    """Creates a mock AsyncClient."""
+    client = AsyncMock(spec=httpx_lib.AsyncClient)
     client.is_closed = False
-    client.headers = httpx.Headers()
-    client.timeout = httpx.Timeout(30.0)
+    client.headers = httpx_lib.Headers()
+    client.timeout = httpx_lib.Timeout(30.0)
     return client
 
 
@@ -102,6 +106,9 @@ def create_send_message_request(text='Hello'):
 
 
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
+
+
+pytestmark = pytest.mark.httpx2
 
 
 def _assert_extensions_header(mock_kwargs: dict, expected_extensions: set[str]):
@@ -185,7 +192,7 @@ class TestSendMessage:
     @pytest.mark.asyncio
     async def test_send_message_timeout(self, transport, mock_httpx_client):
         """Test handling of request timeout."""
-        mock_httpx_client.send.side_effect = httpx.ReadTimeout('Timeout')
+        mock_httpx_client.send.side_effect = httpx_lib.ReadTimeout('Timeout')
 
         request = create_send_message_request()
 
@@ -197,7 +204,7 @@ class TestSendMessage:
         """Test handling of HTTP errors."""
         mock_response = MagicMock()
         mock_response.status_code = 500
-        mock_httpx_client.send.side_effect = httpx.HTTPStatusError(
+        mock_httpx_client.send.side_effect = httpx_lib.HTTPStatusError(
             'Server Error', request=MagicMock(), response=mock_response
         )
 
@@ -245,7 +252,7 @@ class TestSendMessage:
         mock_httpx_client.build_request.assert_called_once()
         _, kwargs = mock_httpx_client.build_request.call_args
         assert 'timeout' in kwargs
-        assert kwargs['timeout'] == httpx.Timeout(15.0)
+        assert kwargs['timeout'] == 15.0
 
 
 class TestGetTask:
@@ -448,15 +455,11 @@ class TestStreamingErrors:
         transport: JsonRpcTransport,
     ):
         request = create_send_message_request()
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.raise_for_status = MagicMock()
         mock_response.headers = {'content-type': 'text/event-stream'}
-        mock_response.aiter_lines.return_value = async_iterable_from_list(
-            [
-                'event: error',
-                'data: Simulated SSE error',
-                '',
-            ]
+        mock_response.aiter_bytes.return_value = async_iterable_from_list(
+            [b'event: error\ndata: Simulated SSE error\n\n']
         )
         mock_aconnect_sse.return_value.__aenter__.return_value = mock_response
 
@@ -472,10 +475,10 @@ class TestStreamingErrors:
         transport: JsonRpcTransport,
     ):
         request = create_send_message_request()
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.raise_for_status = MagicMock()
         mock_response.headers = {'content-type': 'text/event-stream'}
-        mock_response.aiter_lines.side_effect = httpx.RequestError(
+        mock_response.aiter_bytes.side_effect = httpx_lib.RequestError(
             'Simulated request error', request=MagicMock()
         )
         mock_aconnect_sse.return_value.__aenter__.return_value = mock_response
@@ -492,10 +495,10 @@ class TestStreamingErrors:
         transport: JsonRpcTransport,
     ):
         request = create_send_message_request()
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.raise_for_status = MagicMock()
         mock_response.headers = {'content-type': 'text/event-stream'}
-        mock_response.aiter_lines.side_effect = httpx.TimeoutException(
+        mock_response.aiter_bytes.side_effect = httpx_lib.TimeoutException(
             'Timeout'
         )
         mock_aconnect_sse.return_value.__aenter__.return_value = mock_response
@@ -573,15 +576,15 @@ class TestExtensions:
         )
         request = create_send_message_request(text='Error stream')
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 403
         mock_response.headers = {'content-type': 'text/event-stream'}
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response.raise_for_status.side_effect = httpx_lib.HTTPStatusError(
             'Forbidden',
-            request=httpx.Request('POST', 'http://test.url'),
+            request=httpx_lib.Request('POST', 'http://test.url'),
             response=mock_response,
         )
-        mock_response.aiter_lines.return_value = async_iterable_from_list([])
+        mock_response.aiter_bytes.return_value = async_iterable_from_list([])
         mock_aconnect_sse.return_value.__aenter__.return_value = mock_response
 
         with pytest.raises(A2AClientError) as exc_info:
@@ -810,11 +813,11 @@ class TestUnrecognizedResponseFields:
                 'someNewField': 'x',
             },
         }
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.raise_for_status = MagicMock()
         mock_response.headers = {'content-type': 'text/event-stream'}
-        mock_response.aiter_lines.return_value = async_iterable_from_list(
-            [f'data: {json.dumps(payload)}', '']
+        mock_response.aiter_bytes.return_value = async_iterable_from_list(
+            [f'data: {json.dumps(payload)}\n\n'.encode()]
         )
         mock_sse_source.return_value.__aenter__.return_value = mock_response
 
@@ -828,3 +831,269 @@ class TestUnrecognizedResponseFields:
         assert len(events) == 1
         assert events[0].message.message_id == 'r1'
         assert events[0].message.parts[0].text == 'hello'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('result', [[], None])
+    async def test_get_task_rejects_result_that_is_not_an_object(
+        self, transport, mock_httpx_client, result
+    ):
+        """A non-object result is not read as an empty Task."""
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'result': result,
+        }
+        mock_response.raise_for_status = MagicMock()
+        mock_httpx_client.send.return_value = mock_response
+
+        with pytest.raises(json_format.ParseError, match='JSON object'):
+            await transport.get_task(GetTaskRequest(id='task-1'))
+
+
+# A JSON-RPC error object with a member beyond code, message and data.
+_ERROR_WITH_EXTRA_MEMBER = {
+    'jsonrpc': '2.0',
+    'id': '1',
+    'error': {'code': -32001, 'message': 'Task not found', 'reason': 'x'},
+}
+
+
+class TestMalformedJsonRpcResponses:
+    """Responses that are not valid JSON-RPC 2.0 raise A2A errors.
+
+    The transport used to build ``JSONRPC20Response`` objects from the raw
+    body, so these responses leaked ``TypeError``/``ValueError`` from the
+    ``json-rpc`` package instead of an ``A2AClientError``.
+    """
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            pytest.param(
+                [{'jsonrpc': '2.0', 'id': '1', 'result': {}}], id='list'
+            ),
+            pytest.param('Bad Gateway', id='string'),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1'}, id='no-result-or-error'
+            ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'error': 'boom'},
+                id='error-not-an-object',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_invalid_envelope_raises_client_error(
+        self, transport, mock_httpx_client, body
+    ):
+        mock_response = MagicMock()
+        mock_response.json.return_value = body
+        mock_response.raise_for_status = MagicMock()
+        mock_httpx_client.send.return_value = mock_response
+
+        with pytest.raises(A2AClientError, match='Invalid JSON-RPC response'):
+            await transport.get_task(GetTaskRequest(id='task-1'))
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            pytest.param(_ERROR_WITH_EXTRA_MEMBER['error'], id='extra-member'),
+            pytest.param({'code': -32001}, id='no-message'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_nonstandard_error_object_maps_to_a2a_error(
+        self, transport, mock_httpx_client, error
+    ):
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': error,
+        }
+        mock_response.raise_for_status = MagicMock()
+        mock_httpx_client.send.return_value = mock_response
+
+        with pytest.raises(TaskNotFoundError):
+            await transport.get_task(GetTaskRequest(id='task-1'))
+
+    @pytest.mark.asyncio
+    async def test_delete_push_config_error_still_raises(
+        self, transport, mock_httpx_client
+    ):
+        """The delete call ignores the result but must still raise errors."""
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': -32001, 'message': 'Task not found'},
+        }
+        mock_response.raise_for_status = MagicMock()
+        mock_httpx_client.send.return_value = mock_response
+
+        with pytest.raises(TaskNotFoundError):
+            await transport.delete_task_push_notification_config(
+                DeleteTaskPushNotificationConfigRequest(
+                    task_id='task-1', id='config-1'
+                )
+            )
+
+    @pytest.mark.parametrize(
+        ('lines', 'expected_error'),
+        [
+            pytest.param(['data: not json', ''], A2AClientError, id='not-json'),
+            pytest.param(
+                [f'data: {json.dumps({"jsonrpc": "2.0", "id": "1"})}', ''],
+                A2AClientError,
+                id='no-result-or-error',
+            ),
+            pytest.param(
+                [f'data: {json.dumps(_ERROR_WITH_EXTRA_MEMBER)}', ''],
+                TaskNotFoundError,
+                id='error-extra-member',
+            ),
+            pytest.param(
+                [
+                    'event: error',
+                    f'data: {json.dumps(_ERROR_WITH_EXTRA_MEMBER)}',
+                    '',
+                ],
+                TaskNotFoundError,
+                id='error-event-extra-member',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    @patch('a2a.client.transports.http_helpers._SSEEventSource')
+    async def test_streaming_malformed_event_raises_a2a_error(
+        self, mock_sse_source: AsyncMock, transport, lines, expected_error
+    ):
+        mock_response = AsyncMock(spec=httpx_lib.Response)
+        mock_response.raise_for_status = MagicMock()
+        mock_response.headers = {'content-type': 'text/event-stream'}
+        mock_response.aiter_bytes.return_value = async_iterable_from_list(
+            [f'{line}\n'.encode() for line in lines]
+        )
+        mock_sse_source.return_value.__aenter__.return_value = mock_response
+
+        with pytest.raises(expected_error):
+            async for _ in transport.send_message_streaming(
+                create_send_message_request()
+            ):
+                pass
+
+
+class TestJsonRpcErrorWithNonSuccessStatus:
+    """A JSON-RPC error body maps to its A2A error whatever the HTTP status.
+
+    Some servers (e.g. a2a-js for internal errors) send the error object with
+    a non-2xx status. Bodies that are not JSON-RPC errors keep raising the
+    generic HTTP error.
+    """
+
+    @staticmethod
+    def _error_body(code: int, message: str) -> dict[str, object]:
+        return {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': code, 'message': message},
+        }
+
+    @pytest.mark.parametrize(
+        ('status_code', 'code', 'expected_error'),
+        [
+            pytest.param(500, -32603, InternalError, id='500-internal'),
+            pytest.param(404, -32001, TaskNotFoundError, id='404-not-found'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unary_maps_error_body(
+        self,
+        agent_card: AgentCard,
+        status_code: int,
+        code: int,
+        expected_error: type[Exception],
+    ) -> None:
+        body = self._error_body(code, 'server says why')
+        mock_transport = httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(status_code, json=body)
+        )
+        async with httpx_lib.AsyncClient(
+            transport=mock_transport
+        ) as http_client:
+            transport = JsonRpcTransport(
+                http_client, agent_card, 'http://agent.example.com'
+            )
+            with pytest.raises(expected_error, match='server says why'):
+                await transport.get_task(GetTaskRequest(id='task-1'))
+
+    @pytest.mark.asyncio
+    async def test_streaming_maps_error_body(
+        self, agent_card: AgentCard
+    ) -> None:
+        body = self._error_body(-32001, 'Task not found: task-1')
+        mock_transport = httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(404, json=body)
+        )
+        async with httpx_lib.AsyncClient(
+            transport=mock_transport
+        ) as http_client:
+            transport = JsonRpcTransport(
+                http_client, agent_card, 'http://agent.example.com'
+            )
+            with pytest.raises(TaskNotFoundError, match='task-1'):
+                async for _ in transport.send_message_streaming(
+                    create_send_message_request()
+                ):
+                    pass
+
+    @pytest.mark.parametrize(
+        'content',
+        [
+            pytest.param(b'<html>Bad Gateway</html>', id='html'),
+            pytest.param(b'{"detail": "upstream down"}', id='json-not-rpc'),
+            pytest.param(
+                json.dumps(
+                    {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}}
+                ).encode(),
+                id='gateway-error-not-rpc',
+            ),
+            pytest.param(
+                json.dumps(
+                    {
+                        'jsonrpc': '2.0',
+                        'id': '1',
+                        'error': {'code': -32050, 'message': 'overloaded'},
+                    }
+                ).encode(),
+                id='rpc-unknown-code',
+            ),
+            pytest.param(
+                json.dumps({'jsonrpc': '2.0', 'id': '1', 'error': {}}).encode(),
+                id='rpc-empty-error',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.asyncio
+    async def test_other_bodies_raise_http_error(
+        self, agent_card: AgentCard, content: bytes, streaming: bool
+    ) -> None:
+        mock_transport = httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(502, content=content)
+        )
+        async with httpx_lib.AsyncClient(
+            transport=mock_transport
+        ) as http_client:
+            transport = JsonRpcTransport(
+                http_client, agent_card, 'http://agent.example.com'
+            )
+            with pytest.raises(A2AClientError, match='HTTP Error 502'):
+                if streaming:
+                    async for _ in transport.send_message_streaming(
+                        create_send_message_request()
+                    ):
+                        pass
+                else:
+                    await transport.get_task(GetTaskRequest(id='task-1'))

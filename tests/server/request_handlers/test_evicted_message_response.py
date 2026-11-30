@@ -14,6 +14,7 @@ from a2a.server.events.event_queue_v2 import EventQueueSink, EventQueueSource
 from a2a.server.request_handlers import DefaultRequestHandlerV2
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
     AgentCard,
     Message,
     Part,
@@ -32,7 +33,7 @@ class _MessageExecutor(AgentExecutor):
         self.outcome = outcome
         self.release = asyncio.Event()
         self.release_tail = asyncio.Event()
-        if outcome == 'message':
+        if outcome in ('message', 'early-error'):
             self.release.set()
 
     async def execute(
@@ -63,7 +64,7 @@ class _MessageExecutor(AgentExecutor):
                     status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
                 )
             )
-        elif self.outcome in ('error', 'save-error'):
+        elif self.outcome in ('error', 'save-error', 'early-error'):
             raise RuntimeError('executor failed after Message')
         if self.outcome.endswith('-tail'):
             await self.release_tail.wait()
@@ -76,6 +77,7 @@ class _MessageExecutor(AgentExecutor):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize('streaming', [False, True], ids=['send', 'stream'])
 @pytest.mark.parametrize(
     ('capacity', 'outcome'),
     [
@@ -85,6 +87,7 @@ class _MessageExecutor(AgentExecutor):
         (1, 'duplicate'),
         (1, 'task'),
         (1, 'error'),
+        (1, 'early-error'),
         (1, 'save-error'),
         (1, 'cancel'),
         (1, 'duplicate-tail'),
@@ -100,15 +103,18 @@ class _MessageExecutor(AgentExecutor):
 async def test_evicted_message_send_finishes_validation(
     capacity: int | None,
     outcome: str,
+    streaming: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resume_requester = asyncio.Event()
     delivery_ready = asyncio.Event()
     subscription_ended = asyncio.Event()
+    fallback_started = asyncio.Event()
     message_received = asyncio.Event()
     original_dequeue = EventQueueSink.dequeue_event
     original_delivery = EventQueueSource._deliver_to_sink
     original_subscribe = ActiveTask.subscribe
+    original_get_result = ActiveTask.get_result
     deliveries = 0
     active_tasks: list[ActiveTask] = []
 
@@ -144,12 +150,17 @@ async def test_evicted_message_send_finishes_validation(
         finally:
             subscription_ended.set()
 
+    async def observed_get_result(active: ActiveTask) -> Message | Task:
+        fallback_started.set()
+        return await original_get_result(active)
+
     async def failing_status_write(consumer: EventConsumer) -> Task | None:
         raise ValueError('failure status could not be saved')
 
     monkeypatch.setattr(EventQueueSink, 'dequeue_event', gated_dequeue)
     monkeypatch.setattr(EventQueueSource, '_deliver_to_sink', observed_delivery)
     monkeypatch.setattr(ActiveTask, 'subscribe', observed_subscribe)
+    monkeypatch.setattr(ActiveTask, 'get_result', observed_get_result)
     if outcome == 'save-error':
         monkeypatch.setattr(
             EventConsumer, '_write_failed_status', failing_status_write
@@ -159,30 +170,49 @@ async def test_evicted_message_send_finishes_validation(
     handler = DefaultRequestHandlerV2(
         agent_executor=executor,
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(name='message-test', version='1'),
+        agent_card=AgentCard(
+            name='message-test',
+            version='1',
+            capabilities=AgentCapabilities(streaming=True),
+        ),
         **kwargs,
     )
-    request = asyncio.create_task(
-        handler.on_message_send(
-            SendMessageRequest(
-                message=Message(
-                    message_id='request',
-                    role=Role.ROLE_USER,
-                    parts=[Part(text='hello')],
-                )
-            ),
-            ServerCallContext(),
+    params = SendMessageRequest(
+        message=Message(
+            message_id='request',
+            role=Role.ROLE_USER,
+            parts=[Part(text='hello')],
         )
     )
+
+    async def send() -> Message | Task:
+        context = ServerCallContext()
+        if streaming:
+            events = [
+                event
+                async for event in handler.on_message_send_stream(
+                    params, context
+                )
+            ]
+            assert len(events) == 1
+            assert isinstance(events[0], Message)
+            return events[0]
+        return await handler.on_message_send(params, context)
+
+    request = asyncio.create_task(send())
     try:
         await delivery_ready.wait()
+        if outcome == 'early-error':
+            stored = await active_tasks[0].get_task()
+            assert stored.status.state == TaskState.TASK_STATE_FAILED
         resume_requester.set()
-        if capacity is None and outcome != 'message':
-            if outcome != 'status':
-                await message_received.wait()
-        else:
+        if capacity is not None:
+            await fallback_started.wait()
+        elif outcome == 'message':
             await subscription_ended.wait()
-        if outcome != 'message':
+        elif outcome != 'status':
+            await message_received.wait()
+        if outcome not in ('message', 'early-error'):
             if outcome != 'status':
                 assert not request.done()
         if outcome == 'cancel':
@@ -210,10 +240,16 @@ async def test_evicted_message_send_finishes_validation(
                 'task-tail',
                 'status',
             ):
-                with pytest.raises(InvalidAgentResponseError):
+                if outcome == 'status':
+                    reason = 'Agent should enqueue Task'
+                elif outcome.startswith('duplicate'):
+                    reason = 'Multiple Message objects'
+                else:
+                    reason = 'in message mode'
+                with pytest.raises(InvalidAgentResponseError, match=reason):
                     await asyncio.wait_for(asyncio.shield(request), timeout=1)
                 assert not executor.release_tail.is_set()
-            elif outcome in ('error', 'save-error'):
+            elif outcome in ('error', 'save-error', 'early-error'):
                 with pytest.raises(RuntimeError, match='executor failed'):
                     await asyncio.wait_for(asyncio.shield(request), timeout=1)
             else:

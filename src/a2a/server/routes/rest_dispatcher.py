@@ -3,7 +3,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from google.protobuf.json_format import MessageToDict, Parse
+from google.protobuf.json_format import MessageToDict
 
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
@@ -170,7 +170,7 @@ class RestDispatcher:
             shutdown_grace_period=self._shutdown_grace_period,
         )
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_message_send(self, request: Request) -> Response:
         """Handles the 'message/send' REST method."""
 
@@ -180,7 +180,7 @@ class RestDispatcher:
         ) -> a2a_pb2.SendMessageResponse:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
-            Parse(body, params, ignore_unknown_fields=True)
+            proto_utils.parse_lenient(body, params)
             task_or_message = await self.request_handler.on_message_send(
                 params, context
             )
@@ -191,7 +191,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_stream_error_handler
+    @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_message_send_stream(
         self, request: Request
     ) -> EventSourceResponse:
@@ -203,7 +203,7 @@ class RestDispatcher:
         ) -> AsyncIterator[dict[str, Any]]:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
-            Parse(body, params, ignore_unknown_fields=True)
+            proto_utils.parse_lenient(body, params)
             async for event in self.request_handler.on_message_send_stream(
                 params, context
             ):
@@ -212,16 +212,18 @@ class RestDispatcher:
 
         return await self._handle_streaming(request, _handler)
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_cancel_task(self, request: Request) -> Response:
         """Handles the 'tasks/cancel' REST method."""
 
         @validate_version(constants.PROTOCOL_VERSION_1_0)
         async def _handler(context: ServerCallContext) -> a2a_pb2.Task:
-            task_id = request.path_params['id']
-            task = await self.request_handler.on_cancel_task(
-                CancelTaskRequest(id=task_id), context
-            )
+            params = CancelTaskRequest()
+            body = await request.body()
+            if body.strip():
+                proto_utils.parse_lenient(body, params)
+            params.id = request.path_params['id']
+            task = await self.request_handler.on_cancel_task(params, context)
             if task:
                 return task
             raise TaskNotFoundError
@@ -229,7 +231,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_stream_error_handler
+    @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_subscribe_to_task(
         self, request: Request
     ) -> EventSourceResponse:
@@ -248,7 +250,7 @@ class RestDispatcher:
 
         return await self._handle_streaming(request, _handler)
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_get_task(self, request: Request) -> Response:
         """Handles the 'tasks/{id}' REST method."""
 
@@ -265,7 +267,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def get_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/get' REST method."""
 
@@ -287,7 +289,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def delete_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/delete' REST method."""
 
@@ -305,7 +307,7 @@ class RestDispatcher:
         await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content={})
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def set_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/set' REST method."""
 
@@ -315,7 +317,7 @@ class RestDispatcher:
         ) -> a2a_pb2.TaskPushNotificationConfig:
             body = await request.body()
             params = a2a_pb2.TaskPushNotificationConfig()
-            Parse(body, params, ignore_unknown_fields=True)
+            proto_utils.parse_lenient(body, params)
             params.task_id = request.path_params['id']
             return await self.request_handler.on_create_task_push_notification_config(
                 params, context
@@ -324,7 +326,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def list_push_notifications(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/list' REST method."""
 
@@ -342,7 +344,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(content=MessageToDict(response))
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def list_tasks(self, request: Request) -> Response:
         """Handles the 'tasks/list' REST method."""
         params = a2a_pb2.ListTasksRequest()
@@ -361,7 +363,7 @@ class RestDispatcher:
             )
         )
 
-    @rest_error_handler
+    @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def handle_authenticated_agent_card(
         self, request: Request
     ) -> Response:

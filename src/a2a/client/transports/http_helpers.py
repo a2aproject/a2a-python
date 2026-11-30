@@ -1,13 +1,21 @@
 import json
+import re
 
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, NoReturn
-
-import httpx
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
+from a2a.utils._httpx_compat import (
+    HTTP_STATUS_ERROR,
+    REQUEST_ERROR,
+    TIMEOUT_EXCEPTION,
+    AsyncClient,
+    HTTPStatusError,
+    Request,
+    Response,
+)
 
 
 def _default_sse_error_handler(sse_data: str) -> NoReturn:
@@ -16,25 +24,24 @@ def _default_sse_error_handler(sse_data: str) -> NoReturn:
 
 @contextmanager
 def handle_http_exceptions(
-    status_error_handler: Callable[[httpx.HTTPStatusError], NoReturn]
-    | None = None,
+    status_error_handler: Callable[[HTTPStatusError], NoReturn] | None = None,
 ) -> Iterator[None]:
     """Handles common HTTP exceptions for REST and JSON-RPC transports.
 
     Args:
-        status_error_handler: Optional handler for `httpx.HTTPStatusError`.
+        status_error_handler: Optional handler for an HTTP status error.
             If provided, this handler should raise an appropriate domain-specific exception.
             If not provided, a default `A2AClientError` will be raised.
     """
     try:
         yield
-    except httpx.TimeoutException as e:
+    except TIMEOUT_EXCEPTION as e:
         raise A2AClientTimeoutError('Client Request timed out') from e
-    except httpx.HTTPStatusError as e:
+    except HTTP_STATUS_ERROR as e:
         if status_error_handler:
             status_error_handler(e)
         raise A2AClientError(f'HTTP Error {e.response.status_code}: {e}') from e
-    except httpx.RequestError as e:
+    except REQUEST_ERROR as e:
         raise A2AClientError(f'Network communication error: {e}') from e
     except json.JSONDecodeError as e:
         raise A2AClientError(f'JSON Decode Error: {e}') from e
@@ -46,15 +53,14 @@ def get_http_args(context: ClientCallContext | None) -> dict[str, Any]:
     if context and context.service_parameters:
         http_kwargs['headers'] = context.service_parameters.copy()
     if context and context.timeout is not None:
-        http_kwargs['timeout'] = httpx.Timeout(context.timeout)
+        http_kwargs['timeout'] = context.timeout
     return http_kwargs
 
 
 async def send_http_request(
-    httpx_client: httpx.AsyncClient,
-    request: httpx.Request,
-    status_error_handler: Callable[[httpx.HTTPStatusError], NoReturn]
-    | None = None,
+    httpx_client: AsyncClient,
+    request: Request,
+    status_error_handler: Callable[[HTTPStatusError], NoReturn] | None = None,
 ) -> dict[str, Any]:
     """Sends an HTTP request and parses the JSON response, handling common exceptions."""
     if httpx_client.is_closed:
@@ -65,19 +71,52 @@ async def send_http_request(
         return response.json()
 
 
+_SSE_LINE_END = re.compile(rb'\r\n|\r|\n')
+
+
+async def _aiter_sse_lines(
+    response: Response,
+) -> AsyncGenerator[str, None]:
+    """Yields SSE lines split on CRLF/LF/CR, decoding UTF-8 here, not via httpx.
+
+    The unfinished line is kept as a list of pieces and joined once, and
+    only the new chunk is scanned, so a long `data:` line that spans many
+    chunks costs linear rather than quadratic time.
+    """
+    # SSE is always UTF-8, regardless of HTTP charset and client defaults.
+    # CR and LF cannot split a UTF-8 code point, so decode complete lines.
+    pieces: list[bytes] = []
+    held_cr = False
+    async for chunk in response.aiter_bytes():
+        data = b'\r' + chunk if held_cr else chunk
+        # Hold a trailing CR back: the next chunk may start with its LF.
+        held_cr = data.endswith(b'\r')
+        *lines, rest = _SSE_LINE_END.split(data[:-1] if held_cr else data)
+        if lines:
+            lines[0] = b''.join(pieces) + lines[0]
+            pieces = []
+            for line in lines:
+                yield line.decode('utf-8', errors='replace')
+        if rest:
+            pieces.append(rest)
+    tail = b''.join(pieces)
+    # A held CR at end of stream still ends a line, even an empty one. That
+    # blank line is what dispatches the last event, so yield it too.
+    if held_cr or tail:
+        yield tail.decode('utf-8', errors='replace')
+
+
 async def parse_sse_stream(
-    response: httpx.Response,
+    response: Response,
 ) -> AsyncGenerator[tuple[str, str], None]:
-    """Yields (event_name, data) from a streaming httpx.Response.
+    """Yields (event_name, data) from a streaming response.
 
     Conforms to the W3C Server-Sent Events specification.
     """
     event_name = 'message'
     payload_chunks: list[str] = []
 
-    async for line in response.aiter_lines():
-        raw_line = line.rstrip('\r\n')
-
+    async for raw_line in _aiter_sse_lines(response):
         # Empty line denotes the completion of the current event block
         if not raw_line:
             if payload_chunks:
@@ -106,11 +145,10 @@ async def parse_sse_stream(
 
 
 async def send_http_stream_request(
-    httpx_client: httpx.AsyncClient,
+    httpx_client: AsyncClient,
     method: str,
     url: str,
-    status_error_handler: Callable[[httpx.HTTPStatusError], NoReturn]
-    | None = None,
+    status_error_handler: Callable[[HTTPStatusError], NoReturn] | None = None,
     sse_error_handler: Callable[[str], NoReturn] = _default_sse_error_handler,
     **kwargs: Any,
 ) -> AsyncGenerator[str]:
@@ -135,15 +173,16 @@ async def send_http_stream_request(
         ) as response:
             try:
                 response.raise_for_status()
-            except httpx.HTTPStatusError as e:
+            except HTTP_STATUS_ERROR as e:
                 # Read upfront streaming error content immediately, otherwise lower-level handlers
                 # (e.g. response.json()) crash with 'ResponseNotRead' Access errors.
                 await response.aread()
                 raise e
 
             # If the response is not a stream, read it standardly (e.g., upfront JSON-RPC error payload)
-            if 'text/event-stream' not in response.headers.get(
-                'content-type', ''
+            if (
+                'text/event-stream'
+                not in response.headers.get('content-type', '').lower()
             ):
                 content = await response.aread()
                 yield content.decode('utf-8')
@@ -172,23 +211,29 @@ class _SSEEventSource:
     collision (see https://bugs.python.org/issue38559).
     """
 
+    if TYPE_CHECKING:
+        _request: Request
+
     def __init__(
         self,
-        client: httpx.AsyncClient,
+        client: AsyncClient,
         method: str,
         url: str,
         **kwargs: Any,
     ) -> None:
-        headers = httpx.Headers(kwargs.pop('headers', None))
-        headers.setdefault('Accept', 'text/event-stream')
-        headers.setdefault('Cache-Control', 'no-store')
+        headers: dict[str, str] = dict(kwargs.pop('headers', None) or {})
+        present = {key.lower() for key in headers}
+        if 'accept' not in present:
+            headers['Accept'] = 'text/event-stream'
+        if 'cache-control' not in present:
+            headers['Cache-Control'] = 'no-store'
         self._request = client.build_request(
             method, url, headers=headers, **kwargs
         )
         self._client = client
-        self._response: httpx.Response | None = None
+        self._response: Response | None = None
 
-    async def __aenter__(self) -> httpx.Response:
+    async def __aenter__(self) -> Response:
         self._response = await self._client.send(self._request, stream=True)
         return self._response
 

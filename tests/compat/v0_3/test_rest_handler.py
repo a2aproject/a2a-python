@@ -9,6 +9,7 @@ from a2a.compat.v0_3.rest_handler import REST03Handler
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types.a2a_pb2 import AgentCard
+from a2a.utils.errors import InvalidParamsError
 
 
 @pytest.fixture
@@ -291,6 +292,33 @@ async def test_set_push_notification(rest_handler, mock_request, mock_context):
 
 
 @pytest.mark.anyio
+async def test_set_push_notification_takes_the_task_from_the_path(
+    rest_handler, mock_request, mock_context
+):
+    # The v0.3 spec body is just {config}; the task comes from the URL.
+    mock_request.path_params = {'id': 'task-1'}
+    request_body = {
+        'config': {'pushNotificationConfig': {'url': 'http://example.com'}},
+    }
+    mock_request.body = AsyncMock(
+        return_value=json.dumps(request_body).encode('utf-8')
+    )
+    rest_handler.handler03.on_create_task_push_notification_config.return_value = types_v03.TaskPushNotificationConfig(
+        task_id='task-1',
+        push_notification_config=types_v03.PushNotificationConfig(
+            id='push-1', url='http://example.com'
+        ),
+    )
+
+    await rest_handler.set_push_notification(mock_request, mock_context)
+
+    called_req = rest_handler.handler03.on_create_task_push_notification_config.call_args[
+        0
+    ][0]
+    assert called_req.params.task_id == 'task-1'
+
+
+@pytest.mark.anyio
 async def test_on_get_task(rest_handler, mock_request, mock_context):
     mock_request.path_params = {'id': 'task-1'}
     mock_request.query_params = {'historyLength': '5'}
@@ -313,6 +341,19 @@ async def test_on_get_task(rest_handler, mock_request, mock_context):
     called_req = rest_handler.handler03.on_get_task.call_args[0][0]
     assert called_req.params.id == 'task-1'
     assert called_req.params.history_length == 5
+
+
+@pytest.mark.anyio
+async def test_on_get_task_non_integer_history_length(
+    rest_handler, mock_request, mock_context
+):
+    mock_request.path_params = {'id': 'task-1'}
+    mock_request.query_params = {'historyLength': 'abc'}
+
+    with pytest.raises(InvalidParamsError):
+        await rest_handler.on_get_task(mock_request, mock_context)
+
+    rest_handler.handler03.on_get_task.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -355,6 +396,26 @@ async def test_list_push_notifications(
         ][0]
     )
     assert called_req.params.id == 'task-1'
+
+
+@pytest.mark.anyio
+async def test_delete_push_notification(
+    rest_handler, mock_request, mock_context
+):
+    mock_request.path_params = {'id': 'task-1', 'push_id': 'push-1'}
+    rest_handler.handler03.on_delete_task_push_notification_config.return_value = None
+
+    result = await rest_handler.delete_push_notification(
+        mock_request, mock_context
+    )
+
+    assert result == {}
+    rest_handler.handler03.on_delete_task_push_notification_config.assert_called_once()
+    called_req = rest_handler.handler03.on_delete_task_push_notification_config.call_args[
+        0
+    ][0]
+    assert called_req.params.id == 'task-1'
+    assert called_req.params.push_notification_config_id == 'push-1'
 
 
 # Add our new translation method test

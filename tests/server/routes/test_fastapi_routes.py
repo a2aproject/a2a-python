@@ -27,6 +27,9 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
+pytestmark = pytest.mark.httpx2
+
+
 @pytest.fixture
 def agent_card() -> AgentCard:
     return AgentCard(name='Test Agent', version='1.0.0')
@@ -130,8 +133,15 @@ def test_request_body_schemas_are_attached(
     }
 
     send_body = schema['paths']['/message:send']['post']['requestBody']
+    assert send_body['required'] is True
     assert send_body['content']['application/json']['schema'] == {
         '$ref': '#/components/schemas/SendMessageRequest'
+    }
+
+    cancel_body = schema['paths']['/tasks/{id}:cancel']['post']['requestBody']
+    assert cancel_body['required'] is False
+    assert cancel_body['content']['application/json']['schema'] == {
+        '$ref': '#/components/schemas/CancelTaskRequest'
     }
 
     assert 'Message' in components
@@ -152,7 +162,7 @@ def test_routes_without_body_have_no_request_body(
 
     assert 'requestBody' not in paths[AGENT_CARD_WELL_KNOWN_PATH]['get']
     assert 'requestBody' not in paths['/tasks']['get']
-    assert 'requestBody' not in paths['/tasks/{id}:cancel']['post']
+    assert 'requestBody' not in paths['/tasks/{id}:subscribe']['post']
     assert (
         'requestBody'
         not in paths['/tasks/{id}/pushNotificationConfigs/{push_id}']['delete']
