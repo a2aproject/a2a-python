@@ -23,6 +23,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
@@ -31,6 +32,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import (
+    TaskGenerationMismatchError,
     UnsupportedOperationError,
 )
 
@@ -151,6 +153,114 @@ async def test_follow_up_is_saved_before_its_turn_runs() -> None:
             ServerCallContext(),
         )
         assert agent.seen_history == [['m-1', 'm-2']]
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_accepts_current_generation() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        result = await handler.on_message_send(
+            SendMessageRequest(
+                message=_message('m-2', task),
+                configuration=SendMessageConfiguration(
+                    if_generation_match=task.generation
+                ),
+            ),
+            ServerCallContext(),
+        )
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_rejects_stale_generation() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        with pytest.raises(TaskGenerationMismatchError) as exc_info:
+            await handler.on_message_send(
+                SendMessageRequest(
+                    message=_message('m-2', task),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=task.generation - 1
+                    ),
+                ),
+                ServerCallContext(),
+            )
+        assert exc_info.value.data == {
+            'taskId': task.id,
+            'expectedGeneration': str(task.generation - 1),
+            'currentGeneration': str(task.generation),
+        }
+
+        stored = await handler.on_get_task(
+            GetTaskRequest(id=task.id), ServerCallContext()
+        )
+        assert stored.generation == task.generation
+        assert [m.message_id for m in stored.history] == ['m-1']
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_is_ignored_for_a_new_task() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        result = await handler.on_message_send(
+            SendMessageRequest(
+                message=_message('m-1'),
+                configuration=SendMessageConfiguration(if_generation_match=42),
+            ),
+            ServerCallContext(),
+        )
+        assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_concurrent_conditional_sends_admit_exactly_one() -> None:
+    agent = _TurnAgent()
+    agent.gate = asyncio.Event()
+    handler = _handler(agent)
+    try:
+        task = await _start_task(handler)
+
+        async def send(message_id: str) -> object:
+            try:
+                return await handler.on_message_send(
+                    SendMessageRequest(
+                        message=_message(message_id, task),
+                        configuration=SendMessageConfiguration(
+                            if_generation_match=task.generation
+                        ),
+                    ),
+                    ServerCallContext(),
+                )
+            except TaskGenerationMismatchError as e:
+                return e
+
+        sends = [asyncio.create_task(send(f'm-{i}')) for i in (2, 3)]
+        await agent.working.wait()
+        agent.gate.set()
+        results = await asyncio.gather(*sends)
+
+        mismatches = [
+            r for r in results if isinstance(r, TaskGenerationMismatchError)
+        ]
+        assert len(mismatches) == 1
+        stored = await handler.on_get_task(
+            GetTaskRequest(id=task.id), ServerCallContext()
+        )
+        assert sum(m.role == Role.ROLE_USER for m in stored.history) == 2
     finally:
         await handler.aclose()
 

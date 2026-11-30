@@ -33,6 +33,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
@@ -40,6 +41,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatusUpdateEvent,
 )
+from a2a.utils.errors import TaskGenerationMismatchError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 
@@ -191,6 +193,37 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
 
     cluster.agent_a.release.set()
     await send
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_conditional_send_on_other_replica_sees_the_change(
+    cluster: _Cluster,
+) -> None:
+    task = await _start(cluster)
+    follow_up = asyncio.create_task(
+        cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+    )
+    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    try:
+        with pytest.raises(TaskGenerationMismatchError) as exc_info:
+            await cluster.b.on_message_send(
+                SendMessageRequest(
+                    message=_message('m-3', task),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=task.generation
+                    ),
+                ),
+                ServerCallContext(),
+            )
+        assert exc_info.value.data is not None
+        assert exc_info.value.data['expectedGeneration'] == str(task.generation)
+    finally:
+        cluster.agent_a.release.set()
+        await follow_up
 
 
 @pytest.mark.asyncio
