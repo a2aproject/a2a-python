@@ -32,6 +32,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -393,3 +394,17 @@ async def test_publish_is_noop(db_url: str) -> None:
         await stream.destroy('task-abc', context=TEST_CONTEXT)  # also a no-op
     finally:
         await stream_engine.dispose()
+
+
+def test_stream_response_to_event_roundtrips_message_update() -> None:
+    from a2a.utils.proto_utils import to_stream_response
+
+    event = TaskMessageUpdateEvent(
+        task_id='task-abc',
+        context_id='ctx',
+        message=Message(message_id='m1', role=Role.ROLE_USER),
+        generation=4,
+    )
+    parsed = StreamResponse()
+    parsed.ParseFromString(to_stream_response(event).SerializeToString())
+    assert stream_response_to_event(parsed) == event

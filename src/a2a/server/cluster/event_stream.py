@@ -3,7 +3,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 from a2a.server.tasks.version import TaskVersion
 
 
@@ -11,7 +11,7 @@ from a2a.server.tasks.version import TaskVersion
 class VersionedEvent:
     """An event together with the task version produced by applying it."""
 
-    event: Event
+    event: StoredEvent
     version: TaskVersion
 
 

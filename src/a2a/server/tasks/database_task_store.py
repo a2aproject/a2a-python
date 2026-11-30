@@ -58,11 +58,8 @@ from a2a.server.tasks.task_store import (
 )
 from a2a.server.tasks.version import TaskVersion
 from a2a.types import a2a_pb2
-from a2a.types.a2a_pb2 import Task, TaskState
-from a2a.utils.constants import (
-    DEFAULT_LIST_TASKS_PAGE_SIZE,
-    TERMINAL_TASK_STATES,
-)
+from a2a.types.a2a_pb2 import Task
+from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.proto_utils import to_stream_response
 from a2a.utils.task import (
@@ -77,7 +74,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import Event
+    from a2a.server.events.event_queue import StoredEvent
 
 
 logger = logging.getLogger(__name__)
@@ -266,6 +263,7 @@ class DatabaseTaskStore(TaskStore):
                 MessageToDict(task.metadata) if task.metadata.fields else None
             ),
             protocol_version='1.0',
+            generation=task.generation,
         )
 
     def _from_orm(self, task_model: TaskModel) -> Task:
@@ -277,6 +275,7 @@ class DatabaseTaskStore(TaskStore):
             task = Task(
                 id=task_model.id,
                 context_id=task_model.context_id,
+                generation=task_model.generation or 0,
             )
             # These JSON columns are annotated with proto types but hold plain
             # dicts at rest; ParseDict wants the dict view.
@@ -303,26 +302,22 @@ class DatabaseTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: Event | None = None,
+        event: StoredEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,
     ) -> TaskVersion:
-        """Persists `task` with a compare-and-swap on the version side table.
+        """Persists `task` with optimistic concurrency control.
 
         The version lives in ``task_versions``, not on the tasks row, and
         counts writes to the task: the first write sets 1 and every later
-        write adds 1. Updates CAS on it; cancel overwrites a non-terminal
-        task. When `event` is provided and `record_events` is True, it is
-        appended to ``task_events`` in the same transaction.
+        write adds 1. When `event` is provided and `record_events` is True,
+        it is appended to ``task_events`` in the same transaction, with the
+        task's generation, for cross-replica replay.
         """
         del prev
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
-
-        # Retry only transient DB contention (e.g. lock/serialization errors).
-        # A ConcurrentTaskModificationError is the real signal and is never
-        # retried - it propagates so the caller can reload and decide.
         attempts = 0
         while True:
             attempts += 1
@@ -339,48 +334,16 @@ class DatabaseTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: Event | None,
+        event: StoredEvent | None,
         prev_version: TaskVersion,
         owner: str,
     ) -> TaskVersion:
         model = self._to_orm(task, owner)
 
-        # Every branch locks the task_versions row before the tasks row, so
+        # The task_versions row is written before the tasks row, so
         # concurrent writers cannot deadlock.
         async with self.async_session_maker.begin() as session:
-            if task.status.state == TaskState.TASK_STATE_CANCELED:
-                stored = await self._lock_version(session, task.id, owner)
-                current = await self._current_task(session, task.id, owner)
-                if current is None:
-                    if not prev_version.is_missing:
-                        raise ConcurrentTaskModificationError(task.id)
-                    new_version = 1
-                    await self._insert_version(
-                        session, task.id, owner, new_version
-                    )
-                else:
-                    if current.status.state in TERMINAL_TASK_STATES:
-                        raise ConcurrentTaskModificationError(task.id)
-                    # Preserve concurrent history/artifact writes on the stored task.
-                    current.status.CopyFrom(task.status)
-                    model = self._to_orm(current, owner)
-                    new_version = (stored or 0) + 1
-                    if stored is None:
-                        await self._insert_version(
-                            session, task.id, owner, new_version
-                        )
-                    else:
-                        await session.execute(
-                            update(self._version_model)
-                            .where(
-                                and_(
-                                    self._version_model.task_id == task.id,
-                                    self._version_model.owner == owner,
-                                )
-                            )
-                            .values(version=new_version)
-                        )
-            elif prev_version.is_missing:
+            if prev_version.is_missing:
                 new_version = 1
                 await self._insert_version(session, task.id, owner, new_version)
             else:
@@ -408,6 +371,7 @@ class DatabaseTaskStore(TaskStore):
                         task_id=task.id,
                         owner=owner,
                         task_version=new_version,
+                        generation=task.generation,
                         event_data=to_stream_response(
                             event
                         ).SerializeToString(),
@@ -415,6 +379,120 @@ class DatabaseTaskStore(TaskStore):
                 )
 
         return TaskVersion(new_version)
+
+    async def update(
+        self,
+        task_id: str,
+        change: Callable[[Task], StoredEvent | None],
+        *,
+        context: ServerCallContext,
+    ) -> StoredTask | None:
+        """Applies `change` to the current task in one locked transaction.
+
+        The version row is locked before the task is read, so writers that
+        compare-and-swap on it wait and `change` applies on the first
+        attempt.
+        """
+        await self._ensure_initialized()
+        owner = self.owner_resolver(context)
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return await self._update_once(task_id, change, owner)
+            except ConcurrentTaskModificationError:
+                # Only a version row created concurrently gets here.
+                if attempts >= self._max_attempts:
+                    raise
+            except DBAPIError as e:
+                if not _is_transient(e) or attempts >= self._max_attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay_s * attempts)
+
+    async def _update_once(
+        self,
+        task_id: str,
+        change: Callable[[Task], StoredEvent | None],
+        owner: str,
+    ) -> StoredTask | None:
+        async with self.async_session_maker.begin() as session:
+            stored_version = await self._lock_version(session, task_id, owner)
+            row = (
+                await session.execute(
+                    select(self.task_model).where(
+                        and_(
+                            self.task_model.id == task_id,
+                            self.task_model.owner == owner,
+                        )
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            task = self._from_orm(row)
+            event = change(task)
+            version = (
+                TaskVersion(stored_version)
+                if stored_version is not None
+                else TaskVersion.MISSING
+            )
+            if event is None:
+                return StoredTask(task, version)
+            new_version = (stored_version or 0) + 1
+            if stored_version is None:
+                await self._insert_version(session, task_id, owner, new_version)
+            else:
+                result = await session.execute(
+                    update(self._version_model)
+                    .where(
+                        and_(
+                            self._version_model.task_id == task_id,
+                            self._version_model.owner == owner,
+                            self._version_model.version == stored_version,
+                        )
+                    )
+                    .values(version=new_version)
+                )
+                if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
+                    raise ConcurrentTaskModificationError(task_id)
+            await session.merge(self._to_orm(task, owner))
+            if self._record_events:
+                await session.execute(
+                    insert(self._event_model).values(
+                        task_id=task_id,
+                        owner=owner,
+                        task_version=new_version,
+                        generation=task.generation,
+                        event_data=to_stream_response(
+                            event
+                        ).SerializeToString(),
+                    )
+                )
+        return StoredTask(task, TaskVersion(new_version))
+
+    async def _lock_version(
+        self, session: AsyncSession, task_id: str, owner: str
+    ) -> int | None:
+        """Locks the task's version row and returns its version.
+
+        A no-op update rather than SELECT ... FOR UPDATE: it takes the same
+        row lock on PostgreSQL and MySQL, and on SQLite, which has no row
+        locks, it takes the database write lock up front.
+        """
+        where = and_(
+            self._version_model.task_id == task_id,
+            self._version_model.owner == owner,
+        )
+        await session.execute(
+            update(self._version_model)
+            .where(where)
+            .values(version=self._version_model.version)
+        )
+        return (
+            await session.execute(
+                select(self._version_model.version).where(where)
+            )
+        ).scalar_one_or_none()
 
     async def get(
         self, task_id: str, context: ServerCallContext
@@ -467,37 +545,6 @@ class DatabaseTaskStore(TaskStore):
                 else TaskVersion.MISSING
             )
             return StoredTask(task, version)
-
-    async def _current_task(
-        self, session: AsyncSession, task_id: str, owner: str
-    ) -> Task | None:
-        task_model = self.task_model
-        row = (
-            await session.execute(
-                select(task_model)
-                .where(
-                    and_(task_model.id == task_id, task_model.owner == owner)
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        return self._from_orm(row) if row is not None else None
-
-    async def _lock_version(
-        self, session: AsyncSession, task_id: str, owner: str
-    ) -> int | None:
-        return (
-            await session.execute(
-                select(self._version_model.version)
-                .where(
-                    and_(
-                        self._version_model.task_id == task_id,
-                        self._version_model.owner == owner,
-                    )
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
 
     async def _insert_version(
         self, session: AsyncSession, task_id: str, owner: str, version: int

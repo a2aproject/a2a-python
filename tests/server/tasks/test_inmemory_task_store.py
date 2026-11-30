@@ -718,24 +718,16 @@ async def test_cas_versioning_and_cancel_semantics() -> None:
     assert stored.version == v2
     assert stored.task.status.state == TaskState.TASK_STATE_WORKING
 
-    # CANCELED overwrites non-terminal ignoring stale prev_version
+    # CANCELED is version-checked like any other write in save()
     canceled = Task(
         id=task.id,
         context_id=task.context_id,
         status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
     )
-    v3 = await store.save(canceled, prev_version=v1, context=TEST_CONTEXT)
-    assert v3 == TaskVersion(3)
-    stored_canceled = await store.get(task.id, TEST_CONTEXT)
-    assert stored_canceled is not None
-    assert stored_canceled.task.status.state == TaskState.TASK_STATE_CANCELED
-
-    # CANCELED on terminal task raises ConcurrentTaskModificationError
     with pytest.raises(ConcurrentTaskModificationError):
-        await store.save(canceled, prev_version=v3, context=TEST_CONTEXT)
+        await store.save(canceled, prev_version=v1, context=TEST_CONTEXT)
 
-    # CANCELED on absent task with a non-MISSING version (remote cancel racing delete)
-    # raises ConcurrentTaskModificationError
+    # CANCELED on absent task with a non-MISSING version raises ConcurrentTaskModificationError
     with pytest.raises(ConcurrentTaskModificationError) as absent_exc:
         await store.save(
             Task(
@@ -760,11 +752,12 @@ async def test_cas_versioning_and_cancel_semantics() -> None:
     )
     assert first_canceled_v == TaskVersion(1)
 
-    # Cancel write preserves concurrent artifacts written after stale read
+    # update() applies cancel to latest stored state, preserving concurrent artifacts and bumping generation
     t_art = Task(
         id='cancel-preserves-art',
         context_id='ctx',
         status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=1,
     )
     tv1 = await store.save(
         t_art, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
@@ -772,16 +765,23 @@ async def test_cas_versioning_and_cancel_semantics() -> None:
     t_with_art = Task()
     t_with_art.CopyFrom(t_art)
     t_with_art.artifacts.add(artifact_id='art-1')
+    t_with_art.generation = 2
     await store.save(t_with_art, prev_version=tv1, context=TEST_CONTEXT)
-    stale_cancel = Task(
-        id=t_art.id,
-        context_id='ctx',
-        status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
-    )
-    await store.save(stale_cancel, prev_version=tv1, context=TEST_CONTEXT)
+
+    def _apply_cancel(current: Task) -> Task | None:
+        current.status.state = TaskState.TASK_STATE_CANCELED
+        current.generation += 1
+        return current
+
+    updated = await store.update(t_art.id, _apply_cancel, context=TEST_CONTEXT)
+    assert updated is not None
+    assert updated.task.status.state == TaskState.TASK_STATE_CANCELED
+    assert updated.task.generation == 3
+    assert [a.artifact_id for a in updated.task.artifacts] == ['art-1']
     stored_after = await store.get(t_art.id, TEST_CONTEXT)
     assert stored_after is not None
     assert stored_after.task.status.state == TaskState.TASK_STATE_CANCELED
+    assert stored_after.task.generation == 3
     assert [a.artifact_id for a in stored_after.task.artifacts] == ['art-1']
 
 
