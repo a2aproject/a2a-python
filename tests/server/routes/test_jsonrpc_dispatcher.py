@@ -207,6 +207,19 @@ class TestMalformedJsonBody:
 
         assert response.json()['error']['code'] == -32700
 
+    def test_deeply_nested_body_is_a_parse_error(self, client):
+        # No fixed depth reaches the recursion limit on every Python
+        # version, so raise RecursionError from the parse directly (#1540).
+        with patch(
+            'starlette.requests.Request.json',
+            new=AsyncMock(
+                side_effect=RecursionError('maximum recursion depth')
+            ),
+        ):
+            response = client.post('/', json=_make_send_message_request())
+
+        assert response.json()['error']['code'] == -32700
+
     def test_reported_through_logging_not_stderr(self, client, capsys, caplog):
         response = client.post(
             '/',
