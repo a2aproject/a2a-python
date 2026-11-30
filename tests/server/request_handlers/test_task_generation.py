@@ -415,6 +415,24 @@ def test_long_poll_timeout_must_be_positive() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+async def test_resume_without_event_log_opens_with_snapshot() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        events = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
+            ServerCallContext(),
+        )
+        first = await asyncio.wait_for(anext(events), timeout=1)
+        await events.aclose()
+        assert isinstance(first, Task)
+        assert first.generation == task.generation
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_cancel_of_waiting_task_is_one_event() -> None:
     handler = _handler(_TurnAgent())
     try:
