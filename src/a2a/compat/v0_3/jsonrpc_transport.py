@@ -419,7 +419,23 @@ class CompatJsonRpcTransport(ClientTransport):
         return response_data
 
     def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
-        """Handles HTTP errors for standard requests."""
+        """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
+        try:
+            body = e.response.json()
+        except ValueError:  # Not JSON, or not valid UTF-8.
+            body = None
+        error = (
+            body.get('error')
+            if isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+            else None
+        )
+        if isinstance(error, dict):
+            code = error.get('code')
+            if (
+                isinstance(code, int)
+                and code in _JSON_RPC_ERROR_CODE_TO_A2A_ERROR
+            ):
+                raise self._create_jsonrpc_error(error) from e
         raise A2AClientError(f'HTTP Error: {e.response.status_code}') from e
 
     async def _send_stream_request(

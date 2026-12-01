@@ -36,7 +36,6 @@ Data Flow and Event Handling:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import logging
 import uuid
@@ -637,7 +636,11 @@ class ActiveTask:
                     'ActiveTask[%s]: Setup failed, cleaning up',
                     self._task_id,
                 )
-                await self._abort_start()
+                self._is_finished.set()
+                await self._event_queue_agent.close(immediate=True)
+                await self._event_queue_subscribers.close(immediate=True)
+                if self._reference_count == 0 and self._on_cleanup:
+                    self._on_cleanup(self)
                 raise
 
             # Spawn the background tasks that drive the lifecycle.
@@ -651,28 +654,6 @@ class ActiveTask:
             logger.debug(
                 'ActiveTask[%s]: Background tasks created', self._task_id
             )
-
-    async def _abort_start(self) -> None:
-        """Retire an instance whose workers never started."""
-        self._is_finished.set()
-        self._request_queue.shutdown(immediate=True)
-        closing = asyncio.gather(
-            self._event_queue_agent.close(immediate=True),
-            self._event_queue_subscribers.close(immediate=True),
-        )
-        try:
-            await asyncio.shield(closing)
-        except asyncio.CancelledError:
-            # A cancelled request scope may cancel each subsequent await.
-            # Join the immediate, in-memory closes before releasing ownership.
-            while not closing.done():
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(closing)
-            closing.result()
-            raise
-        finally:
-            if self._reference_count == 0 and self._on_cleanup:
-                self._on_cleanup(self)
 
     async def _run_producer(self) -> None:
         """Executes the agent logic.

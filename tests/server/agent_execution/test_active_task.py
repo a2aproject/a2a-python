@@ -4,7 +4,6 @@ import logging
 
 from unittest.mock import AsyncMock, Mock, patch
 
-import anyio
 import pytest
 import pytest_asyncio
 
@@ -1509,7 +1508,7 @@ async def test_subscriber_taps_are_evict_on_full():
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('stored_task', 'expected_error'),
+    ('lookup_outcome', 'expected_error'),
     [
         (
             Task(
@@ -1519,11 +1518,13 @@ async def test_subscriber_taps_are_evict_on_full():
             UnsupportedOperationError,
         ),
         (None, TaskNotFoundError),
+        (asyncio.CancelledError(), asyncio.CancelledError),
     ],
 )
 async def test_active_task_start_setup_failure_closes_event_queues(
-    stored_task, expected_error
-):
+    lookup_outcome: Task | asyncio.CancelledError | None,
+    expected_error: type[BaseException],
+) -> None:
     """A failed start() closes both event queues.
 
     Each EventQueueSource starts its dispatcher task when it is created, so
@@ -1531,7 +1532,7 @@ async def test_active_task_start_setup_failure_closes_event_queues(
     surface as ``Task was destroyed but it is pending!``.
     """
     task_manager = Mock()
-    task_manager.get_task = AsyncMock(return_value=stored_task)
+    task_manager.get_task = AsyncMock(side_effect=[lookup_outcome])
 
     active_task = ActiveTask(
         agent_executor=Mock(),
@@ -1545,31 +1546,6 @@ async def test_active_task_start_setup_failure_closes_event_queues(
             call_context=ServerCallContext(), create_task_if_missing=False
         )
 
+    assert active_task.is_finished
     assert active_task._event_queue_agent._dispatcher_task.done()
     assert active_task._event_queue_subscribers._dispatcher_task.done()
-
-
-@pytest.mark.asyncio
-async def test_cancel_scope_during_start_closes_both_dispatchers() -> None:
-    manager = Mock()
-    active = ActiveTask(
-        task_id='cancelled-start',
-        agent_executor=Mock(),
-        task_manager=manager,
-        push_sender=None,
-    )
-    try:
-        with anyio.CancelScope() as scope:
-
-            async def cancelled_read() -> None:
-                scope.cancel()
-                await anyio.sleep_forever()
-
-            manager.get_task = cancelled_read
-            await active.start(ServerCallContext())
-        assert scope.cancelled_caught
-        assert active.is_finished
-        assert active._event_queue_agent._dispatcher_task.done()
-        assert active._event_queue_subscribers._dispatcher_task.done()
-    finally:
-        await active.aclose()

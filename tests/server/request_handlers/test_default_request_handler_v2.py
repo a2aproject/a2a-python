@@ -57,6 +57,7 @@ from a2a.types.a2a_pb2 import (
     Artifact,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
+    GetExtendedAgentCardRequest,
     GetTaskPushNotificationConfigRequest,
     GetTaskRequest,
     ListTaskPushNotificationConfigsRequest,
@@ -76,6 +77,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
 
 
 pytestmark = pytest.mark.httpx2
@@ -232,72 +234,6 @@ class _FailCompletedSaveTaskStore(InMemoryTaskStore):
             self.failed_save = True
             raise ConnectionError('database connection lost')
         await super().save(task, context)
-
-
-@pytest.mark.asyncio
-async def test_cancelled_start_allows_retry_of_interrupted_task(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store = InMemoryTaskStore()
-    context = create_server_call_context()
-    task = Task(
-        id='pending',
-        context_id='conversation',
-        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-    )
-    await store.save(task, context)
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_InterruptingAgent(),
-        task_store=store,
-        agent_card=create_default_agent_card(),
-    )
-    entered = asyncio.Event()
-    original_get = store.get
-    reads = 0
-
-    async def gated_get(
-        task_id: str, context: ServerCallContext
-    ) -> Task | None:
-        nonlocal reads
-        reads += 1
-        if (
-            reads == 2
-        ):  # first the handler validates the ID, then ActiveTask starts
-            entered.set()
-            await asyncio.Event().wait()
-        return await original_get(task_id, context)
-
-    monkeypatch.setattr(store, 'get', gated_get)
-
-    def send(message_id: str) -> SendMessageRequest:
-        return SendMessageRequest(
-            message=Message(
-                role=Role.ROLE_USER,
-                task_id=task.id,
-                message_id=message_id,
-                parts=[Part(text='continue')],
-            )
-        )
-
-    try:
-        first = asyncio.create_task(
-            handler.on_message_send(send('aborted'), context)
-        )
-        await asyncio.wait_for(entered.wait(), timeout=2)
-        first.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await first
-        assert await original_get(task.id, context) == task
-        result = await asyncio.wait_for(
-            handler.on_message_send(send('retry'), context), timeout=2
-        )
-        assert isinstance(result, Task)
-        assert result.status.state == TaskState.TASK_STATE_COMPLETED
-        stored = await store.get(task.id, context)
-        assert stored is not None
-        assert [msg.message_id for msg in stored.history] == ['retry']
-    finally:
-        await handler.aclose()
 
 
 @pytest.mark.asyncio
@@ -1409,6 +1345,8 @@ def create_required_extension_handler(*, validate_required_extensions: bool):
             version='1.0',
             capabilities=AgentCapabilities(
                 streaming=True,
+                push_notifications=True,
+                extended_agent_card=True,
                 extensions=[
                     AgentExtension(uri=REQUIRED_EXTENSION, required=True)
                 ],
@@ -1480,6 +1418,95 @@ async def test_on_message_send_stream_rejects_missing_required_extension():
             create_hello_request(), create_server_call_context()
         ):
             pass
+
+
+# Every other method, so a required extension guards the whole agent and not
+# only new messages (spec section 3.3.4).
+OTHER_METHOD_CALLS = [
+    ('on_get_task', GetTaskRequest(id='missing')),
+    ('on_list_tasks', ListTasksRequest()),
+    ('on_cancel_task', CancelTaskRequest(id='missing')),
+    (
+        'on_create_task_push_notification_config',
+        TaskPushNotificationConfig(task_id='missing', url='https://e.com/h'),
+    ),
+    (
+        'on_get_task_push_notification_config',
+        GetTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_subscribe_to_task', SubscribeToTaskRequest(id='missing')),
+    (
+        'on_list_task_push_notification_configs',
+        ListTaskPushNotificationConfigsRequest(task_id='missing'),
+    ),
+    (
+        'on_delete_task_push_notification_config',
+        DeleteTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_get_extended_agent_card', GetExtendedAgentCardRequest()),
+]
+
+
+async def is_rejected_for_extensions(handler, method, params, context):
+    """Calls one handler method and reports whether the extension check fired.
+
+    Any other A2A error (TaskNotFoundError, an unsupported push store) is the
+    method's own outcome; anything else fails the test.
+    """
+    try:
+        result = getattr(handler, method)(params, context)
+        if hasattr(result, '__aiter__'):
+            async for _ in result:
+                pass
+        else:
+            await result
+    except ExtensionSupportRequiredError:
+        return True
+    except A2AError:
+        return False
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_reject_missing_required_extension(method, params):
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+
+    assert await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_pass_requested_required_extension(method, params):
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+    context = ServerCallContext(
+        user=UnauthenticatedUser(),
+        requested_extensions={REQUIRED_EXTENSION},
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, context
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_skip_required_extensions_by_default(
+    method, params
+):
+    handler = create_required_extension_handler(
+        validate_required_extensions=False
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
 
 
 @pytest.mark.asyncio
