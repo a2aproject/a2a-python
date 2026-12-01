@@ -163,7 +163,13 @@ def test_cli_upgrade_sql_with_percent_in_url_and_table(
         'a%b',
     ]
     monkeypatch.chdir(tmp_path)
-    with patch('sys.argv', test_args), patch.dict(os.environ):
+    # Keep env.py's fileConfig from disabling loggers other tests rely on.
+    with (
+        patch('sys.argv', test_args),
+        patch.dict(os.environ),
+        patch('logging.basicConfig'),
+        patch('logging.config.fileConfig'),
+    ):
         run_migrations()
 
     out = capsys.readouterr().out
