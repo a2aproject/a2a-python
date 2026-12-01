@@ -157,6 +157,10 @@ def test_cli_upgrade_sql_with_percent_in_url_and_table(
         'sqlite+aiosqlite:///./p%40ss.db',
         '--tasks-table',
         'tasks%v2',
+        '--push-notification-configs-table',
+        'push%v2',
+        '--add_columns_owner_last_updated-default-owner',
+        'a%b',
     ]
     monkeypatch.chdir(tmp_path)
     with patch('sys.argv', test_args), patch.dict(os.environ):
@@ -164,3 +168,5 @@ def test_cli_upgrade_sql_with_percent_in_url_and_table(
 
     out = capsys.readouterr().out
     assert 'tasks%v2' in out
+    assert 'push%v2' in out
+    assert "'a%b'" in out
