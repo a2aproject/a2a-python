@@ -142,3 +142,25 @@ def test_cli_owner_with_downgrade_error(
             # argparse calls sys.exit on error
             with pytest.raises(SystemExit):
                 run_migrations()
+
+
+def test_cli_upgrade_sql_with_percent_in_url_and_table(
+    tmp_path, monkeypatch, capsys
+):
+    # A percent-encoded password is the usual way to put '@' or ':' in a URL.
+    test_args = [
+        'a2a-db',
+        'upgrade',
+        'head',
+        '--sql',
+        '--database-url',
+        'sqlite+aiosqlite:///./p%40ss.db',
+        '--tasks-table',
+        'tasks%v2',
+    ]
+    monkeypatch.chdir(tmp_path)
+    with patch('sys.argv', test_args), patch.dict(os.environ):
+        run_migrations()
+
+    out = capsys.readouterr().out
+    assert 'tasks%v2' in out
