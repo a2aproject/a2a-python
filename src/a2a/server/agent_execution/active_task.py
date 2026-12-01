@@ -631,7 +631,7 @@ class ActiveTask:
                 elif not create_task_if_missing:
                     raise TaskNotFoundError
 
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.debug(
                     'ActiveTask[%s]: Setup failed, cleaning up',
                     self._task_id,
