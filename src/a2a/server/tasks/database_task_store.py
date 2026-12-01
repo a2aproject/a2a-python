@@ -6,7 +6,7 @@ from typing import Any, cast
 
 
 try:
-    from sqlalchemy import Table, and_, case, delete, func, inspect, or_, select
+    from sqlalchemy import Table, and_, case, delete, func, or_, select
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -30,7 +30,7 @@ from a2a.compat.v0_3.model_conversions import (
     compat_task_model_to_core,
 )
 from a2a.server.context import ServerCallContext
-from a2a.server.models import Base, TaskModel, create_task_model
+from a2a.server.models import Base, TaskModel, as_model, create_task_model
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
@@ -143,8 +143,9 @@ class DatabaseTaskStore(TaskStore):
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
-            return self._as_task_model(
-                self.core_to_model_conversion(task, owner)
+            # The conversion may return the default `TaskModel`; re-map it to a custom table.
+            return as_model(
+                self.core_to_model_conversion(task, owner), self.task_model
             )
 
         return self.task_model(
@@ -164,26 +165,6 @@ class DatabaseTaskStore(TaskStore):
                 MessageToDict(task.metadata) if task.metadata.fields else None
             ),
             protocol_version='1.0',
-        )
-
-    def _as_task_model(self, model: TaskModel) -> TaskModel:
-        """Returns `model` as an instance of this store's table model.
-
-        A conversion may return the default `TaskModel`, as
-        `core_to_compat_task_model` does. That model maps to the `tasks`
-        table, so with a custom `table_name` the row would be written to
-        `tasks` instead. Only the attributes the conversion set are copied,
-        so column defaults still apply to the rest.
-        """
-        if isinstance(model, self.task_model):
-            return model
-        values = inspect(model).dict
-        return self.task_model(
-            **{
-                attr.key: values[attr.key]
-                for attr in class_mapper(self.task_model).column_attrs
-                if attr.key in values
-            }
         )
 
     def _from_orm(self, task_model: TaskModel) -> Task:
