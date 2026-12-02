@@ -48,6 +48,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
@@ -431,7 +432,13 @@ async def test_client_sends_message_streaming(transport_setups) -> None:
     assert task is not None
     assert task.id == TASK_FROM_STREAM.id
 
-    handler.on_message_send_stream.assert_called_once_with(params, ANY)
+    assert not params.HasField('configuration')
+    expected_on_wire = SendMessageRequest(
+        message=message_to_send, configuration=SendMessageConfiguration()
+    )
+    handler.on_message_send_stream.assert_called_once_with(
+        expected_on_wire, ANY
+    )
 
     await client.close()
 
@@ -460,7 +467,11 @@ async def test_client_sends_message_blocking(transport_setups) -> None:
     task = event.task
     assert task is not None
     assert task.id == TASK_FROM_BLOCKING.id
-    handler.on_message_send.assert_awaited_once_with(params, ANY)
+    assert not params.HasField('configuration')
+    expected_on_wire = SendMessageRequest(
+        message=message_to_send, configuration=SendMessageConfiguration()
+    )
+    handler.on_message_send.assert_awaited_once_with(expected_on_wire, ANY)
 
     await client.close()
 
