@@ -17,10 +17,14 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 
+from a2a.client import ClientConfig, create_client
+from a2a.helpers import new_text_message
+from a2a.types import Role, SendMessageRequest
 from a2a.utils._httpx_compat import (
     REQUEST_ERROR,
     httpx_lib,
 )
+from samples.cli import _handle_stream
 
 
 pytestmark = pytest.mark.httpx2
@@ -139,3 +143,23 @@ async def test_cli_against_sample_agent(
 
     assert 'TASK_STATE_COMPLETED' in output, output
     assert EXPECTED_REPLY in output, output
+
+
+@pytest.mark.asyncio
+async def test_cli_handles_non_streaming_task(
+    running_sample_agent: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A completed task snapshot contains the reply and ends the current task."""
+    client = await create_client(
+        running_sample_agent, client_config=ClientConfig(streaming=False)
+    )
+    try:
+        request = SendMessageRequest(
+            message=new_text_message('hello', role=Role.ROLE_USER)
+        )
+        next_task_id = await _handle_stream(client.send_message(request), None)
+    finally:
+        await client.close()
+
+    assert EXPECTED_REPLY in capsys.readouterr().out
+    assert next_task_id is None
