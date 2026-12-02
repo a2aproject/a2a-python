@@ -747,10 +747,14 @@ class TestParseAgentCard:
                 'tokenUrl': 'http://token.example.com',
                 'scopes': {'read': 'Read access'},
             },
+            'password': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
         }
         data = {
             'name': 'OAuth Agent',
-            'description': 'Lists two OAuth flows',
+            'description': 'Lists three OAuth flows',
             'version': '1.0',
             'url': 'http://agent.example.com/api',
             'protocolVersion': '0.3.0',
@@ -765,13 +769,16 @@ class TestParseAgentCard:
         parsed_flows = card.security_schemes[
             'test_oauth'
         ].oauth2_security_scheme.flows
+        # The safest flow listed is kept.
         expected_flows = to_core_oauth_flows(
-            types_v03.OAuthFlows.model_validate(flows)
+            types_v03.OAuthFlows.model_validate(
+                {'authorizationCode': flows['authorizationCode']}
+            )
         )
         assert parsed_flows == expected_flows
-        assert parsed_flows.WhichOneof('flow') == 'client_credentials'
-        assert parsed_flows.client_credentials.token_url == (
-            'http://token.example.com'
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.authorization_url == (
+            'http://auth.example.com'
         )
 
     def test_parse_030_agent_card_with_null_oauth_flows(self) -> None:

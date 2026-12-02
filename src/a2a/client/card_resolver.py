@@ -91,13 +91,12 @@ def _map_legacy_security(
     ]
 
 
-# Legacy flow names, highest precedence first. This matches the flow kept by
-# `a2a.compat.v0_3.conversions.to_core_oauth_flows`.
+# Legacy flow names, safest first.
 _LEGACY_OAUTH_FLOW_PRECEDENCE = (
-    'password',
-    'implicit',
-    'clientCredentials',
     'authorizationCode',
+    'clientCredentials',
+    'implicit',
+    'password',
 )
 
 
@@ -115,17 +114,14 @@ def _keep_single_legacy_oauth_flow(scheme: dict[str, Any]) -> None:
         for name in _LEGACY_OAUTH_FLOW_PRECEDENCE
         if flows.get(name) is not None
     ]
-    kept, *dropped = present or [None]
-    if not dropped:
-        return
-    logger.warning(
-        'Agent card OAuth2 scheme lists flows %s; keeping only %r because '
-        'a 1.0 OAuthFlows holds a single flow.',
-        [kept, *dropped],
-        kept,
-    )
-    for name in dropped:
-        del flows[name]
+    if len(present) > 1:
+        kept = present[0]
+        logger.warning(
+            'Agent card OAuth2 scheme lists multiple flows %s; keeping %r.',
+            present,
+            kept,
+        )
+        scheme['flows'] = {kept: flows[kept]}
 
 
 def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
