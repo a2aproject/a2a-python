@@ -4,11 +4,14 @@ import pytest
 
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientConfig
+from a2a.client.errors import A2AClientError
+from a2a.client.interceptors import ClientCallInterceptor
 from a2a.client.transports.base import ClientTransport
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    GetTaskRequest,
     Message,
     Part,
     Role,
@@ -17,6 +20,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageResponse,
     StreamResponse,
     Task,
+    TaskArtifactUpdateEvent,
     TaskState,
     TaskStatus,
 )
@@ -66,6 +70,37 @@ def base_client(
         transport=mock_transport,
         interceptors=[],
     )
+
+
+@pytest.fixture
+def v1_0_client(
+    sample_agent_card: AgentCard, mock_transport: AsyncMock
+) -> BaseClient:
+    return BaseClient(
+        card=sample_agent_card,
+        config=ClientConfig(streaming=True),
+        transport=mock_transport,
+        interceptors=[],
+        protocol_version='1.0',
+    )
+
+
+def _request_with_if_generation_match(message: Message) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=message,
+        configuration=SendMessageConfiguration(if_generation_match=1),
+    )
+
+
+def _request_with_artifact_updates(message: Message) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=message,
+        artifact_updates=[TaskArtifactUpdateEvent(task_id='t')],
+    )
+
+
+async def _stream_of_task(*args, **kwargs):
+    yield StreamResponse(task=Task(id='task-1'))
 
 
 class TestClientTransport:
@@ -277,3 +312,127 @@ class TestClientTransport:
         assert params.configuration.history_length == 0
         assert params.configuration.return_immediately is False
         assert params.configuration.accepted_output_modes == ['text/plain']
+
+
+class TestFeatureGuard:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize(
+        'make_request',
+        [_request_with_if_generation_match, _request_with_artifact_updates],
+        ids=['if_generation_match', 'artifact_updates'],
+    )
+    async def test_1_0_client_rejects_1_1_features(
+        self,
+        v1_0_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        make_request,
+        streaming: bool,
+    ) -> None:
+        v1_0_client._config.streaming = streaming
+
+        with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+            async for _ in v1_0_client.send_message(
+                make_request(sample_message)
+            ):
+                pass
+
+        mock_transport.send_message.assert_not_called()
+        mock_transport.send_message_streaming.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_1_0_client_sends_plain_message(
+        self,
+        v1_0_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        streaming: bool,
+    ) -> None:
+        v1_0_client._config.streaming = streaming
+        mock_transport.send_message.return_value = SendMessageResponse(
+            task=Task(id='task-1')
+        )
+        mock_transport.send_message_streaming.return_value = _stream_of_task()
+
+        events = [
+            event
+            async for event in v1_0_client.send_message(
+                SendMessageRequest(message=sample_message)
+            )
+        ]
+
+        assert len(events) == 1
+        assert events[0].task.id == 'task-1'
+        sent = (
+            mock_transport.send_message_streaming
+            if streaming
+            else mock_transport.send_message
+        )
+        sent.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_default_client_sends_1_1_features(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        streaming: bool,
+    ) -> None:
+        base_client._config.streaming = streaming
+        mock_transport.send_message.return_value = SendMessageResponse(
+            task=Task(id='task-1')
+        )
+        mock_transport.send_message_streaming.return_value = _stream_of_task()
+        request = _request_with_if_generation_match(sample_message)
+        request.artifact_updates.add(task_id='t')
+
+        events = [event async for event in base_client.send_message(request)]
+
+        assert len(events) == 1
+        sent = (
+            mock_transport.send_message_streaming
+            if streaming
+            else mock_transport.send_message
+        )
+        sent.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_interceptor_not_called_when_guard_raises(
+        self,
+        sample_agent_card: AgentCard,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        streaming: bool,
+    ) -> None:
+        interceptor = AsyncMock(spec=ClientCallInterceptor)
+        client = BaseClient(
+            card=sample_agent_card,
+            config=ClientConfig(streaming=streaming),
+            transport=mock_transport,
+            interceptors=[interceptor],
+            protocol_version='1.0',
+        )
+
+        with pytest.raises(A2AClientError):
+            async for _ in client.send_message(
+                _request_with_if_generation_match(sample_message)
+            ):
+                pass
+
+        interceptor.before.assert_not_called()
+        interceptor.after.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_1_0_client_get_task_reaches_transport(
+        self, v1_0_client: BaseClient, mock_transport: AsyncMock
+    ) -> None:
+        mock_transport.get_task.return_value = Task(id='task-1')
+
+        task = await v1_0_client.get_task(GetTaskRequest(id='task-1'))
+
+        assert task.id == 'task-1'
+        mock_transport.get_task.assert_called_once()

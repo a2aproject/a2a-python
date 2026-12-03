@@ -355,6 +355,7 @@ def test_client_factory_create_passes_negotiated_version(
 
     assert type(client._transport) is transport_type  # type: ignore[attr-defined]
     assert client._transport.protocol_version == expected_version  # type: ignore[attr-defined]
+    assert client._feature_guard._protocol_version == expected_version  # type: ignore[attr-defined]
 
 
 def test_client_factory_create_legacy_card_uses_compat_transport(
@@ -369,6 +370,7 @@ def test_client_factory_create_legacy_card_uses_compat_transport(
     client = ClientFactory(config).create(base_agent_card)
 
     assert isinstance(client._transport, CompatJsonRpcTransport)  # type: ignore[attr-defined]
+    assert client._feature_guard._protocol_version == '0.3'  # type: ignore[attr-defined]
 
 
 def test_client_factory_legacy_rest_card_uses_compat_transport() -> None:

@@ -405,7 +405,7 @@ class ClientFactory:
         )
         if not selected:
             raise ValueError('no compatible transports found.')
-        selected_interface, _ = selected
+        selected_interface, protocol_version = selected
         transport_protocol = selected_interface.protocol_binding
         if transport_protocol not in self._registry:
             raise ValueError(f'no client available for {transport_protocol}')
@@ -425,6 +425,7 @@ class ClientFactory:
             transport,
             interceptors or [],
             interface=selected_interface,
+            protocol_version=protocol_version,
         )
 
 
