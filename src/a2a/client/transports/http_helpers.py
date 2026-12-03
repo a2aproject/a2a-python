@@ -1,7 +1,7 @@
 import json
 import re
 
-from collections.abc import AsyncGenerator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -16,6 +16,7 @@ from a2a.utils._httpx_compat import (
     Request,
     Response,
 )
+from a2a.utils.constants import VERSION_HEADER
 
 
 def _default_sse_error_handler(sse_data: str) -> NoReturn:
@@ -47,11 +48,26 @@ def handle_http_exceptions(
         raise A2AClientError(f'JSON Decode Error: {e}') from e
 
 
-def get_http_args(context: ClientCallContext | None) -> dict[str, Any]:
-    """Extracts HTTP arguments from the client call context."""
+def get_http_args(
+    context: ClientCallContext | None,
+    protocol_version: str | None = None,
+    client_headers: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Extracts HTTP arguments from the client call context.
+
+    `protocol_version` is sent as `A2A-Version` unless the context or the
+    HTTP client's `client_headers` already set it.
+    """
     http_kwargs: dict[str, Any] = {}
-    if context and context.service_parameters:
-        http_kwargs['headers'] = context.service_parameters.copy()
+    headers = dict(context.service_parameters or {}) if context else {}
+    caller_set_version = any(
+        key.lower() == VERSION_HEADER.lower()
+        for key in (*headers, *(client_headers or ()))
+    )
+    if protocol_version and not caller_set_version:
+        headers[VERSION_HEADER] = protocol_version
+    if headers:
+        http_kwargs['headers'] = headers
     if context and context.timeout is not None:
         http_kwargs['timeout'] = context.timeout
     return http_kwargs

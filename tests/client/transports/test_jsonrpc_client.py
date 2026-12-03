@@ -30,6 +30,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
 )
 from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from a2a.utils.errors import (
     JSON_RPC_ERROR_CODE_MAP,
     InternalError,
@@ -1097,3 +1098,93 @@ class TestJsonRpcErrorWithNonSuccessStatus:
                         pass
                 else:
                     await transport.get_task(GetTaskRequest(id='task-1'))
+
+
+class TestJsonRpcProtocolVersionHeader:
+    """Tests for the A2A-Version header sent by the transport."""
+
+    async def _send(
+        self,
+        agent_card: AgentCard,
+        client_headers: dict[str, str] | None = None,
+        **transport_kwargs: str,
+    ) -> tuple[JsonRpcTransport, list[httpx_lib.Request]]:
+        requests: list[httpx_lib.Request] = []
+
+        def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+            requests.append(request)
+            return httpx_lib.Response(
+                200,
+                json={'jsonrpc': '2.0', 'id': '1', 'result': {}},
+                request=request,
+            )
+
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(respond), headers=client_headers
+        ) as client:
+            headers_before = httpx_lib.Headers(client.headers)
+            transport = JsonRpcTransport(
+                client,
+                agent_card,
+                'http://agent.example.com',
+                **transport_kwargs,
+            )
+            await transport.send_message(create_send_message_request())
+            assert client.headers == headers_before
+        return transport, requests
+
+    @pytest.mark.asyncio
+    async def test_explicit_protocol_version_is_sent(self, agent_card):
+        transport, requests = await self._send(
+            agent_card, protocol_version='1.0'
+        )
+
+        assert transport.protocol_version == '1.0'
+        assert requests[0].headers.get_list('a2a-version') == ['1.0']
+
+    @pytest.mark.asyncio
+    async def test_default_protocol_version_is_current(self, agent_card):
+        _, requests = await self._send(agent_card)
+
+        assert requests[0].headers.get_list('a2a-version') == [
+            PROTOCOL_VERSION_CURRENT
+        ]
+
+    @pytest.mark.asyncio
+    async def test_client_header_is_not_overridden(self, agent_card):
+        transport, requests = await self._send(
+            agent_card,
+            client_headers={'A2A-Version': '1.1'},
+            protocol_version='1.0',
+        )
+
+        assert requests[0].headers.get_list('a2a-version') == ['1.1']
+
+    @pytest.mark.asyncio
+    async def test_streaming_sends_protocol_version(self, agent_card):
+        requests: list[httpx_lib.Request] = []
+
+        def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+            requests.append(request)
+            return httpx_lib.Response(
+                200,
+                content=b'',
+                headers={'content-type': 'text/event-stream'},
+                request=request,
+            )
+
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(respond)
+        ) as client:
+            transport = JsonRpcTransport(
+                client,
+                agent_card,
+                'http://agent.example.com',
+                protocol_version='1.0',
+            )
+            async for _ in transport.send_message_streaming(
+                create_send_message_request()
+            ):
+                pass
+
+        assert requests[0].headers.get_list('a2a-version') == ['1.0']
