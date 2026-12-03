@@ -1,0 +1,51 @@
+[project]
+name = "a2a-sdk-langchain"
+version = "0.1.0.dev0"
+description = "A2A protocol integration for LangChain and LangGraph"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Google LLC", email = "googleapis-packages@google.com" }]
+requires-python = ">=3.10"
+keywords = [
+  "A2A",
+  "A2A SDK",
+  "A2A Protocol",
+  "Agent2Agent",
+  "LangChain",
+  "LangGraph",
+]
+dependencies = [
+  "a2a-sdk[http-server]>=1.3.0",
+  "langchain-core>=1.0.0",
+  "langgraph>=1.1.0",
+]
+
+[project.urls]
+repository = "https://github.com/a2aproject/a2a-python"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/a2a_sdk_langchain"]
+
+[dependency-groups]
+dev = ["pytest>=8.3.5", "ty>=0.0.34"]
+
+# During development, install a2a-sdk from this checkout (editable) instead of
+# PyPI, so the package is tested against the SDK code in the same commit.
+# Development only: the published package depends on a2a-sdk from PyPI, as
+# declared in `dependencies`.
+[tool.uv.sources]
+a2a-sdk = { path = "../..", editable = true }
+
+# Ruff picks up the root pyproject.toml; ty and pytest are configured here.
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
