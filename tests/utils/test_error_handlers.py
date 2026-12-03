@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 import pytest
 
+from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.routes.common import create_event_source_response
 from a2a.types import (
     InternalError,
 )
+from a2a.types.a2a_pb2 import Message, SendMessageRequest
 from a2a.utils.error_handlers import (
     build_rest_error_payload,
     rest_error_handler,
@@ -21,6 +23,9 @@ from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
 )
+from a2a.utils.proto_utils import validate_proto_required_fields
+from google.protobuf import any_pb2
+from google.protobuf.json_format import ParseDict
 
 
 class MockJSONResponse:
@@ -223,12 +228,7 @@ def test_build_rest_error_payload_invalid_params_includes_bad_request():
         '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
         'reason': 'INVALID_PARAMS',
         'domain': 'a2a-protocol.org',
-        'metadata': {
-            'errors': [
-                {'field': 'message.parts', 'message': 'At least one required'},
-                {'field': 'message.role', 'message': 'Unknown role'},
-            ]
-        },
+        'metadata': {},
     }
     assert bad_request == {
         '@type': 'type.googleapis.com/google.rpc.BadRequest',
@@ -322,3 +322,31 @@ async def test_rest_stream_error_handler_event_source_disconnect_closes_inner_ge
     assert task.cancelled()
     assert closed
     assert 'Unknown streaming error occurred' not in caplog.text
+
+
+def test_validation_error_details_are_valid_protojson_any() -> None:
+    """Every detail must parse as a ProtoJSON ``Any``: ``ErrorInfo.metadata``
+    is ``map<string, string>``, so validation errors must not be in it."""
+    with pytest.raises(InvalidParamsError) as exc_info:
+        validate_proto_required_fields(SendMessageRequest(message=Message()))
+    error = exc_info.value
+
+    rest_details = build_rest_error_payload(error)['error']['details']
+    jsonrpc_details = build_error_response('req-1', error)['error']['data']
+
+    for detail in [*rest_details, *jsonrpc_details]:
+        ParseDict(detail, any_pb2.Any())
+
+
+def test_build_rest_error_payload_encodes_non_string_metadata() -> None:
+    """Non-string ``error.data`` values are JSON-encoded into metadata."""
+    error = InternalError(data={'reason': 'boom', 'attempts': 3, 'ids': ['a']})
+
+    error_info = build_rest_error_payload(error)['error']['details'][0]
+
+    assert error_info['metadata'] == {
+        'reason': 'boom',
+        'attempts': '3',
+        'ids': '["a"]',
+    }
+    ParseDict(error_info, any_pb2.Any())

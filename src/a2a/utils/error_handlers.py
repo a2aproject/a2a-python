@@ -19,6 +19,7 @@ else:
 
 from google.protobuf.json_format import MessageToDict, ParseError
 
+from a2a.utils import json_utils
 from a2a.utils.errors import (
     A2A_ERROR_MAPPING,
     A2A_ERROR_REASONS,
@@ -55,22 +56,28 @@ def build_error_details(error: A2AError) -> list[dict[str, Any]]:
     """Build the typed-details array for an :class:`A2AError`.
 
     Always emits a leading ``google.rpc.ErrorInfo`` carrying the A2A reason
-    and ``error.data`` as ``metadata``. For `InvalidParamsError` whose ``data``
-    contains an ``errors`` list of validation details, also appends
-    a ``google.rpc.BadRequest`` so all transports surface field-level
-    violations identically.
+    and ``error.data`` as ``metadata``. ``ErrorInfo.metadata`` is
+    ``map<string, string>``, so non-string values are JSON-encoded. For
+    `InvalidParamsError` whose ``data`` contains an ``errors`` list of
+    validation details, those are sent only as a ``google.rpc.BadRequest``,
+    which is where clients read field-level violations from.
     """
     reason = A2A_ERROR_REASONS.get(type(error), 'UNKNOWN_ERROR')
-    metadata = error.data if isinstance(error.data, dict) else {}
+    data = dict(error.data) if isinstance(error.data, dict) else {}
+    validation_errors = (
+        data.pop('errors', None)
+        if isinstance(error, InvalidParamsError)
+        else None
+    )
+    metadata = {
+        key: value if isinstance(value, str) else json_utils.dumps(value)
+        for key, value in data.items()
+    }
     details: list[dict[str, Any]] = [_error_info(reason, metadata)]
 
-    if (
-        isinstance(error, InvalidParamsError)
-        and isinstance(error.data, dict)
-        and error.data.get('errors')
-    ):
+    if validation_errors:
         bad_request_dict = MessageToDict(
-            validation_errors_to_bad_request(error.data['errors']),
+            validation_errors_to_bad_request(validation_errors),
             preserving_proto_field_name=False,
         )
         details.append(
@@ -110,9 +117,9 @@ def build_rest_error_payload(error: Exception) -> dict[str, Any]:
         mapping = A2A_ERROR_MAPPING.get(
             type(error), ErrorMapping(500, 'INTERNAL', 'INTERNAL_ERROR')
         )
-        # SECURITY WARNING: Data attached to A2AError.data is serialized
-        # unaltered and exposed publicly to the client in the REST API
-        # response (as ErrorInfo.metadata).
+        # SECURITY WARNING: Data attached to A2AError.data is exposed
+        # publicly to the client in the REST API response (as
+        # ErrorInfo.metadata, with non-string values JSON-encoded).
         return _build_error_payload(
             code=mapping.http_code,
             status=mapping.grpc_status,
