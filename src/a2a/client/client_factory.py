@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from packaging.version import InvalidVersion, Version
+from packaging.version import InvalidVersion
 
 from a2a.client.base_client import BaseClient
 from a2a.client.card_resolver import A2ACardResolver
@@ -29,6 +29,7 @@ from a2a.utils.constants import (
     VERSION_HEADER,
     TransportProtocol,
 )
+from a2a.utils.versions import major_minor
 
 
 if TYPE_CHECKING:
@@ -54,12 +55,6 @@ TransportProducer = Callable[
     [AgentCard, str, ClientConfig],
     ClientTransport,
 ]
-
-
-def major_minor(version: str) -> tuple[int, int]:
-    """Returns the `Major.Minor` release of a protocol version."""
-    v = Version(version)
-    return (v.major, v.minor)
 
 
 class ClientFactory:
