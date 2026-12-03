@@ -6,6 +6,7 @@ import typing
 from pydantic import BaseModel, ConfigDict, Field
 
 from a2a.auth.user import UnauthenticatedUser, User
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 
 
 State = collections.abc.MutableMapping[str, typing.Any]
@@ -23,3 +24,4 @@ class ServerCallContext(BaseModel):
     user: User = Field(default_factory=UnauthenticatedUser)
     tenant: str = Field(default='')
     requested_extensions: set[str] = Field(default_factory=set)
+    protocol_version: str = Field(default=PROTOCOL_VERSION_CURRENT)

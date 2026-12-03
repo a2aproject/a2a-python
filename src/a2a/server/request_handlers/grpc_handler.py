@@ -31,9 +31,11 @@ from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types import a2a_pb2
 from a2a.utils import proto_utils
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
 from a2a.utils.errors import A2A_ERROR_REASONS, A2AError, TaskNotFoundError
 from a2a.utils.grpc_status import status_to_grpc
 from a2a.utils.proto_utils import validation_errors_to_bad_request
+from a2a.utils.versions import resolve_requested_version
 
 
 logger = logging.getLogger(__name__)
@@ -425,4 +427,13 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
     ) -> ServerCallContext:
         server_context = self._context_builder.build(context)
         server_context.tenant = getattr(request, 'tenant', '')
+        requested_versions = _get_metadata_value(context, VERSION_HEADER)
+        if len(requested_versions) > 1:
+            raise types.InvalidRequestError(
+                message=f'{len(requested_versions)} {VERSION_HEADER} values specified'
+            )
+        server_context.protocol_version = resolve_requested_version(
+            requested_versions[0] if requested_versions else None,
+            PROTOCOL_VERSION_CURRENT,
+        )
         return server_context
