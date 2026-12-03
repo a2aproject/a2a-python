@@ -296,7 +296,9 @@ class DatabaseTaskStore(TaskStore):
             return task
 
         # Legacy conversion
-        return compat_task_model_to_core(task_model)
+        task = compat_task_model_to_core(task_model)
+        task.generation = task_model.generation or 0
+        return task
 
     async def save(
         self,
