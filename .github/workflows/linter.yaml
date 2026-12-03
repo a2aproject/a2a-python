@@ -47,8 +47,6 @@ jobs:
         id: ty
         continue-on-error: true
         run: uv run ty check --output-format=github
-      # a2a-sdk-langchain has its own uv.lock and environment (LangChain is not
-      # in the root one), so its type check runs there. Ruff covers it above.
       - name: Run ty Type Checker (a2a-sdk-langchain)
         id: ty-langchain
         continue-on-error: true

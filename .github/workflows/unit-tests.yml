@@ -120,8 +120,6 @@ jobs:
         if: matrix.python-version != '3.14' || github.event_name != 'pull_request'
         run: uv run pytest --cov=a2a --cov-report term --cov-fail-under=88
 
-      # a2a-sdk-langchain has its own uv.lock and environment, so its tests run
-      # there, against the SDK from this checkout.
       - name: Run tests (a2a-sdk-langchain)
         working-directory: integrations/langchain
         run: |
