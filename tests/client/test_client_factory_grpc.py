@@ -24,8 +24,8 @@ def grpc_agent_card() -> AgentCard:
     )
 
 
-def test_grpc_priority_1_0(grpc_agent_card):
-    """Verify that protocol version 1.0 has the highest priority and uses GrpcTransport."""
+def test_grpc_prefers_interface_serving_client_version(grpc_agent_card):
+    """Verify that an interface serving the client version wins over older ones."""
     grpc_agent_card.supported_interfaces.extend(
         [
             AgentInterface(
@@ -59,15 +59,14 @@ def test_grpc_priority_1_0(grpc_agent_card):
         factory = ClientFactory(config)
         factory.create(grpc_agent_card)
 
-        # Priority 1: 1.0 -> GrpcTransport
         mock_grpc.create.assert_called_once_with(
-            grpc_agent_card, 'url10', config
+            grpc_agent_card, 'url11', config, protocol_version='1.1'
         )
         mock_compat.create.assert_not_called()
 
 
-def test_grpc_priority_gt_1_0(grpc_agent_card):
-    """Verify that protocol version > 1.0 uses GrpcTransport (first one found)."""
+def test_grpc_newer_minor_requests_client_version(grpc_agent_card):
+    """Verify that the first interface serving the client version is used."""
     grpc_agent_card.supported_interfaces.extend(
         [
             AgentInterface(
@@ -100,9 +99,8 @@ def test_grpc_priority_gt_1_0(grpc_agent_card):
         factory = ClientFactory(config)
         factory.create(grpc_agent_card)
 
-        # Priority 2: > 1.0 -> GrpcTransport (first matching is 1.1)
         mock_grpc.create.assert_called_once_with(
-            grpc_agent_card, 'url11', config
+            grpc_agent_card, 'url11', config, protocol_version='1.1'
         )
         mock_compat.create.assert_not_called()
 
@@ -172,5 +170,64 @@ def test_grpc_unspecified_version_uses_grpc_transport(grpc_agent_card):
         factory.create(grpc_agent_card)
 
         mock_grpc.create.assert_called_once_with(
-            grpc_agent_card, 'url_no_version', config
+            grpc_agent_card, 'url_no_version', config, protocol_version='1.1'
         )
+
+
+@pytest.mark.parametrize(
+    ('card_version', 'expected_version'),
+    [('1.2', '1.1'), ('1.0', '1.0')],
+    ids=['newer_minor_downgrades_to_client', 'older_minor_kept'],
+)
+def test_grpc_single_interface_version(
+    grpc_agent_card, card_version, expected_version
+):
+    """Verify the version sent to a lone gRPC interface follows negotiation."""
+    grpc_agent_card.supported_interfaces.append(
+        AgentInterface(
+            protocol_binding=TransportProtocol.GRPC,
+            url='url',
+            protocol_version=card_version,
+        )
+    )
+    config = ClientConfig(
+        supported_protocol_bindings=[TransportProtocol.GRPC],
+        grpc_channel_factory=MagicMock(),
+    )
+
+    with (
+        patch('a2a.client.client_factory.GrpcTransport') as mock_grpc,
+        patch('a2a.client.client_factory.CompatGrpcTransport') as mock_compat,
+    ):
+        ClientFactory(config).create(grpc_agent_card)
+
+        mock_grpc.create.assert_called_once_with(
+            grpc_agent_card, 'url', config, protocol_version=expected_version
+        )
+        mock_compat.create.assert_not_called()
+
+
+def test_grpc_legacy_only_uses_compat_transport(grpc_agent_card):
+    """Verify a 0.3-only gRPC card uses the compat transport."""
+    grpc_agent_card.supported_interfaces.append(
+        AgentInterface(
+            protocol_binding=TransportProtocol.GRPC,
+            url='url03',
+            protocol_version='0.3',
+        )
+    )
+    config = ClientConfig(
+        supported_protocol_bindings=[TransportProtocol.GRPC],
+        grpc_channel_factory=MagicMock(),
+    )
+
+    with (
+        patch('a2a.client.client_factory.GrpcTransport') as mock_grpc,
+        patch('a2a.client.client_factory.CompatGrpcTransport') as mock_compat,
+    ):
+        ClientFactory(config).create(grpc_agent_card)
+
+        mock_compat.create.assert_called_once_with(
+            grpc_agent_card, 'url03', config
+        )
+        mock_grpc.create.assert_not_called()

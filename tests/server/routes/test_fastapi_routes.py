@@ -186,3 +186,15 @@ def test_a2a_version_header_on_dispatcher_routes(
     assert _has_version_header(paths['/tasks']['get'])
     assert _has_version_header(paths['/tasks/{id}:cancel']['post'])
     assert not _has_version_header(paths[AGENT_CARD_WELL_KNOWN_PATH]['get'])
+
+
+def test_a2a_version_header_advertises_supported_versions(
+    agent_card: AgentCard, mock_handler: AsyncMock
+) -> None:
+    """The version header offers every supported 1.x version, defaulting to current."""
+    app = _build_app(agent_card, mock_handler)
+    op = app.openapi()['paths']['/message:send']['post']
+
+    param = next(p for p in op['parameters'] if p['name'] == VERSION_HEADER)
+    assert param['schema']['enum'] == ['1.0', '1.1']
+    assert param['example'] == '1.1'
