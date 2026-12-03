@@ -24,8 +24,10 @@ def test_version_header():
 
 def test_protocol_versions():
     """Test protocol version constants."""
+    assert constants.PROTOCOL_VERSION_1_1 == '1.1'
     assert constants.PROTOCOL_VERSION_1_0 == '1.0'
-    assert constants.PROTOCOL_VERSION_CURRENT == '1.0'
+    assert constants.PROTOCOL_VERSION_CURRENT == '1.1'
+    assert constants.PROTOCOL_VERSIONS_1_X == ('1.0', '1.1')
 
 
 def test_task_state_sets_keep_their_previous_import_paths():
