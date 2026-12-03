@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from a2a.compat.v0_3.extension_headers import LEGACY_HTTP_EXTENSION_HEADER
 from a2a.extensions.common import get_requested_extensions
 from a2a.server.context import ServerCallContext
+from a2a.utils.constants import PROTOCOL_VERSION_0_3
 
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ class V03GrpcServerCallContextBuilder:
     """Wraps a GrpcServerCallContextBuilder to also accept the legacy metadata.
 
     Recognizes the v0.3 ``X-A2A-Extensions`` gRPC metadata key in addition to
-    the spec ``A2A-Extensions``.
+    the spec ``A2A-Extensions``, and records the protocol version as 0.3.
     """
 
     def __init__(self, inner: 'GrpcServerCallContextBuilder') -> None:
@@ -72,4 +73,5 @@ class V03GrpcServerCallContextBuilder:
         server_context.requested_extensions |= get_requested_extensions(
             _get_legacy_grpc_extensions(context)
         )
+        server_context.protocol_version = PROTOCOL_VERSION_0_3
         return server_context

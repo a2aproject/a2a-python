@@ -17,6 +17,14 @@ class TestHandler:
     async def async_gen_method(self, request, context: ServerCallContext):
         yield 'success'
 
+    @validate_version('1.1')
+    async def v1_1_method(self, request, context: ServerCallContext):
+        return 'success'
+
+    @validate_version('1.1')
+    async def v1_1_gen_method(self, request, context: ServerCallContext):
+        yield 'success'
+
     @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def compat_method(self, request, context: ServerCallContext):
         return 'success'
@@ -127,12 +135,12 @@ async def test_validate_version_ignore_minor_patch():
     result = await handler.async_method(None, context_zero_patch)
     assert result == 'success'
 
-    # 1.1.0 should match 1.0
+    # 1.1.0 should NOT match a handler serving 1.0 (newer minor)
     context_diff_minor = ServerCallContext(
         state={'headers': {constants.VERSION_HEADER: '1.1.0'}}
     )
-    result = await handler.async_method(None, context_diff_minor)
-    assert result == 'success'
+    with pytest.raises(VersionNotSupportedError):
+        await handler.async_method(None, context_diff_minor)
 
     # 2.0.0 should NOT match 1.0
     context_diff_major = ServerCallContext(
@@ -164,3 +172,54 @@ async def test_validate_version_handler_expects_patch():
     )
     result = await handler.method(None, context_diff_patch)
     assert result == 'success'
+
+
+@pytest.mark.asyncio
+async def test_validate_version_serves_older_minor():
+    handler = TestHandler()
+
+    for version in ('1.0', '1.1'):
+        context = ServerCallContext(
+            state={'headers': {constants.VERSION_HEADER: version}}
+        )
+        assert await handler.v1_1_method(None, context) == 'success'
+
+    context_newer = ServerCallContext(
+        state={'headers': {constants.VERSION_HEADER: '1.2'}}
+    )
+    with pytest.raises(VersionNotSupportedError):
+        await handler.v1_1_method(None, context_newer)
+
+
+@pytest.mark.asyncio
+async def test_validate_version_sets_protocol_version():
+    handler = TestHandler()
+
+    context = ServerCallContext(
+        state={'headers': {constants.VERSION_HEADER: '1.0.5'}}
+    )
+    await handler.async_method(None, context)
+    assert context.protocol_version == '1.0'
+
+    context_missing = ServerCallContext(state={'headers': {}})
+    await handler.compat_method(None, context_missing)
+    assert context_missing.protocol_version == '0.3'
+
+
+@pytest.mark.asyncio
+async def test_validate_version_async_gen_sets_protocol_version():
+    handler = TestHandler()
+
+    context = ServerCallContext(
+        state={'headers': {constants.VERSION_HEADER: '1.0.5'}}
+    )
+    async for _ in handler.v1_1_gen_method(None, context):
+        pass
+    assert context.protocol_version == '1.0'
+
+
+def test_server_call_context_defaults_to_current_version():
+    """A context built without a transport assumes the SDK version."""
+    assert ServerCallContext().protocol_version == (
+        constants.PROTOCOL_VERSION_CURRENT
+    )

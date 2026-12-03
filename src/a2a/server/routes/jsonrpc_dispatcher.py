@@ -359,7 +359,7 @@ class JsonRpcDispatcher:
                 request_id, InternalError(message=str(e))
             )
 
-    @validate_version(constants.PROTOCOL_VERSION_1_0)
+    @validate_version(constants.PROTOCOL_VERSION_CURRENT)
     async def _process_streaming_request(
         self,
         request_id: str | int | None,
@@ -510,7 +510,7 @@ class JsonRpcDispatcher:
         )
         return MessageToDict(card, preserving_proto_field_name=False)
 
-    @validate_version(constants.PROTOCOL_VERSION_1_0)
+    @validate_version(constants.PROTOCOL_VERSION_CURRENT)
     async def _process_non_streaming_request(  # noqa: PLR0911
         self,
         request_obj: Any,
