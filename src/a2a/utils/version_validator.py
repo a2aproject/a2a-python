@@ -1,23 +1,17 @@
-"""General utility functions for the A2A Python SDK."""
+"""Decorator validating the A2A-Version header of a request."""
 
 import functools
 import inspect
-import logging
 
 from collections.abc import AsyncIterator, Callable
 from typing import Any, TypeVar, cast
 
-from packaging.version import InvalidVersion, Version
-
 from a2a.server.context import ServerCallContext
 from a2a.utils import constants
-from a2a.utils.errors import VersionNotSupportedError
+from a2a.utils.versions import resolve_requested_version
 
 
 F = TypeVar('F', bound=Callable[..., Any])
-
-
-logger = logging.getLogger(__name__)
 
 
 def validate_version(expected_version: str) -> Callable[[F], F]:
@@ -25,33 +19,31 @@ def validate_version(expected_version: str) -> Callable[[F], F]:
 
     The header name is defined by `constants.VERSION_HEADER` ('A2A-Version').
     If the header is missing or empty, it is interpreted as `constants.PROTOCOL_VERSION_0_3` ('0.3').
-    If the version in the header does not match the `expected_version` (major and minor parts),
-    a `VersionNotSupportedError` is raised. Patch version is ignored.
+
+    The request is accepted when its major version= `expected_version` major
+    and its minor version is not newer
+
+     0.x versions must match exactly.
+
+    Patch version is ignored. The accepted version is stored in
+    `ServerCallContext.protocol_version`.
 
     This decorator supports both async methods and async generator methods. It
     expects a `ServerCallContext` to be present either in the arguments or
     keyword arguments of the decorated method.
 
     Args:
-        expected_version: The A2A protocol version string expected by the method.
+        expected_version: The A2A protocol version served by the method.
 
     Returns:
         The decorated function.
 
     Raises:
-        VersionNotSupportedError: If the version in the request does not match `expected_version`.
+        VersionNotSupportedError: If the version in the request is not served.
     """
-    try:
-        expected_v = Version(expected_version)
-    except InvalidVersion:
-        # If the expected version is not a valid semver, we can't do major/minor comparison.
-        # This shouldn't happen with our constants.
-        expected_v = None
 
     def decorator(func: F) -> F:
-        def _get_actual_version(
-            args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> str:
+        def _validate(args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
             context = kwargs.get('context')
             if context is None:
                 for arg in args:
@@ -62,32 +54,18 @@ def validate_version(expected_version: str) -> Callable[[F], F]:
             if context is None:
                 # If no context is found, we can't validate the version.
                 # In a real scenario, this shouldn't happen for properly routed requests.
-                # We default to the expected version to allow test call to proceed.
-                return expected_version
+                return
 
             headers = context.state.get('headers', {})
             # Header names are usually case-insensitive in most frameworks, but dict lookup is case-sensitive.
             # We check both standard and lowercase versions.
-            actual_version = headers.get(
+            requested_version = headers.get(
                 constants.VERSION_HEADER
             ) or headers.get(constants.VERSION_HEADER.lower())
-
-            if not actual_version:
-                return constants.PROTOCOL_VERSION_0_3
-
-            return str(actual_version)
-
-        def _is_version_compatible(actual: str) -> bool:
-            if actual == expected_version:
-                return True
-            if not expected_v:
-                return False
-            try:
-                actual_v = Version(actual)
-            except InvalidVersion:
-                return False
-            else:
-                return actual_v.major == expected_v.major
+            context.protocol_version = resolve_requested_version(
+                str(requested_version) if requested_version else None,
+                expected_version,
+            )
 
         if inspect.isasyncgenfunction(inspect.unwrap(func)):
 
@@ -95,34 +73,14 @@ def validate_version(expected_version: str) -> Callable[[F], F]:
             def async_gen_wrapper(
                 *args: Any, **kwargs: Any
             ) -> AsyncIterator[Any]:
-                actual_version = _get_actual_version(args, kwargs)
-                if not _is_version_compatible(actual_version):
-                    logger.warning(
-                        "Version mismatch: actual='%s', expected='%s'",
-                        actual_version,
-                        expected_version,
-                    )
-                    raise VersionNotSupportedError(
-                        message=f"A2A version '{actual_version}' is not supported by this handler. "
-                        f"Expected version '{expected_version}'."
-                    )
+                _validate(args, kwargs)
                 return func(*args, **kwargs)
 
             return cast('F', async_gen_wrapper)
 
         @functools.wraps(func)
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            actual_version = _get_actual_version(args, kwargs)
-            if not _is_version_compatible(actual_version):
-                logger.warning(
-                    "Version mismatch: actual='%s', expected='%s'",
-                    actual_version,
-                    expected_version,
-                )
-                raise VersionNotSupportedError(
-                    message=f"A2A version '{actual_version}' is not supported by this handler. "
-                    f"Expected version '{expected_version}'."
-                )
+            _validate(args, kwargs)
             return await func(*args, **kwargs)
 
         return cast('F', async_wrapper)
