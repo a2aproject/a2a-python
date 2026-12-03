@@ -37,6 +37,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
 )
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError, Request
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from a2a.utils.errors import A2A_REASON_TO_ERROR, MethodNotFoundError
 from a2a.utils.proto_utils import parse_lenient
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -107,12 +108,14 @@ class RestTransport(ClientTransport):
         agent_card: AgentCard,
         url: str,
         is_shared_httpx: bool = False,
+        protocol_version: str = PROTOCOL_VERSION_CURRENT,
     ):
         """Initializes the RestTransport."""
         self.url = url.removesuffix('/')
         self.httpx_client = httpx_client
         self.agent_card = agent_card
         self.is_shared_httpx = is_shared_httpx
+        self.protocol_version = protocol_version
 
     async def send_message(
         self,
@@ -310,7 +313,9 @@ class RestTransport(ClientTransport):
             'DELETE',
             f'{self.url}{path}',
             params=params,
-            **get_http_args(context),
+            **get_http_args(
+                context, self.protocol_version, self.httpx_client.headers
+            ),
         )
         if self.httpx_client.is_closed:
             raise A2AClientError('HTTP client is closed')
@@ -407,7 +412,9 @@ class RestTransport(ClientTransport):
         json: dict[str, Any] | None = None,
     ) -> AsyncGenerator[StreamResponse]:
         path = self._get_path(target, tenant)
-        http_kwargs = get_http_args(context)
+        http_kwargs = get_http_args(
+            context, self.protocol_version, self.httpx_client.headers
+        )
 
         async for sse_data in send_http_stream_request(
             self.httpx_client,
@@ -452,7 +459,9 @@ class RestTransport(ClientTransport):
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         path = self._get_path(target, tenant)
-        http_kwargs = get_http_args(context)
+        http_kwargs = get_http_args(
+            context, self.protocol_version, self.httpx_client.headers
+        )
 
         request = self.httpx_client.build_request(
             method,
