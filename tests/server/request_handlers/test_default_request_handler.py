@@ -82,6 +82,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
 from a2a.utils.push_url_validator import (
     validate_push_notification_url,
 )
@@ -1114,6 +1115,123 @@ async def test_on_message_send_required_extension_validation_is_opt_in(
         assert (
             await request_handler.on_message_send(params, context) is not None
         )
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_rejects_missing_required_extension():
+    """The legacy stream path runs the same check as send."""
+    request_handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                streaming=True,
+                extensions=[
+                    AgentExtension(
+                        uri='https://example.com/ext/required/v1',
+                        required=True,
+                    )
+                ],
+            ),
+        ),
+        validate_required_extensions=True,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_hello',
+            parts=[Part(text='hello')],
+        )
+    )
+
+    with pytest.raises(ExtensionSupportRequiredError):
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        ('on_get_task', GetTaskRequest(id='missing')),
+        ('on_list_tasks', ListTasksRequest()),
+        ('on_cancel_task', CancelTaskRequest(id='missing')),
+        (
+            'on_create_task_push_notification_config',
+            TaskPushNotificationConfig(
+                task_id='missing', url='https://e.com/h'
+            ),
+        ),
+        (
+            'on_get_task_push_notification_config',
+            GetTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+        ),
+        ('on_subscribe_to_task', SubscribeToTaskRequest(id='missing')),
+        (
+            'on_list_task_push_notification_configs',
+            ListTaskPushNotificationConfigsRequest(task_id='missing'),
+        ),
+        (
+            'on_delete_task_push_notification_config',
+            DeleteTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+        ),
+        ('on_get_extended_agent_card', GetExtendedAgentCardRequest()),
+    ],
+)
+@pytest.mark.parametrize(
+    ('validate_required_extensions', 'requested', 'expect_rejection'),
+    [
+        (True, set(), True),
+        (True, {'https://example.com/ext/required/v1'}, False),
+        (False, set(), False),
+    ],
+)
+async def test_other_methods_required_extension_validation(
+    method, params, validate_required_extensions, requested, expect_rejection
+):
+    """Every method runs the check, not only message send (spec 3.3.4)."""
+    request_handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                streaming=True,
+                push_notifications=True,
+                extended_agent_card=True,
+                extensions=[
+                    AgentExtension(
+                        uri='https://example.com/ext/required/v1',
+                        required=True,
+                    )
+                ],
+            ),
+        ),
+        validate_required_extensions=validate_required_extensions,
+    )
+    context = ServerCallContext(
+        user=UnauthenticatedUser(), requested_extensions=requested
+    )
+
+    rejected = False
+    try:
+        result = getattr(request_handler, method)(params, context)
+        if hasattr(result, '__aiter__'):
+            async for _ in result:
+                pass
+        else:
+            await result
+    except ExtensionSupportRequiredError:
+        rejected = True
+    except A2AError:
+        pass  # The method's own A2A outcome; anything else fails the test.
+
+    assert rejected is expect_rejection
 
 
 @pytest.mark.asyncio
