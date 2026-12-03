@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import grpc
 import pytest
 
-from a2a.client.client import ClientCallContext
+from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.transports.grpc import GrpcTransport
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.helpers.proto_helpers import get_text_parts
@@ -681,3 +681,44 @@ def test_get_grpc_metadata(
     # Filter out a2a-version as it's not being tested here directly and simplifies the assertion
     filtered_metadata = [m for m in metadata if m[0] != VERSION_HEADER.lower()]
     assert filtered_metadata == expected_metadata
+
+
+def test_get_grpc_metadata_sends_explicit_protocol_version(
+    sample_agent_card: AgentCard,
+) -> None:
+    transport = GrpcTransport(
+        MagicMock(), sample_agent_card, protocol_version='1.0'
+    )
+
+    assert transport._get_grpc_metadata(None) == [
+        (VERSION_HEADER.lower(), '1.0')
+    ]
+
+
+@pytest.mark.parametrize('key', [VERSION_HEADER, VERSION_HEADER.lower()])
+def test_get_grpc_metadata_keeps_context_protocol_version(
+    sample_agent_card: AgentCard, key: str
+) -> None:
+    """A version set in the context replaces the transport's, never joins it."""
+    transport = GrpcTransport(MagicMock(), sample_agent_card, '1.1')
+    context = ClientCallContext(service_parameters={key: '1.0'})
+
+    metadata = transport._get_grpc_metadata(context)
+
+    assert [m for m in metadata if m[0] == VERSION_HEADER.lower()] == [
+        (VERSION_HEADER.lower(), '1.0')
+    ]
+
+
+def test_create_passes_protocol_version(
+    sample_agent_card: AgentCard,
+) -> None:
+    channel = MagicMock()
+    config = ClientConfig(grpc_channel_factory=MagicMock(return_value=channel))
+
+    transport = GrpcTransport.create(
+        sample_agent_card, 'localhost:50051', config, protocol_version='1.0'
+    )
+
+    assert transport.protocol_version == '1.0'
+    assert transport.channel is channel

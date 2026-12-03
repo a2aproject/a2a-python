@@ -216,3 +216,58 @@ def test_sse_event_source_keeps_caller_accept_whatever_its_case(
     )
 
     assert source._request.headers.get_list('accept') == ['application/json']
+
+
+@pytest.mark.parametrize(
+    ('service_parameters', 'protocol_version', 'expected_headers'),
+    [
+        pytest.param(None, '1.0', {'A2A-Version': '1.0'}, id='no-context'),
+        pytest.param(None, None, None, id='no-version-no-headers'),
+        pytest.param(
+            {'A2A-Version': '1.1'},
+            '1.0',
+            {'A2A-Version': '1.1'},
+            id='context-version-wins',
+        ),
+        pytest.param(
+            {'a2a-version': '1.1'},
+            '1.0',
+            {'a2a-version': '1.1'},
+            id='context-version-wins-case-insensitive',
+        ),
+        pytest.param(
+            {'X-Foo': 'y'},
+            '1.0',
+            {'X-Foo': 'y', 'A2A-Version': '1.0'},
+            id='merged-with-other-headers',
+        ),
+    ],
+)
+def test_get_http_args_protocol_version(
+    service_parameters: dict[str, str] | None,
+    protocol_version: str | None,
+    expected_headers: dict[str, str] | None,
+) -> None:
+    """The protocol version is sent unless the context already sets it."""
+    context = (
+        ClientCallContext(service_parameters=service_parameters)
+        if service_parameters
+        else None
+    )
+
+    http_kwargs = get_http_args(context, protocol_version)
+
+    if expected_headers is None:
+        assert 'headers' not in http_kwargs
+    else:
+        assert http_kwargs['headers'] == expected_headers
+
+
+@pytest.mark.parametrize('key', ['A2A-Version', 'a2a-version'])
+def test_get_http_args_keeps_client_protocol_version(key: str) -> None:
+    """A version already on the HTTP client is not overridden or duplicated."""
+    client_headers = httpx_lib.Headers({key: '1.1'})
+
+    http_kwargs = get_http_args(None, '1.0', client_headers)
+
+    assert 'headers' not in http_kwargs

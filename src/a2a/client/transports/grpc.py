@@ -118,11 +118,13 @@ class GrpcTransport(ClientTransport):
         self,
         channel: Channel,
         agent_card: AgentCard | None,
+        protocol_version: str = PROTOCOL_VERSION_CURRENT,
     ):
         """Initializes the GrpcTransport."""
         self.agent_card = agent_card
         self.channel = channel
         self.stub = a2a_pb2_grpc.A2AServiceStub(channel)
+        self.protocol_version = protocol_version
 
     @classmethod
     def create(
@@ -130,11 +132,12 @@ class GrpcTransport(ClientTransport):
         card: AgentCard,
         url: str,
         config: ClientConfig,
+        protocol_version: str = PROTOCOL_VERSION_CURRENT,
     ) -> 'GrpcTransport':
         """Creates a gRPC transport for the A2A client."""
         if config.grpc_channel_factory is None:
             raise ValueError('grpc_channel_factory is required when using gRPC')
-        return cls(config.grpc_channel_factory(url), card)
+        return cls(config.grpc_channel_factory(url), card, protocol_version)
 
     @_handle_grpc_exception
     async def send_message(
@@ -303,12 +306,12 @@ class GrpcTransport(ClientTransport):
     def _get_grpc_metadata(
         self, context: ClientCallContext | None
     ) -> list[tuple[str, str]]:
-        metadata: list[tuple[str, str]] = [
-            (VERSION_HEADER.lower(), PROTOCOL_VERSION_CURRENT)
-        ]
+        metadata: list[tuple[str, str]] = []
         if context and context.service_parameters:
             for key, value in context.service_parameters.items():
                 metadata.append((key.lower(), value))
+        if all(key != VERSION_HEADER.lower() for key, _ in metadata):
+            metadata.insert(0, (VERSION_HEADER.lower(), self.protocol_version))
         return metadata
 
     def _get_grpc_timeout(
