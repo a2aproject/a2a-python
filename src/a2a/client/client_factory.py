@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import httpx
 
@@ -25,9 +25,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils.constants import (
     A2A_AGENT_CARD_MEDIA_TYPE,
     PROTOCOL_VERSION_0_3,
-    PROTOCOL_VERSION_1_0,
     PROTOCOL_VERSION_CURRENT,
-    VERSION_HEADER,
     TransportProtocol,
 )
 from a2a.utils.versions import major_minor
@@ -60,6 +58,33 @@ TransportProducer = Callable[
 ]
 
 
+class _Candidate(NamedTuple):
+    """An interface the client can talk to."""
+
+    interface: AgentInterface
+    binding_rank: int
+    minor: int
+    request_version: str
+
+    @staticmethod
+    def prefer(current: _Candidate | None, candidate: _Candidate) -> _Candidate:
+        """Keeps the earlier candidate unless the new one has a better binding."""
+        if current is None or candidate.binding_rank < current.binding_rank:
+            return candidate
+        return current
+
+    @staticmethod
+    def prefer_newer(
+        current: _Candidate | None, candidate: _Candidate
+    ) -> _Candidate:
+        """Keeps the higher minor, then the better binding."""
+        if current is None or candidate.minor > current.minor:
+            return candidate
+        if candidate.minor == current.minor:
+            return _Candidate.prefer(current, candidate)
+        return current
+
+
 class ClientFactory:
     """Factory for creating clients that communicate with A2A agents.
 
@@ -86,10 +111,6 @@ class ClientFactory:
         config: ClientConfig | None = None,
     ):
         config = config or ClientConfig()
-        if config.httpx_client:
-            config.httpx_client.headers.setdefault(
-                VERSION_HEADER, PROTOCOL_VERSION_CURRENT
-            )
 
         self._config = config
         self._registry: dict[str, TransportProducer] = {}
@@ -99,11 +120,7 @@ class ClientFactory:
         """Returns an HTTP client and whether it is shared across clients."""
         if self._config.httpx_client:
             return self._config.httpx_client, True
-        httpx_client = httpx.AsyncClient()
-        httpx_client.headers.setdefault(
-            VERSION_HEADER, PROTOCOL_VERSION_CURRENT
-        )
-        return httpx_client, False
+        return httpx.AsyncClient(), False
 
     def _register_defaults(self, supported: list[str]) -> None:
         # Empty support list implies JSON-RPC only.
@@ -115,15 +132,8 @@ class ClientFactory:
                 url: str,
                 config: ClientConfig,
             ) -> ClientTransport:
-                interface = ClientFactory._find_best_interface(
-                    list(card.supported_interfaces),
-                    protocol_bindings=[TransportProtocol.JSONRPC],
-                    url=url,
-                )
-                version = (
-                    interface.protocol_version
-                    if interface
-                    else PROTOCOL_VERSION_CURRENT
+                version = ClientFactory._negotiate_protocol_version(
+                    card, TransportProtocol.JSONRPC, url
                 )
 
                 httpx_client, is_shared_httpx = self._resolve_http_client()
@@ -145,6 +155,7 @@ class ClientFactory:
                     card,
                     url,
                     is_shared_httpx=is_shared_httpx,
+                    protocol_version=version,
                 )
 
             self.register(
@@ -158,15 +169,8 @@ class ClientFactory:
                 url: str,
                 config: ClientConfig,
             ) -> ClientTransport:
-                interface = ClientFactory._find_best_interface(
-                    list(card.supported_interfaces),
-                    protocol_bindings=[TransportProtocol.HTTP_JSON],
-                    url=url,
-                )
-                version = (
-                    interface.protocol_version
-                    if interface
-                    else PROTOCOL_VERSION_CURRENT
+                version = ClientFactory._negotiate_protocol_version(
+                    card, TransportProtocol.HTTP_JSON, url
                 )
 
                 httpx_client, is_shared_httpx = self._resolve_http_client()
@@ -188,6 +192,7 @@ class ClientFactory:
                     card,
                     url,
                     is_shared_httpx=is_shared_httpx,
+                    protocol_version=version,
                 )
 
             self.register(
@@ -208,17 +213,8 @@ class ClientFactory:
                 url: str,
                 config: ClientConfig,
             ) -> ClientTransport:
-                # The interface has already been selected and passed as `url`.
-                # We determine its version to use the appropriate transport implementation.
-                interface = ClientFactory._find_best_interface(
-                    list(card.supported_interfaces),
-                    protocol_bindings=[TransportProtocol.GRPC],
-                    url=url,
-                )
-                version = (
-                    interface.protocol_version
-                    if interface
-                    else PROTOCOL_VERSION_CURRENT
+                version = ClientFactory._negotiate_protocol_version(
+                    card, TransportProtocol.GRPC, url
                 )
 
                 if (
@@ -227,7 +223,9 @@ class ClientFactory:
                 ):
                     return CompatGrpcTransport.create(card, url, config)
 
-                return _grpc_transport.create(card, url, config)
+                return _grpc_transport.create(
+                    card, url, config, protocol_version=version
+                )
 
             self.register(
                 TransportProtocol.GRPC,
@@ -237,50 +235,98 @@ class ClientFactory:
     @staticmethod
     def _find_best_interface(
         interfaces: list[AgentInterface],
-        protocol_bindings: list[str] | None = None,
+        protocol_bindings: Sequence[str],
+        use_client_preference: bool = False,
         url: str | None = None,
-    ) -> AgentInterface | None:
-        """Finds the best interface based on protocol version priorities."""
-        candidates = [
-            i
-            for i in interfaces
-            if (
-                protocol_bindings is None
-                or i.protocol_binding in protocol_bindings
+    ) -> tuple[AgentInterface, str] | None:
+        """Selects an interface and the protocol version to request from it.
+
+        O(N) time, O(1) memory
+
+        Algorithm:
+        1. Filter to supported `protocol_bindings` (and matching `url`, if set).
+           Skip invalid versions and unsupported `server.major` (e.g. 2.0).
+        2. Track the best candidate in four fallback tiers (first non-empty wins):
+           - `serves_client`: `server.major == client.major` and
+             `server.minor >= client.minor` -> send client version.
+           - `older_minor`: `server.major == client.major` and
+             `server.minor < client.minor` -> send
+             `{server.major}.{server.minor}` (highest `server.minor` wins).
+           - `legacy`: 0.3 -> send `0.3` (compat transport).
+           - `unversioned`: empty `protocol_version` -> send client version.
+        3. Break ties by `protocol_bindings` order if `use_client_preference`,
+           else card order.
+        4. Return `(interface, request_version)`, or `None` if nothing matched.
+        """
+        client_major, client_minor = major_minor(PROTOCOL_VERSION_CURRENT)
+        serves_client = None
+        older_minor = None
+        legacy = None
+        unversioned = None
+
+        for interface in interfaces:
+            if interface.protocol_binding not in protocol_bindings or (
+                url is not None and interface.url != url
+            ):
+                continue
+            binding_rank = (
+                protocol_bindings.index(interface.protocol_binding)
+                if use_client_preference
+                else 0
             )
-            and (url is None or i.url == url)
-        ]
 
-        if not candidates:
-            return None
-
-        # Prefer interface with version 1.0. Patch versions must not affect
-        # negotiation, so '1.0.0' counts as '1.0'.
-        v1_0 = major_minor(PROTOCOL_VERSION_1_0)
-        v0_3 = major_minor(PROTOCOL_VERSION_0_3)
-
-        best_gt_1_0 = None
-        best_ge_0_3 = None
-        best_no_version = None
-
-        for i in candidates:
-            if not i.protocol_version:
-                if best_no_version is None:
-                    best_no_version = i
+            if not interface.protocol_version:
+                unversioned = _Candidate.prefer(
+                    unversioned,
+                    _Candidate(
+                        interface, binding_rank, 0, PROTOCOL_VERSION_CURRENT
+                    ),
+                )
+                continue
+            try:
+                major, minor = major_minor(interface.protocol_version)
+            except InvalidVersion:
                 continue
 
-            try:
-                v = major_minor(i.protocol_version)
-                if v == v1_0:
-                    return i
-                if best_gt_1_0 is None and v > v1_0:
-                    best_gt_1_0 = i
-                if best_ge_0_3 is None and v >= v0_3:
-                    best_ge_0_3 = i
-            except InvalidVersion:
-                pass
+            if major == client_major and minor >= client_minor:
+                serves_client = _Candidate.prefer(
+                    serves_client,
+                    _Candidate(
+                        interface, binding_rank, minor, PROTOCOL_VERSION_CURRENT
+                    ),
+                )
+            elif major == client_major:
+                older_minor = _Candidate.prefer_newer(
+                    older_minor,
+                    _Candidate(
+                        interface, binding_rank, minor, f'{major}.{minor}'
+                    ),
+                )
+            elif (major, minor) == major_minor(PROTOCOL_VERSION_0_3):
+                legacy = _Candidate.prefer(
+                    legacy,
+                    _Candidate(
+                        interface, binding_rank, minor, PROTOCOL_VERSION_0_3
+                    ),
+                )
 
-        return best_gt_1_0 or best_ge_0_3 or best_no_version
+        best = serves_client or older_minor or legacy or unversioned
+        return (best.interface, best.request_version) if best else None
+
+    @staticmethod
+    def _negotiate_protocol_version(
+        card: AgentCard, protocol_binding: str, url: str
+    ) -> str:
+        """Returns the protocol version `create()` chose for the interface at `url`.
+
+        Re-runs `_find_best_interface` on the interfaces at that URL, so a
+        producer gets the version without changing the `TransportProducer`
+        signature.
+        """
+        selected = ClientFactory._find_best_interface(
+            list(card.supported_interfaces), [protocol_binding], url=url
+        )
+        return selected[1] if selected else PROTOCOL_VERSION_CURRENT
 
     async def create_from_url(
         self,
@@ -357,31 +403,15 @@ class ClientFactory:
         client_set = self._config.supported_protocol_bindings or [
             TransportProtocol.JSONRPC
         ]
-        transport_protocol = None
-        selected_interface = None
-        if self._config.use_client_preference:
-            for protocol_binding in client_set:
-                selected_interface = ClientFactory._find_best_interface(
-                    list(card.supported_interfaces),
-                    protocol_bindings=[protocol_binding],
-                )
-                if selected_interface:
-                    transport_protocol = protocol_binding
-                    break
-        else:
-            for supported_interface in card.supported_interfaces:
-                protocol_binding = supported_interface.protocol_binding
-                if protocol_binding not in client_set:
-                    continue
-                selected_interface = ClientFactory._find_best_interface(
-                    list(card.supported_interfaces),
-                    protocol_bindings=[protocol_binding],
-                )
-                if selected_interface:
-                    transport_protocol = protocol_binding
-                    break
-        if not transport_protocol or not selected_interface:
+        selected = ClientFactory._find_best_interface(
+            list(card.supported_interfaces),
+            client_set,
+            use_client_preference=self._config.use_client_preference,
+        )
+        if not selected:
             raise ValueError('no compatible transports found.')
+        selected_interface, _ = selected
+        transport_protocol = selected_interface.protocol_binding
         if transport_protocol not in self._registry:
             raise ValueError(f'no client available for {transport_protocol}')
 

@@ -539,7 +539,7 @@ class TestGrpcProtocolVersion:
         return handler_mock
 
     @pytest.mark.parametrize('streaming', [False, True])
-    @pytest.mark.parametrize('version', ['1.0', '1.0.5'])
+    @pytest.mark.parametrize('version', ['1.0', '1.1', '1.0.5'])
     async def test_supported_version_sets_protocol_version(
         self,
         grpc_handler: GrpcHandler,
@@ -571,11 +571,6 @@ class TestGrpcProtocolVersion:
             ),
             (
                 ['garbage'],
-                grpc.StatusCode.FAILED_PRECONDITION,
-                'VERSION_NOT_SUPPORTED',
-            ),
-            (
-                ['1.1'],
                 grpc.StatusCode.FAILED_PRECONDITION,
                 'VERSION_NOT_SUPPORTED',
             ),

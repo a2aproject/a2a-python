@@ -1205,6 +1205,83 @@ async def test_unsupported_version_is_rejected(http_transport_setups) -> None:
     await client.close()
 
 
+def _client_for_1_0_card(
+    http_base_setup,
+) -> tuple[Client, AsyncMock, httpx_lib.AsyncClient]:
+    """Builds a JSON-RPC client for a card that only lists a 1.0 interface."""
+    mock_request_handler, agent_card = http_base_setup
+    card = AgentCard()
+    card.CopyFrom(agent_card)
+    card.capabilities.streaming = False
+    del card.supported_interfaces[:]
+    card.supported_interfaces.append(
+        AgentInterface(
+            protocol_binding=TransportProtocol.JSONRPC,
+            url='http://testserver',
+            protocol_version='1.0',
+        )
+    )
+    app = Starlette(
+        routes=create_jsonrpc_routes(
+            request_handler=mock_request_handler, rpc_url='/'
+        )
+    )
+    httpx_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app)
+    )
+    client = ClientFactory(
+        config=ClientConfig(
+            httpx_client=httpx_client,
+            supported_protocol_bindings=[TransportProtocol.JSONRPC],
+            streaming=False,
+        )
+    ).create(card)
+    return client, mock_request_handler, httpx_client
+
+
+def _message_request() -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg-1',
+            parts=[Part(text='hello')],
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_downgraded_client_sends_server_version(http_base_setup) -> None:
+    """A 1.1 client talking to a 1.0 interface sends A2A-Version 1.0."""
+    client, handler, httpx_client = _client_for_1_0_card(http_base_setup)
+
+    async for _ in client.send_message(request=_message_request()):
+        pass
+
+    server_context = handler.on_message_send.call_args.args[1]
+    assert server_context.protocol_version == '1.0'
+    await client.close()
+    await httpx_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_caller_version_header_overrides_negotiated(
+    http_base_setup,
+) -> None:
+    """A caller-set A2A-Version is sent unchanged instead of the negotiated one."""
+    client, handler, httpx_client = _client_for_1_0_card(http_base_setup)
+    context = ClientCallContext(service_parameters={VERSION_HEADER: '1.1'})
+
+    async for _ in client.send_message(
+        request=_message_request(), context=context
+    ):
+        pass
+
+    server_context = handler.on_message_send.call_args.args[1]
+    assert server_context.protocol_version == '1.1'
+    await client.close()
+    await httpx_client.aclose()
+
+
 @pytest.mark.asyncio
 async def test_validate_decorator_push_notifications_disabled(
     error_handling_setups, agent_card: AgentCard

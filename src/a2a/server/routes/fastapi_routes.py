@@ -10,7 +10,11 @@ from a2a.server.routes._proto_schema import (
     REST_BODY_TYPES,
     message_schema,
 )
-from a2a.utils.constants import PROTOCOL_VERSION_1_0, VERSION_HEADER
+from a2a.utils.constants import (
+    PROTOCOL_VERSIONS_1_X,
+    PROTOCOL_VERSION_CURRENT,
+    VERSION_HEADER,
+)
 
 
 if TYPE_CHECKING:
@@ -49,8 +53,11 @@ _A2A_VERSION_HEADER = {
     'in': 'header',
     'name': VERSION_HEADER,
     'required': True,
-    'schema': {'type': 'string', 'enum': [PROTOCOL_VERSION_1_0]},
-    'example': PROTOCOL_VERSION_1_0,
+    'schema': {
+        'type': 'string',
+        'enum': list(PROTOCOL_VERSIONS_1_X),
+    },
+    'example': PROTOCOL_VERSION_CURRENT,
 }
 
 
