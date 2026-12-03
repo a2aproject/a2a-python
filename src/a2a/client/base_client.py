@@ -2,6 +2,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
 
+from a2a.client._feature_guard import FeatureGuard
 from a2a.client.client import (
     Client,
     ClientCallContext,
@@ -34,6 +35,7 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 
 
 class BaseClient(Client):
@@ -53,6 +55,7 @@ class BaseClient(Client):
         *,
         interface: AgentInterface | None = None,
         plugins: PluginManager | None = None,
+        protocol_version: str = PROTOCOL_VERSION_CURRENT,
     ):
         """Initializes the client.
 
@@ -64,6 +67,7 @@ class BaseClient(Client):
             interface: The card interface this client talks to.
             plugins: Plugin manager whose client hooks run for every call.
                 Defaults to the global manager at construction time.
+            protocol_version: The A2A version negotiated with `interface`
         """
         super().__init__(interceptors)
         self._card = card
@@ -72,6 +76,7 @@ class BaseClient(Client):
         self._interceptors = interceptors
         self._interface = interface
         self._plugins = plugins if plugins is not None else get_global()
+        self._feature_guard = FeatureGuard(protocol_version)
 
     async def send_message(
         self,
@@ -433,6 +438,7 @@ class BaseClient(Client):
 
         ``method`` is reported to both plugins and interceptors.
         """
+        self._feature_guard.check(method, input_data)
         plugins = self._plugins
         if not plugins.has_client_hooks:
             return await self._call_through_interceptors(
@@ -513,6 +519,7 @@ class BaseClient(Client):
 
         ``method`` is reported to both plugins and interceptors.
         """
+        self._feature_guard.check(method, input_data)
         plugins = self._plugins
         if not plugins.has_client_hooks:
             async with aclosing(
