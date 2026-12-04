@@ -574,6 +574,12 @@ ADDRESS_KEYS = (
             '',
             {_semconv.SERVER_ADDRESS: 'localhost', _semconv.SERVER_PORT: 50051},
         ),
+        (
+            AgentInterface(url='ipv4:10.0.0.1:50051', protocol_binding='GRPC'),
+            '',
+            {},
+        ),
+        (AgentInterface(url='http://remote:invalid'), '', {}),
         (None, '', {}),
         (
             INTERFACE,
@@ -586,7 +592,15 @@ ADDRESS_KEYS = (
             },
         ),
     ],
-    ids=['full', 'no-port', 'grpc', 'no-interface', 'request-tenant-wins'],
+    ids=[
+        'full',
+        'no-port',
+        'grpc',
+        'grpc-ipv4-target',
+        'invalid-port',
+        'no-interface',
+        'request-tenant-wins',
+    ],
 )
 @pytest.mark.asyncio
 async def test_interface_and_tenant_attributes(
