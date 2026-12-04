@@ -13,6 +13,7 @@ from a2a.client.base_client import BaseClient
 from a2a.client.card_resolver import A2ACardResolver
 from a2a.client.client import ClientCallContext
 from a2a.client.client_factory import ClientFactory
+from a2a.client.errors import A2AClientError
 from a2a.client.service_parameters import (
     ServiceParametersFactory,
     with_a2a_extensions,
@@ -1259,6 +1260,22 @@ async def test_downgraded_client_sends_server_version(http_base_setup) -> None:
 
     server_context = handler.on_message_send.call_args.args[1]
     assert server_context.protocol_version == '1.0'
+    await client.close()
+    await httpx_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_downgraded_client_refuses_newer_fields(http_base_setup) -> None:
+    """A 1.1-only field on a 1.0 interface fails before reaching the server."""
+    client, handler, httpx_client = _client_for_1_0_card(http_base_setup)
+    request = _message_request()
+    request.configuration.if_generation_match = 7
+
+    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+        async for _ in client.send_message(request=request):
+            pass
+
+    handler.on_message_send.assert_not_called()
     await client.close()
     await httpx_client.aclose()
 
