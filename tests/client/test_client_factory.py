@@ -13,6 +13,7 @@ from a2a.client.transports import (
     JsonRpcTransport,
     RestTransport,
 )
+from a2a.client.transports.base import ClientTransport
 from a2a.client.transports.tenant_decorator import TenantTransportDecorator
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -153,34 +154,303 @@ async def test_client_factory_skips_incompatible_server_preference(
         assert client._transport.url == 'http://primary-url.com'  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize('v1_version', ['1.0', '1.0.0'])
-def test_client_factory_prefers_1_0_ignoring_patch_version(
-    base_agent_card: AgentCard, v1_version: str
-):
-    """A patch version must not affect protocol negotiation (spec: Versioning)."""
+def _iface(
+    binding: str = TransportProtocol.JSONRPC,
+    version: str = '',
+    url: str = 'http://a.com',
+) -> AgentInterface:
+    return AgentInterface(
+        protocol_binding=binding, protocol_version=version, url=url
+    )
+
+
+@pytest.mark.parametrize(
+    ('versions', 'expected_index', 'expected_version'),
+    [
+        (['1.0'], 0, '1.0'),
+        (['1.0', '1.1'], 1, '1.1'),
+        (['1.1', '1.0'], 0, '1.1'),
+        (['1.2'], 0, '1.1'),
+        (['1.0.0'], 0, '1.0'),
+        (['0.3', '1.0'], 1, '1.0'),
+        (['0.3'], 0, '0.3'),
+        (['2.0'], None, None),
+        (['2.0', '1.0'], 1, '1.0'),
+        (['garbage', '1.0'], 1, '1.0'),
+        ([''], 0, '1.1'),
+        (['', '0.3'], 1, '0.3'),
+        (['1.0', '1.0'], 0, '1.0'),
+        ([], None, None),
+        (['0.4'], None, None),
+        (['1.2', '1.1'], 0, '1.1'),
+    ],
+    ids=[
+        'only_1_0',
+        '1_0_then_1_1',
+        '1_1_then_1_0',
+        'newer_minor_than_client',
+        'patch_ignored',
+        'legacy_loses_to_1_0',
+        'legacy_only',
+        'other_major_only',
+        'other_major_skipped',
+        'invalid_skipped',
+        'unversioned',
+        'legacy_beats_unversioned',
+        'tie_first_wins',
+        'no_interfaces',
+        'other_0_x_minor_skipped',
+        'serves_client_tie_first_wins',
+    ],
+)
+def test_find_best_interface_version_tiers(
+    versions: list[str],
+    expected_index: int | None,
+    expected_version: str | None,
+) -> None:
+    """Verify interface selection and the version sent for each version mix."""
+    interfaces = [
+        _iface(version=v, url=f'http://url-{i}.com')
+        for i, v in enumerate(versions)
+    ]
+
+    selected = ClientFactory._find_best_interface(
+        interfaces, [TransportProtocol.JSONRPC]
+    )
+
+    if expected_index is None:
+        assert selected is None
+    else:
+        assert selected is not None
+        assert selected[0].url == f'http://url-{expected_index}.com'
+        assert selected[1] == expected_version
+
+
+@pytest.mark.parametrize(
+    ('interfaces', 'bindings', 'use_client_preference', 'expected'),
+    [
+        (
+            [
+                _iface(TransportProtocol.JSONRPC, '1.1', 'http://j.com'),
+                _iface(TransportProtocol.GRPC, '1.1', 'http://g.com'),
+            ],
+            [TransportProtocol.GRPC, TransportProtocol.JSONRPC],
+            False,
+            ('http://j.com', '1.1'),
+        ),
+        (
+            [
+                _iface(TransportProtocol.JSONRPC, '1.1', 'http://j.com'),
+                _iface(TransportProtocol.GRPC, '1.1', 'http://g.com'),
+            ],
+            [TransportProtocol.GRPC, TransportProtocol.JSONRPC],
+            True,
+            ('http://g.com', '1.1'),
+        ),
+        (
+            [
+                _iface(TransportProtocol.JSONRPC, '0.3', 'http://j.com'),
+                _iface(TransportProtocol.GRPC, '1.0', 'http://g.com'),
+            ],
+            [TransportProtocol.JSONRPC, TransportProtocol.GRPC],
+            True,
+            ('http://g.com', '1.0'),
+        ),
+        (
+            [
+                _iface(TransportProtocol.JSONRPC, '1.0', 'http://j.com'),
+                _iface(TransportProtocol.GRPC, '1.0', 'http://g.com'),
+            ],
+            [TransportProtocol.GRPC, TransportProtocol.JSONRPC],
+            True,
+            ('http://g.com', '1.0'),
+        ),
+        (
+            [_iface(TransportProtocol.HTTP_JSON, '1.1', 'http://r.com')],
+            [TransportProtocol.JSONRPC],
+            False,
+            None,
+        ),
+    ],
+    ids=[
+        'server_order_without_preference',
+        'client_order_with_preference',
+        'version_tier_beats_client_preference',
+        'client_order_breaks_same_tier_tie',
+        'unsupported_binding',
+    ],
+)
+def test_find_best_interface_binding_preference(
+    interfaces: list[AgentInterface],
+    bindings: list[str],
+    use_client_preference: bool,
+    expected: tuple[str, str] | None,
+) -> None:
+    """Verify bindings only break ties within the same version tier."""
+    selected = ClientFactory._find_best_interface(
+        interfaces, bindings, use_client_preference=use_client_preference
+    )
+
+    if expected is None:
+        assert selected is None
+    else:
+        assert selected is not None
+        assert (selected[0].url, selected[1]) == expected
+
+
+def test_find_best_interface_url_filter() -> None:
+    """Verify the url argument restricts candidates to that url."""
+    interfaces = [
+        _iface(version='1.1', url='http://new.com'),
+        _iface(version='1.0', url='http://old.com'),
+    ]
+
+    selected = ClientFactory._find_best_interface(
+        interfaces, [TransportProtocol.JSONRPC], url='http://old.com'
+    )
+    missing = ClientFactory._find_best_interface(
+        interfaces, [TransportProtocol.JSONRPC], url='http://other.com'
+    )
+
+    assert selected is not None
+    assert (selected[0].url, selected[1]) == ('http://old.com', '1.0')
+    assert missing is None
+
+
+@pytest.mark.parametrize(
+    ('interfaces', 'transport_type', 'expected_version'),
+    [
+        ([_iface(version='1.0')], JsonRpcTransport, '1.0'),
+        (
+            [_iface(version='0.3'), _iface(version='1.0')],
+            JsonRpcTransport,
+            '1.0',
+        ),
+        (
+            [_iface(TransportProtocol.HTTP_JSON, '1.1')],
+            RestTransport,
+            '1.1',
+        ),
+    ],
+    ids=['1_0', 'legacy_and_1_0_same_url', 'rest_1_1'],
+)
+def test_client_factory_create_passes_negotiated_version(
+    base_agent_card: AgentCard,
+    interfaces: list[AgentInterface],
+    transport_type: type,
+    expected_version: str,
+) -> None:
+    """Verify create() builds the transport with the negotiated version."""
     del base_agent_card.supported_interfaces[:]
-    base_agent_card.supported_interfaces.extend(
-        [
-            AgentInterface(
-                protocol_binding=TransportProtocol.JSONRPC,
-                url='http://legacy-url.com',
-                protocol_version='0.3.0',
-            ),
-            AgentInterface(
-                protocol_binding=TransportProtocol.JSONRPC,
-                url='http://v1-url.com',
-                protocol_version=v1_version,
-            ),
+    base_agent_card.supported_interfaces.extend(interfaces)
+    config = ClientConfig(
+        httpx_client=httpx_lib.AsyncClient(),
+        supported_protocol_bindings=[
+            TransportProtocol.JSONRPC,
+            TransportProtocol.HTTP_JSON,
+        ],
+    )
+
+    client = ClientFactory(config).create(base_agent_card)
+
+    assert type(client._transport) is transport_type  # type: ignore[attr-defined]
+    assert client._transport.protocol_version == expected_version  # type: ignore[attr-defined]
+
+
+def test_client_factory_create_legacy_card_uses_compat_transport(
+    base_agent_card: AgentCard,
+) -> None:
+    """Verify a 0.3-only card yields the compat JSON-RPC transport."""
+    from a2a.compat.v0_3.jsonrpc_transport import CompatJsonRpcTransport
+
+    base_agent_card.supported_interfaces[0].protocol_version = '0.3'
+    config = ClientConfig(httpx_client=httpx_lib.AsyncClient())
+
+    client = ClientFactory(config).create(base_agent_card)
+
+    assert isinstance(client._transport, CompatJsonRpcTransport)  # type: ignore[attr-defined]
+
+
+def test_client_factory_legacy_rest_card_uses_compat_transport() -> None:
+    """Verify a 0.3-only REST card yields the compat REST transport."""
+    from a2a.compat.v0_3.rest_transport import CompatRestTransport
+
+    card = AgentCard(
+        supported_interfaces=[
+            _iface(TransportProtocol.HTTP_JSON, '0.3', 'http://rest.com')
         ]
     )
     config = ClientConfig(
         httpx_client=httpx_lib.AsyncClient(),
-        supported_protocol_bindings=[TransportProtocol.JSONRPC],
+        supported_protocol_bindings=[TransportProtocol.HTTP_JSON],
     )
-    client = ClientFactory(config).create(base_agent_card)
 
-    assert isinstance(client._transport, JsonRpcTransport)  # type: ignore[attr-defined]
-    assert client._transport.url == 'http://v1-url.com'  # type: ignore[attr-defined]
+    client = ClientFactory(config).create(card)
+
+    assert isinstance(client._transport, CompatRestTransport)  # type: ignore[attr-defined]
+
+
+def test_client_factory_reused_across_cards_keeps_versions_apart() -> None:
+    """Verify one factory gives each card its own negotiated version."""
+    factory = ClientFactory(ClientConfig(httpx_client=httpx_lib.AsyncClient()))
+    card_1_0 = AgentCard(supported_interfaces=[_iface(version='1.0')])
+    card_1_1 = AgentCard(supported_interfaces=[_iface(version='1.1')])
+
+    client_1_0 = factory.create(card_1_0)
+    client_1_1 = factory.create(card_1_1)
+
+    assert client_1_0._transport.protocol_version == '1.0'  # type: ignore[attr-defined]
+    assert client_1_1._transport.protocol_version == '1.1'  # type: ignore[attr-defined]
+
+
+def test_find_best_interface_older_minor_prefers_highest() -> None:
+    """Verify the closest older minor wins when the client is ahead."""
+    interfaces = [
+        _iface(version='1.0', url='u0'),
+        _iface(version='1.1', url='u1'),
+    ]
+
+    with patch('a2a.client.client_factory.PROTOCOL_VERSION_CURRENT', '1.2'):
+        selected = ClientFactory._find_best_interface(
+            interfaces, [TransportProtocol.JSONRPC]
+        )
+
+    assert selected is not None
+    assert (selected[0].url, selected[1]) == ('u1', '1.1')
+
+
+@pytest.mark.asyncio
+async def test_client_factory_does_not_edit_shared_httpx_client_headers(
+    base_agent_card: AgentCard,
+) -> None:
+    """Verify the factory never writes A2A-Version on a shared httpx client."""
+    base_agent_card.supported_interfaces[0].protocol_version = '1.0'
+    async with httpx_lib.AsyncClient() as shared:
+        ClientFactory(ClientConfig(httpx_client=shared)).create(base_agent_card)
+
+        assert 'a2a-version' not in shared.headers
+
+
+def test_client_factory_custom_producer_called_with_three_args(
+    base_agent_card: AgentCard,
+) -> None:
+    """Verify registered producers keep the (card, url, config) signature."""
+    producer = MagicMock(return_value=MagicMock(spec=ClientTransport))
+    base_agent_card.supported_interfaces.insert(
+        0,
+        AgentInterface(
+            protocol_binding='custom',
+            protocol_version='1.0',
+            url='custom://foo',
+        ),
+    )
+    config = ClientConfig(supported_protocol_bindings=['custom'])
+    factory = ClientFactory(config)
+    factory.register('custom', producer)
+
+    factory.create(base_agent_card)
+
+    producer.assert_called_once_with(base_agent_card, 'custom://foo', config)
 
 
 def test_client_factory_no_compatible_transport(base_agent_card: AgentCard):
