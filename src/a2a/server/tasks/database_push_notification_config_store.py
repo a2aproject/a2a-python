@@ -33,6 +33,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.models import (
     Base,
     PushNotificationConfigModel,
+    as_model,
     create_push_notification_config_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
@@ -178,8 +179,12 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         The config data is serialized to JSON bytes, and encrypted if a key is configured.
         """
         if self.core_to_model_conversion:
-            return self.core_to_model_conversion(
-                task_id, config, owner, self._fernet
+            # The conversion may return the default model; re-map it to a custom table.
+            return as_model(
+                self.core_to_model_conversion(
+                    task_id, config, owner, self._fernet
+                ),
+                self.config_model,
             )
 
         json_payload = MessageToJson(config).encode('utf-8')
