@@ -603,12 +603,18 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
         if original_task_id:
-            # A follow-up is saved before its turn starts, so the terminal
-            # check sees the task as it is now and a rejected message changes
-            # nothing.
+            # A follow-up is saved before its turn starts, so the
+            # precondition and the terminal check see the task as it is now,
+            # and a rejected message changes nothing. ifGenerationMatch is
+            # ignored for a new task.
+            config = params.configuration
             try:
                 await active_task.append_client_message(
-                    params.message, call_context
+                    params.message,
+                    config.if_generation_match
+                    if config.HasField('if_generation_match')
+                    else None,
+                    call_context,
                 )
             except BaseException:
                 # get_or_create stopped the idle timer and no turn follows.
