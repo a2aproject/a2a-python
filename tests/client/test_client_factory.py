@@ -218,6 +218,9 @@ async def test_client_factory_create_from_url(base_agent_card: AgentCard):
 
         mock_resolver.assert_called_once()
         assert mock_resolver.call_args[0][1] == agent_url
+        assert mock_resolver.call_args[0][0].headers['accept'] == (
+            'application/a2a-agent-card+json, application/json;q=0.9'
+        )
         mock_resolver.return_value.get_agent_card.assert_awaited_once()
 
         assert isinstance(client._transport, JsonRpcTransport)  # type: ignore[attr-defined]
@@ -242,6 +245,7 @@ async def test_client_factory_create_from_url_uses_factory_httpx_client(
         client = await factory.create_from_url(agent_url)
 
         mock_resolver.assert_called_once_with(mock_httpx_client, agent_url)
+        assert mock_httpx_client.headers['accept'] == '*/*'
         mock_resolver.return_value.get_agent_card.assert_awaited_once()
 
         assert isinstance(client._transport, JsonRpcTransport)  # type: ignore[attr-defined]
