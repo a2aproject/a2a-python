@@ -10,6 +10,7 @@ from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import GrpcHandler, RequestHandler
 from a2a.types import a2a_pb2
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
 from google.rpc import error_details_pb2, status_pb2
 
 
@@ -26,6 +27,9 @@ def mock_grpc_context() -> AsyncMock:
     context = AsyncMock(spec=grpc.aio.ServicerContext)
     context.abort = AsyncMock()
     context.set_trailing_metadata = MagicMock()
+    context.invocation_metadata.return_value = grpc.aio.Metadata(
+        (VERSION_HEADER.lower(), PROTOCOL_VERSION_CURRENT)
+    )
     return context
 
 
@@ -417,6 +421,7 @@ class TestGrpcExtensions:
         mock_grpc_context: AsyncMock,
     ) -> None:
         mock_grpc_context.invocation_metadata.return_value = grpc.aio.Metadata(
+            (VERSION_HEADER.lower(), PROTOCOL_VERSION_CURRENT),
             (HTTP_EXTENSION_HEADER.lower(), 'foo'),
             (HTTP_EXTENSION_HEADER.lower(), 'bar'),
         )
@@ -442,6 +447,7 @@ class TestGrpcExtensions:
         mock_grpc_context: AsyncMock,
     ) -> None:
         mock_grpc_context.invocation_metadata.return_value = grpc.aio.Metadata(
+            (VERSION_HEADER.lower(), PROTOCOL_VERSION_CURRENT),
             (HTTP_EXTENSION_HEADER.lower(), 'foo ,, bar,'),
             (HTTP_EXTENSION_HEADER.lower(), 'baz  , bar'),
         )
@@ -467,6 +473,7 @@ class TestGrpcExtensions:
         mock_grpc_context: AsyncMock,
     ) -> None:
         mock_grpc_context.invocation_metadata.return_value = grpc.aio.Metadata(
+            (VERSION_HEADER.lower(), PROTOCOL_VERSION_CURRENT),
             (HTTP_EXTENSION_HEADER.lower(), 'foo'),
             (HTTP_EXTENSION_HEADER.lower(), 'bar'),
         )
@@ -496,6 +503,128 @@ class TestGrpcExtensions:
         ]
         assert isinstance(call_context, ServerCallContext)
         assert call_context.requested_extensions == {'foo', 'bar'}
+
+
+@pytest.mark.asyncio
+class TestGrpcProtocolVersion:
+    @staticmethod
+    def _set_versions(context: AsyncMock, versions: list[str]) -> None:
+        context.invocation_metadata.return_value = grpc.aio.Metadata(
+            *[(VERSION_HEADER.lower(), v) for v in versions]
+        )
+
+    @staticmethod
+    async def _call(
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        context: AsyncMock,
+        streaming: bool,
+    ) -> MagicMock:
+        """Calls the SendMessage variant and returns the mocked handler."""
+        request_proto = a2a_pb2.SendMessageRequest()
+        if not streaming:
+            mock_request_handler.on_message_send.return_value = types.Message()
+            await grpc_handler.SendMessage(request_proto, context)
+            return mock_request_handler.on_message_send
+
+        async def mock_stream(*args, **kwargs):
+            yield types.Message(message_id='msg-1')
+
+        handler_mock = MagicMock(side_effect=mock_stream)
+        mock_request_handler.on_message_send_stream = handler_mock
+        async for _ in grpc_handler.SendStreamingMessage(
+            request_proto, context
+        ):
+            pass
+        return handler_mock
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize('version', ['1.0', '1.0.5'])
+    async def test_supported_version_sets_protocol_version(
+        self,
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        mock_grpc_context: AsyncMock,
+        streaming: bool,
+        version: str,
+    ) -> None:
+        self._set_versions(mock_grpc_context, [version])
+
+        handler_mock = await self._call(
+            grpc_handler, mock_request_handler, mock_grpc_context, streaming
+        )
+
+        handler_mock.assert_called_once()
+        server_context = handler_mock.call_args[0][1]
+        assert server_context.protocol_version == version[:3]
+        mock_grpc_context.abort.assert_not_awaited()
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize(
+        'versions, status_code, reason',
+        [
+            ([], grpc.StatusCode.FAILED_PRECONDITION, 'VERSION_NOT_SUPPORTED'),
+            (
+                [''],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['garbage'],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['1.1'],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['1.2'],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['2.0'],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['0.3'],
+                grpc.StatusCode.FAILED_PRECONDITION,
+                'VERSION_NOT_SUPPORTED',
+            ),
+            (
+                ['1.0', '1.1'],
+                grpc.StatusCode.INVALID_ARGUMENT,
+                'INVALID_REQUEST',
+            ),
+        ],
+    )
+    async def test_rejected_version_aborts(  # noqa: PLR0913
+        self,
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        mock_grpc_context: AsyncMock,
+        streaming: bool,
+        versions: list[str],
+        status_code: grpc.StatusCode,
+        reason: str,
+    ) -> None:
+        self._set_versions(mock_grpc_context, versions)
+
+        handler_mock = await self._call(
+            grpc_handler, mock_request_handler, mock_grpc_context, streaming
+        )
+
+        handler_mock.assert_not_called()
+        mock_grpc_context.abort.assert_awaited_once()
+        assert mock_grpc_context.abort.call_args[0][0] == status_code
+        metadata = mock_grpc_context.set_trailing_metadata.call_args[0][0]
+        details = [v for k, v in metadata if k == 'grpc-status-details-bin']
+        error_info = error_details_pb2.ErrorInfo()
+        status_pb2.Status.FromString(details[0]).details[0].Unpack(error_info)
+        assert error_info.reason == reason
 
 
 @pytest.mark.asyncio

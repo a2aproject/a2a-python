@@ -156,3 +156,13 @@ class TestV03GrpcServerCallContextBuilder:
         ctx = builder.build(context)
 
         assert ctx.requested_extensions == set()
+
+    def test_protocol_version_is_0_3(self):
+        context = _make_mock_grpc_context([])
+        builder = V03GrpcServerCallContextBuilder(
+            DefaultGrpcServerCallContextBuilder()
+        )
+
+        ctx = builder.build(context)
+
+        assert ctx.protocol_version == '0.3'
