@@ -21,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
 )
@@ -436,3 +437,29 @@ class TestFeatureGuard:
 
         assert task.id == 'task-1'
         mock_transport.get_task.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_1_0_client_rejects_current_generation(
+        self, v1_0_client: BaseClient, mock_transport: AsyncMock
+    ) -> None:
+        with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+            await v1_0_client.get_task(
+                GetTaskRequest(id='task-1', current_generation=3)
+            )
+
+        mock_transport.get_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_1_0_client_rejects_push_protocol_version(
+        self, v1_0_client: BaseClient, mock_transport: AsyncMock
+    ) -> None:
+        with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+            await v1_0_client.create_task_push_notification_config(
+                TaskPushNotificationConfig(
+                    task_id='task-1',
+                    url='https://example.com/hook',
+                    protocol_version='1.1',
+                )
+            )
+
+        mock_transport.create_task_push_notification_config.assert_not_called()
