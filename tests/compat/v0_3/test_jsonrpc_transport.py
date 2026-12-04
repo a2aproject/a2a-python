@@ -547,6 +547,41 @@ async def test_compat_jsonrpc_transport_send_stream_request(
 
 
 @pytest.mark.asyncio
+@patch('a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request')
+async def test_compat_jsonrpc_transport_send_stream_request_without_kind(
+    mock_send_http_stream_request, transport
+):
+    """Events from a server that omits `kind` are still recognized."""
+
+    async def mock_generator(*args, **kwargs):
+        yield b'{"result": {"id": "task-123", "contextId": "ctx-456", "status": {"state": "working"}}}'
+        yield b'{"result": {"taskId": "task-123", "contextId": "ctx-456", "artifact": {"artifactId": "art-1", "parts": [{"text": "Hello"}]}}}'
+        yield b'{"result": {"taskId": "task-123", "contextId": "ctx-456", "status": {"state": "completed"}, "final": true}}'
+        yield b'{"result": {"messageId": "msg-1", "role": "agent", "parts": [{"text": "Bye"}]}}'
+
+    mock_send_http_stream_request.return_value = mock_generator()
+
+    events = [
+        event
+        async for event in transport._send_stream_request({'some': 'data'})
+    ]
+
+    assert [event.WhichOneof('payload') for event in events] == [
+        'task',
+        'artifact_update',
+        'status_update',
+        'message',
+    ]
+    artifact_update = events[1].artifact_update
+    assert artifact_update.task_id == 'task-123'
+    assert artifact_update.artifact.artifact_id == 'art-1'
+    assert artifact_update.artifact.parts[0].text == 'Hello'
+    assert (
+        events[2].status_update.status.state == TaskState.TASK_STATE_COMPLETED
+    )
+
+
+@pytest.mark.asyncio
 @patch('a2a.compat.v0_3.jsonrpc_transport.send_http_request')
 async def test_compat_jsonrpc_transport_send_request(
     mock_send_http_request, transport

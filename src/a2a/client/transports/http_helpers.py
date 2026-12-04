@@ -182,11 +182,10 @@ async def send_http_stream_request(
                 await response.aread()
                 raise e
 
+            content_type = response.headers.get('content-type', '')
+            media_type = content_type.split(';', 1)[0].strip().lower()
             # If the response is not a stream, read it standardly (e.g., upfront JSON-RPC error payload)
-            if (
-                'text/event-stream'
-                not in response.headers.get('content-type', '').lower()
-            ):
+            if media_type != 'text/event-stream':
                 content = await response.aread()
                 yield content.decode('utf-8')
                 return
