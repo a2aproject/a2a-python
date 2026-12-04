@@ -1,7 +1,5 @@
 """Tests for a2a.utils.versions module."""
 
-import logging
-
 import pytest
 
 from a2a.utils.errors import VersionNotSupportedError
@@ -75,15 +73,3 @@ def test_resolve_requested_version_error_message() -> None:
 
     assert "Supported up to '1.1'" in str(exc_info.value)
     assert '1.2' in str(exc_info.value)
-
-
-def test_resolve_requested_version_logs_warning_on_rejection(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Test that a rejected version is logged at WARNING level."""
-    with caplog.at_level(logging.WARNING, logger='a2a.utils.versions'):
-        with pytest.raises(VersionNotSupportedError):
-            resolve_requested_version('2.0', '1.1')
-
-    assert [r.levelno for r in caplog.records] == [logging.WARNING]
-    assert '2.0' in caplog.records[0].getMessage()

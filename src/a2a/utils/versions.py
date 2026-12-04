@@ -1,14 +1,9 @@
 """Helpers for comparing A2A protocol versions."""
 
-import logging
-
 from packaging.version import InvalidVersion, Version
 
 from a2a.utils.constants import PROTOCOL_VERSION_0_3
 from a2a.utils.errors import VersionNotSupportedError
-
-
-logger = logging.getLogger(__name__)
 
 
 def major_minor(version: str) -> tuple[int, int]:
@@ -45,11 +40,6 @@ def resolve_requested_version(requested: str | None, served: str) -> str:
     if accepted:
         return f'{major}.{minor}'
 
-    logger.warning(
-        "Unsupported A2A version: requested='%s', supported up to '%s'",
-        requested,
-        served,
-    )
     raise VersionNotSupportedError(
         message=f"A2A version '{requested}' is not supported. "
         f"Supported up to '{served}'."
