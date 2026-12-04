@@ -402,7 +402,12 @@ class CompatRestTransport(ClientTransport):
 
             try:
                 error_data = e.response.json()
-            except (json.JSONDecodeError, ValueError, *RESPONSE_NOT_READ):
+            except (
+                json.JSONDecodeError,
+                ValueError,
+                RecursionError,
+                *RESPONSE_NOT_READ,
+            ):
                 error_data = {}
             if not isinstance(error_data, dict):
                 error_data = {}
