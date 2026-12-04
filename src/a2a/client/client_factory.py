@@ -241,8 +241,6 @@ class ClientFactory:
     ) -> tuple[AgentInterface, str] | None:
         """Selects an interface and the protocol version to request from it.
 
-        O(N) time, O(1) memory
-
         Algorithm:
         1. Filter to supported `protocol_bindings` (and matching `url`, if set).
            Skip invalid versions and unsupported `server.major` (e.g. 2.0).

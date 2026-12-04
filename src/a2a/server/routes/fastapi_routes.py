@@ -11,7 +11,7 @@ from a2a.server.routes._proto_schema import (
     message_schema,
 )
 from a2a.utils.constants import (
-    PROTOCOL_VERSIONS_1_X,
+    PROTOCOL_VERSION_1_0,
     PROTOCOL_VERSION_CURRENT,
     VERSION_HEADER,
 )
@@ -55,7 +55,7 @@ _A2A_VERSION_HEADER = {
     'required': True,
     'schema': {
         'type': 'string',
-        'enum': list(PROTOCOL_VERSIONS_1_X),
+        'enum': [PROTOCOL_VERSION_1_0, PROTOCOL_VERSION_CURRENT],
     },
     'example': PROTOCOL_VERSION_CURRENT,
 }
