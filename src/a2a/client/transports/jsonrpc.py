@@ -35,6 +35,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
 )
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
 from a2a.utils.proto_utils import parse_lenient
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -58,12 +59,14 @@ class JsonRpcTransport(ClientTransport):
         agent_card: AgentCard,
         url: str,
         is_shared_httpx: bool = False,
+        protocol_version: str = PROTOCOL_VERSION_CURRENT,
     ):
         """Initializes the JsonRpcTransport."""
         self.url = url
         self.httpx_client = httpx_client
         self.agent_card = agent_card
         self.is_shared_httpx = is_shared_httpx
+        self.protocol_version = protocol_version
 
     async def send_message(
         self,
@@ -320,7 +323,9 @@ class JsonRpcTransport(ClientTransport):
         payload: dict[str, Any],
         context: ClientCallContext | None = None,
     ) -> dict[str, Any]:
-        http_kwargs = get_http_args(context)
+        http_kwargs = get_http_args(
+            context, self.protocol_version, self.httpx_client.headers
+        )
 
         request = self.httpx_client.build_request(
             'POST', self.url, json=payload, **(http_kwargs or {})
@@ -389,7 +394,9 @@ class JsonRpcTransport(ClientTransport):
         rpc_request_payload: dict[str, Any],
         context: ClientCallContext | None = None,
     ) -> AsyncGenerator[StreamResponse]:
-        http_kwargs = get_http_args(context)
+        http_kwargs = get_http_args(
+            context, self.protocol_version, self.httpx_client.headers
+        )
 
         async for sse_data in send_http_stream_request(
             self.httpx_client,
