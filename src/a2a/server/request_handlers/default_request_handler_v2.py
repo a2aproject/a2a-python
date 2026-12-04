@@ -808,8 +808,10 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise ExtendedAgentCardNotConfiguredError
 
         if self.extended_card_modifier:
+            card_copy = AgentCard()
+            card_copy.CopyFrom(extended_card)
             extended_card = await self.extended_card_modifier(
-                extended_card, context
+                card_copy, context
             )
 
         return extended_card
