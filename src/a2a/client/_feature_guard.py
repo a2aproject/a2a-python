@@ -5,8 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from a2a.client.errors import A2AClientError
-from a2a.types.a2a_pb2 import SendMessageRequest
-from a2a.utils.constants import PROTOCOL_VERSION_1_1
+from a2a.types.a2a_pb2 import (
+    GetTaskRequest,
+    SendMessageRequest,
+    TaskPushNotificationConfig,
+)
 from a2a.utils.versions import major_minor
 
 
@@ -35,7 +38,7 @@ IF_GENERATION_MATCH = FeatureRule(
         isinstance(request, SendMessageRequest)
         and request.configuration.HasField('if_generation_match')
     ),
-    min_version=PROTOCOL_VERSION_1_1,
+    min_version='1.1',
 )
 ARTIFACT_UPDATES = FeatureRule(
     name='artifactUpdates',
@@ -43,14 +46,46 @@ ARTIFACT_UPDATES = FeatureRule(
         isinstance(request, SendMessageRequest)
         and bool(request.artifact_updates)
     ),
-    min_version=PROTOCOL_VERSION_1_1,
+    min_version='1.1',
+)
+SEND_PUSH_PROTOCOL_VERSION = FeatureRule(
+    name='configuration.taskPushNotificationConfig.protocolVersion',
+    is_used=lambda request: (
+        isinstance(request, SendMessageRequest)
+        and bool(
+            request.configuration.task_push_notification_config.protocol_version
+        )
+    ),
+    min_version='1.1',
+)
+CURRENT_GENERATION = FeatureRule(
+    name='currentGeneration',
+    is_used=lambda request: (
+        isinstance(request, GetTaskRequest)
+        and request.HasField('current_generation')
+    ),
+    min_version='1.1',
+)
+PUSH_PROTOCOL_VERSION = FeatureRule(
+    name='protocolVersion',
+    is_used=lambda request: (
+        isinstance(request, TaskPushNotificationConfig)
+        and bool(request.protocol_version)
+    ),
+    min_version='1.1',
 )
 
-_SEND_MESSAGE_RULES = (IF_GENERATION_MATCH, ARTIFACT_UPDATES)
+_SEND_MESSAGE_RULES = (
+    IF_GENERATION_MATCH,
+    ARTIFACT_UPDATES,
+    SEND_PUSH_PROTOCOL_VERSION,
+)
 
 DEFAULT_RULES: Mapping[str, Sequence[FeatureRule]] = {
     'send_message': _SEND_MESSAGE_RULES,
     'send_message_streaming': _SEND_MESSAGE_RULES,
+    'get_task': (CURRENT_GENERATION,),
+    'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),
 }
 
 
