@@ -1,0 +1,46 @@
+"""Helpers for comparing A2A protocol versions."""
+
+from packaging.version import InvalidVersion, Version
+
+from a2a.utils.constants import PROTOCOL_VERSION_0_3
+from a2a.utils.errors import VersionNotSupportedError
+
+
+def major_minor(version: str) -> tuple[int, int]:
+    """Returns the `Major.Minor` release of a protocol version.
+
+    Raises:
+        packaging.version.InvalidVersion: If `version` is not a valid version.
+    """
+    parsed = Version(version)
+    return (parsed.major, parsed.minor)
+
+
+def resolve_requested_version(requested: str | None, served: str) -> str:
+    """Validates `requested` against `served` and returns it as `Major.Minor`.
+
+    A missing or empty `requested` version means 0.3. An interface serving
+    `served` accepts the same major with a minor that is not newer; 0.x
+    versions must match exactly.
+
+    Raises:
+        VersionNotSupportedError: If the interface can't serve `requested`.
+    """
+    requested = requested or PROTOCOL_VERSION_0_3
+    served_major, served_minor = major_minor(served)
+    try:
+        major, minor = major_minor(requested)
+    except InvalidVersion:
+        accepted = False
+    else:
+        if served_major == 0:
+            accepted = (major, minor) == (0, served_minor)
+        else:
+            accepted = major == served_major and minor <= served_minor
+    if accepted:
+        return f'{major}.{minor}'
+
+    raise VersionNotSupportedError(
+        message=f"A2A version '{requested}' is not supported. "
+        f"Supported up to '{served}'."
+    )
