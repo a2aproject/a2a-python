@@ -221,7 +221,7 @@ class TaskEventMixin:
     owner: Mapped[str] = mapped_column(String(255), nullable=True)
     # Task version produced by applying this event.
     task_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # Task generation after this event.
+    # Task generation after this event; replay cursor for clients.
     generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Serialized StreamResponse proto for the event.
     event_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

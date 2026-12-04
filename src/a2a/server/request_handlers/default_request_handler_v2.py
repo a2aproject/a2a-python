@@ -822,7 +822,28 @@ class DefaultRequestHandlerV2(RequestHandler):
                 f'{TaskState.Name(task.status.state)}'
             )
 
-        if self._event_stream is None:
+        stream = self._event_stream
+        if (
+            params.HasField('last_seen_generation')
+            and stream is not None
+            and stream.tracks_generations
+            and 0 < params.last_seen_generation <= task.generation
+        ):
+            # Resume: replay what followed the client's generation, with no
+            # snapshot first. Otherwise the stream opens with a snapshot,
+            # which the spec allows whenever the server cannot replay.
+            async for event in self._tail_events(
+                stream.subscribe_after_generation(
+                    task_id,
+                    after_generation=params.last_seen_generation,
+                    context=context,
+                ),
+                current_generation=task.generation,
+            ):
+                yield event
+            return
+
+        if stream is None:
             # Single-process mode
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, create_task_if_missing=False
@@ -832,7 +853,6 @@ class DefaultRequestHandlerV2(RequestHandler):
             return
 
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
-        stream = self._event_stream
         local = await self._active_task_registry.get(task_id)
         if local is not None:
             async for event in local.subscribe(include_initial_task=True):
@@ -840,49 +860,55 @@ class DefaultRequestHandlerV2(RequestHandler):
             return
 
         # Not running here: serve the snapshot and tail the remote stream.
-        async for event in self._subscribe_remote(
-            task_id, task, snapshot_version, stream, context
-        ):
-            yield event
-
-    async def _subscribe_remote(
-        self,
-        task_id: str,
-        task: Task,
-        snapshot_version: TaskVersion,
-        stream: TaskEventStream,
-        context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
-        """Serves a resubscription for a task running on another replica."""
         yield task
-
         if _stream_accepts_context(stream, 'subscribe'):
             # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            subscription_gen = stream.subscribe(
+            subscription = stream.subscribe(
                 task_id,
                 after=snapshot_version,
                 context=context,  # ty:ignore[unknown-argument]
             )
         else:
-            subscription_gen = stream.subscribe(task_id, after=snapshot_version)
+            subscription = stream.subscribe(task_id, after=snapshot_version)
+        async for event in self._tail_events(
+            subscription,
+            after=snapshot_version,
+            current_generation=task.generation,
+        ):
+            yield event
 
-        async with aclosing(subscription_gen) as subscription:
+    async def _tail_events(
+        self,
+        subscription: AsyncGenerator[VersionedEvent, None],
+        *,
+        current_generation: int,
+        after: TaskVersion | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Yields events from the shared stream until the task stops.
+
+        The stream ends on a Message, or on a status in a terminal or
+        interrupted state. An interrupted state the task had already moved
+        past when the subscription started is part of a replay and does not
+        end it.
+        """
+        async with aclosing(subscription):
             async for versioned in subscription:
-                if not versioned.version.is_after(snapshot_version):
+                if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
                 if isinstance(event, TaskMessageUpdateEvent):
                     # Not sent to subscribers yet.
                     continue
                 yield event
-                # Stop tailing once the stream ends: a Message, or a status
-                # update / Task in a terminal or interrupted state.
-                if isinstance(event, Message) or (
-                    isinstance(event, TaskStatusUpdateEvent | Task)
-                    and event.status.state
-                    in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
-                ):
+                if isinstance(event, Message):
                     return
+                if isinstance(event, TaskStatusUpdateEvent | Task):
+                    state = event.status.state
+                    if state in TERMINAL_TASK_STATES or (
+                        state in INTERRUPTED_TASK_STATES
+                        and event.generation >= current_generation
+                    ):
+                        return
 
     @server_plugin_hooks('list_task_push_notification_configs')
     @validate_request_params
