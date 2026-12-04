@@ -435,7 +435,10 @@ class CompatJsonRpcTransport(ClientTransport):
         """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
         try:
             body = e.response.json()
-        except ValueError:  # Not JSON, or not valid UTF-8.
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
             body = None
         error = (
             body.get('error')

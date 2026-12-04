@@ -458,6 +458,25 @@ def test_compat_jsonrpc_transport_handle_http_error(transport):
     assert str(exc_info.value) == 'HTTP Error: 400'
 
 
+def test_compat_jsonrpc_transport_handle_http_error_deeply_nested_body(
+    transport,
+):
+    # No fixed depth reaches the recursion limit on every Python version.
+    mock_response = MagicMock(spec=httpx_lib.Response)
+    mock_response.status_code = 500
+    mock_response.json.side_effect = RecursionError('maximum recursion depth')
+
+    mock_request = MagicMock(spec=httpx_lib.Request)
+    mock_request.url = 'http://example.com'
+
+    error = httpx_lib.HTTPStatusError(
+        'Error', request=mock_request, response=mock_response
+    )
+
+    with pytest.raises(A2AClientError, match='HTTP Error: 500'):
+        transport._handle_http_error(error)
+
+
 def test_compat_jsonrpc_transport_create_jsonrpc_error(transport):
     error_dict = {'code': -32602, 'message': 'Invalid parameters'}
 
