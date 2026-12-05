@@ -7,6 +7,9 @@ markdown/comment/whitespace-only changes:
 ./scripts/lint.sh        # ruff check --fix, ruff format, ty check
 uv run pytest
 
+# a2a-sdk-langchain has its own uv.lock and environment:
+(cd integrations/langchain && uv run ty check && uv run pytest)
+
 # Only before commit, when src/ changed:
 uv run pytest --cov=src --cov-report=term-missing
 ```
