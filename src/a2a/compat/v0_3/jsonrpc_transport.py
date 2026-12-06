@@ -49,6 +49,19 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
 }
 
 
+def _infer_stream_event_kind(result: dict[str, Any]) -> str | None:
+    """Guesses the `kind` of a stream event from a server that omits it."""
+    if 'taskId' in result and 'final' in result:
+        return 'status-update'
+    if 'taskId' in result and 'artifact' in result:
+        return 'artifact-update'
+    if 'messageId' in result:
+        return 'message'
+    if 'id' in result:
+        return 'task'
+    return None
+
+
 @trace_class(kind=SpanKind.CLIENT)
 class CompatJsonRpcTransport(ClientTransport):
     """A backward compatible JSON-RPC transport for A2A v0.3."""
@@ -422,7 +435,10 @@ class CompatJsonRpcTransport(ClientTransport):
         """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
         try:
             body = e.response.json()
-        except ValueError:  # Not JSON, or not valid UTF-8.
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
             body = None
         error = (
             body.get('error')
@@ -465,15 +481,9 @@ class CompatJsonRpcTransport(ClientTransport):
             if not isinstance(result_dict, dict):
                 continue
 
-            kind = result_dict.get('kind')
-
-            if not kind:
-                if 'taskId' in result_dict and 'final' in result_dict:
-                    kind = 'status-update'
-                elif 'messageId' in result_dict:
-                    kind = 'message'
-                elif 'id' in result_dict:
-                    kind = 'task'
+            kind = result_dict.get('kind') or _infer_stream_event_kind(
+                result_dict
+            )
 
             result: (
                 types_v03.Task

@@ -68,7 +68,10 @@ async def send_http_request(
     with handle_http_exceptions(status_error_handler):
         response = await httpx_client.send(request)
         response.raise_for_status()
-        return response.json()
+        try:
+            return response.json()
+        except RecursionError as e:  # Nested too deeply to parse.
+            raise A2AClientError(f'JSON Decode Error: {e}') from e
 
 
 _SSE_LINE_END = re.compile(rb'\r\n|\r|\n')

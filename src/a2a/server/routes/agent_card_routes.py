@@ -83,7 +83,9 @@ def create_agent_card_routes(
 
     Args:
         agent_card: The `AgentCard` to serve.
-        card_modifier: Optional callback to adjust the card per request.
+        card_modifier: Optional callback to adjust the card per request. It
+          receives a copy of `agent_card`, so editing the card in place
+          does not change what later requests see.
         card_url: Path the card is served from.
         cache_control: Value for the `Cache-Control` response header, e.g.
           ``'public, max-age=3600'``. A `max-age` has to suit the agent's
@@ -105,7 +107,9 @@ def create_agent_card_routes(
         """Returns the public AgentCard describing this agent's capabilities, supported transports, and skills."""
         card_to_serve = agent_card
         if card_modifier:
-            card_to_serve = await card_modifier(card_to_serve)
+            card_copy = AgentCard()
+            card_copy.CopyFrom(agent_card)
+            card_to_serve = await card_modifier(card_copy)
 
         card_dict = agent_card_to_dict(card_to_serve)
         headers = {'ETag': _etag_for(card_dict)}

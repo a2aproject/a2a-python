@@ -214,6 +214,29 @@ class TestRestTransport:
         with pytest.raises(expected_error):
             client._handle_http_error(error)
 
+    def test_rest_deeply_nested_error_body(
+        self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
+    ):
+        """No fixed depth reaches the recursion limit on every Python version."""
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = MagicMock(spec=httpx_lib.Response)
+        mock_response.status_code = 500
+        mock_response.json.side_effect = RecursionError(
+            'maximum recursion depth'
+        )
+        error = httpx_lib.HTTPStatusError(
+            'Error',
+            request=httpx_lib.Request('GET', 'http://test.url'),
+            response=mock_response,
+        )
+
+        with pytest.raises(A2AClientError, match='HTTP Error 500'):
+            client._handle_http_error(error)
+
     @pytest.mark.asyncio
     async def test_send_message_with_timeout_context(
         self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
@@ -1082,6 +1105,32 @@ class TestRestStreamErrors:
         with pytest.raises(TaskNotFoundError, match='Task t1 not found'):
             async for _ in client.subscribe(SubscribeToTaskRequest(id='t1')):
                 pass
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            json.JSONDecodeError('Expecting value', '', 0),
+            RecursionError('maximum recursion depth'),
+        ],
+        ids=['not_json', 'deeply_nested'],
+    )
+    def test_unparsable_error_event_raises_client_error(
+        self,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+        error: Exception,
+    ):
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+
+        with (
+            patch('a2a.client.transports.rest.json.loads', side_effect=error),
+            pytest.raises(A2AClientError, match=r'\[\[\[\]\]\]'),
+        ):
+            client._handle_sse_error('[[[]]]')
 
     @pytest.mark.asyncio
     @patch('a2a.client.transports.http_helpers._SSEEventSource')

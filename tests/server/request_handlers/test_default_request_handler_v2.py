@@ -51,6 +51,7 @@ from a2a.types import (
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
     AgentExtension,
     AgentInterface,
     AgentSkill,
@@ -3899,3 +3900,33 @@ async def test_on_message_send_stream_raises_when_agent_produces_no_events():
             params, create_server_call_context()
         ):
             pass
+
+
+@pytest.mark.asyncio
+async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
+    """In-place edits by the modifier must not accumulate on the stored card."""
+    agent_card = create_default_agent_card()
+    agent_card.capabilities.extended_agent_card = True
+    stored = AgentCard(name='Extended Agent')
+
+    async def modifier(
+        card: AgentCard, context: ServerCallContext
+    ) -> AgentCard:
+        card.signatures.append(AgentCardSignature(protected='p', signature='s'))
+        return card
+
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=AsyncMock(spec=TaskStore),
+        agent_card=agent_card,
+        extended_agent_card=stored,
+        extended_card_modifier=modifier,
+    )
+
+    for _ in range(2):
+        result = await request_handler.on_get_extended_agent_card(
+            GetExtendedAgentCardRequest(), create_server_call_context()
+        )
+        assert len(result.signatures) == 1
+
+    assert len(stored.signatures) == 0

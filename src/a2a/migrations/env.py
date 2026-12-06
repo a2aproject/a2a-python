@@ -29,7 +29,9 @@ if not db_url:
         "Please set it (e.g., export DATABASE_URL='sqlite+aiosqlite:///./my-database.db') before running migrations "
         'or use the --database-url flag.'
     )
-config.set_main_option('sqlalchemy.url', db_url)
+# Alembic options go through ConfigParser interpolation, so a literal '%' (as in
+# a percent-encoded password) has to be written as '%%'.
+config.set_main_option('sqlalchemy.url', db_url.replace('%', '%%'))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

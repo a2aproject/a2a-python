@@ -142,3 +142,31 @@ def test_cli_owner_with_downgrade_error(
             # argparse calls sys.exit on error
             with pytest.raises(SystemExit):
                 run_migrations()
+
+
+def test_cli_upgrade_with_percent_in_table_and_owner(mock_alembic_command):
+    mock_upgrade, _ = mock_alembic_command
+    test_args = [
+        'a2a-db',
+        'upgrade',
+        'head',
+        '--tasks-table',
+        'tasks%v2',
+        '--push-notification-configs-table',
+        'push%v2',
+        '--add_columns_owner_last_updated-default-owner',
+        'a%b',
+    ]
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    # A real Config: an unescaped '%' fails in set_main_option with
+    # "invalid interpolation syntax", and reading back undoes the escaping.
+    cfg = mock_upgrade.call_args.args[0]
+    assert cfg.get_main_option('tasks_table') == 'tasks%v2'
+    assert cfg.get_main_option('push_notification_configs_table') == 'push%v2'
+    assert (
+        cfg.get_main_option('add_columns_owner_last_updated_default_owner')
+        == 'a%b'
+    )

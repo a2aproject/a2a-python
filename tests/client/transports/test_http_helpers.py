@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -9,6 +10,7 @@ from a2a.client.transports.http_helpers import (
     _default_sse_error_handler,
     get_http_args,
     parse_sse_stream,
+    send_http_request,
     send_http_stream_request,
 )
 from a2a.utils._httpx_compat import httpx_lib
@@ -228,3 +230,16 @@ def test_sse_event_source_keeps_caller_accept_whatever_its_case(
     )
 
     assert source._request.headers.get_list('accept') == ['application/json']
+
+
+@pytest.mark.asyncio
+async def test_send_http_request_deeply_nested_body_raises_json_decode_error():
+    # No fixed depth reaches the recursion limit on every Python version.
+    response = MagicMock(spec=httpx_lib.Response)
+    response.json.side_effect = RecursionError('maximum recursion depth')
+    client = MagicMock(spec=httpx_lib.AsyncClient)
+    client.is_closed = False
+    client.send = AsyncMock(return_value=response)
+
+    with pytest.raises(A2AClientError, match='JSON Decode Error'):
+        await send_http_request(client, MagicMock(spec=httpx_lib.Request))
