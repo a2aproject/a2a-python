@@ -52,7 +52,7 @@ _SUPPORTED_VERSIONS = [f'{_major}.{m}' for m in range(_minor + 1)]
 _A2A_VERSION_HEADER = {
     'in': 'header',
     'name': VERSION_HEADER,
-    'required': True,
+    'required': False,
     'schema': {
         'type': 'string',
         'enum': _SUPPORTED_VERSIONS,
