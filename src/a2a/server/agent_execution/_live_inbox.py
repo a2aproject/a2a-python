@@ -1,0 +1,203 @@
+"""Live-input coordinator owned by `ActiveTask`.
+
+Keeps admitted, pending, and unread live inputs together in one cohesive
+helper so `ActiveTask` stays focused on producer/consumer coordination.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import uuid
+
+from typing import TYPE_CHECKING
+
+from a2a.server.agent_execution.inputs import (
+    InputRejectedError,
+    QueuedInput,
+    TaskInputs,
+)
+from a2a.types.a2a_pb2 import TaskMessageUpdateEvent
+
+
+if TYPE_CHECKING:
+    import contextvars
+
+    from collections.abc import Callable
+
+    from a2a.server.agent_execution.context import RequestContext
+
+
+BUSY_MESSAGE = 'The agent is not accepting input while it works'
+NOT_CREATED_MESSAGE = 'The task does not exist yet'
+ENDED_MESSAGE = 'The task ended before the agent read this input'
+NO_TURN_MESSAGE = 'No turn will read this input; send it again'
+TOO_MANY_UNREAD_MESSAGE = 'Too many unread live inputs for this task'
+_MAX_UNREAD_INPUTS = 64
+
+
+class LiveInbox:
+    """Coordinates live client inputs for one `ActiveTask`."""
+
+    def __init__(
+        self,
+        task_id: str,
+        *,
+        live_input: bool,
+        enqueue_live_turn: Callable[[], bool],
+    ) -> None:
+        self._task_id = task_id
+        self._live_input = live_input
+        self._enqueue_live_turn = enqueue_live_turn
+        # Serializes concurrent admissions; the consumer never acquires it.
+        self.admission_lock = asyncio.Lock()
+        # Running turn's inbox; None between turns.
+        self._inbox: TaskInputs | None = None
+        # Accepted inputs waiting for the next turn, oldest first.
+        self._pending: collections.deque[QueuedInput] = collections.deque()
+        self._live_turn_queued = False
+        # Admitted inputs whose outcome has not resolved yet.
+        self._unread: set[QueuedInput] = set()
+
+    @property
+    def has_open_inbox(self) -> bool:
+        """Whether a running turn currently owns an open inbox."""
+        return self._inbox is not None
+
+    @property
+    def has_unread(self) -> bool:
+        """Whether any admitted input still awaits delivery or a turn."""
+        return any(not q.outcome.done() for q in self._unread)
+
+    @property
+    def is_busy_for_non_live(self) -> bool:
+        """Whether live input state itself is active/pending (for `live_input=False`)."""
+        return (
+            self._inbox is not None
+            or self._live_turn_queued
+            or bool(self._pending)
+            or self.has_unread
+        )
+
+    def check_admissible(
+        self,
+        *,
+        finished: bool,
+        task_created: bool,
+        turn_busy: bool,
+    ) -> None:
+        """Validates whether a new live input can be admitted now."""
+        if finished:
+            raise InputRejectedError(
+                'FAILED_PRECONDITION', f'Task {self._task_id} has ended'
+            )
+        if not task_created:
+            raise InputRejectedError('UNAVAILABLE', NOT_CREATED_MESSAGE)
+        if not self._live_input and (turn_busy or self.is_busy_for_non_live):
+            raise InputRejectedError('UNAVAILABLE', BUSY_MESSAGE)
+        if len(self._unread) >= _MAX_UNREAD_INPUTS:
+            raise InputRejectedError(
+                'RESOURCE_EXHAUSTED', TOO_MANY_UNREAD_MESSAGE
+            )
+
+    def track(self, queued: QueuedInput) -> TaskMessageUpdateEvent:
+        """Registers `queued` as unread and builds its `TaskMessageUpdateEvent`."""
+        self._unread.add(queued)
+        queued.outcome.add_done_callback(lambda _: self._unread.discard(queued))
+        return TaskMessageUpdateEvent(
+            task_id=self._task_id,
+            context_id=queued.request_context.context_id or '',
+            message=queued.input.message,
+        )
+
+    def untrack(self, queued: QueuedInput) -> None:
+        self._unread.discard(queued)
+
+    def deliver(self, queued: QueuedInput, *, finished: bool) -> None:
+        """Delivers a saved input to the running turn or queues a new turn."""
+        if finished:
+            return
+        if self._inbox is None or not self._inbox._put(queued):  # noqa: SLF001
+            self._pending.append(queued)
+        if self._inbox is None:
+            self._queue_live_turn()
+
+    def _queue_live_turn(self) -> None:
+        if self._live_turn_queued or not self._pending:
+            return
+        if self._enqueue_live_turn():
+            self._live_turn_queued = True
+
+    def next_turn(
+        self, *, finished: bool
+    ) -> tuple[RequestContext, uuid.UUID, contextvars.Context] | None:
+        """Peeks the oldest pending live input to start a turn for."""
+        self._live_turn_queued = False
+        if not self._pending or finished:
+            return None
+        first = self._pending[0]
+        return first.request_context, uuid.uuid4(), first.sender_context
+
+    def open_turn(
+        self,
+        request_context: RequestContext,
+        *,
+        live_turn: bool,
+        finished: bool,
+    ) -> bool:
+        """Attaches a fresh `TaskInputs` to `request_context` for this turn."""
+        if live_turn and finished:
+            return False
+        if live_turn and self._pending:
+            self._pending.popleft().take()
+        inbox = TaskInputs(closed=not self._live_input or finished)
+        while self._pending and inbox._put(self._pending[0]):  # noqa: SLF001
+            self._pending.popleft()
+        request_context._set_inputs(inbox)  # noqa: SLF001
+        self._inbox = inbox
+        return True
+
+    def close_turn(self) -> None:
+        """Ends the turn's inbox; unread inputs move to the next turn."""
+        if self._inbox is None:
+            return
+        unread = self._inbox._close_and_drain()  # noqa: SLF001
+        self._pending.extendleft(reversed(unread))
+        self._inbox = None
+        self._queue_live_turn()
+
+    def close_active_inbox(self) -> None:
+        """Closes any open inbox immediately so `async for context.inputs` exits."""
+        if self._inbox is not None:
+            self._inbox.close()
+
+    def settle_all(self, *, terminal: bool) -> None:
+        """Settles or declines all unread inputs when the `ActiveTask` ends.
+
+        Per A2A 1.1 §3.1.12, a `StreamError` MUST NOT mutate task state. Any
+        input already saved to task history (`saved` resolved to a version)
+        is settled cleanly without emitting a `StreamError`, whether the task
+        ended terminally, lost its claim, or shut down. Unsaved inputs get
+        `FAILED_PRECONDITION` (if terminal) or `UNAVAILABLE` (retryable).
+        """
+        self._pending.clear()
+        if self._inbox is not None:
+            with contextlib.suppress(Exception):
+                self._inbox._close_and_drain()  # noqa: SLF001
+            self._inbox = None
+        for queued in list(self._unread):
+            if queued.outcome.done():
+                continue
+            saved = (
+                queued.saved.done()
+                and not queued.saved.cancelled()
+                and queued.saved.exception() is None
+                and queued.saved.result() is not None
+            )
+            if saved:
+                queued.settle()
+            elif terminal:
+                queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+            else:
+                queued.drop('UNAVAILABLE', NO_TURN_MESSAGE)

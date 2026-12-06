@@ -44,7 +44,16 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
+from a2a.server.agent_execution._live_inbox import (
+    ENDED_MESSAGE,
+    NO_TURN_MESSAGE,
+    LiveInbox,
+)
 from a2a.server.agent_execution.context import RequestContext
+from a2a.server.agent_execution.inputs import (
+    InputRejectedError,
+    QueuedInput,
+)
 
 
 if TYPE_CHECKING:
@@ -54,7 +63,7 @@ if TYPE_CHECKING:
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.cluster.work_queue import TaskClaim
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import StoredEvent
+    from a2a.server.events.event_queue import TaskEvent
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationSender,
     )
@@ -65,6 +74,7 @@ from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
 from a2a.server.events.event_queue import (
     AsyncQueue,
     Event,
+    EventQueueSink,
     EventQueueSource,
     QueueShutDown,
     create_async_queue,
@@ -94,6 +104,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.task import is_final_event
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -135,6 +146,49 @@ class _RequestCompleted:
         self.request_id = request_id
         # Set by the consumer: the task version after the turn's last event.
         self.version = TaskVersion.MISSING
+
+
+class _ClientMessage:
+    """Live input for the consumer to save, in order with the agent's events."""
+
+    def __init__(self, queued: QueuedInput, update: TaskMessageUpdateEvent):
+        self.queued = queued
+        self.update = update
+
+
+class _Snapshot:
+    """Asks the consumer to pass the current task to subscribers."""
+
+
+class _RejectedMarker:
+    """Wakes an opening live stream whose opening input was declined in consumer."""
+
+    def __init__(self, target: TaskMessageUpdateEvent) -> None:
+        self.target = target
+
+
+class _LoadTurn:
+    """Serializes the producer's turn reload through `EventConsumer`.
+
+    Keeps all `TaskManager` invalidation/reads on the consumer task so a
+    turn reload can never race `_save_client_message` and overwrite
+    `_current_task` with a stale snapshot.
+    """
+
+    def __init__(
+        self,
+        call_context: ServerCallContext,
+        result: asyncio.Future[tuple[Task | None, TaskVersion]],
+    ) -> None:
+        self.call_context = call_context
+        self.result = result
+
+
+class _LiveTurn:
+    """Request-queue marker: start a turn for the oldest pending live input."""
+
+
+_LIVE_TURN = _LiveTurn()
 
 
 class ActiveTaskReleasedError(UnsupportedOperationError):
@@ -202,6 +256,7 @@ class EventConsumer:
             self.active_task._on_claim_lost()
         except Exception as e:
             logger.exception('Consumer[%s]: Failed', self.active_task._task_id)
+            self.active_task._consumer_failed = True
 
             error: Exception = e
             if isinstance(e, ConcurrentTaskModificationError):
@@ -209,9 +264,13 @@ class EventConsumer:
                 error = InternalError(message=str(e))
 
             updated_task = None
+            failed_event: Task | TaskStatusUpdateEvent | None = None
             try:
                 async with self.active_task._write_lock:
-                    updated_task = await self._write_failed_status()
+                    (
+                        updated_task,
+                        failed_event,
+                    ) = await self._write_failed_status()
             except ClaimLostError:
                 logger.warning(
                     'Consumer[%s]: Lost task claim before writing FAILED',
@@ -224,20 +283,20 @@ class EventConsumer:
                 # request waiting on them never returns.
                 if not self.active_task._claim_lost:
                     await self._enqueue_to_subscribers(
-                        cast('Event', error), updated_task
+                        cast('Event', error),
+                        updated_task,
+                        live_event=failed_event,
                     )
 
-    async def _write_failed_status(self) -> Task | None:
+    async def _write_failed_status(
+        self,
+    ) -> tuple[Task | None, Task | TaskStatusUpdateEvent | None]:
         """Records FAILED once a failure ends the event stream.
 
-        After a producer failure this runs once every event the executor
-        enqueued before raising has been processed, so the write lands in
-        order. There are three cases:
-
-        - The request failed before a task was created: create one as FAILED.
-        - No task exists and the failure is the consumer's own, or the task
-          already reached a terminal state: nothing is written.
-        - Otherwise: the existing task is marked FAILED.
+        Returns `(updated_task, live_event)` where `live_event` is a
+        `TaskStatusUpdateEvent(FAILED)` for an already-existing task (never a
+        mid-stream `Task` snapshot per A2A 1.1 §3.1.2) or the initial `Task`
+        when the request failed before any task was created.
         """
         await self.active_task._claim.ensure_active()
         task_manager = self.active_task._task_manager
@@ -254,9 +313,9 @@ class EventConsumer:
                 self.active_task._push_sender, task.id, task
             )
             self.active_task._task_created.set()
-            return task
+            return task, task
         if not task or task.status.state in TERMINAL_TASK_STATES:
-            return None
+            return None, None
         # Stamped with the failure time, which DatabaseTaskStore also uses for
         # last_updated.
         for _ in range(_MAX_APPEND_ATTEMPTS):
@@ -279,16 +338,16 @@ class EventConsumer:
                 if not task or task.status.state in (
                     TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
                 ):
-                    return None
+                    return None, None
                 continue
             await self.active_task._publish(handled_event)
             await send_push_notification(
                 self.active_task._push_sender, task.id, handled_event
             )
-            return await task_manager.get_task()
+            return await task_manager.get_task(), handled_event
         # Still conflicting after retries; leave turn_running=True for recovery.
         self.active_task._failed_status_unwritten = True
-        return None
+        return None, None
 
     async def _process_event(self, event: Event) -> None:
         async with self.active_task._write_lock:
@@ -298,9 +357,12 @@ class EventConsumer:
             await self.active_task._event_queue_subscribers.close(
                 immediate=False
             )
-        elif isinstance(event, _RequestCompleted) and not self.fenced:
+        elif (
+            isinstance(event, _RequestCompleted | _ClientMessage | _Snapshot)
+            and not self.fenced
+        ):
             # release_if_idle checks _write_lock.locked(), so run it outside
-            # the write lock once the turn has finished cleanly.
+            # the write lock once a turn, live input, or snapshot finishes.
             await self.active_task.release_if_idle()
 
     async def _process_event_locked(self, event: Event) -> bool:
@@ -319,8 +381,24 @@ class EventConsumer:
             self.active_task._task_manager.invalidate()
             task = await self.active_task._task_manager.get_task()
             if task is not None and task.status.state in TERMINAL_TASK_STATES:
+                if isinstance(event, _ClientMessage):
+                    event.queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+                elif isinstance(event, _LoadTurn) and not event.result.done():
+                    event.result.set_result(
+                        (task, self.active_task._task_manager.current_version)
+                    )
                 self.fenced = True
-                await self._enqueue_to_subscribers(task, task, publish=False)
+                await self._enqueue_to_subscribers(
+                    task,
+                    task,
+                    publish=False,
+                    live_event=TaskStatusUpdateEvent(
+                        task_id=task.id,
+                        context_id=task.context_id,
+                        status=task.status,
+                        generation=task.generation,
+                    ),
+                )
                 producer = self.active_task._producer_task
                 if producer is not None and not producer.done():
                     producer.cancel()
@@ -340,9 +418,15 @@ class EventConsumer:
             self.active_task._unfinished_turns = max(
                 0, self.active_task._unfinished_turns - 1
             )
+        elif isinstance(event, _ClientMessage):
+            event.queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+        elif isinstance(event, _LoadTurn) and not event.result.done():
+            event.result.set_result(
+                (None, self.active_task._task_manager.current_version)
+            )
         self.active_task._event_queue_agent.task_done()
 
-    async def _process_event_inner(self, event: Event) -> None:
+    async def _process_event_inner(self, event: Event) -> None:  # noqa: PLR0912
         updated_task = None
         handled_event: (
             Task
@@ -379,6 +463,16 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request started', self.active_task._task_id
             )
+        elif isinstance(event, _LoadTurn):
+            await self._load_turn(event)
+            return
+        elif isinstance(event, _ClientMessage):
+            await self._save_client_message(event)
+            return
+        elif isinstance(event, _Snapshot):
+            task = await self.active_task._task_manager.get_task()
+            await self._enqueue_to_subscribers(cast('Event', event), task)
+            return
         elif isinstance(event, BaseException):
             # Only the producer enqueues exceptions, when a request fails.
             self.producer_failed = True
@@ -419,6 +513,160 @@ class EventConsumer:
 
         if isinstance(event, Message):
             self._handle_message_completion()
+
+    async def _load_turn(self, event: _LoadTurn) -> None:
+        task_manager = self.active_task._task_manager
+        try:
+            task_manager._call_context = event.call_context
+            task_manager.invalidate()
+            task = await task_manager.get_task()
+            if not event.result.done():
+                event.result.set_result((task, task_manager.current_version))
+        except Exception as e:  # noqa: BLE001
+            if not event.result.done():
+                event.result.set_exception(e)
+        finally:
+            self.active_task._event_queue_agent.task_done()
+
+    async def _save_client_message(self, event: _ClientMessage) -> None:
+        """Saves live input in causal order, then hands it to the agent."""
+        active_task = self.active_task
+        task_manager = active_task._task_manager
+        await active_task._claim.ensure_active()
+        prev_context = task_manager._call_context
+        task_manager._call_context = event.queued.input.call_context
+        try:
+            await self._save_client_message_with_context(event)
+        finally:
+            task_manager._call_context = prev_context
+
+    async def _reject_client_message(
+        self,
+        event: _ClientMessage,
+        task: Task | None,
+        code: str,
+        message: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Declines `event` and wakes any opening live stream with `task`."""
+        event.queued.drop(code, message, metadata=metadata)
+        await self._enqueue_to_subscribers(
+            cast('Event', _RejectedMarker(event.update)),
+            task,
+            publish=False,
+        )
+
+    async def _check_live_message_preconditions(
+        self, event: _ClientMessage
+    ) -> Task | None:
+        """Checks task state and `if_generation_match`; returns Task if admissible."""
+        active_task = self.active_task
+        task_manager = active_task._task_manager
+        task = await task_manager.get_task()
+        if task is None or task.status.state in TERMINAL_TASK_STATES:
+            await self._reject_client_message(
+                event, task, 'FAILED_PRECONDITION', ENDED_MESSAGE
+            )
+            return None
+        if active_task._is_finished.is_set():
+            await self._reject_client_message(
+                event, task, 'UNAVAILABLE', NO_TURN_MESSAGE
+            )
+            return None
+        expected_gen = event.queued.if_generation_match
+        if expected_gen is not None and task.generation != expected_gen:
+            # Re-read once in case another replica advanced the task.
+            task_manager.invalidate()
+            reloaded = await task_manager.get_task()
+            if reloaded is not None:
+                task = reloaded
+                if task.status.state in TERMINAL_TASK_STATES:
+                    await self._reject_client_message(
+                        event, task, 'FAILED_PRECONDITION', ENDED_MESSAGE
+                    )
+                    return None
+        if expected_gen is not None and task.generation != expected_gen:
+            mismatch = TaskGenerationMismatchError.for_task(
+                task.id, expected_gen, task.generation
+            )
+            await self._reject_client_message(
+                event,
+                task,
+                'ABORTED',
+                mismatch.message,
+                metadata={
+                    **(mismatch.data or {}),
+                    'reason': 'TASK_GENERATION_MISMATCH',
+                },
+            )
+            return None
+        return task
+
+    async def _save_client_message_with_context(
+        self, event: _ClientMessage
+    ) -> None:
+        active_task = self.active_task
+        task_manager = active_task._task_manager
+        task = await self._check_live_message_preconditions(event)
+        if task is None:
+            return
+        prev_gen = task.generation
+        # If no turn is running yet, record `turn_running=True` durably BEFORE
+        # persisting the message so a crash or shutdown before `_run_producer`
+        # dequeues `_LIVE_TURN` triggers recovery instead of stranding an
+        # unanswered message in `INPUT_REQUIRED`.
+        marked_turn = False
+        if (
+            not active_task._live.has_open_inbox
+            and not active_task._request_lock.locked()
+        ):
+            await active_task._claim.turn_started()
+            marked_turn = True
+        try:
+            updated_task = await task_manager.append_client_message(
+                event.update.message,
+                event=event.update,
+            )
+        except ConcurrentTaskModificationError:
+            if marked_turn:
+                with contextlib.suppress(Exception):
+                    await active_task._claim.turn_ended()
+            raise
+        except BaseException:
+            if marked_turn:
+                with contextlib.suppress(Exception):
+                    await active_task._claim.turn_ended()
+            event.queued.drop('INTERNAL', 'The message could not be saved')
+            raise
+        if updated_task.generation == prev_gen:
+            # Duplicate message_id already in history: idempotent no-op.
+            if marked_turn:
+                with contextlib.suppress(Exception):
+                    await active_task._claim.turn_ended()
+            event.queued.mark_saved(task_manager.current_version)
+            event.queued.settle()
+            await self._enqueue_to_subscribers(
+                cast('Event', _RejectedMarker(event.update)),
+                updated_task,
+                publish=False,
+            )
+            return
+        event.queued.mark_saved(task_manager.current_version)
+        if event.queued.on_saved is not None:
+            try:
+                await event.queued.on_saved()
+            except Exception:
+                logger.exception(
+                    'Consumer[%s]: Applying a live request failed',
+                    active_task._task_id,
+                )
+        active_task._live.deliver(
+            event.queued, finished=active_task._is_finished.is_set()
+        )
+        await self._enqueue_to_subscribers(
+            cast('Event', event.update), updated_task
+        )
 
     def _handle_message_completion(self) -> None:
         # A direct Message has no task to continue, so finish like a terminal state.
@@ -520,6 +768,8 @@ class EventConsumer:
         )
         self.active_task._is_finished.set()
         self.active_task._request_queue.shutdown(immediate=True)
+        # Wake any execute() blocked in `async for item in context.inputs:`.
+        self.active_task._live.close_active_inbox()
 
     async def _enqueue_to_subscribers(
         self,
@@ -527,6 +777,7 @@ class EventConsumer:
         updated_task: Task | None,
         *,
         publish: bool = True,
+        live_event: Task | TaskStatusUpdateEvent | None = None,
     ) -> None:
         if updated_task is not None:
             updated_task_copy = Task()
@@ -542,11 +793,11 @@ class EventConsumer:
             updated_task,
         )
         await self.active_task._event_queue_subscribers.enqueue_event(
-            cast('Any', (event, updated_task))
+            cast('Any', (event, updated_task, live_event))
         )
 
         # Fan out to other replicas
-        if publish and isinstance(event, Event):
+        if publish and isinstance(event, Event | TaskMessageUpdateEvent):
             await self.active_task._publish(event)
 
         self.active_task._event_queue_agent.task_done()
@@ -579,6 +830,7 @@ class ActiveTask:
         on_cleanup: Callable[[ActiveTask], None] | None = None,
         event_stream: TaskEventStream | None = None,
         claim: TaskClaim = LOCAL_CLAIM,
+        live_input: bool = False,
     ) -> None:
         """Initializes the ActiveTask.
 
@@ -594,6 +846,9 @@ class ActiveTask:
                         published to it so other replicas can observe them.
             claim: This replica's ownership of the task. The agent is
                         stopped if another replica takes the task over.
+            live_input: Whether live input that arrives while a turn runs
+                        goes to the turn's `RequestContext.inputs`. When
+                        False it is declined.
         """
         # --- Core Dependencies ---
         self._agent_executor = agent_executor
@@ -610,6 +865,7 @@ class ActiveTask:
         self._claim_released = False
         self._claim_lost = False
         self._failed_status_unwritten = False
+        self._consumer_failed = False
         claim.hold(self._on_claim_lost)
         # Set when the task is released while idle; see release_if_idle().
         self._released = False
@@ -651,8 +907,15 @@ class ActiveTask:
 
         # Queue for incoming requests
         self._request_queue: AsyncQueue[
-            tuple[RequestContext, uuid.UUID, contextvars.Context]
+            tuple[RequestContext, uuid.UUID, contextvars.Context] | _LiveTurn
         ] = create_async_queue()
+
+        # Live input coordinator
+        self._live = LiveInbox(
+            task_id,
+            live_input=live_input,
+            enqueue_live_turn=self._enqueue_live_turn,
+        )
 
     @property
     def task_id(self) -> str:
@@ -683,6 +946,66 @@ class ActiveTask:
             (request_context, request_id, contextvars.copy_context())
         )
         return request_id
+
+    def _enqueue_live_turn(self) -> bool:
+        try:
+            self._request_queue.put_nowait(_LIVE_TURN)
+        except QueueShutDown:
+            return False
+        self._unfinished_turns += 1
+        return True
+
+    async def admit_input(self, queued: QueuedInput) -> TaskMessageUpdateEvent:
+        """Admits live input: saves it in causal order, then hands it to the agent."""
+        async with self._live.admission_lock:
+            turn_busy = (
+                self._request_lock.locked()
+                or not self._request_queue.empty()
+                or self._unfinished_turns > 0
+            )
+            self._live.check_admissible(
+                finished=self._is_finished.is_set(),
+                task_created=self._task_created.is_set(),
+                turn_busy=turn_busy,
+            )
+            update = self._live.track(queued)
+            try:
+                await self._event_queue_agent.enqueue_event(
+                    cast('Event', _ClientMessage(queued, update))
+                )
+            except BaseException:
+                queued.drop('UNAVAILABLE', 'The input was not taken')
+                self._live.untrack(queued)
+                raise
+            return update
+
+    async def _skip_turn(self, *, started: bool) -> None:
+        """Gives up a dequeued turn that has nothing to run."""
+        if started:
+            await self._claim.turn_ended()
+        self._request_lock.release()
+        self._unfinished_turns = max(0, self._unfinished_turns - 1)
+        self._request_queue.task_done()
+        if not started:
+            await self.release_if_idle()
+
+    async def _drop_unread_inputs(self) -> None:
+        """Settles all unread inputs once this ActiveTask finishes."""
+        if not self._live.has_unread and not self._live.is_busy_for_non_live:
+            return
+        terminal = False
+        if not self._claim_lost:
+            with contextlib.suppress(Exception):
+                # Read the store directly instead of invalidating the shared
+                # TaskManager, which `cancel()` may already be using.
+                stored = await self._task_manager.task_store.get(
+                    self._task_id, self._task_manager._call_context
+                )
+                terminal = (
+                    stored is not None
+                    and stored.task.status.state in TERMINAL_TASK_STATES
+                )
+        self._live.settle_all(terminal=terminal)
 
     async def start(
         self,
@@ -757,7 +1080,7 @@ class ActiveTask:
                 'ActiveTask[%s]: Background tasks created', self._task_id
             )
 
-    async def _run_producer(self) -> None:
+    async def _run_producer(self) -> None:  # noqa: PLR0912, PLR0915
         """Executes the agent logic.
 
         This method encapsulates the external `AgentExecutor.execute` call. It ensures
@@ -771,58 +1094,79 @@ class ActiveTask:
         logger.debug('Producer[%s]: Started', self._task_id)
         try:
             while True:
-                (
-                    request_context,
-                    request_id,
-                    sender_context,
-                ) = await self._request_queue.get()
+                item = await self._request_queue.get()
                 await self._request_lock.acquire()
                 if self._released or self._claim_lost:
                     self._request_lock.release()
+                    self._unfinished_turns = max(0, self._unfinished_turns - 1)
                     self._request_queue.task_done()
                     break
-                try:
-                    # Drop the cached snapshot and re-read to pick
-                    # up state another replica may have advanced.
-                    async with self._write_lock:
-                        # TODO: Should we create task manager every time?
-                        self._task_manager._call_context = (
-                            request_context.call_context
-                        )
-                        self._task_manager.invalidate()
-                        task = await self._task_manager.get_task()
-                    # In cluster mode another replica may have finished the task
-                    # while this one waited for input.
-                    if (
-                        self._event_stream is not None
-                        and task is not None
-                        and task.status.state in TERMINAL_TASK_STATES
-                    ):
-                        raise UnsupportedOperationError(
-                            message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
-                        )
-                    request_context.current_task = task
-                    await self._claim.turn_started()
-                    started = _RequestStarted(request_id, request_context)
-                    # Read here: the consumer may have nothing cached yet.
-                    started.version = self._task_manager.current_version
-
-                    logger.debug(
-                        'Producer[%s]: Executing agent task %s',
-                        self._task_id,
-                        request_context.current_task,
+                if isinstance(item, _LiveTurn):
+                    turn = self._live.next_turn(
+                        finished=self._is_finished.is_set()
                     )
+                    if turn is None:
+                        await self._skip_turn(started=False)
+                        continue
+                    request_context, request_id, sender_context = turn
+                else:
+                    request_context, request_id, sender_context = item
 
+                # Load/invalidate through EventConsumer so we never race
+                # _save_client_message on TaskManager._current_task.
+                loaded: asyncio.Future[tuple[Task | None, TaskVersion]] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                await self._event_queue_agent.enqueue_event(
+                    cast(
+                        'Event',
+                        _LoadTurn(request_context.call_context, loaded),
+                    )
+                )
+                task, version = await loaded
+                # In cluster mode another replica may have finished the task
+                # while this one waited for input.
+                if (
+                    self._event_stream is not None
+                    and task is not None
+                    and task.status.state in TERMINAL_TASK_STATES
+                ):
+                    raise UnsupportedOperationError(
+                        message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+                    )
+                request_context.current_task = task
+                await self._claim.turn_started()
+                started = _RequestStarted(request_id, request_context)
+                started.version = version
+
+                logger.debug(
+                    'Producer[%s]: Executing agent task %s',
+                    self._task_id,
+                    request_context.current_task,
+                )
+
+                if not self._live.open_turn(
+                    request_context,
+                    live_turn=item is _LIVE_TURN,
+                    finished=self._is_finished.is_set(),
+                ):
+                    await self._skip_turn(started=True)
+                    continue
+                try:
                     await self._event_queue_agent.enqueue_event(
                         cast('Event', started)
                     )
-                    # Awaiting the child task propagates producer cancellation.
-                    await sender_context.run(
-                        asyncio.create_task,
-                        self._agent_executor.execute(
-                            request_context, self._event_queue_agent
-                        ),
-                    )
+                    try:
+                        # Awaiting the child task propagates producer
+                        # cancellation.
+                        await sender_context.run(
+                            asyncio.create_task,
+                            self._agent_executor.execute(
+                                request_context, self._event_queue_agent
+                            ),
+                        )
+                    finally:
+                        self._live.close_turn()
                     logger.debug(
                         'Producer[%s]: Execution finished successfully',
                         self._task_id,
@@ -873,6 +1217,9 @@ class ActiveTask:
             self._is_finished.set()
             self._unfinished_turns = 0
             self._request_queue.shutdown(immediate=True)
+            # Close any open inbox before awaiting producer so execute()
+            # awaiting `async for item in context.inputs` never deadlocks.
+            self._live.close_active_inbox()
             await self._event_queue_agent.close(immediate=True)
             await self._event_queue_subscribers.close(immediate=False)
             # A turn that failed or was cancelled never sent _RequestCompleted.
@@ -887,6 +1234,11 @@ class ActiveTask:
                     await self._claim.turn_ended()
 
             if self._producer_task and not self._producer_task.done():
+                # Only cancel the producer when the consumer itself aborted
+                # (failure or claim loss); if the producer was already winding
+                # down cleanly, let it finish naturally.
+                if self._consumer_failed or self._claim_lost:
+                    self._producer_task.cancel()
                 try:
                     await self._producer_task
                 except asyncio.CancelledError:
@@ -897,6 +1249,7 @@ class ActiveTask:
                         self._task_id,
                         e,
                     )
+            await self._drop_unread_inputs()
 
             async with self._lock:
                 self._reference_count -= 1
@@ -913,54 +1266,11 @@ class ActiveTask:
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
     ) -> AsyncGenerator[Event, None]:
-        """Creates a queue tap and yields events as they are produced.
-
-        With `in_use`, the caller's `try_use` ends once the subscription is
-        attached. `on_turn_start` gets the task version before the first
-        saved event of `request`'s turn, and `on_turn_end` the version after
-        its last one, just before the subscription ends.
-
-        Concurrency Guarantee:
-        Uses `_lock` to safely increment and decrement `_reference_count`.
-        Safely detaches its queue tap when the client disconnects or the task finishes,
-        triggering `_maybe_cleanup()` to potentially garbage collect the ActiveTask.
-        """
+        """Creates a queue tap and yields events as they are produced."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-
-        async with self._lock_ending_use(in_use):
-            if self._released:
-                raise ActiveTaskReleasedError(self._task_id)
-            if self._is_finished.is_set():
-                raise UnsupportedOperationError(
-                    f'Task {self._task_id} is already completed.'
-                )
-            self._reference_count += 1
-            logger.debug(
-                'Subscribe[%s]: Subscribers count: %d',
-                self._task_id,
-                self._reference_count,
-            )
-            tapped_queue = None
-            try:
-                # Passive observers (request is None) can be evicted if they
-                # fall behind so they cannot wedge dispatch. Request-driving
-                # subscriptions must never be silently evicted mid-turn.
-                tapped_queue = await self._event_queue_subscribers.tap(
-                    evict_on_full=(request is None)
-                )
-                if request is not None:
-                    request_id = await self.enqueue_request(request)
-                    self._unfinished_turns += 1
-                else:
-                    request_id = None
-            except QueueShutDown:
-                # The task finished between the checks above and now.
-                self._reference_count -= 1
-                if tapped_queue is not None:
-                    await tapped_queue.close(immediate=True)
-                raise UnsupportedOperationError(
-                    f'Task {self._task_id} is already completed.'
-                ) from None
+        tapped_queue, request_id = await self._attach(
+            request, in_use, evict_on_full=(request is None)
+        )
 
         # The tap may still receive events the snapshot already includes.
         snapshot_generation = 0
@@ -980,7 +1290,7 @@ class ActiveTask:
             while True:
                 try:
                     dequeued = await tapped_queue.dequeue_event()
-                    event, updated_task = cast('Any', dequeued)
+                    event, updated_task, _ = _unpack_subscriber_item(dequeued)
                     logger.debug(
                         'Subscriber[%s] Dequeued event [%s]:\n %s\nUpdated task:\n%s\n',
                         self._task_id,
@@ -1032,14 +1342,18 @@ class ActiveTask:
                             if on_turn_start is not None:
                                 on_turn_start(event.version)
                         continue
-                    if not own_turn_started:
+                    # Live-stream payloads, which 1.0 clients do not know.
+                    if not own_turn_started or isinstance(
+                        event,
+                        _Snapshot | _RejectedMarker | TaskMessageUpdateEvent,
+                    ):
                         tapped_queue.task_done()
                         continue
                     if _included_in_snapshot(event, snapshot_generation):
                         tapped_queue.task_done()
                         continue
                     try:
-                        yield event
+                        yield cast('Event', event)
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
@@ -1047,13 +1361,149 @@ class ActiveTask:
                         raise ClaimLostError(self._task_id) from None
                     break
         finally:
-            logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
-            await tapped_queue.close(immediate=True)
-            async with self._lock:
+            await self._detach(tapped_queue)
+
+    async def follow(
+        self,
+        *,
+        request: RequestContext | None = None,
+        opening: QueuedInput | None = None,
+        in_use: bool = False,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Yields a live stream's events across turns, until the task ends.
+
+        With `request`, the stream opens with the reply to it, a `Task` or a
+        `Message`. Otherwise it opens with the task: right after `opening`
+        is saved, or as it is now. If `opening` is declined, its `outcome`
+        says why. Unlike `subscribe`, the stream includes the
+        `TaskMessageUpdateEvent` of each live input.
+        """
+        tapped_queue, request_id = await self._attach(
+            request, in_use, evict_on_full=True
+        )
+        try:
+            marker = None if request else await self._open_live(opening)
+            if request is None and marker is None:
+                # The task closed its agent queue between _attach and _open_live.
+                task = await self._task_manager.get_task()
+                if task is not None:
+                    yield task
+                return
+            events = _drain(tapped_queue)
+            opened, first = await self._await_live_opening(
+                events, marker, request_id
+            )
+            if first is not None:
+                yield first
+                if is_final_event(first):
+                    return
+            if not opened:
+                if self._claim_lost or (
+                    first is not None and not is_final_event(first)
+                ):
+                    raise InternalError(
+                        message='Task stream interrupted; reconnect to continue'
+                    )
+                return
+            async for event, _ in events:
+                if not isinstance(
+                    event,
+                    _RequestStarted
+                    | _RequestCompleted
+                    | _Snapshot
+                    | _RejectedMarker,
+                ):
+                    yield event
+                    if is_final_event(event):
+                        return
+            if self._claim_lost or not self._is_finished.is_set():
+                raise InternalError(
+                    message='Task stream interrupted; reconnect to continue'
+                )
+        finally:
+            await self._detach(tapped_queue)
+
+    async def _await_live_opening(
+        self,
+        events: AsyncGenerator[tuple[Any, Task | None], None],
+        marker: TaskMessageUpdateEvent | _Snapshot | None,
+        request_id: uuid.UUID | None,
+    ) -> tuple[bool, TaskEvent | None]:
+        """Advances `events` to the stream's opening point.
+
+        Returns `(opened, first_event)`: when `opened` is False, the stream
+        should end after yielding `first_event` (if any).
+        """
+        async for event, task in events:
+            if event is marker or (
+                isinstance(event, _RejectedMarker) and event.target is marker
+            ):
+                return True, task
+            if (
+                isinstance(event, _RequestStarted)
+                and event.request_id == request_id
+            ):
+                first = await _first_reply(events)
+                return first is not None, first
+        if marker is not None:
+            # The task ended before the stream's snapshot was taken.
+            return False, await self._task_manager.get_task()
+        return False, None
+
+    async def _open_live(
+        self, opening: QueuedInput | None
+    ) -> TaskMessageUpdateEvent | _Snapshot | None:
+        """Returns the event a live stream takes its snapshot at, or None if closed."""
+        if opening is not None:
+            try:
+                return await self.admit_input(opening)
+            except InputRejectedError as e:
+                opening.drop(e.stream_error.code, e.stream_error.message)
+            except QueueShutDown:
+                opening.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+                return None
+        snapshot = _Snapshot()
+        try:
+            await self._event_queue_agent.enqueue_event(cast('Event', snapshot))
+        except QueueShutDown:
+            return None
+        return snapshot
+
+    async def _attach(
+        self,
+        request: RequestContext | None,
+        in_use: bool,
+        *,
+        evict_on_full: bool,
+    ) -> tuple[EventQueueSink, uuid.UUID | None]:
+        """Taps the subscriber queue and queues `request`, if any."""
+        async with self._lock_ending_use(in_use):
+            if self._released:
+                raise ActiveTaskReleasedError(self._task_id)
+            if self._is_finished.is_set():
+                raise UnsupportedOperationError(
+                    f'Task {self._task_id} is already completed.'
+                )
+            self._reference_count += 1
+            tapped_queue = None
+            try:
+                tapped_queue = await self._event_queue_subscribers.tap(
+                    evict_on_full=evict_on_full
+                )
+                if request is not None:
+                    request_id = await self.enqueue_request(request)
+                    self._unfinished_turns += 1
+                else:
+                    request_id = None
+            except QueueShutDown:
+                # The task finished between the checks above and now.
                 self._reference_count -= 1
-            # Evaluate if this was the last subscriber on a finished task.
-            await self._maybe_cleanup()
-            await self.release_if_idle()
+                if tapped_queue is not None:
+                    await tapped_queue.close(immediate=True)
+                raise UnsupportedOperationError(
+                    f'Task {self._task_id} is already completed.'
+                ) from None
+        return tapped_queue, request_id
 
     @contextlib.asynccontextmanager
     async def _lock_ending_use(
@@ -1081,6 +1531,15 @@ class ActiveTask:
             self._lock.release()
             if should_cleanup:
                 await self._maybe_cleanup()
+
+    async def _detach(self, tapped_queue: EventQueueSink) -> None:
+        logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
+        await tapped_queue.close(immediate=True)
+        async with self._lock:
+            self._reference_count -= 1
+        # Evaluate if this was the last subscriber on a finished task.
+        await self._maybe_cleanup()
+        await self.release_if_idle()
 
     async def cancel(
         self,
@@ -1223,26 +1682,29 @@ class ActiveTask:
                             raise TaskGenerationMismatchError.for_task(
                                 task.id, if_generation_match, task.generation
                             )
+                        prev_gen = task.generation
+                        update = TaskMessageUpdateEvent(
+                            task_id=task.id,
+                            context_id=task.context_id,
+                            message=message,
+                        )
                         try:
-                            prev_gen = task.generation
-                            updated = (
+                            saved = (
                                 await self._task_manager.append_client_message(
-                                    message
+                                    message, event=update
                                 )
                             )
                         except ConcurrentTaskModificationError:
                             # Another replica wrote in between; re-check.
                             continue
-                        if updated.generation != prev_gen:
-                            await self._publish(
-                                TaskMessageUpdateEvent(
-                                    task_id=updated.id,
-                                    context_id=updated.context_id,
-                                    message=message,
-                                    generation=updated.generation,
-                                )
+                        if saved.generation > prev_gen:
+                            saved_copy = Task()
+                            saved_copy.CopyFrom(saved)
+                            await self._event_queue_subscribers.enqueue_event(
+                                cast('Event', (update, saved_copy, None))
                             )
-                        return updated
+                            await self._publish(update)
+                        return saved
                 finally:
                     self._task_manager._call_context = request_context
             # Finished elsewhere: this copy has nothing left to run.
@@ -1255,7 +1717,7 @@ class ActiveTask:
             message=f'Task {self._task_id} kept changing; message not saved'
         )
 
-    async def _publish(self, event: StoredEvent) -> None:
+    async def _publish(self, event: TaskEvent) -> None:
         """Sends a saved event to other replicas."""
         stream = self._event_stream
         if stream is None:
@@ -1310,6 +1772,7 @@ class ActiveTask:
                 # CancelledError is a BaseException, so it is excluded here.
                 if isinstance(result, Exception):
                     logger.error('Error during aclose', exc_info=result)
+        await self._drop_unread_inputs()
         await self._release_claim()
 
     async def _finish_stale(self) -> None:
@@ -1335,8 +1798,9 @@ class ActiveTask:
     async def release_if_idle(self) -> None:
         """Finishes the task if nothing uses it, so its claim is given up.
 
-        Idle means no turn is running or waiting and no subscriber is
-        attached. A follow-up recreates the `ActiveTask` from the store.
+        Idle means no turn is running or waiting, no live input is waiting
+        for a turn, and no subscriber is attached. A follow-up recreates the
+        `ActiveTask` from the store.
         """
         async with self._lock:
             if self._is_finished.is_set():
@@ -1357,6 +1821,7 @@ class ActiveTask:
                     # A client message is being saved and its turn follows.
                     or self._write_lock.locked()
                     or not self._request_queue.empty()
+                    or self._live.has_unread
                 ):
                     return
                 logger.debug(
@@ -1378,6 +1843,7 @@ class ActiveTask:
         self._claim_lost = True
         self._is_finished.set()
         self._request_queue.shutdown(immediate=True)
+        self._live.close_active_inbox()
         if self._producer_task is not None:
             self._producer_task.cancel()
 
@@ -1447,3 +1913,65 @@ class ActiveTask:
         if not task:
             raise RuntimeError('Task should have been created')
         return task
+
+
+_SUBSCRIBER_TRIPLE = 3
+
+
+def _unpack_subscriber_item(
+    dequeued: Any,
+) -> tuple[Any, Task | None, Task | TaskStatusUpdateEvent | None]:
+    if len(dequeued) == _SUBSCRIBER_TRIPLE:
+        return dequeued
+    event, updated_task = dequeued
+    return event, updated_task, None
+
+
+async def _first_reply(
+    events: AsyncGenerator[tuple[Any, Task | None], None],
+) -> Task | Message | None:
+    """The first reply of a turn: a Task or Message, or None if it has none.
+
+    A first event that is not a Task or Message is replaced by the task that
+    reflects it.
+    """
+    async for event, task in events:
+        if isinstance(event, _Snapshot | _RejectedMarker):
+            continue
+        if isinstance(event, Task | Message):
+            return event
+        if isinstance(event, _RequestCompleted) or task is None:
+            return None
+        return task
+    return None
+
+
+async def _drain(
+    tapped_queue: EventQueueSink,
+) -> AsyncGenerator[tuple[Any, Task | None], None]:
+    """Yields a live subscriber's (event, task) pairs until the queue closes.
+
+    A failure the consumer passed on is yielded as `TaskStatusUpdateEvent(FAILED)`
+    (or the initial failed `Task` if none existed yet), never as a mid-stream
+    `Task` snapshot (A2A 1.1 §3.1.2). Raises if no task was written or if the
+    sink was evicted for falling behind.
+    """
+    while True:
+        try:
+            dequeued = await tapped_queue.dequeue_event()
+        except QueueShutDown:
+            if tapped_queue.evicted:
+                raise InternalError(
+                    message='The stream fell too far behind the task'
+                ) from None
+            return
+        tapped_queue.task_done()
+        event, updated_task, live_event = _unpack_subscriber_item(dequeued)
+        if live_event is not None:
+            event = live_event
+        elif isinstance(event, BaseException):
+            if updated_task is not None:
+                event = updated_task
+            else:
+                raise event
+        yield event, updated_task

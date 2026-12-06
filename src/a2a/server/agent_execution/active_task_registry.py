@@ -38,6 +38,7 @@ class ActiveTaskRegistry:
         event_stream: TaskEventStream | None = None,
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
+        live_input: bool = False,
     ):
         self._agent_executor = agent_executor
         self._change_notifier = change_notifier
@@ -45,6 +46,7 @@ class ActiveTaskRegistry:
         self._task_store = task_store
         self._push_sender = push_sender
         self._event_stream = event_stream
+        self._live_input = live_input
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -98,6 +100,7 @@ class ActiveTaskRegistry:
                     on_cleanup=self._on_active_task_cleanup,
                     event_stream=self._event_stream,
                     claim=claim,
+                    live_input=self._live_input,
                 )
                 # Held before it is visible to others, so it is never idle.
                 # If `claim` was already inactive, hold() fired _on_claim_lost().
