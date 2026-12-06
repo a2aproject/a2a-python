@@ -22,6 +22,7 @@ from a2a.client.errors import (
     A2AClientTimeoutError,
     AgentCardResolutionError,
 )
+from a2a.client.live_session import LiveSession
 
 
 __all__ = [
@@ -37,6 +38,7 @@ __all__ = [
     'ClientFactory',
     'CredentialService',
     'InMemoryContextCredentialStore',
+    'LiveSession',
     'create_client',
     'minimal_agent_card',
 ]
