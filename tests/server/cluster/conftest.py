@@ -20,8 +20,8 @@ from a2a.server.cluster import (
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
-from a2a.server.request_handlers.default_request_handler_v2 import (
-    DefaultRequestHandlerV2,
+from a2a.server.request_handlers.default_request_handler import (
+    DefaultRequestHandler,
 )
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
@@ -385,9 +385,9 @@ def make_replica(
     store: VersionedTaskStore,
     stream: TaskEventStream,
     agent: AgentExecutor,
-) -> DefaultRequestHandlerV2:
+) -> DefaultRequestHandler:
     """Builds a handler ('replica') wired to a shared store and stream."""
-    return DefaultRequestHandlerV2(
+    return DefaultRequestHandler(
         agent_executor=agent,
         task_store=store,
         agent_card=streaming_agent_card(),

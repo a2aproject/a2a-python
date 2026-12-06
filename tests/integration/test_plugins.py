@@ -27,7 +27,7 @@ from a2a.plugins import (
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.server.request_handlers import DefaultRequestHandlerV2, GrpcHandler
+from a2a.server.request_handlers import DefaultRequestHandler, GrpcHandler
 from a2a.server.routes import (
     create_agent_card_routes,
     create_jsonrpc_routes,
@@ -163,7 +163,7 @@ class Setup(NamedTuple):
     transport: str
 
 
-def http_app(handler: DefaultRequestHandlerV2, card: AgentCard) -> Starlette:
+def http_app(handler: DefaultRequestHandler, card: AgentCard) -> Starlette:
     return Starlette(
         routes=[
             *create_agent_card_routes(agent_card=card, card_url='/card'),
@@ -194,7 +194,7 @@ async def setup(request) -> AsyncGenerator[Setup, None]:
     server_recorder, caller_recorder = Recorder(), Recorder()
     server = None
     card = agent_card()
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=TaskAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=card,
@@ -288,7 +288,7 @@ async def test_unary_call_runs_hooks_on_both_sides(setup: Setup):
 @pytest.mark.asyncio
 async def test_v03_jsonrpc_requests_run_server_hooks():
     recorder = Recorder()
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=TaskAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=agent_card(),
@@ -345,7 +345,7 @@ class TenantPlugin(CompletePlugin, ExecutionPlugin):
 @pytest.mark.asyncio
 async def test_two_agent_chain_propagates_state_through_execution():
     downstream = Recorder()
-    downstream_handler = DefaultRequestHandlerV2(
+    downstream_handler = DefaultRequestHandler(
         agent_executor=TaskAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=agent_card(),
@@ -374,7 +374,7 @@ async def test_two_agent_chain_propagates_state_through_execution():
         async def cancel(self, context, event_queue):
             pass
 
-    upstream_handler = DefaultRequestHandlerV2(
+    upstream_handler = DefaultRequestHandler(
         agent_executor=Orchestrator(),
         task_store=InMemoryTaskStore(),
         agent_card=agent_card(),

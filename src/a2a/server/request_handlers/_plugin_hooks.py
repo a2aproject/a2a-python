@@ -1,4 +1,4 @@
-"""Runs `ServerPlugin` hooks around `DefaultRequestHandlerV2` methods."""
+"""Runs `ServerPlugin` hooks around `DefaultRequestHandler` methods."""
 
 from __future__ import annotations
 

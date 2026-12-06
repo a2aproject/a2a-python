@@ -1,4 +1,4 @@
-"""Plugins: hooks into the A2A client and `DefaultRequestHandlerV2`.
+"""Plugins: hooks into the A2A client and `DefaultRequestHandler`.
 
 Example:
     from a2a import plugins
@@ -10,7 +10,7 @@ Example:
             print(info.task_id, info.from_state, '->', info.to_state)
 
     plugins.set_global(plugins.sequential(TaskAudit()))
-    # Create DefaultRequestHandlerV2 and clients after this point.
+    # Create DefaultRequestHandler and clients after this point.
 """
 
 from a2a.plugins.base import (

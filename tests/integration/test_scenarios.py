@@ -18,15 +18,11 @@ from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers import (
-    DefaultRequestHandlerV2,
+    DefaultRequestHandler,
     GrpcHandler,
     GrpcServerCallContextBuilder,
     RequestHandler,
-)
-from a2a.server.request_handlers.default_request_handler import (
-    LegacyRequestHandler,
 )
 from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.rest_routes import create_rest_routes
@@ -211,19 +207,9 @@ async def cleanup_test_servers() -> AsyncIterator[None]:
 
 
 async def close_scenario_handler(handler: RequestHandler) -> None:
-    """Stops agent work owned by a scenario, including legacy background work."""
-    if isinstance(handler, DefaultRequestHandlerV2):
+    """Stops agent work owned by a scenario."""
+    if isinstance(handler, DefaultRequestHandler):
         await handler.aclose()
-    elif isinstance(handler, LegacyRequestHandler):
-        with handler._running_agents_lock:
-            producers = list(handler._running_agents.values())
-        for producer in producers:
-            producer.cancel()
-        if producers:
-            await asyncio.gather(*producers, return_exceptions=True)
-        background_tasks = list(handler._background_tasks)
-        if background_tasks:
-            await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
 async def create_client(
@@ -285,25 +271,12 @@ async def create_client(
         return client
 
 
-def create_handler(
-    agent_executor, use_legacy, task_store=None, queue_manager=None
-):
+def create_handler(agent_executor, task_store=None):
     task_store = task_store or InMemoryTaskStore()
-    queue_manager = queue_manager or InMemoryQueueManager()
-    return (
-        LegacyRequestHandler(
-            agent_executor,
-            task_store,
-            agent_card(),
-            queue_manager,
-        )
-        if use_legacy
-        else DefaultRequestHandlerV2(
-            agent_executor,
-            task_store,
-            agent_card(),
-            queue_manager,
-        )
+    return DefaultRequestHandler(
+        agent_executor,
+        task_store,
+        agent_card(),
     )
 
 
@@ -316,12 +289,10 @@ def create_handler(
     [TransportProtocol.GRPC, TransportProtocol.HTTP_JSON],
     ids=['grpc', 'rest'],
 )
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
 async def test_scenario_1_cancel_terminal_task(
-    use_legacy: bool,
     streaming: bool,
     transport: TransportProtocol,
     rest_setup: RestSetup,
@@ -338,9 +309,7 @@ async def test_scenario_1_cancel_terminal_task(
             pass
 
     task_store = InMemoryTaskStore()
-    handler = create_handler(
-        DummyAgentExecutor(), use_legacy, task_store=task_store
-    )
+    handler = create_handler(DummyAgentExecutor(), task_store=task_store)
     client = await create_client(
         handler,
         agent_card=agent_card(),
@@ -366,9 +335,8 @@ async def test_scenario_1_cancel_terminal_task(
     [TransportProtocol.GRPC, TransportProtocol.HTTP_JSON],
     ids=['grpc', 'rest'],
 )
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 async def test_scenario_4_simple_streaming(
-    use_legacy: bool, transport: TransportProtocol, rest_setup: RestSetup
+    transport: TransportProtocol, rest_setup: RestSetup
 ) -> None:
     class DummyAgentExecutor(AgentExecutor):
         async def execute(
@@ -390,7 +358,7 @@ async def test_scenario_4_simple_streaming(
         ) -> None:
             pass
 
-    handler = create_handler(DummyAgentExecutor(), use_legacy)
+    handler = create_handler(DummyAgentExecutor())
     client = await create_client(
         handler,
         agent_card=agent_card(),
@@ -417,8 +385,7 @@ async def test_scenario_4_simple_streaming(
 
 # Scenario 5: Re-subscribing to a finished task
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
-async def test_scenario_5_resubscribe_to_finished(use_legacy):
+async def test_scenario_5_resubscribe_to_finished():
     class DummyAgentExecutor(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -439,7 +406,7 @@ async def test_scenario_5_resubscribe_to_finished(use_legacy):
         ):
             pass
 
-    handler = create_handler(DummyAgentExecutor(), use_legacy)
+    handler = create_handler(DummyAgentExecutor())
     client = await create_client(handler, agent_card=agent_card())
     msg = Message(
         message_id='test-msg', role=Role.ROLE_USER, parts=[Part(text='hello')]
@@ -469,11 +436,10 @@ async def test_scenario_5_resubscribe_to_finished(use_legacy):
 # Scenario 6-8: Parity for Error cases
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenarios_simple_errors(use_legacy, streaming):
+async def test_scenarios_simple_errors(streaming):
     class DummyAgentExecutor(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -487,7 +453,7 @@ async def test_scenarios_simple_errors(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(DummyAgentExecutor(), use_legacy)
+    handler = create_handler(DummyAgentExecutor())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -549,11 +515,10 @@ async def test_scenarios_simple_errors(use_legacy, streaming):
 # Scenario 9: Exception before any event.
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_9_error_before_blocking(use_legacy, streaming):
+async def test_scenario_9_error_before_blocking(streaming):
     class ErrorBeforeAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -565,7 +530,7 @@ async def test_scenario_9_error_before_blocking(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(ErrorBeforeAgent(), use_legacy)
+    handler = create_handler(ErrorBeforeAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -585,31 +550,26 @@ async def test_scenario_9_error_before_blocking(use_legacy, streaming):
         ):
             pass
 
-    if use_legacy:
-        # Legacy is not creating tasks for agent failures.
-        assert len((await client.list_tasks(ListTasksRequest())).tasks) == 0
-    else:
-        (task,) = (await client.list_tasks(ListTasksRequest())).tasks
-        assert task.status.state == TaskState.TASK_STATE_FAILED
+    (task,) = (await client.list_tasks(ListTasksRequest())).tasks
+    assert task.status.state == TaskState.TASK_STATE_FAILED
 
-        if streaming:
-            with pytest.raises(
-                UnsupportedOperationError,
-                match='Task .* is in terminal state: TASK_STATE_FAILED',
-            ):
-                await client.subscribe(
-                    SubscribeToTaskRequest(id=task.id)
-                ).__anext__()
+    if streaming:
+        with pytest.raises(
+            UnsupportedOperationError,
+            match='Task .* is in terminal state: TASK_STATE_FAILED',
+        ):
+            await client.subscribe(
+                SubscribeToTaskRequest(id=task.id)
+            ).__anext__()
 
 
 # Scenario 12/13: Exception after initial event
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_12_13_error_after_initial_event(use_legacy, streaming):
+async def test_scenario_12_13_error_after_initial_event(streaming):
     started_event = asyncio.Event()
     continue_event = asyncio.Event()
 
@@ -629,7 +589,7 @@ async def test_scenario_12_13_error_after_initial_event(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(ErrorAfterAgent(), use_legacy)
+    handler = create_handler(ErrorAfterAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -660,21 +620,16 @@ async def test_scenario_12_13_error_after_initial_event(use_legacy, streaming):
     await asyncio.gather(*tasks)
 
     (task,) = (await client.list_tasks(ListTasksRequest())).tasks
-    if use_legacy:
-        # Legacy does not update task state on exception.
-        assert task.status.state == TaskState.TASK_STATE_WORKING
-    else:
-        assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.state == TaskState.TASK_STATE_FAILED
 
 
 # Scenario 14: Exception in Cancel
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_14_error_in_cancel(use_legacy, streaming):
+async def test_scenario_14_error_in_cancel(streaming):
     started_event = asyncio.Event()
     hang_event = asyncio.Event()
 
@@ -693,7 +648,7 @@ async def test_scenario_14_error_in_cancel(use_legacy, streaming):
         ):
             raise ValueError('TEST_ERROR_IN_CANCEL')
 
-    handler = create_handler(ErrorCancelAgent(), use_legacy)
+    handler = create_handler(ErrorCancelAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -719,18 +674,13 @@ async def test_scenario_14_error_in_cancel(use_legacy, streaming):
         await client.cancel_task(CancelTaskRequest(id=task_id))
 
     (task,) = (await client.list_tasks(ListTasksRequest())).tasks
-    if use_legacy:
-        # Legacy does not update task state on exception.
-        assert task.status.state == TaskState.TASK_STATE_WORKING
-    else:
-        assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.state == TaskState.TASK_STATE_FAILED
 
 
 # Scenario 15: Subscribe to task that errors out
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
-async def test_scenario_15_subscribe_error(use_legacy):
+async def test_scenario_15_subscribe_error():
     started_event = asyncio.Event()
     continue_event = asyncio.Event()
 
@@ -750,7 +700,7 @@ async def test_scenario_15_subscribe_error(use_legacy):
         ):
             pass
 
-    handler = create_handler(ErrorAfterAgent(), use_legacy)
+    handler = create_handler(ErrorAfterAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=True
     )
@@ -778,30 +728,20 @@ async def test_scenario_15_subscribe_error(use_legacy):
     await asyncio.wait_for(started_event.wait(), timeout=1.0)
     continue_event.set()
 
-    if use_legacy:
-        # Legacy client hangs forever.
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(consume_task, timeout=0.1)
-    else:
-        with pytest.raises(A2AClientError, match='TEST_ERROR_IN_EXECUTE'):
-            await consume_task
+    with pytest.raises(A2AClientError, match='TEST_ERROR_IN_EXECUTE'):
+        await consume_task
 
     (task,) = (await client.list_tasks(ListTasksRequest())).tasks
-    if use_legacy:
-        # Legacy does not update task state on exception.
-        assert task.status.state == TaskState.TASK_STATE_WORKING
-    else:
-        assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.state == TaskState.TASK_STATE_FAILED
 
 
 # Scenario 16: Slow execution and return_immediately=True
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_16_slow_execution(use_legacy, streaming):
+async def test_scenario_16_slow_execution(streaming):
     started_event = asyncio.Event()
     hang_event = asyncio.Event()
 
@@ -817,10 +757,7 @@ async def test_scenario_16_slow_execution(use_legacy, streaming):
         ):
             pass
 
-    queue_manager = InMemoryQueueManager()
-    handler = create_handler(
-        SlowAgent(), use_legacy, queue_manager=queue_manager
-    )
+    handler = create_handler(SlowAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -852,11 +789,10 @@ async def test_scenario_16_slow_execution(use_legacy, streaming):
 # @pytest.mark.skip
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_cancel_working_task_empty_cancel(use_legacy, streaming):
+async def test_scenario_cancel_working_task_empty_cancel(streaming):
     started_event = asyncio.Event()
     hang_event = asyncio.Event()
 
@@ -882,7 +818,7 @@ async def test_scenario_cancel_working_task_empty_cancel(use_legacy, streaming):
                 )
             )
 
-    handler = create_handler(DummyCancelAgent(), use_legacy)
+    handler = create_handler(DummyCancelAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -918,8 +854,7 @@ async def test_scenario_cancel_working_task_empty_cancel(use_legacy, streaming):
 # Scenario 18: Complex streaming with multiple subscribers
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
-async def test_scenario_18_streaming_subscribers(use_legacy):
+async def test_scenario_18_streaming_subscribers():
     started_event = asyncio.Event()
     working_event = asyncio.Event()
     completed_event = asyncio.Event()
@@ -956,7 +891,7 @@ async def test_scenario_18_streaming_subscribers(use_legacy):
         ):
             pass
 
-    handler = create_handler(ComplexAgent(), use_legacy)
+    handler = create_handler(ComplexAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=True
     )
@@ -1017,11 +952,10 @@ async def test_scenario_18_streaming_subscribers(use_legacy):
 # Scenario 19: Parallel executions for the same task should not happen simultaneously.
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
+async def test_scenario_19_no_parallel_executions(streaming):
     started_event = asyncio.Event()
     continue_event = asyncio.Event()
     executions_count = 0
@@ -1061,7 +995,7 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(CountingAgent(), use_legacy)
+    handler = create_handler(CountingAgent())
     client1 = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1109,26 +1043,16 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
 
     task2 = asyncio.create_task(it2.__anext__())
 
-    if use_legacy:
-        # Legacy handler executes the second request in parallel.
-        await task2
-        assert executions_count == 2
-    else:
-        # V2 handler queues the second request.
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(task2), timeout=0.1)
-        assert executions_count == 1
+    # Handler queues the second request.
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(asyncio.shield(task2), timeout=0.1)
+    assert executions_count == 1
 
     # Unblock AgentExecutor
     continue_event.set()
 
     # Verify that both calls for clients finished.
-    if use_legacy and not streaming:
-        # Legacy handler fails on first execution.
-        with pytest.raises(A2AClientError, match='NoTaskQueue'):
-            await task1
-    else:
-        await task1
+    await task1
 
     try:
         await task2
@@ -1146,23 +1070,17 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
 
     # Validate final task state.
     final_task = await client1.get_task(GetTaskRequest(id=task_id))
-
-    if use_legacy:
-        # Legacy handler fails to complete the task.
-        assert final_task.status.state == TaskState.TASK_STATE_WORKING
-    else:
-        assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
+    assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
 
     # TODO: What is expected state of messages and artifacts?
 
 
 # Scenario: Validate return_immediately flag behaviour.
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_return_immediately(use_legacy, streaming):
+async def test_scenario_return_immediately(streaming):
     class ImmediateAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -1183,7 +1101,7 @@ async def test_scenario_return_immediately(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(ImmediateAgent(), use_legacy)
+    handler = create_handler(ImmediateAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1213,12 +1131,11 @@ async def test_scenario_return_immediately(use_legacy, streaming):
 # Scenario: Test TASK_STATE_INPUT_REQUIRED.
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_resumption_from_interrupted(use_legacy, streaming):
-    handler = create_handler(InputRequiredAgent(), use_legacy)
+async def test_scenario_resumption_from_interrupted(streaming):
+    handler = create_handler(InputRequiredAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1264,7 +1181,7 @@ async def test_scenario_resumption_from_interrupted(use_legacy, streaming):
 
 
 def test_input_required_followup_across_per_rpc_event_loops():
-    handler = create_handler(InputRequiredAgent(), use_legacy=False)
+    handler = create_handler(InputRequiredAgent())
     call_context = ServerCallContext(user=MockUser())
 
     msg1 = Message(
@@ -1298,11 +1215,10 @@ def test_input_required_followup_across_per_rpc_event_loops():
 # Migrated from: test_workflow_auth_required_side_channel in test_handler_comparison
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_auth_required_side_channel(use_legacy, streaming):
+async def test_scenario_auth_required_side_channel(streaming):
     side_channel_event = asyncio.Event()
 
     class AuthAgent(AgentExecutor):
@@ -1335,7 +1251,7 @@ async def test_scenario_auth_required_side_channel(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(AuthAgent(), use_legacy)
+    handler = create_handler(AuthAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1380,11 +1296,10 @@ async def test_scenario_auth_required_side_channel(use_legacy, streaming):
 # Scenario: Auth required and in channel unblocking
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_auth_required_in_channel(use_legacy, streaming):
+async def test_scenario_auth_required_in_channel(streaming):
     class AuthAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -1415,7 +1330,7 @@ async def test_scenario_auth_required_in_channel(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(AuthAgent(), use_legacy)
+    handler = create_handler(AuthAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1463,8 +1378,7 @@ async def test_scenario_auth_required_in_channel(use_legacy, streaming):
 # Migrated from: test_parallel_subscribe_attach_detach in test_handler_comparison
 @pytest.mark.timeout(5.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
-async def test_scenario_parallel_subscribe_attach_detach(use_legacy):  # noqa: PLR0915
+async def test_scenario_parallel_subscribe_attach_detach():  # noqa: PLR0915
     events = collections.defaultdict(asyncio.Event)
 
     class EmitAgent(AgentExecutor):
@@ -1508,7 +1422,7 @@ async def test_scenario_parallel_subscribe_attach_detach(use_legacy):  # noqa: P
         ):
             pass
 
-    handler = create_handler(EmitAgent(), use_legacy)
+    handler = create_handler(EmitAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=True
     )
@@ -1619,7 +1533,6 @@ async def test_scenario_parallel_subscribe_attach_detach(use_legacy):  # noqa: P
 # Return message directly.
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
@@ -1628,9 +1541,7 @@ async def test_scenario_parallel_subscribe_attach_detach(use_legacy):  # noqa: P
     [False, True],
     ids=['no_return_immediately', 'return_immediately'],
 )
-async def test_scenario_publish_message(
-    use_legacy, streaming, return_immediately
-):
+async def test_scenario_publish_message(streaming, return_immediately):
     class MessageAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -1650,7 +1561,7 @@ async def test_scenario_publish_message(
         ):
             pass
 
-    handler = create_handler(MessageAgent(), use_legacy)
+    handler = create_handler(MessageAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1685,12 +1596,10 @@ async def test_scenario_publish_message(
     [TransportProtocol.GRPC, TransportProtocol.HTTP_JSON],
     ids=['grpc', 'rest'],
 )
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
 async def test_scenario_publish_artifact(
-    use_legacy: bool,
     streaming: bool,
     transport: TransportProtocol,
     rest_setup: RestSetup,
@@ -1724,7 +1633,7 @@ async def test_scenario_publish_artifact(
         ) -> None:
             pass
 
-    handler = create_handler(ArtifactAgent(), use_legacy)
+    handler = create_handler(ArtifactAgent())
     client = await create_client(
         handler,
         agent_card=agent_card(),
@@ -1770,11 +1679,10 @@ async def test_scenario_publish_artifact(
 # Scenario: Enqueue Task twice
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_enqueue_task_twice(caplog, use_legacy, streaming):
+async def test_scenario_enqueue_task_twice(caplog, streaming):
     class DoubleTaskAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -1813,7 +1721,7 @@ async def test_scenario_enqueue_task_twice(caplog, use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(DoubleTaskAgent(), use_legacy)
+    handler = create_handler(DoubleTaskAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -1832,30 +1740,22 @@ async def test_scenario_enqueue_task_twice(caplog, use_legacy, streaming):
 
     (final_task,) = (await client.list_tasks(ListTasksRequest())).tasks
 
-    if use_legacy:
-        assert [part.text for part in final_task.history[0].parts] == [
-            'Second task'
-        ]
-    else:
-        assert [part.text for part in final_task.history[0].parts] == [
-            'First task'
-        ]
+    assert [part.text for part in final_task.history[0].parts] == ['First task']
 
-        # Validate that new version logs with error exactly once 'Ignoring task replacement'
-        error_logs = [
-            record.message
-            for record in caplog.records
-            if record.levelname == 'ERROR'
-            and 'Ignoring task replacement' in record.message
-        ]
+    # Validate that handler logs with error exactly once 'Ignoring task replacement'
+    error_logs = [
+        record.message
+        for record in caplog.records
+        if record.levelname == 'ERROR'
+        and 'Ignoring task replacement' in record.message
+    ]
 
-        assert len(error_logs) == 1
+    assert len(error_logs) == 1
 
 
 # Scenario: Task restoration - terminal state
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
@@ -1864,9 +1764,7 @@ async def test_scenario_enqueue_task_twice(caplog, use_legacy, streaming):
     [False, True],
     ids=['no_subscribe_first', 'subscribe_first'],
 )
-async def test_restore_task_terminal_state(
-    use_legacy, streaming, subscribe_first
-):
+async def test_restore_task_terminal_state(streaming, subscribe_first):
     class TerminalAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -1881,9 +1779,7 @@ async def test_restore_task_terminal_state(
             pass
 
     task_store = InMemoryTaskStore()
-    handler1 = create_handler(
-        TerminalAgent(), use_legacy, task_store=task_store
-    )
+    handler1 = create_handler(TerminalAgent(), task_store=task_store)
     client1 = await create_client(
         handler1, agent_card=agent_card(), streaming=streaming
     )
@@ -1905,9 +1801,7 @@ async def test_restore_task_terminal_state(
     )
 
     # Restore task in a new handler (simulating server restart)
-    handler2 = create_handler(
-        TerminalAgent(), use_legacy, task_store=task_store
-    )
+    handler2 = create_handler(TerminalAgent(), task_store=task_store)
     client2 = await create_client(
         handler2, agent_card=agent_card(), streaming=streaming
     )
@@ -1952,7 +1846,6 @@ async def test_restore_task_terminal_state(
 # Scenario: Task restoration - user input required state
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
@@ -1961,13 +1854,9 @@ async def test_restore_task_terminal_state(
     ['none', 'drop', 'listen'],
     ids=['no_sub', 'sub_drop', 'sub_listen'],
 )
-async def test_restore_task_input_required_state(
-    use_legacy, streaming, subscribe_mode
-):
+async def test_restore_task_input_required_state(streaming, subscribe_mode):
     task_store = InMemoryTaskStore()
-    handler1 = create_handler(
-        InputRequiredAgent(), use_legacy, task_store=task_store
-    )
+    handler1 = create_handler(InputRequiredAgent(), task_store=task_store)
     client1 = await create_client(
         handler1, agent_card=agent_card(), streaming=streaming
     )
@@ -1991,9 +1880,7 @@ async def test_restore_task_input_required_state(
     )
 
     # Restore task in a new handler (simulating server restart)
-    handler2 = create_handler(
-        InputRequiredAgent(), use_legacy, task_store=task_store
-    )
+    handler2 = create_handler(InputRequiredAgent(), task_store=task_store)
     client2 = await create_client(
         handler2, agent_card=agent_card(), streaming=streaming
     )
@@ -2051,16 +1938,9 @@ async def test_restore_task_input_required_state(
         assert events2[-1].task.status.state == TaskState.TASK_STATE_COMPLETED
 
     if listen_task:
-        if use_legacy and streaming:
-            # Error: Legacy handler does not properly manage subscriptions for restored tasks
-            with pytest.raises(TaskNotFoundError):
-                await listen_task
-        else:
-            listen_events = await listen_task
-            # The first event is the initial task state (INPUT_REQUIRED), the last should be COMPLETED
-            assert (
-                get_state(listen_events[-1]) == TaskState.TASK_STATE_COMPLETED
-            )
+        listen_events = await listen_task
+        # The first event is the initial task state (INPUT_REQUIRED), the last should be COMPLETED
+        assert get_state(listen_events[-1]) == TaskState.TASK_STATE_COMPLETED
 
     final_task = await client2.get_task(GetTaskRequest(id=task_id))
     assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
@@ -2069,27 +1949,11 @@ async def test_restore_task_input_required_state(
 # Scenario 20: Create initial task with new_task
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
 @pytest.mark.parametrize('initial_task_type', ['new_task', 'status_update'])
-async def test_scenario_initial_task_types(
-    request, use_legacy, streaming, initial_task_type
-):
-    if use_legacy and streaming and initial_task_type == 'new_task':
-        # There is a race condition which manifests itself in flaky CI failures.
-        # Given that we don't use legacy by default anymore, xfail it.
-        # Flakiness rate is around 1 failure per 30 runs, so use strict=False
-        # to avoid failing on a passing xfail.
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason='https://github.com/a2aproject/a2a-python/issues/869',
-                strict=False,
-                raises=ValueError,
-            )
-        )
-
+async def test_scenario_initial_task_types(streaming, initial_task_type):
     started_event = asyncio.Event()
     continue_event = asyncio.Event()
 
@@ -2103,7 +1967,7 @@ async def test_scenario_initial_task_types(
                 task.status.state = TaskState.TASK_STATE_WORKING
                 await event_queue.enqueue_event(task)
             else:
-                # Create with status update (illegal in v2)
+                # Create with status update (illegal)
                 await event_queue.enqueue_event(
                     TaskStatusUpdateEvent(
                         task_id=context.task_id,
@@ -2138,7 +2002,7 @@ async def test_scenario_initial_task_types(
         ):
             pass
 
-    handler = create_handler(InitialTaskAgent(), use_legacy)
+    handler = create_handler(InitialTaskAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -2157,7 +2021,7 @@ async def test_scenario_initial_task_types(
     )
 
     if streaming:
-        if initial_task_type == 'status_update' and not use_legacy:
+        if initial_task_type == 'status_update':
             with pytest.raises(
                 InvalidAgentResponseError,
                 match='Agent should enqueue Task before TaskStatusUpdateEvent event',
@@ -2168,12 +2032,6 @@ async def test_scenario_initial_task_types(
             return
 
         res = await it.__anext__()
-        if initial_task_type == 'status_update' and use_legacy:
-            # First message has to be a Task.
-            assert res.HasField('status_update')
-
-            # End of the test.
-            return
 
         assert res.HasField('task')
         task_id = get_task_id(res)
@@ -2197,7 +2055,7 @@ async def test_scenario_initial_task_types(
             continue_event.set()
 
         release_task = asyncio.create_task(release_agent())
-        if initial_task_type == 'status_update' and not use_legacy:
+        if initial_task_type == 'status_update':
             with pytest.raises(
                 InvalidAgentResponseError,
                 match='Agent should enqueue Task before TaskStatusUpdateEvent event',
@@ -2225,17 +2083,8 @@ async def test_scenario_initial_task_types(
         status_updates = [
             event for event in events if event.HasField('status_update')
         ]
-        if use_legacy:
-            # Legacy streaming can race with queue shutdown and occasionally
-            # miss the final status update, while still persisting the terminal
-            # task state.
-            if status_updates:
-                validate_state(
-                    status_updates[-1], TaskState.TASK_STATE_COMPLETED
-                )
-        else:
-            assert len(status_updates) == 1
-            validate_state(status_updates[0], TaskState.TASK_STATE_COMPLETED)
+        assert len(status_updates) == 1
+        validate_state(status_updates[0], TaskState.TASK_STATE_COMPLETED)
     else:
         (task,) = events
         assert task.HasField('task')
@@ -2258,11 +2107,10 @@ async def test_scenario_initial_task_types(
 
 # Scenario 23: Invalid Agent Response - Task followed by Message
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_23_invalid_response_task_message(use_legacy, streaming):
+async def test_scenario_23_invalid_response_task_message(streaming):
     class TaskMessageAgent(AgentExecutor):
         async def execute(
             self, context: RequestContext, event_queue: EventQueue
@@ -2279,7 +2127,7 @@ async def test_scenario_23_invalid_response_task_message(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(TaskMessageAgent(), use_legacy)
+    handler = create_handler(TaskMessageAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -2290,27 +2138,21 @@ async def test_scenario_23_invalid_response_task_message(use_legacy, streaming):
 
     it = client.send_message(SendMessageRequest(message=msg))
 
-    if use_legacy:
-        # Legacy: no error.
+    with pytest.raises(
+        InvalidAgentResponseError,
+        match='Received Message object in task mode',
+    ):
         async for _ in it:
             pass
-    else:
-        with pytest.raises(
-            InvalidAgentResponseError,
-            match='Received Message object in task mode',
-        ):
-            async for _ in it:
-                pass
 
 
 # Scenario: Task context_id and task_id visibility
 @pytest.mark.timeout(2.0)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_legacy', [False, True], ids=['v2', 'legacy'])
 @pytest.mark.parametrize(
     'streaming', [False, True], ids=['blocking', 'streaming']
 )
-async def test_scenario_context_id_visibility(use_legacy, streaming):
+async def test_scenario_context_id_visibility(streaming):
     seen_contexts = []
 
     class ContextIdAgent(AgentExecutor):
@@ -2327,7 +2169,7 @@ async def test_scenario_context_id_visibility(use_legacy, streaming):
         ):
             pass
 
-    handler = create_handler(ContextIdAgent(), use_legacy)
+    handler = create_handler(ContextIdAgent())
     client = await create_client(
         handler, agent_card=agent_card(), streaming=streaming
     )
@@ -2423,7 +2265,7 @@ async def test_scenario_19_mid_run_cancel_reaches_a_terminal_state():
             pass
 
     client = await create_client(
-        create_handler(SilentCancelAgent(), use_legacy=False),
+        create_handler(SilentCancelAgent()),
         agent_card=agent_card(),
         streaming=True,
     )
@@ -2457,7 +2299,7 @@ async def test_scenario_19_cancel_of_parked_task_does_not_silently_succeed():
             pass
 
     client = await create_client(
-        create_handler(ParkingAgent(), use_legacy=False),
+        create_handler(ParkingAgent()),
         agent_card=agent_card(),
         streaming=True,
     )

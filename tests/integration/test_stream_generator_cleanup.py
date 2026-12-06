@@ -18,7 +18,6 @@ from a2a.client.client import ClientConfig
 from a2a.client.client_factory import ClientFactory
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
@@ -78,7 +77,6 @@ def client():
         agent_executor=_MessageExecutor(),
         task_store=InMemoryTaskStore(),
         agent_card=card,
-        queue_manager=InMemoryQueueManager(),
     )
     app = Starlette(
         routes=[

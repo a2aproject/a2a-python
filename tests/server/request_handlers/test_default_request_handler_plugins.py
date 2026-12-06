@@ -1,4 +1,4 @@
-"""Plugin hooks run by DefaultRequestHandlerV2 (request, execution, task, push)."""
+"""Plugin hooks run by DefaultRequestHandler (request, execution, task, push)."""
 
 import asyncio
 
@@ -26,10 +26,7 @@ from a2a.server.agent_execution.plugin_agent_executor import (
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.server.request_handlers import (
-    DefaultRequestHandlerV2,
-    LegacyRequestHandler,
-)
+from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
@@ -203,8 +200,8 @@ def make_handler(
     recorder: Recorder | None,
     executor: AgentExecutor | None = None,
     **kwargs: Any,
-) -> DefaultRequestHandlerV2:
-    return DefaultRequestHandlerV2(
+) -> DefaultRequestHandler:
+    return DefaultRequestHandler(
         agent_executor=executor or TaskAgent(),
         task_store=kwargs.pop('task_store', InMemoryTaskStore()),
         agent_card=CARD,
@@ -222,7 +219,7 @@ def restore_global():
 
 def test_no_plugins_leaves_executor_unwrapped():
     executor = TaskAgent()
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=executor, task_store=InMemoryTaskStore(), agent_card=CARD
     )
 
@@ -237,7 +234,7 @@ def test_global_manager_is_used_by_default():
     plugins.set_global(manager)
     executor = TaskAgent()
 
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=executor, task_store=InMemoryTaskStore(), agent_card=CARD
     )
 
@@ -504,7 +501,7 @@ async def test_before_handler_run_can_reject_the_request():
             nonlocal executed
             executed = True
 
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=Spy(),
         task_store=InMemoryTaskStore(),
         agent_card=CARD,
@@ -542,7 +539,7 @@ async def test_before_execution_rejection_fails_the_task():
             raise RuntimeError('not now')
 
     recorder = Recorder()
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=TaskAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=CARD,
@@ -680,7 +677,7 @@ def push_request(url: str) -> SendMessageRequest:
 
 
 @pytest.mark.asyncio
-async def test_push_hooks_run_for_v2_deliveries():
+async def test_push_hooks_run_for_deliveries():
     recorder = Recorder()
     config_store, sender, received = push_setup(
         {'http://hook/fail': 500}, plugins.sequential(recorder)
@@ -736,7 +733,7 @@ async def test_push_skip_and_rejection():
         config_store, sender, received = push_setup(
             {}, plugins.sequential(plugin, Seen())
         )
-        handler = DefaultRequestHandlerV2(
+        handler = DefaultRequestHandler(
             agent_executor=TaskAgent(),
             task_store=InMemoryTaskStore(),
             agent_card=CARD,
@@ -783,31 +780,6 @@ async def test_push_url_validator_rejection_runs_no_hooks():
     assert recorder.hooks('before_push_send') == []
 
 
-@pytest.mark.asyncio
-async def test_legacy_handler_runs_only_push_hooks():
-    """The legacy handler is not wired for plugins; the sender is on its own."""
-    recorder = Recorder()
-    plugins.set_global(plugins.sequential(recorder))
-    config_store, sender, received = push_setup({})
-    handler = LegacyRequestHandler(
-        agent_executor=TaskAgent(),
-        task_store=InMemoryTaskStore(),
-        agent_card=CARD,
-        push_config_store=config_store,
-        push_sender=sender,
-    )
-
-    result = await handler.on_message_send(
-        push_request('http://hook/legacy'), ServerCallContext()
-    )
-    await wait_for(lambda: bool(recorder.hooks('on_push_sent')))
-
-    assert result.status.state == TaskState.TASK_STATE_COMPLETED
-    assert received
-    assert all(r.headers['x-plugin'] == 'yes' for r in received)
-    assert set(recorder.names()) == {'before_push_send', 'on_push_sent'}
-
-
 def test_push_sender_uses_global_manager_unless_given_one():
     manager = plugins.sequential(Recorder())
     plugins.set_global(manager)
@@ -850,7 +822,7 @@ async def test_handler_plugins_do_not_reach_a_sender_with_its_own_manager():
 async def test_wraps_nest_in_registration_order(streaming):
     """Wraps nest in registration order; one without the hook adds no layer."""
     log: list[str] = []
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=MessageAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=CARD,
@@ -888,7 +860,7 @@ async def test_error_raised_inside_the_wrap_reaches_the_caller():
             raise RuntimeError('plugin bug')
 
     recorder = Recorder()
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         agent_executor=MessageAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=CARD,

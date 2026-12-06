@@ -19,8 +19,8 @@ from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
-from a2a.server.request_handlers.default_request_handler_v2 import (
-    DefaultRequestHandlerV2,
+from a2a.server.request_handlers.default_request_handler import (
+    DefaultRequestHandler,
 )
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
@@ -248,7 +248,7 @@ class InputRequiredThenCompleteAgent(AgentExecutor):
         pass
 
 
-# --- simulate multi-replica deployment with 2 DefaultRequestHandlerV2 instances over shared DB
+# --- simulate multi-replica deployment with 2 DefaultRequestHandler instances over shared DB
 
 
 class Cluster:
@@ -265,14 +265,14 @@ class Cluster:
         self.replica_a = self._make_replica(agent_a)
         self.replica_b = self._make_replica(agent_b)
 
-    def _make_replica(self, agent: AgentExecutor) -> DefaultRequestHandlerV2:
+    def _make_replica(self, agent: AgentExecutor) -> DefaultRequestHandler:
         engine = create_async_engine(self._dsn)
         self._engines.append(engine)
         store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.05
         )
-        return DefaultRequestHandlerV2(
+        return DefaultRequestHandler(
             agent_executor=agent,
             task_store=store,
             agent_card=streaming_agent_card(),
