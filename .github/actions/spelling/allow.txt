@@ -3,6 +3,7 @@ A2A
 A2AFastAPI
 AAgent
 ACard
+acked
 AClient
 ACMRTUXB
 aconnect
@@ -23,10 +24,12 @@ aproject
 ARequest
 ARun
 ARoute
+asend
 AServer
 AServers
 AService
 AStarlette
+athrow
 AUser
 autouse
 backticks
@@ -75,6 +78,7 @@ ietf
 importlib
 initdb
 inmemory
+innodb
 INR
 isready
 itk
@@ -101,6 +105,7 @@ mcp
 middleware
 mikeas
 mockurl
+mro
 mysqladmin
 noncharacter
 noncharacters
@@ -158,6 +163,7 @@ starlette
 Starlette
 stringified
 subgids
+submitters
 subuids
 sut
 SUT
@@ -178,3 +184,4 @@ versioned
 Versioned
 vulnz
 whl
+xxxxxxxx

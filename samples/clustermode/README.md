@@ -12,8 +12,9 @@ work regardless of which replica a request lands on — no sticky routing needed
   updates.
 - **Shared event stream** (`DatabaseTaskEventStream`) — a subscription on one replica
   streams events produced by an agent running on another.
-- **Cancel via CAS** — a cancel on replica C stops an agent running on replica A
-  (A's next save fails the compare-and-swap and aborts).
+- **Single-owner work queue** (`DatabaseWorkQueue`) — routes follow-up messages and
+  cancellations to the replica owning the task, and fails abandoned turns if an
+  owning replica crashes.
 
 ## Requirements
 
@@ -57,18 +58,21 @@ OK: one task was started, observed, and cancelled across three different replica
 
 ## How it maps to the API
 
-Every replica builds its handler the same way — the only multi-server-specific
-part is passing a shared `event_stream` and a shared `DatabaseTaskStore`:
+Every replica builds its handler the same way — passing a shared
+`DatabaseTaskStore`, `event_stream`, and `work_queue`:
 
 ```python
 handler = DefaultRequestHandler(
     agent_executor=SlowEchoAgent(...),
-    task_store=DatabaseTaskStore(engine=..., create_table=False),
+    task_store=DatabaseTaskStore(engine=engine, create_table=False),
     agent_card=agent_card,
-    event_stream=DatabaseTaskEventStream(engine=..., create_table=False),
+    event_stream=DatabaseTaskEventStream(engine=engine, create_table=False),
+    work_queue=DatabaseWorkQueue(engine, replica_name='replica-0', create_table=False),
 )
 ```
 
-Omit `event_stream` (and use a plain `InMemoryTaskStore`) and you get the ordinary
-single-process behaviour — the multi-server path is fully opt-in.
+Note: SQLite WAL mode is enabled by default for the local demo, while
+PostgreSQL or MySQL is recommended for production deployments. Omit
+`event_stream` and `work_queue` (and use a plain `InMemoryTaskStore`) for
+ordinary single-process behaviour.
 ```
