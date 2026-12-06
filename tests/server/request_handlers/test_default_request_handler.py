@@ -80,6 +80,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
 from a2a.utils.push_url_validator import (
     validate_push_notification_url,
 )
@@ -1333,8 +1334,13 @@ async def test_on_message_send_stream_rejects_undeclared_media_type():
 REQUIRED_EXTENSION = 'https://example.com/ext/required/v1'
 
 
-def create_required_extension_handler(*, validate_required_extensions: bool):
+def create_required_extension_handler(
+    *, validate_required_extensions: bool | None = None
+):
     """A handler whose card marks one extension as required."""
+    kwargs: dict[str, Any] = {}
+    if validate_required_extensions is not None:
+        kwargs['validate_required_extensions'] = validate_required_extensions
     return DefaultRequestHandler(
         agent_executor=HelloAgentExecutor(),
         task_store=InMemoryTaskStore(),
@@ -1343,12 +1349,14 @@ def create_required_extension_handler(*, validate_required_extensions: bool):
             version='1.0',
             capabilities=AgentCapabilities(
                 streaming=True,
+                push_notifications=True,
+                extended_agent_card=True,
                 extensions=[
                     AgentExtension(uri=REQUIRED_EXTENSION, required=True)
                 ],
             ),
         ),
-        validate_required_extensions=validate_required_extensions,
+        **kwargs,
     )
 
 
@@ -1363,10 +1371,9 @@ def create_hello_request():
 
 
 @pytest.mark.asyncio
-async def test_on_message_send_rejects_missing_required_extension():
-    handler = create_required_extension_handler(
-        validate_required_extensions=True
-    )
+async def test_on_message_send_rejects_missing_required_extension_by_default():
+    """Required extension verification is enabled by default in 2.0."""
+    handler = create_required_extension_handler()
 
     with pytest.raises(ExtensionSupportRequiredError):
         await handler.on_message_send(
@@ -1376,9 +1383,7 @@ async def test_on_message_send_rejects_missing_required_extension():
 
 @pytest.mark.asyncio
 async def test_on_message_send_accepts_requested_required_extension():
-    handler = create_required_extension_handler(
-        validate_required_extensions=True
-    )
+    handler = create_required_extension_handler()
     context = ServerCallContext(
         user=UnauthenticatedUser(),
         requested_extensions={REQUIRED_EXTENSION},
@@ -1390,8 +1395,8 @@ async def test_on_message_send_accepts_requested_required_extension():
 
 
 @pytest.mark.asyncio
-async def test_on_message_send_skips_required_extensions_by_default():
-    """The check is opt-in, so an unflagged handler keeps accepting it."""
+async def test_on_message_send_skips_required_extensions_when_opted_out():
+    """Callers can explicitly opt out with validate_required_extensions=False."""
     handler = create_required_extension_handler(
         validate_required_extensions=False
     )
@@ -1405,15 +1410,183 @@ async def test_on_message_send_skips_required_extensions_by_default():
 
 @pytest.mark.asyncio
 async def test_on_message_send_stream_rejects_missing_required_extension():
-    handler = create_required_extension_handler(
-        validate_required_extensions=True
-    )
+    handler = create_required_extension_handler()
 
     with pytest.raises(ExtensionSupportRequiredError):
         async for _ in handler.on_message_send_stream(
             create_hello_request(), create_server_call_context()
         ):
             pass
+
+
+# Every other method, so a required extension guards the whole agent and not
+# only new messages (spec section 3.3.4).
+OTHER_METHOD_CALLS = [
+    ('on_get_task', GetTaskRequest(id='missing')),
+    ('on_list_tasks', ListTasksRequest()),
+    ('on_cancel_task', CancelTaskRequest(id='missing')),
+    (
+        'on_create_task_push_notification_config',
+        TaskPushNotificationConfig(task_id='missing', url='https://e.com/h'),
+    ),
+    (
+        'on_get_task_push_notification_config',
+        GetTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_subscribe_to_task', SubscribeToTaskRequest(id='missing')),
+    (
+        'on_list_task_push_notification_configs',
+        ListTaskPushNotificationConfigsRequest(task_id='missing'),
+    ),
+    (
+        'on_delete_task_push_notification_config',
+        DeleteTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_get_extended_agent_card', GetExtendedAgentCardRequest()),
+]
+
+
+async def is_rejected_for_extensions(handler, method, params, context):
+    """Calls one handler method and reports whether the extension check fired.
+
+    Any other A2A error (TaskNotFoundError, an unsupported push store) is the
+    method's own outcome; anything else fails the test.
+    """
+    try:
+        result = getattr(handler, method)(params, context)
+        if hasattr(result, '__aiter__'):
+            async for _ in result:
+                pass
+        else:
+            await result
+    except ExtensionSupportRequiredError:
+        return True
+    except A2AError:
+        return False
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_reject_missing_required_extension_by_default(
+    method, params
+):
+    handler = create_required_extension_handler()
+
+    assert await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_pass_requested_required_extension(method, params):
+    handler = create_required_extension_handler()
+    context = ServerCallContext(
+        user=UnauthenticatedUser(),
+        requested_extensions={REQUIRED_EXTENSION},
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, context
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_skip_required_extensions_when_opted_out(
+    method, params
+):
+    handler = create_required_extension_handler(
+        validate_required_extensions=False
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_accepts_requested_and_opted_out_extension():
+    """Streaming send succeeds when required extension is supplied or opted out."""
+    handler = create_required_extension_handler()
+    context = ServerCallContext(
+        user=UnauthenticatedUser(),
+        requested_extensions={REQUIRED_EXTENSION},
+    )
+    events = [
+        ev
+        async for ev in handler.on_message_send_stream(
+            create_hello_request(), context
+        )
+    ]
+    assert events
+
+    opted_out = create_required_extension_handler(
+        validate_required_extensions=False
+    )
+    events_opted_out = [
+        ev
+        async for ev in opted_out.on_message_send_stream(
+            create_hello_request(), create_server_call_context()
+        )
+    ]
+    assert events_opted_out
+
+
+@pytest.mark.asyncio
+async def test_optional_extension_allowed_by_default():
+    """Extensions with required=False are not enforced under default validation."""
+    handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                extensions=[
+                    AgentExtension(uri=REQUIRED_EXTENSION, required=False)
+                ],
+            ),
+        ),
+    )
+
+    result = await handler.on_message_send(
+        create_hello_request(), create_server_call_context()
+    )
+    assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_capability_checks_precede_required_extension_check():
+    """Unsupported capability errors take precedence over ExtensionSupportRequiredError."""
+    handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                streaming=False,
+                push_notifications=False,
+                extensions=[
+                    AgentExtension(uri=REQUIRED_EXTENSION, required=True)
+                ],
+            ),
+        ),
+    )
+
+    with pytest.raises(UnsupportedOperationError):
+        async for _ in handler.on_message_send_stream(
+            create_hello_request(), create_server_call_context()
+        ):
+            pass
+
+    with pytest.raises(PushNotificationNotSupportedError):
+        await handler.on_create_task_push_notification_config(
+            TaskPushNotificationConfig(task_id='t1', url='https://e.com/h'),
+            create_server_call_context(),
+        )
 
 
 @pytest.mark.asyncio
