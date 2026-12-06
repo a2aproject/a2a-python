@@ -27,6 +27,7 @@ from a2a.types import (
     AgentCard,
     AgentExtension,
     AgentInterface,
+    AgentSkill,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
     GetTaskPushNotificationConfigRequest,
@@ -192,21 +193,31 @@ def agent_card() -> AgentCard:
                 for uri in SUPPORTED_EXTENSION_URIS
             ],
         ),
-        skills=[],
+        skills=[
+            AgentSkill(
+                id='e2e',
+                name='E2E',
+                description='End-to-end test skill.',
+                tags=['e2e'],
+            )
+        ],
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.HTTP_JSON,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.GRPC,
                 url='localhost:50051',
+                protocol_version='1.0',
             ),
         ],
     )

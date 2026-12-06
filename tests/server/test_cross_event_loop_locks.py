@@ -154,6 +154,8 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
     from a2a.types import (
         AgentCapabilities,
         AgentCard,
+        AgentInterface,
+        AgentSkill,
         Message,
         Part,
         Role,
@@ -184,8 +186,26 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
         InMemoryTaskStore(),
         AgentCard(
             name='test_agent',
+            description='Cross-loop test agent.',
             version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://localhost:8000',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                )
+            ],
             capabilities=AgentCapabilities(streaming=True),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='test',
+                    name='Test',
+                    description='Test skill.',
+                    tags=['test'],
+                )
+            ],
         ),
     )
     ctx = ServerCallContext(user=UnauthenticatedUser())

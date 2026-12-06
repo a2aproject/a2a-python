@@ -25,6 +25,7 @@ from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     Message,
     Part,
     Role,
@@ -66,10 +67,14 @@ def client():
         capabilities=AgentCapabilities(streaming=True),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(id='t', name='T', description='T skill', tags=['t'])
+        ],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://test',
+                protocol_version='1.0',
             ),
         ],
     )

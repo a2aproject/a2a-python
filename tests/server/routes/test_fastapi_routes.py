@@ -14,7 +14,13 @@ from a2a.server.routes.fastapi_routes import (
     _JSONRPC_TAG,
     _REST_TAG,
 )
-from a2a.types.a2a_pb2 import AgentCard, Task
+from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Task,
+)
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
     VERSION_HEADER,
@@ -31,7 +37,29 @@ pytestmark = pytest.mark.httpx2
 
 @pytest.fixture
 def agent_card() -> AgentCard:
-    return AgentCard(name='Test Agent', version='1.0.0')
+    return AgentCard(
+        name='Test Agent',
+        description='FastAPI test agent.',
+        version='1.0.0',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost:8000',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
+        capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='test',
+                name='Test',
+                description='Test skill.',
+                tags=['test'],
+            )
+        ],
+    )
 
 
 @pytest.fixture

@@ -39,6 +39,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     GetTaskRequest,
     Message,
     Part,
@@ -117,17 +118,29 @@ def agent_card(grpc_url: str = 'localhost:0') -> AgentCard:
         capabilities=AgentCapabilities(streaming=True),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='plugin',
+                name='Plugin',
+                description='Plugin test skill.',
+                tags=['plugin'],
+            )
+        ],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.HTTP_JSON,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
-                protocol_binding=TransportProtocol.GRPC, url=grpc_url
+                protocol_binding=TransportProtocol.GRPC,
+                url=grpc_url,
+                protocol_version='1.0',
             ),
         ],
     )

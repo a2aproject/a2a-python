@@ -58,6 +58,7 @@ def test_agent_card(url: str) -> AgentCard:
             AgentInterface(
                 url=url,
                 protocol_binding='HTTP+JSON',
+                protocol_version='1.0',
             )
         ],
     )

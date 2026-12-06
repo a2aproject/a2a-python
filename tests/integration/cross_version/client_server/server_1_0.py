@@ -22,6 +22,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     DeviceCodeOAuthFlow,
     OAuth2SecurityScheme,
     OAuthFlows,
@@ -140,7 +141,14 @@ async def main_async(http_port: int, grpc_port: int):
         name='Server 1.0',
         description='Server running on a2a v1.0',
         version='1.0.0',
-        skills=[],
+        skills=[
+            AgentSkill(
+                id='echo',
+                name='Echo Skill',
+                description='Cross-version echo skill',
+                tags=['echo'],
+            )
+        ],
         capabilities=AgentCapabilities(
             streaming=True,
             push_notifications=True,
@@ -168,6 +176,12 @@ async def main_async(http_port: int, grpc_port: int):
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url=f'http://127.0.0.1:{http_port}/jsonrpc/',
+                protocol_version='1.0',
+            ),
+            AgentInterface(
+                protocol_binding=TransportProtocol.JSONRPC,
+                url=f'http://127.0.0.1:{http_port}/jsonrpc/',
+                protocol_version='0.3',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.HTTP_JSON,
@@ -182,6 +196,12 @@ async def main_async(http_port: int, grpc_port: int):
             AgentInterface(
                 protocol_binding=TransportProtocol.GRPC,
                 url=f'127.0.0.1:{grpc_port}',
+                protocol_version='1.0',
+            ),
+            AgentInterface(
+                protocol_binding=TransportProtocol.GRPC,
+                url=f'127.0.0.1:{grpc_port}',
+                protocol_version='0.3',
             ),
         ],
     )

@@ -4,9 +4,12 @@ from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.cluster import TaskEventStream
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import DatabaseTaskStore, InMemoryTaskStore
-from a2a.types.a2a_pb2 import AgentCard
 
-from .conftest import InMemoryTaskEventStream, make_context
+from .conftest import (
+    InMemoryTaskEventStream,
+    make_context,
+    streaming_agent_card,
+)
 
 
 class NoopExecutor(AgentExecutor):
@@ -21,7 +24,7 @@ def make_handler(event_stream: TaskEventStream | None = None):
     return DefaultRequestHandler(
         agent_executor=NoopExecutor(),
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(),
+        agent_card=streaming_agent_card(),
         event_stream=event_stream,
     )
 
@@ -31,7 +34,7 @@ def test_store_kept_as_is() -> None:
     handler = DefaultRequestHandler(
         agent_executor=NoopExecutor(),
         task_store=store,
-        agent_card=AgentCard(),
+        agent_card=streaming_agent_card(),
     )
     assert handler.task_store is store
 
@@ -59,7 +62,7 @@ def test_positional_args_accept_event_stream() -> None:
     handler = DefaultRequestHandler(
         NoopExecutor(),
         InMemoryTaskStore(),
-        AgentCard(),
+        streaming_agent_card(),
         event_stream=stream,
     )
     assert handler._event_stream is stream  # noqa: SLF001
@@ -106,7 +109,7 @@ def test_inmemory_store_without_stream_does_not_warn(recwarn) -> None:  # noqa: 
     handler = DefaultRequestHandler(
         NoopExecutor(),
         store,
-        AgentCard(),
+        streaming_agent_card(),
         event_stream=None,
     )
     assert handler.task_store is store
@@ -123,7 +126,7 @@ async def test_database_store_without_stream_does_not_warn(recwarn) -> None:  # 
         handler = DefaultRequestHandler(
             NoopExecutor(),
             store,
-            AgentCard(),
+            streaming_agent_card(),
             event_stream=None,
         )
         assert handler.task_store is store
@@ -139,7 +142,7 @@ def test_inmemory_store_with_stream_does_not_warn(recwarn) -> None:  # noqa: ANN
     handler = DefaultRequestHandler(
         NoopExecutor(),
         store,
-        AgentCard(),
+        streaming_agent_card(),
         event_stream=stream,
     )
     assert handler.task_store is store

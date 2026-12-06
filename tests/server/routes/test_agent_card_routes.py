@@ -1,5 +1,4 @@
 import copy
-import logging
 
 from unittest.mock import AsyncMock
 
@@ -22,9 +21,35 @@ from starlette.testclient import TestClient
 pytestmark = pytest.mark.httpx2
 
 
+def _make_card(name: str = 'a', version: str = '1') -> AgentCard:
+    return AgentCard(
+        name=name,
+        description='Test agent card.',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost:8000',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
+        version=version,
+        capabilities=AgentCapabilities(),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='echo',
+                name='Echo',
+                description='Echoes the input.',
+                tags=['test'],
+            )
+        ],
+    )
+
+
 @pytest.fixture
 def agent_card():
-    return AgentCard()
+    return _make_card(name='Test Agent', version='1.0')
 
 
 def test_get_agent_card_success(agent_card):
@@ -37,16 +62,10 @@ def test_get_agent_card_success(agent_card):
     response = client.get('/.well-known/agent-card.json')
     assert response.status_code == 200
     assert response.headers['content-type'] == 'application/json'
-    # REQUIRED scalar/repeated fields are preserved at defaults per A2A §8.4.1.
-    assert response.json() == {
-        'name': '',
-        'description': '',
-        'version': '',
-        'supportedInterfaces': [],
-        'defaultInputModes': [],
-        'defaultOutputModes': [],
-        'skills': [],
-    }
+    body = response.json()
+    assert body['name'] == 'Test Agent'
+    assert body['version'] == '1.0'
+    assert body['skills'][0]['id'] == 'echo'
 
 
 AGENT_CARD_MEDIA_TYPE = 'application/a2a-agent-card+json'
@@ -177,7 +196,7 @@ def card_client(**kwargs) -> TestClient:
 
 
 def test_response_carries_a_weak_etag():
-    response = card_client(agent_card=AgentCard(name='a', version='1')).get(
+    response = card_client(agent_card=_make_card('a', '1')).get(
         '/.well-known/agent-card.json'
     )
 
@@ -187,7 +206,7 @@ def test_response_carries_a_weak_etag():
 
 def test_cache_control_is_sent_only_when_configured():
     url = '/.well-known/agent-card.json'
-    card = AgentCard(name='a', version='1')
+    card = _make_card('a', '1')
 
     assert 'cache-control' not in card_client(agent_card=card).get(url).headers
     configured = card_client(
@@ -199,8 +218,8 @@ def test_cache_control_is_sent_only_when_configured():
 def test_etag_changes_with_the_card():
     url = '/.well-known/agent-card.json'
 
-    first = card_client(agent_card=AgentCard(name='a', version='1')).get(url)
-    second = card_client(agent_card=AgentCard(name='b', version='1')).get(url)
+    first = card_client(agent_card=_make_card('a', '1')).get(url)
+    second = card_client(agent_card=_make_card('b', '1')).get(url)
 
     assert first.headers['etag'] != second.headers['etag']
 
@@ -210,11 +229,11 @@ def test_etag_tracks_the_modified_card_not_the_original():
     url = '/.well-known/agent-card.json'
 
     async def rename(card: AgentCard) -> AgentCard:
-        return AgentCard(name='modified', version=card.version)
+        return _make_card('modified', card.version)
 
-    plain = card_client(agent_card=AgentCard(name='a', version='1')).get(url)
+    plain = card_client(agent_card=_make_card('a', '1')).get(url)
     modified = card_client(
-        agent_card=AgentCard(name='a', version='1'), card_modifier=rename
+        agent_card=_make_card('a', '1'), card_modifier=rename
     ).get(url)
 
     assert plain.headers['etag'] != modified.headers['etag']
@@ -233,7 +252,7 @@ def test_etag_tracks_the_modified_card_not_the_original():
 )
 def test_matching_if_none_match_gets_304(make_header):
     url = '/.well-known/agent-card.json'
-    client = card_client(agent_card=AgentCard(name='a', version='1'))
+    client = card_client(agent_card=_make_card('a', '1'))
     etag = client.get(url).headers['etag']
 
     response = client.get(url, headers={'If-None-Match': make_header(etag)})
@@ -245,7 +264,7 @@ def test_matching_if_none_match_gets_304(make_header):
 
 def test_stale_if_none_match_gets_the_card():
     url = '/.well-known/agent-card.json'
-    client = card_client(agent_card=AgentCard(name='a', version='1'))
+    client = card_client(agent_card=_make_card('a', '1'))
 
     response = client.get(url, headers={'If-None-Match': '"stale"'})
 
@@ -280,7 +299,7 @@ def test_a_card_re_signed_per_request_still_revalidates():
         return sign(copy.deepcopy(card))
 
     client = card_client(
-        agent_card=AgentCard(name='a', version='1'),
+        agent_card=_make_card('a', '1'),
         card_modifier=sign_per_request,
     )
     first = client.get(url)
@@ -315,7 +334,7 @@ def test_etag_still_changes_when_a_signed_card_changes():
             return sign(copy.deepcopy(card))
 
         return card_client(
-            agent_card=AgentCard(name=name, version='1'),
+            agent_card=_make_card(name, '1'),
             card_modifier=modifier,
         )
 
@@ -352,24 +371,40 @@ def _complete_agent_card() -> AgentCard:
     )
 
 
-def test_route_creation_warns_about_missing_required_fields(
-    agent_card: AgentCard, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An incomplete card is still served, but a warning is logged once."""
-    with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
-        routes = create_agent_card_routes(agent_card=agent_card)
-    [record] = caplog.records
-    message = record.getMessage()
-    assert 'agent_card passed to create_agent_card_routes:' in message
-    assert 'name, description, supported_interfaces' in message
+def test_route_creation_rejects_missing_required_fields() -> None:
+    """An incomplete card raises AgentCardValidationError at route creation."""
+    from a2a.utils.proto_utils import AgentCardValidationError
 
-    client = TestClient(Starlette(routes=routes))
-    assert client.get('/.well-known/agent-card.json').status_code == 200
+    with pytest.raises(
+        AgentCardValidationError,
+        match='agent_card passed to create_agent_card_routes:',
+    ) as excinfo:
+        create_agent_card_routes(agent_card=AgentCard())
+    assert 'name, description, supported_interfaces' in str(excinfo.value)
 
 
-def test_route_creation_does_not_warn_for_complete_card(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
-        create_agent_card_routes(agent_card=_complete_agent_card())
-    assert caplog.records == []
+def test_route_rejects_incomplete_card_returned_by_modifier() -> None:
+    """A card_modifier returning an incomplete card fails validation."""
+    from a2a.utils.proto_utils import AgentCardValidationError
+
+    async def break_card(_card: AgentCard) -> AgentCard:
+        return AgentCard(name='broken')
+
+    client = TestClient(
+        Starlette(
+            routes=create_agent_card_routes(
+                agent_card=_complete_agent_card(), card_modifier=break_card
+            )
+        ),
+        raise_server_exceptions=True,
+    )
+    with pytest.raises(
+        AgentCardValidationError,
+        match='agent_card returned by card_modifier',
+    ):
+        client.get('/.well-known/agent-card.json')
+
+
+def test_route_creation_accepts_complete_card() -> None:
+    routes = create_agent_card_routes(agent_card=_complete_agent_card())
+    assert len(routes) == 1

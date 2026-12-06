@@ -90,11 +90,29 @@ pytestmark = pytest.mark.httpx2
 
 
 def create_default_agent_card():
-    """Provides a standard AgentCard with streaming and push notifications enabled for tests."""
+    """Provides a spec-compliant AgentCard with streaming and push notifications enabled."""
     return AgentCard(
         name='test_agent',
+        description='Default test agent.',
         version='1.0',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost:8000',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
         capabilities=AgentCapabilities(streaming=True, push_notifications=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='test_skill',
+                name='Test Skill',
+                description='Default test skill.',
+                tags=['test'],
+            )
+        ],
     )
 
 
@@ -1275,17 +1293,14 @@ async def test_delete_task_push_notification_config_info_with_config_and_no_id()
 
 def create_input_mode_handler(*, validate_input_modes: bool):
     """A handler whose card declares text/plain as its only input mode."""
+    card = create_default_agent_card()
+    card.capabilities.push_notifications = False
     return DefaultRequestHandler(
         # HelloAgentExecutor reaches a terminal state; MockAgentExecutor
         # streams forever, so a blocking send against it never returns.
         agent_executor=HelloAgentExecutor(),
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(
-            name='test_agent',
-            version='1.0',
-            capabilities=AgentCapabilities(streaming=True),
-            default_input_modes=['text/plain'],
-        ),
+        agent_card=card,
         validate_input_modes=validate_input_modes,
     )
 
@@ -1346,21 +1361,15 @@ def create_required_extension_handler(
     kwargs: dict[str, Any] = {}
     if validate_required_extensions is not None:
         kwargs['validate_required_extensions'] = validate_required_extensions
+    card = create_default_agent_card()
+    card.capabilities.extended_agent_card = True
+    card.capabilities.extensions.append(
+        AgentExtension(uri=REQUIRED_EXTENSION, required=True)
+    )
     return DefaultRequestHandler(
         agent_executor=HelloAgentExecutor(),
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(
-            name='test_agent',
-            version='1.0',
-            capabilities=AgentCapabilities(
-                streaming=True,
-                push_notifications=True,
-                extended_agent_card=True,
-                extensions=[
-                    AgentExtension(uri=REQUIRED_EXTENSION, required=True)
-                ],
-            ),
-        ),
+        agent_card=card,
         **kwargs,
     )
 
@@ -1542,18 +1551,14 @@ async def test_on_message_send_stream_accepts_requested_and_opted_out_extension(
 @pytest.mark.asyncio
 async def test_optional_extension_allowed_by_default():
     """Extensions with required=False are not enforced under default validation."""
+    card = create_default_agent_card()
+    card.capabilities.extensions.append(
+        AgentExtension(uri=REQUIRED_EXTENSION, required=False)
+    )
     handler = DefaultRequestHandler(
         agent_executor=HelloAgentExecutor(),
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(
-            name='test_agent',
-            version='1.0',
-            capabilities=AgentCapabilities(
-                extensions=[
-                    AgentExtension(uri=REQUIRED_EXTENSION, required=False)
-                ],
-            ),
-        ),
+        agent_card=card,
     )
 
     result = await handler.on_message_send(
@@ -1565,20 +1570,16 @@ async def test_optional_extension_allowed_by_default():
 @pytest.mark.asyncio
 async def test_capability_checks_precede_required_extension_check():
     """Unsupported capability errors take precedence over ExtensionSupportRequiredError."""
+    card = create_default_agent_card()
+    card.capabilities.streaming = False
+    card.capabilities.push_notifications = False
+    card.capabilities.extensions.append(
+        AgentExtension(uri=REQUIRED_EXTENSION, required=True)
+    )
     handler = DefaultRequestHandler(
         agent_executor=HelloAgentExecutor(),
         task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(
-            name='test_agent',
-            version='1.0',
-            capabilities=AgentCapabilities(
-                streaming=False,
-                push_notifications=False,
-                extensions=[
-                    AgentExtension(uri=REQUIRED_EXTENSION, required=True)
-                ],
-            ),
-        ),
+        agent_card=card,
     )
 
     with pytest.raises(UnsupportedOperationError):
@@ -3446,36 +3447,39 @@ def _complete_agent_card() -> AgentCard:
     )
 
 
-def test_init_warns_about_incomplete_agent_cards(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Cards missing REQUIRED fields are accepted, but each one is logged."""
-    with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
+def test_init_rejects_incomplete_agent_cards() -> None:
+    """Cards missing REQUIRED fields raise AgentCardValidationError at init."""
+    from a2a.utils.proto_utils import AgentCardValidationError
+
+    with pytest.raises(
+        AgentCardValidationError,
+        match='agent_card passed to DefaultRequestHandler:',
+    ):
         DefaultRequestHandler(
             agent_executor=MockAgentExecutor(),
             task_store=InMemoryTaskStore(),
-            agent_card=create_default_agent_card(),
-            extended_agent_card=AgentCard(),
+            agent_card=AgentCard(name='incomplete'),
         )
-    messages = [record.getMessage() for record in caplog.records]
-    assert len(messages) == 2
-    assert messages[0].startswith('agent_card passed to DefaultRequestHandler:')
-    assert messages[1].startswith(
-        'extended_agent_card passed to DefaultRequestHandler:'
-    )
 
-
-def test_init_does_not_warn_for_complete_agent_cards(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
+    with pytest.raises(
+        AgentCardValidationError,
+        match='extended_agent_card passed to DefaultRequestHandler:',
+    ):
         DefaultRequestHandler(
             agent_executor=MockAgentExecutor(),
             task_store=InMemoryTaskStore(),
             agent_card=_complete_agent_card(),
-            extended_agent_card=_complete_agent_card(),
+            extended_agent_card=AgentCard(),
         )
-    assert caplog.records == []
+
+
+def test_init_accepts_complete_agent_cards() -> None:
+    DefaultRequestHandler(
+        agent_executor=MockAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=_complete_agent_card(),
+        extended_agent_card=_complete_agent_card(),
+    )
 
 
 class FlakyPushConfigStore(InMemoryPushNotificationConfigStore):
@@ -4099,16 +4103,11 @@ async def test_on_get_extended_agent_card_success():
     agent_card = create_default_agent_card()
     agent_card.capabilities.extended_agent_card = True
 
-    extended_agent_card = AgentCard(
-        name='Extended Agent',
-        description='An extended agent',
-        version='1.0.0',
-        capabilities=AgentCapabilities(
-            streaming=True,
-            push_notifications=True,
-            extended_agent_card=True,
-        ),
-    )
+    extended_agent_card = create_default_agent_card()
+    extended_agent_card.name = 'Extended Agent'
+    extended_agent_card.description = 'An extended agent'
+    extended_agent_card.version = '1.0.0'
+    extended_agent_card.capabilities.extended_agent_card = True
 
     request_handler = DefaultRequestHandler(
         agent_executor=AsyncMock(spec=AgentExecutor),
@@ -4123,6 +4122,37 @@ async def test_on_get_extended_agent_card_success():
     result = await request_handler.on_get_extended_agent_card(params, context)
 
     assert result == extended_agent_card
+
+
+@pytest.mark.asyncio
+async def test_on_get_extended_agent_card_rejects_incomplete_modified_card():
+    """extended_card_modifier output is validated against REQUIRED fields."""
+    from a2a.utils.proto_utils import AgentCardValidationError
+
+    agent_card = create_default_agent_card()
+    agent_card.capabilities.extended_agent_card = True
+    extended_card = create_default_agent_card()
+
+    async def break_card(
+        _card: AgentCard, _context: ServerCallContext
+    ) -> AgentCard:
+        return AgentCard(name='')
+
+    request_handler = DefaultRequestHandler(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=AsyncMock(spec=TaskStore),
+        agent_card=agent_card,
+        extended_agent_card=extended_card,
+        extended_card_modifier=break_card,
+    )
+
+    with pytest.raises(
+        AgentCardValidationError,
+        match='extended_agent_card returned by extended_card_modifier:',
+    ):
+        await request_handler.on_get_extended_agent_card(
+            GetExtendedAgentCardRequest(), create_server_call_context()
+        )
 
 
 @pytest.mark.asyncio

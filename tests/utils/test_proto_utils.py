@@ -414,6 +414,74 @@ class TestWarnOnMissingRequiredFields:
         assert 'REQUIRED fields missing or empty: parts.' in caplog.text
 
 
+class TestValidateAgentCard:
+    """Tests for validate_agent_card and AgentCardValidationError."""
+
+    def test_valid_card_with_empty_oauth_scopes_passes(self) -> None:
+        """OAuthFlow.scopes is a map field and may be empty per OpenAPI / A2A spec."""
+        from a2a.types.a2a_pb2 import (
+            AgentCapabilities,
+            AgentCard,
+            AgentInterface,
+            AgentSkill,
+            AuthorizationCodeOAuthFlow,
+            OAuth2SecurityScheme,
+            OAuthFlows,
+            SecurityScheme,
+        )
+
+        card = AgentCard(
+            name='OAuth Agent',
+            description='Agent with empty OAuth scopes map.',
+            version='1.0.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='https://example.test/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                )
+            ],
+            capabilities=AgentCapabilities(),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='s1', name='S1', description='Skill 1', tags=['t']
+                )
+            ],
+            security_schemes={
+                'oauth': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            authorization_code=AuthorizationCodeOAuthFlow(
+                                authorization_url='https://auth.example/auth',
+                                token_url='https://auth.example/token',
+                                scopes={},
+                            )
+                        )
+                    )
+                )
+            },
+        )
+        proto_utils.validate_agent_card(card, 'test:')
+
+    def test_missing_required_fields_raises_agent_card_validation_error(
+        self,
+    ) -> None:
+        from a2a.types.a2a_pb2 import AgentCard
+
+        with pytest.raises(proto_utils.AgentCardValidationError) as excinfo:
+            proto_utils.validate_agent_card(AgentCard(name='partial'), 'test:')
+        assert isinstance(excinfo.value, ValueError)
+        fields = [e['field'] for e in excinfo.value.errors]
+        assert 'description' in fields
+        assert 'skills' in fields
+        assert 'capabilities' in fields
+
+    def test_non_proto_test_double_is_ignored(self) -> None:
+        proto_utils.validate_agent_card(cast('Any', object()), 'test:')
+
+
 class TestParseLenient:
     """Spec 5.7: unrecognized fields are ignored (issue #1341)."""
 

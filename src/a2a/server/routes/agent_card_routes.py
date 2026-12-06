@@ -32,7 +32,7 @@ from a2a.utils.constants import (
     A2A_AGENT_CARD_MEDIA_TYPE,
     AGENT_CARD_WELL_KNOWN_PATH,
 )
-from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils.proto_utils import validate_agent_card
 
 
 _JSON_MEDIA_TYPE = 'application/json'
@@ -133,7 +133,7 @@ def create_agent_card_routes(
             'It can be installed as part of `a2a-sdk` optional dependencies, `a2a-sdk[http-server]`.'
         )
 
-    warn_on_missing_required_fields(
+    validate_agent_card(
         agent_card, 'agent_card passed to create_agent_card_routes:'
     )
 
@@ -142,8 +142,12 @@ def create_agent_card_routes(
         card_to_serve = agent_card
         if card_modifier:
             card_to_serve = await card_modifier(card_to_serve)
+            validate_agent_card(
+                card_to_serve,
+                'agent_card returned by card_modifier in create_agent_card_routes:',
+            )
 
-        card_dict = agent_card_to_dict(card_to_serve)
+        card_dict = agent_card_to_dict(card_to_serve, _skip_validation=True)
         headers = {'ETag': _etag_for(card_dict), 'Vary': 'Accept'}
         if cache_control:
             headers['Cache-Control'] = cache_control

@@ -711,10 +711,8 @@ def test_verifier_skips_hostile_signatures_and_only_raises_signature_error():
 
 
 def test_agent_card_to_dict_sign_serve_parse_verify_roundtrip():
-    """Sign -> agent_card_to_dict -> JSON -> ParseDict -> verify succeeds (including empty REQUIRED & v0.3)."""
+    """Sign -> agent_card_to_dict -> JSON -> ParseDict -> verify succeeds."""
     card = _valid_card(
-        description='',
-        skills=[],
         capabilities=AgentCapabilities(push_notifications=True),
         security_schemes={
             'mtls': SecurityScheme(

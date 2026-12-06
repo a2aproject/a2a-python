@@ -67,7 +67,9 @@ MINIMAL_AGENT_CARD_DATA = AgentCard(
     skills=[MINIMAL_AGENT_SKILL],
     supported_interfaces=[
         AgentInterface(
-            url='http://example.com/agent', protocol_binding='HTTP+JSON'
+            url='http://example.com/agent',
+            protocol_binding='HTTP+JSON',
+            protocol_version='1.0',
         )
     ],
     version='1.0',
@@ -89,7 +91,9 @@ EXTENDED_AGENT_CARD_DATA = AgentCard(
     skills=[MINIMAL_AGENT_SKILL, EXTENDED_AGENT_SKILL],
     supported_interfaces=[
         AgentInterface(
-            url='http://example.com/agent', protocol_binding='HTTP+JSON'
+            url='http://example.com/agent',
+            protocol_binding='HTTP+JSON',
+            protocol_version='1.0',
         )
     ],
     version='1.0',
@@ -935,6 +939,7 @@ def test_agent_card_backward_compatibility_supports_extended_card(
 ):
     """Test that supportsAuthenticatedExtendedCard is injected when extended_agent_card is True."""
     agent_card.capabilities.extended_agent_card = True
+    agent_card.supported_interfaces[0].protocol_version = '0.3'
     app_instance = AppBuilder(agent_card, handler)
     client = TestClient(app_instance.build())
     response = client.get(AGENT_CARD_WELL_KNOWN_PATH)

@@ -46,7 +46,7 @@ from a2a.utils.errors import (
 )
 from a2a.utils.proto_utils import (
     message_to_canonical_dict,
-    warn_on_missing_required_fields,
+    validate_agent_card,
 )
 
 
@@ -88,11 +88,12 @@ EventTypes = (
 """Type alias for possible event types produced by handlers."""
 
 
-def agent_card_to_dict(card: AgentCard) -> dict[str, Any]:
+def agent_card_to_dict(
+    card: AgentCard, *, _skip_validation: bool = False
+) -> dict[str, Any]:
     """Convert AgentCard to dict and inject backward compatibility fields."""
-    warn_on_missing_required_fields(
-        card, 'agent_card passed to agent_card_to_dict:'
-    )
+    if not _skip_validation:
+        validate_agent_card(card, 'agent_card passed to agent_card_to_dict:')
     # Use the schema-aware serializer so served JSON retains REQUIRED fields
     # at their defaults and explicit-presence empty messages, matching what
     # `a2a.utils.signing` signs.

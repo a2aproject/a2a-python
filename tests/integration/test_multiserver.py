@@ -26,6 +26,8 @@ from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentInterface,
+    AgentSkill,
     CancelTaskRequest,
     GetTaskRequest,
     Message,
@@ -98,7 +100,29 @@ def make_context(user: str = 'test_user') -> ServerCallContext:
 
 
 def streaming_agent_card() -> AgentCard:
-    return AgentCard(capabilities=AgentCapabilities(streaming=True))
+    return AgentCard(
+        name='Multiserver Test Agent',
+        description='Streaming agent for multiserver integration tests.',
+        version='1.0.0',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost:8000',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
+        capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='multiserver',
+                name='Multiserver',
+                description='Multiserver test skill.',
+                tags=['test'],
+            )
+        ],
+    )
 
 
 def build_send_request(

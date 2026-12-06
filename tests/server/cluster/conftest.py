@@ -18,6 +18,8 @@ from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentInterface,
+    AgentSkill,
     Message,
     Part,
     Role,
@@ -115,7 +117,29 @@ def make_context(user: str = 'test_user') -> ServerCallContext:
 
 def streaming_agent_card() -> AgentCard:
     """An AgentCard that advertises streaming support."""
-    return AgentCard(capabilities=AgentCapabilities(streaming=True))
+    return AgentCard(
+        name='Cluster Test Agent',
+        description='Test agent for cluster mode.',
+        version='1.0',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost:8000',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
+        capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='cluster',
+                name='Cluster',
+                description='Cluster skill.',
+                tags=['cluster'],
+            )
+        ],
+    )
 
 
 def build_send_request(

@@ -11,6 +11,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     GetTaskRequest,
     ListTasksRequest,
     ListTasksResponse,
@@ -186,10 +187,24 @@ class TestJSONRPCTenantIntegration:
     @pytest.fixture
     def jsonrpc_agent_card(self):
         return AgentCard(
+            name='Tenant Agent',
+            description='Tenant test agent.',
+            version='1.0',
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='tenant',
+                    name='Tenant',
+                    description='Tenant skill.',
+                    tags=['tenant'],
+                )
+            ],
             supported_interfaces=[
                 AgentInterface(
                     url='http://testserver/jsonrpc',
                     protocol_binding=TransportProtocol.JSONRPC,
+                    protocol_version='1.0',
                     tenant='my-test-tenant',
                 ),
             ],

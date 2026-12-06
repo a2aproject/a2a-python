@@ -9,7 +9,13 @@ from a2a.server.tasks.inmemory_push_notification_config_store import (
     InMemoryPushNotificationConfigStore,
 )
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-from a2a.types.a2a_pb2 import AgentCapabilities, AgentCard, Task
+from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentSkill,
+    Task,
+)
 from a2a.utils.constants import VERSION_HEADER
 from fastapi import FastAPI
 from starlette.testclient import TestClient
@@ -34,8 +40,23 @@ class DummyAgentExecutor(AgentExecutor):
 def test_app():
     agent_card = AgentCard(
         name='Test Agent',
+        description='Version header test agent.',
         version='1.0.0',
+        supported_interfaces=[
+            AgentInterface(
+                url='http://localhost/jsonrpc',
+                protocol_binding='JSONRPC',
+                protocol_version='1.0',
+            )
+        ],
         capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='v', name='V', description='Version skill.', tags=['v']
+            )
+        ],
     )
     handler = DefaultRequestHandler(
         agent_executor=DummyAgentExecutor(),

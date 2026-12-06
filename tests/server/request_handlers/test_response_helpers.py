@@ -1,4 +1,3 @@
-import logging
 import unittest
 
 from a2a.server.request_handlers.response_helpers import (
@@ -19,7 +18,16 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils.proto_utils import AgentCardValidationError
 from google.protobuf.json_format import MessageToDict
+
+
+_TEST_SKILL = AgentSkill(
+    id='skill-1',
+    name='Skill 1',
+    description='Test skill',
+    tags=['test'],
+)
 
 
 class TestResponseHelpers(unittest.TestCase):
@@ -29,6 +37,9 @@ class TestResponseHelpers(unittest.TestCase):
             description='Test Description',
             version='1.0',
             capabilities=AgentCapabilities(extended_agent_card=False),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[_TEST_SKILL],
             supported_interfaces=[
                 AgentInterface(
                     url='http://jsonrpc.v03.com',
@@ -47,6 +58,9 @@ class TestResponseHelpers(unittest.TestCase):
             description='Test Description',
             version='1.0',
             capabilities=AgentCapabilities(extended_agent_card=True),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[_TEST_SKILL],
             supported_interfaces=[
                 AgentInterface(
                     url='http://jsonrpc.v03.com',
@@ -65,6 +79,10 @@ class TestResponseHelpers(unittest.TestCase):
             name='Complex Agent',
             description='Agent with many interfaces',
             version='1.2.3',
+            capabilities=AgentCapabilities(),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[_TEST_SKILL],
             supported_interfaces=[
                 AgentInterface(
                     url='http://jsonrpc.v10.com',
@@ -146,9 +164,16 @@ class TestResponseHelpers(unittest.TestCase):
                 {'url': 'http://httpjson.v03.com', 'transport': 'HTTP+JSON'},
             ],
             'capabilities': {},
-            'defaultInputModes': [],
-            'defaultOutputModes': [],
-            'skills': [],
+            'defaultInputModes': ['text/plain'],
+            'defaultOutputModes': ['text/plain'],
+            'skills': [
+                {
+                    'id': 'skill-1',
+                    'name': 'Skill 1',
+                    'description': 'Test skill',
+                    'tags': ['test'],
+                }
+            ],
         }
 
         self.assertEqual(result, expected)
@@ -158,6 +183,10 @@ class TestResponseHelpers(unittest.TestCase):
             name='Modern Agent',
             description='Agent with only 1.0 interfaces',
             version='2.0.0',
+            capabilities=AgentCapabilities(),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[_TEST_SKILL],
             supported_interfaces=[
                 AgentInterface(
                     url='http://jsonrpc.v10.com',
@@ -173,9 +202,17 @@ class TestResponseHelpers(unittest.TestCase):
             'name': 'Modern Agent',
             'description': 'Agent with only 1.0 interfaces',
             'version': '2.0.0',
-            'defaultInputModes': [],
-            'defaultOutputModes': [],
-            'skills': [],
+            'capabilities': {},
+            'defaultInputModes': ['text/plain'],
+            'defaultOutputModes': ['text/plain'],
+            'skills': [
+                {
+                    'id': 'skill-1',
+                    'name': 'Skill 1',
+                    'description': 'Test skill',
+                    'tags': ['test'],
+                }
+            ],
             'supportedInterfaces': [
                 {
                     'url': 'http://jsonrpc.v10.com',
@@ -187,15 +224,20 @@ class TestResponseHelpers(unittest.TestCase):
 
         self.assertEqual(result, expected)
 
-    def test_agent_card_to_dict_single_interface_no_version(self) -> None:
+    def test_agent_card_to_dict_single_interface_v03(self) -> None:
         card = AgentCard(
             name='Legacy Agent',
-            description='Agent with no protocol version',
+            description='Agent with v0.3 protocol version',
             version='1.0.0',
+            capabilities=AgentCapabilities(),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[_TEST_SKILL],
             supported_interfaces=[
                 AgentInterface(
                     url='http://jsonrpc.legacy.com',
                     protocol_binding='JSONRPC',
+                    protocol_version='0.3',
                 ),
             ],
         )
@@ -204,13 +246,13 @@ class TestResponseHelpers(unittest.TestCase):
 
         expected = {
             'name': 'Legacy Agent',
-            'description': 'Agent with no protocol version',
+            'description': 'Agent with v0.3 protocol version',
             'version': '1.0.0',
             'supportedInterfaces': [
                 {
                     'url': 'http://jsonrpc.legacy.com',
                     'protocolBinding': 'JSONRPC',
-                    'protocolVersion': '',
+                    'protocolVersion': '0.3',
                 },
             ],
             # Compatibility fields (v0.3)
@@ -218,9 +260,16 @@ class TestResponseHelpers(unittest.TestCase):
             'preferredTransport': 'JSONRPC',
             'protocolVersion': '0.3',
             'capabilities': {},
-            'defaultInputModes': [],
-            'defaultOutputModes': [],
-            'skills': [],
+            'defaultInputModes': ['text/plain'],
+            'defaultOutputModes': ['text/plain'],
+            'skills': [
+                {
+                    'id': 'skill-1',
+                    'name': 'Skill 1',
+                    'description': 'Test skill',
+                    'tags': ['test'],
+                }
+            ],
         }
 
         self.assertEqual(result, expected)
@@ -429,15 +478,15 @@ if __name__ == '__main__':
 
 
 class TestAgentCardToDictRequiredFields(unittest.TestCase):
-    def test_warns_when_required_fields_are_missing(self) -> None:
-        with self.assertLogs('a2a.utils.proto_utils', logging.WARNING) as logs:
-            result = agent_card_to_dict(AgentCard(name='partial'))
-        self.assertEqual(result['name'], 'partial')
-        [message] = logs.output
+    def test_raises_when_required_fields_are_missing(self) -> None:
+        with self.assertRaises(AgentCardValidationError) as ctx:
+            agent_card_to_dict(AgentCard(name='partial'))
+        message = str(ctx.exception)
         self.assertIn('agent_card passed to agent_card_to_dict:', message)
         self.assertIn('description', message)
+        self.assertTrue(ctx.exception.errors)
 
-    def test_complete_card_does_not_warn(self) -> None:
+    def test_complete_card_succeeds(self) -> None:
         card = AgentCard(
             name='complete_agent',
             description='An agent card with all required fields.',
@@ -461,5 +510,5 @@ class TestAgentCardToDictRequiredFields(unittest.TestCase):
                 )
             ],
         )
-        with self.assertNoLogs('a2a.utils.proto_utils', logging.WARNING):
-            agent_card_to_dict(card)
+        result = agent_card_to_dict(card)
+        self.assertEqual(result['name'], 'complete_agent')
