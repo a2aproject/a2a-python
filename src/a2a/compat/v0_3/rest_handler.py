@@ -29,13 +29,11 @@ from a2a.compat.v0_3.request_handler import RequestHandler03
 from a2a.server.context import ServerCallContext
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.proto_utils import parse_lenient
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
 
 
-@trace_class(kind=SpanKind.SERVER)
 class REST03Handler:
     """Maps incoming REST-like (JSON+HTTP) requests to the appropriate request handler method and formats responses for v0.3 compatibility."""
 

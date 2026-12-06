@@ -29,7 +29,6 @@ from a2a.utils.errors import (
     InvalidRequestError,
     TaskNotFoundError,
 )
-from a2a.utils.telemetry import SpanKind, trace_class
 from a2a.utils.versions import resolve_requested_version
 
 
@@ -68,7 +67,6 @@ logger = logging.getLogger(__name__)
 TResponse = TypeVar('TResponse')
 
 
-@trace_class(kind=SpanKind.SERVER)
 class RestDispatcher:
     """Dispatches incoming REST requests to the appropriate handler methods.
 

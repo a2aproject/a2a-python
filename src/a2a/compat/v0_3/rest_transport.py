@@ -58,7 +58,6 @@ from a2a.utils._httpx_compat import (
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, MethodNotFoundError
 from a2a.utils.proto_utils import warn_on_missing_required_fields
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -73,7 +72,6 @@ def _quote_id(value: str) -> str:
     return quote(value, safe='')
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class CompatRestTransport(ClientTransport):
     """A backward compatible REST transport for A2A v0.3."""
 

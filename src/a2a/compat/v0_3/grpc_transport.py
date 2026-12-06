@@ -38,7 +38,6 @@ from a2a.compat.v0_3.extension_headers import add_legacy_extension_header
 from a2a.types import a2a_pb2
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.grpc_status import status_from_call
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -98,7 +97,6 @@ def _handle_grpc_stream_exception(
     return wrapper
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class CompatGrpcTransport(ClientTransport):
     """A backward compatible gRPC transport for A2A v0.3."""
 

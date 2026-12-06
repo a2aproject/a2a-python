@@ -18,7 +18,6 @@ from a2a.utils._async_queue_compat import (
     QueueShutDown,
     create_async_queue,
 )
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -48,7 +47,6 @@ class EventQueue(ABC):
         """Pushes an event for delivery to all consumers."""
 
 
-@trace_class(kind=SpanKind.SERVER)
 class EventQueueSource(EventQueue):
     """The Parent EventQueue.
 

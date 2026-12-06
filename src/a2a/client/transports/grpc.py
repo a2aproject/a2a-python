@@ -48,7 +48,6 @@ from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
 from a2a.utils.errors import A2A_REASON_TO_ERROR, A2AError
 from a2a.utils.grpc_status import status_from_call
 from a2a.utils.proto_utils import bad_request_to_validation_errors
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -110,7 +109,6 @@ def _handle_grpc_stream_exception(
     return wrapper
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class GrpcTransport(ClientTransport):
     """A gRPC transport for the A2A client."""
 

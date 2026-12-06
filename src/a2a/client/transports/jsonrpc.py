@@ -38,7 +38,6 @@ from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
 from a2a.utils.proto_utils import parse_lenient
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +48,6 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
 _ERROR_INFO_TYPE = 'type.googleapis.com/google.rpc.ErrorInfo'
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class JsonRpcTransport(ClientTransport):
     """A JSON-RPC transport for the A2A client."""
 
