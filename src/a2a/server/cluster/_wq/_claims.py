@@ -12,10 +12,14 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import and_, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from a2a.server.cluster._wq._codec import fail_items_stmt
+from a2a.server.cluster._wq._codec import (
+    fail_items_stmt,
+    settle_saved_live_items_stmt,
+)
 from a2a.server.cluster._wq._common import (
     MIN_RECOVERY_TIMEOUT,
     REJOINING_MESSAGE,
+    WorkItemKind,
     WorkItemState,
     alive_replicas_subquery,
     new_epoch,
@@ -281,6 +285,19 @@ class ClaimManager:
             )
             if result.rowcount != 1:  # ty:ignore[unresolved-attribute]
                 return None
+            # Live inputs already persisted to task history settle without error
+            # (A2A 1.1 §3.1.12); other accepted items get an error.
+            await session.execute(
+                settle_saved_live_items_stmt(
+                    item_model,
+                    and_(
+                        item_model.state == WorkItemState.ACCEPTED.value,
+                        item_model.task_id == task_id,
+                        item_model.kind == WorkItemKind.LIVE.value,
+                        item_model.turn_start.is_not(None),
+                    ),
+                )
+            )
             await session.execute(
                 fail_items_stmt(
                     item_model,

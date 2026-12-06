@@ -17,6 +17,7 @@ from a2a.server.cluster._wq._codec import (
     encode_error,
     encode_outcome,
     fail_items_stmt,
+    settle_saved_live_items_stmt,
 )
 from a2a.server.cluster._wq._common import (
     UNAVAILABLE_MESSAGE,
@@ -26,7 +27,11 @@ from a2a.server.cluster._wq._common import (
 )
 from a2a.server.cluster.work_queue import Admission, Outcome, WorkItem
 from a2a.server.tasks.version import TaskVersion
-from a2a.types.a2a_pb2 import CancelTaskRequest, SendMessageRequest
+from a2a.types.a2a_pb2 import (
+    CancelTaskRequest,
+    SendMessageRequest,
+    StreamError,
+)
 from a2a.utils.errors import InternalError
 
 
@@ -53,6 +58,14 @@ class MailboxManager:
         self._rt = runtime
         self._membership = membership
         self._claims = claims
+        self._turn_start_tasks: set[asyncio.Task[Any]] = set()
+
+    async def flush_turn_starts(self, timeout: float = 2.0) -> None:
+        """Waits briefly for in-flight `turn_start` writes before shutdown."""
+        pending = [t for t in self._turn_start_tasks if not t.done()]
+        if not pending:
+            return
+        await asyncio.wait(pending, timeout=timeout)
 
     async def has_pending(
         self, task_id: str, *, before_id: int | None = None
@@ -78,11 +91,11 @@ class MailboxManager:
     ) -> int:
         """Inserts one forwarded item into the mailbox table."""
         item_model = self._rt._models.item  # noqa: SLF001
-        kind = (
-            WorkItemKind.CANCEL.value
-            if isinstance(item.request, CancelTaskRequest)
-            else WorkItemKind.SEND.value
-        )
+        kind = WorkItemKind.SEND.value
+        if isinstance(item.request, CancelTaskRequest):
+            kind = WorkItemKind.CANCEL.value
+        elif item.live:
+            kind = WorkItemKind.LIVE.value
         async with self._rt._transaction() as session:  # noqa: SLF001
             result = await session.execute(
                 insert(item_model).values(
@@ -113,18 +126,26 @@ class MailboxManager:
             )
         return result.rowcount == 1  # ty:ignore[unresolved-attribute]
 
-    def watch_item(self, item_id: int, *, streaming: bool) -> Admission:
+    def watch_item(
+        self, item_id: int, *, streaming: bool, live: bool = False
+    ) -> Admission:
         """Returns an `Admission` backed by one combined, tracked row poller."""
         loop = asyncio.get_running_loop()
+        track_start = streaming or live
         turn_start: asyncio.Future[TaskVersion] | None = (
-            loop.create_future() if streaming else None
+            loop.create_future() if track_start else None
         )
+        # Only existing-task live inputs decline with StreamError(UNAVAILABLE)
+        # on admission timeout; opening a new task must fail the stream call.
+        decline_on_timeout = live and not streaming
         started = False
 
         async def poll() -> Outcome:
             nonlocal started
             started = True
-            return await self._poll_item(item_id, turn_start)
+            return await self._poll_item(
+                item_id, turn_start, decline_on_timeout=decline_on_timeout
+            )
 
         outcome: asyncio.Task[Outcome] = self._rt._spawn(poll())  # noqa: SLF001
 
@@ -137,7 +158,7 @@ class MailboxManager:
                 self._rt._spawn(self.forget_quietly(item_id))  # noqa: SLF001
 
         outcome.add_done_callback(on_done)
-        if not streaming:
+        if not track_start:
             return Admission(outcome=outcome)
         return Admission(outcome=outcome, turn_start=turn_start)
 
@@ -145,6 +166,8 @@ class MailboxManager:
         self,
         item_id: int,
         turn_start: asyncio.Future[TaskVersion] | None,
+        *,
+        decline_on_timeout: bool = False,
     ) -> Outcome:
         """Polls one forwarded item until answered, timed out, or cancelled."""
         item_model = self._rt._models.item  # noqa: SLF001
@@ -183,6 +206,12 @@ class MailboxManager:
                         functools.partial(self.withdraw, item_id)
                     )
                 ):
+                    if decline_on_timeout:
+                        return Outcome(
+                            stream_error=StreamError(
+                                code='UNAVAILABLE', message=UNAVAILABLE_MESSAGE
+                            )
+                        )
                     raise InternalError(message=UNAVAILABLE_MESSAGE)
                 await asyncio.sleep(self._rt._poll_interval)  # noqa: SLF001
         finally:
@@ -238,6 +267,17 @@ class MailboxManager:
             claim_model.replica_id == replica_id
         )
         async with self._rt._transaction() as session:  # noqa: SLF001
+            await session.execute(
+                settle_saved_live_items_stmt(
+                    item_model,
+                    and_(
+                        item_model.state == WorkItemState.ACCEPTED.value,
+                        item_model.task_id.in_(owned),
+                        item_model.kind == WorkItemKind.LIVE.value,
+                        item_model.turn_start.is_not(None),
+                    ),
+                )
+            )
             await session.execute(
                 fail_items_stmt(
                     item_model,
@@ -346,6 +386,7 @@ class MailboxManager:
                 request=request,
                 call_context=self._rt._codec.decode(row.context),  # noqa: SLF001
                 streaming=row.streaming,
+                live=row.kind == WorkItemKind.LIVE.value,
                 forwarded=True,
             )
             admission = await self._rt._require_worker().handle(item, claim)  # noqa: SLF001
@@ -356,9 +397,11 @@ class MailboxManager:
             self._answer_when_done(row.id, row.task_id, admission.outcome)
         )
         if admission.turn_start is not None:
-            self._rt._spawn(  # noqa: SLF001
+            report_task = self._rt._spawn(  # noqa: SLF001
                 self._report_turn_start(row.id, admission.turn_start)
             )
+            self._turn_start_tasks.add(report_task)
+            report_task.add_done_callback(self._turn_start_tasks.discard)
 
     async def _report_turn_start(
         self, item_id: int, turn_start: Awaitable[TaskVersion]

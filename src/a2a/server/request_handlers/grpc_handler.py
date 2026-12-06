@@ -2,7 +2,13 @@
 import logging
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Callable
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+)
+from contextlib import aclosing
 from typing import TypeVar
 
 
@@ -202,6 +208,29 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
 
         async for item in self._handle_stream(request, context, _handler):
             yield item
+
+    async def SendLiveMessage(
+        self,
+        request_iterator: AsyncIterator[a2a_pb2.StreamRequest],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterable[a2a_pb2.StreamResponse]:
+        """Handles the 'SendLiveMessage' gRPC method.
+
+        Declined requests come back in-band as a `StreamError`. Only errors
+        that make the stream unusable, such as a missing task, end the call.
+        """
+        try:
+            server_context = self._context_builder.build(context)
+            self._apply_version_metadata(context, server_context)
+            async with aclosing(
+                self.request_handler.on_send_live_message(
+                    request_iterator, server_context
+                )
+            ) as events:
+                async for event in events:
+                    yield proto_utils.to_stream_response(event)
+        except A2AError as e:
+            await self.abort_context(e, context)
 
     async def CancelTask(
         self,
@@ -429,13 +458,11 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
                 f'Unknown error type: {error}',
             )
 
-    def _build_call_context(
+    def _apply_version_metadata(
         self,
         context: grpc.aio.ServicerContext,
-        request: message.Message,
-    ) -> ServerCallContext:
-        server_context = self._context_builder.build(context)
-        server_context.tenant = getattr(request, 'tenant', '')
+        server_context: ServerCallContext,
+    ) -> None:
         requested_versions = _get_metadata_value(context, VERSION_HEADER)
         if len(requested_versions) > 1:
             raise types.InvalidRequestError(
@@ -445,4 +472,13 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
             requested_versions[0] if requested_versions else None,
             PROTOCOL_VERSION_CURRENT,
         )
+
+    def _build_call_context(
+        self,
+        context: grpc.aio.ServicerContext,
+        request: message.Message,
+    ) -> ServerCallContext:
+        server_context = self._context_builder.build(context)
+        server_context.tenant = getattr(request, 'tenant', '')
+        self._apply_version_metadata(context, server_context)
         return server_context
