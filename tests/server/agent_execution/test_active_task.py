@@ -1181,6 +1181,25 @@ class TestActiveTask:
 
         tapped_queue.task_done.assert_called_once_with()
 
+    @pytest.mark.asyncio
+    async def test_subscriber_cancelled_while_waiting_ends_its_use(
+        self,
+        active_task: ActiveTask,
+    ) -> None:
+        """Otherwise the task would never be released while idle."""
+        assert active_task.try_use()
+        await active_task._lock.acquire()
+        subscriber = asyncio.create_task(
+            anext(active_task.subscribe(in_use=True))
+        )
+        await asyncio.sleep(0)
+        subscriber.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await subscriber
+        active_task._lock.release()
+
+        assert active_task._pending_users == 0
+
 
 @pytest.mark.asyncio
 async def test_active_task_subscribe_include_initial_task():
@@ -1559,3 +1578,292 @@ async def test_active_task_start_setup_failure_closes_event_queues(
 
     assert active_task._event_queue_agent._dispatcher_task.done()
     assert active_task._event_queue_subscribers._dispatcher_task.done()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_release_if_idle_does_not_release_with_unfinished_turn() -> None:
+    """release_if_idle must not close ActiveTask during producer lock handoff."""
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+    from a2a.server.tasks.task_manager import TaskManager
+
+    store = InMemoryTaskStore()
+    tm = TaskManager(
+        task_id='t-race',
+        context_id='c-race',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+    started = asyncio.Event()
+    release_exec = asyncio.Event()
+    calls = 0
+
+    class Executor:
+        async def execute(self, ctx, q):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release_exec.wait()
+            await q.enqueue_event(
+                Task(
+                    id='t-race',
+                    context_id='c-race',
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_INPUT_REQUIRED
+                    ),
+                )
+            )
+
+        async def cancel(self, ctx, q):
+            pass
+
+    active = ActiveTask(
+        agent_executor=Executor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-race',
+        task_manager=tm,
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    try:
+        # Hold _request_lock so a queued turn gets dequeued by producer and
+        # parks on _request_lock.acquire() with an empty _request_queue.
+        await active._request_lock.acquire()
+        req = RequestContext(
+            call_context=ServerCallContext(),
+            task_id='t-race',
+            context_id='c-race',
+        )
+        # Simulate subscribe incrementing _unfinished_turns and enqueueing.
+        await active.enqueue_request(req)
+        active._unfinished_turns += 1
+        # Wait until producer has dequeued the item and is waiting on lock.
+        for _ in range(50):
+            if active._request_queue.empty():
+                break
+            await asyncio.sleep(0.01)
+        assert active._request_queue.empty()
+        # Release lock: the exact race window where queue is empty and lock is
+        # unlocked before producer resumes!
+        active._request_lock.release()
+        await active.release_if_idle()
+        assert not active.is_finished
+        assert not active._released
+        await asyncio.wait_for(started.wait(), 2)
+        release_exec.set()
+    finally:
+        await active.aclose()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'turn_ended_error',
+    ['claim_lost', 'transient_db'],
+)
+async def test_turn_ended_error_does_not_overwrite_input_required_to_failed(
+    turn_ended_error: str,
+) -> None:
+    """ClaimLostError or transient DB blip in turn_ended must keep INPUT_REQUIRED."""
+    from a2a.server.cluster.work_queue import ClaimLostError, TaskClaim
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+    from a2a.server.tasks.task_manager import TaskManager
+
+    class FaultyClaim(TaskClaim):
+        def hold(self, on_lost):
+            self._on_lost = on_lost
+
+        async def release(self, on_lost):
+            pass
+
+        async def turn_started(self):
+            pass
+
+        async def turn_ended(self):
+            if turn_ended_error == 'claim_lost':
+                raise ClaimLostError('t-inp')
+            raise RuntimeError('transient db error')
+
+    store = InMemoryTaskStore()
+    tm = TaskManager(
+        task_id='t-inp',
+        context_id='c-inp',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+
+    class InputExecutor:
+        async def execute(self, ctx, q):
+            await q.enqueue_event(
+                Task(
+                    id='t-inp',
+                    context_id='c-inp',
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_INPUT_REQUIRED
+                    ),
+                )
+            )
+
+        async def cancel(self, ctx, q):
+            pass
+
+    active = ActiveTask(
+        agent_executor=InputExecutor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-inp',
+        task_manager=tm,
+        claim=FaultyClaim(),
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    req = RequestContext(
+        call_context=ServerCallContext(),
+        task_id='t-inp',
+        context_id='c-inp',
+    )
+    with contextlib.suppress(ClaimLostError):
+        async for _ in active.subscribe(request=req):
+            pass
+    await active.aclose()
+
+    stored = await store.get('t-inp', ServerCallContext())
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_claim_ensure_active_fences_mid_turn_writes() -> None:
+    """A claim failing ensure_active() blocks mid-turn store writes."""
+    from a2a.server.cluster.work_queue import ClaimLostError, TaskClaim
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+    from a2a.server.tasks.task_manager import TaskManager
+
+    class FencedClaim(TaskClaim):
+        def __init__(self) -> None:
+            self.active = True
+
+        def hold(self, on_lost):
+            pass
+
+        async def release(self, on_lost):
+            pass
+
+        async def turn_started(self):
+            pass
+
+        async def turn_ended(self):
+            pass
+
+        async def ensure_active(self):
+            if not self.active:
+                raise ClaimLostError('t-fence')
+
+    claim = FencedClaim()
+    store = InMemoryTaskStore()
+    tm = TaskManager(
+        task_id='t-fence',
+        context_id='c-fence',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+
+    class TwoStepExecutor:
+        async def execute(self, ctx, q):
+            await q.enqueue_event(
+                Task(
+                    id='t-fence',
+                    context_id='c-fence',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                )
+            )
+            await asyncio.sleep(0.05)
+            claim.active = False
+            await q.enqueue_event(
+                TaskStatusUpdateEvent(
+                    task_id='t-fence',
+                    context_id='c-fence',
+                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                )
+            )
+
+        async def cancel(self, ctx, q):
+            pass
+
+    active = ActiveTask(
+        agent_executor=TwoStepExecutor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-fence',
+        task_manager=tm,
+        claim=claim,
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    req = RequestContext(
+        call_context=ServerCallContext(),
+        task_id='t-fence',
+        context_id='c-fence',
+    )
+    with pytest.raises(ClaimLostError):
+        async for _ in active.subscribe(request=req):
+            pass
+    await active.aclose()
+
+    stored = await store.get('t-fence', ServerCallContext())
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_cancel_fallback_stamps_timestamp_and_preserves_status_message() -> (
+    None
+):
+    """Fallback CANCELED write stamps timestamp and moves prior status.message to history."""
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+    from a2a.server.tasks.task_manager import TaskManager
+    from a2a.server.tasks.version import TaskVersion
+    from a2a.types.a2a_pb2 import Part, Role
+
+    store = InMemoryTaskStore()
+    prior_msg = Message(
+        message_id='agent-prompt',
+        role=Role.ROLE_AGENT,
+        parts=[Part(text='need more info')],
+    )
+    await store.save(
+        Task(
+            id='t-can',
+            context_id='c-can',
+            status=TaskStatus(
+                state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                message=prior_msg,
+            ),
+        ),
+        prev_version=TaskVersion.MISSING,
+        context=ServerCallContext(),
+    )
+    tm = TaskManager(
+        task_id='t-can',
+        context_id='c-can',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+
+    class NoopExecutor:
+        async def execute(self, ctx, q):
+            pass
+
+        async def cancel(self, ctx, q):
+            pass
+
+    active = ActiveTask(
+        agent_executor=NoopExecutor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-can',
+        task_manager=tm,
+    )
+    active._is_finished.set()
+    result = await active.cancel(ServerCallContext())
+    assert result.status.state == TaskState.TASK_STATE_CANCELED
+    assert result.status.HasField('timestamp')
+    assert not result.status.HasField('message')
+    assert [m.message_id for m in result.history] == ['agent-prompt']
+    await active.aclose()

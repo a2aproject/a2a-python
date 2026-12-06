@@ -36,6 +36,7 @@ Data Flow and Event Handling:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import uuid
@@ -51,13 +52,16 @@ if TYPE_CHECKING:
 
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.work_queue import TaskClaim
     from a2a.server.context import ServerCallContext
+    from a2a.server.events.event_queue import StoredEvent
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationSender,
     )
     from a2a.server.tasks.task_manager import TaskManager
 
 from a2a.server.cluster.event_stream import VersionedEvent
+from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
 from a2a.server.events.event_queue import (
     AsyncQueue,
     Event,
@@ -66,12 +70,15 @@ from a2a.server.events.event_queue import (
     create_async_queue,
 )
 from a2a.server.tasks import PushNotificationEvent
+from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_store import ConcurrentTaskModificationError
+from a2a.server.tasks.version import TaskVersion
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -88,6 +95,15 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 
+
+# INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
+__all__ = [
+    'INTERRUPTED_TASK_STATES',
+    'TERMINAL_TASK_STATES',
+    'ActiveTask',
+    'ActiveTaskReleasedError',
+    'EventConsumer',
+]
 
 logger = logging.getLogger(__name__)
 
@@ -110,34 +126,34 @@ class _RequestStarted:
     def __init__(self, request_id: uuid.UUID, request_context: RequestContext):
         self.request_id = request_id
         self.request_context = request_context
+        # The task version before the turn's first event.
+        self.version = TaskVersion.MISSING
 
 
 class _RequestCompleted:
     def __init__(self, request_id: uuid.UUID):
         self.request_id = request_id
+        # Set by the consumer: the task version after the turn's last event.
+        self.version = TaskVersion.MISSING
 
 
-async def send_push_notification(
-    push_sender: PushNotificationSender | None,
-    task_id: str,
-    event: PushNotificationEvent,
-) -> None:
-    """Sends a push notification for `event`; failures are logged, not raised."""
-    if push_sender is None or not task_id:
-        return
-    logger.debug('Sending push notification for task %s', task_id)
-    try:
-        await push_sender.send_notification(task_id, event)
-    except Exception:
-        # Push delivery is best-effort: a sender failure must not fail the
-        # task or disturb the event stream. This guard is defense-in-depth on
-        # top of the boundary inside BasePushNotificationSender, and also
-        # protects against custom PushNotificationSender implementations.
-        logger.exception(
-            'Push notification sender raised for task %s; ignoring the '
-            'failure.',
-            task_id,
-        )
+class ActiveTaskReleasedError(UnsupportedOperationError):
+    """The `ActiveTask` was released while idle, before the caller attached.
+
+    Callers that get the task from `ActiveTaskRegistry.get_or_create` hold it
+    with `try_use` and never see this; a new request gets a new `ActiveTask`.
+    """
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f'Task {task_id} is already completed.')
+
+
+def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
+    status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+    status.timestamp.FromDatetime(datetime.now(timezone.utc))
+    return TaskStatusUpdateEvent(
+        task_id=task.id, context_id=task.context_id, status=status
+    )
 
 
 class EventConsumer:
@@ -178,6 +194,12 @@ class EventConsumer:
                 'Consumer[%s]: Event queue shut down',
                 self.active_task._task_id,
             )
+        except ClaimLostError:
+            logger.warning(
+                'Consumer[%s]: Lost task claim; stopping without failing task',
+                self.active_task._task_id,
+            )
+            self.active_task._on_claim_lost()
         except Exception as e:
             logger.exception('Consumer[%s]: Failed', self.active_task._task_id)
 
@@ -190,12 +212,20 @@ class EventConsumer:
             try:
                 async with self.active_task._write_lock:
                     updated_task = await self._write_failed_status()
+            except ClaimLostError:
+                logger.warning(
+                    'Consumer[%s]: Lost task claim before writing FAILED',
+                    self.active_task._task_id,
+                )
+                self.active_task._on_claim_lost()
+                return
             finally:
                 # Subscribers must always hear about the failure, or the
                 # request waiting on them never returns.
-                await self._enqueue_to_subscribers(
-                    cast('Event', error), updated_task
-                )
+                if not self.active_task._claim_lost:
+                    await self._enqueue_to_subscribers(
+                        cast('Event', error), updated_task
+                    )
 
     async def _write_failed_status(self) -> Task | None:
         """Records FAILED once a failure ends the event stream.
@@ -209,6 +239,7 @@ class EventConsumer:
           already reached a terminal state: nothing is written.
         - Otherwise: the existing task is marked FAILED.
         """
+        await self.active_task._claim.ensure_active()
         task_manager = self.active_task._task_manager
         task = await task_manager.get_task()
         if task is None and self.producer_failed:
@@ -218,6 +249,7 @@ class EventConsumer:
             task.status.state = TaskState.TASK_STATE_FAILED
             task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
             await task_manager.save_task_event(task)
+            await self.active_task._publish(task)
             await send_push_notification(
                 self.active_task._push_sender, task.id, task
             )
@@ -227,25 +259,36 @@ class EventConsumer:
             return None
         # Stamped with the failure time, which DatabaseTaskStore also uses for
         # last_updated.
-        status = TaskStatus(state=TaskState.TASK_STATE_FAILED)
-        status.timestamp.FromDatetime(datetime.now(timezone.utc))
-        handled_event = TaskStatusUpdateEvent(
-            task_id=task.id,
-            context_id=task.context_id,
-            status=status,
-        )
-        try:
-            # Not _handle_task_event: that validates what the agent sent, and
-            # this write must land even after the agent replied with a Message.
-            await self._handle_task_modification_event(handled_event)
-        except ConcurrentTaskModificationError:
-            # Another writer advanced the task; keep its state.
-            self.active_task._task_manager.invalidate()
-            return None
-        await send_push_notification(
-            self.active_task._push_sender, task.id, handled_event
-        )
-        return await task_manager.get_task()
+        for _ in range(_MAX_APPEND_ATTEMPTS):
+            status = TaskStatus(state=TaskState.TASK_STATE_FAILED)
+            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            handled_event = TaskStatusUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                status=status,
+            )
+            try:
+                # Not _handle_task_event: that validates what the agent sent, and
+                # this write must land even after the agent replied with a Message.
+                await self._handle_task_modification_event(handled_event)
+            except ConcurrentTaskModificationError:
+                # Another writer advanced the task; reload and retry unless
+                # it is already terminal or interrupted.
+                self.active_task._task_manager.invalidate()
+                task = await task_manager.get_task()
+                if not task or task.status.state in (
+                    TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
+                ):
+                    return None
+                continue
+            await self.active_task._publish(handled_event)
+            await send_push_notification(
+                self.active_task._push_sender, task.id, handled_event
+            )
+            return await task_manager.get_task()
+        # Still conflicting after retries; leave turn_running=True for recovery.
+        self.active_task._failed_status_unwritten = True
+        return None
 
     async def _process_event(self, event: Event) -> None:
         async with self.active_task._write_lock:
@@ -255,6 +298,10 @@ class EventConsumer:
             await self.active_task._event_queue_subscribers.close(
                 immediate=False
             )
+        elif isinstance(event, _RequestCompleted) and not self.fenced:
+            # release_if_idle checks _write_lock.locked(), so run it outside
+            # the write lock once the turn has finished cleanly.
+            await self.active_task.release_if_idle()
 
     async def _process_event_locked(self, event: Event) -> bool:
         """Applies `event`; True if another writer had finished the task."""
@@ -273,7 +320,7 @@ class EventConsumer:
             task = await self.active_task._task_manager.get_task()
             if task is not None and task.status.state in TERMINAL_TASK_STATES:
                 self.fenced = True
-                await self._enqueue_to_subscribers(task, task)
+                await self._enqueue_to_subscribers(task, task, publish=False)
                 producer = self.active_task._producer_task
                 if producer is not None and not producer.done():
                     producer.cancel()
@@ -290,6 +337,9 @@ class EventConsumer:
         )
         if isinstance(event, _RequestCompleted):
             self.active_task._request_lock.release()
+            self.active_task._unfinished_turns = max(
+                0, self.active_task._unfinished_turns - 1
+            )
         self.active_task._event_queue_agent.task_done()
 
     async def _process_event_inner(self, event: Event) -> None:
@@ -306,8 +356,25 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
-            self.active_task._request_lock.release()
-            self.active_task.schedule_idle_release()
+            # The agent queue is FIFO, so every event of the turn is saved.
+            event.version = self.active_task._task_manager.current_version
+            try:
+                await self.active_task._claim.turn_ended()
+            except ClaimLostError:
+                raise
+            except Exception:
+                # Every event of the turn is already persisted; do not mark a
+                # healthy task FAILED because clearing turn_running blipped.
+                logger.warning(
+                    'Consumer[%s]: Recording turn_ended failed',
+                    self.active_task._task_id,
+                    exc_info=True,
+                )
+            finally:
+                self.active_task._request_lock.release()
+                self.active_task._unfinished_turns = max(
+                    0, self.active_task._unfinished_turns - 1
+                )
         elif isinstance(event, _RequestStarted):
             logger.debug(
                 'Consumer[%s]: Request started', self.active_task._task_id
@@ -397,6 +464,7 @@ class EventConsumer:
         return task
 
     async def _handle_initial_task(self, event: Task) -> None:
+        await self.active_task._claim.ensure_active()
         existing_task = await self.active_task._task_manager.get_task()
         if existing_task:
             logger.error(
@@ -412,6 +480,7 @@ class EventConsumer:
         | TaskArtifactUpdateEvent
         | PushNotificationEvent,
     ) -> None:
+        await self.active_task._claim.ensure_active()
         if (
             isinstance(event, TaskStatusUpdateEvent)
             and not self.active_task._task_created.is_set()
@@ -453,7 +522,11 @@ class EventConsumer:
         self.active_task._request_queue.shutdown(immediate=True)
 
     async def _enqueue_to_subscribers(
-        self, event: Event, updated_task: Task | None
+        self,
+        event: Event,
+        updated_task: Task | None,
+        *,
+        publish: bool = True,
     ) -> None:
         if updated_task is not None:
             updated_task_copy = Task()
@@ -473,16 +546,8 @@ class EventConsumer:
         )
 
         # Fan out to other replicas
-        stream = self.active_task._event_stream
-        if stream is not None and isinstance(event, Event):
-            version = self.active_task._task_manager.current_version
-            versioned_event = VersionedEvent(event=event, version=version)
-            task_id = self.active_task._task_id
-            await stream.publish(
-                task_id,
-                versioned_event,
-                context=self.active_task._task_manager._call_context,
-            )
+        if publish and isinstance(event, Event):
+            await self.active_task._publish(event)
 
         self.active_task._event_queue_agent.task_done()
 
@@ -513,7 +578,7 @@ class ActiveTask:
         push_sender: PushNotificationSender | None = None,
         on_cleanup: Callable[[ActiveTask], None] | None = None,
         event_stream: TaskEventStream | None = None,
-        interrupted_task_timeout: float | None = None,
+        claim: TaskClaim = LOCAL_CLAIM,
     ) -> None:
         """Initializes the ActiveTask.
 
@@ -527,8 +592,8 @@ class ActiveTask:
                         the task from the ActiveTaskRegistry.
             event_stream: Optional cross-replica stream; applied events are
                         published to it so other replicas can observe them.
-            interrupted_task_timeout: Optional seconds after which an idle
-                        interrupted task is finished; ``None`` disables it.
+            claim: This replica's ownership of the task. The agent is
+                        stopped if another replica takes the task over.
         """
         # --- Core Dependencies ---
         self._agent_executor = agent_executor
@@ -541,9 +606,19 @@ class ActiveTask:
         self._push_sender = push_sender
         self._on_cleanup = on_cleanup
         self._event_stream = event_stream
-        self._interrupted_task_timeout = interrupted_task_timeout
-        # Pending timer that releases a task parked in an interrupted state.
-        self._idle_release_task: asyncio.Task[None] | None = None
+        self._claim = claim
+        self._claim_released = False
+        self._claim_lost = False
+        self._failed_status_unwritten = False
+        claim.hold(self._on_claim_lost)
+        # Set when the task is released while idle; see release_if_idle().
+        self._released = False
+        # Callers that got this ActiveTask but have not subscribed yet.
+        self._pending_users = 0
+        # Turns enqueued onto _request_queue whose consumer completion has not
+        # finished yet; prevents release_if_idle() during the handoff window
+        # between producer.get() and producer._request_lock.acquire().
+        self._unfinished_turns = 0
 
         # --- Synchronization Primitives ---
         # `_lock` protects structural lifecycle changes: start(), subscribe() counting,
@@ -583,6 +658,11 @@ class ActiveTask:
     def task_id(self) -> str:
         """The ID of the task."""
         return self._task_id
+
+    @property
+    def version(self) -> TaskVersion:
+        """The task version after the last event this replica saved or read."""
+        return self._task_manager.current_version
 
     @property
     def is_finished(self) -> bool:
@@ -662,6 +742,7 @@ class ActiveTask:
                 await self._event_queue_subscribers.close(immediate=True)
                 if self._reference_count == 0 and self._on_cleanup:
                     self._on_cleanup(self)
+                await self._release_claim()
                 raise
 
             # Spawn the background tasks that drive the lifecycle.
@@ -696,39 +777,44 @@ class ActiveTask:
                     sender_context,
                 ) = await self._request_queue.get()
                 await self._request_lock.acquire()
-                # Drop the cached snapshot and re-read to pick
-                # up state another replica may have advanced.
-                async with self._write_lock:
-                    # TODO: Should we create task manager every time?
-                    self._task_manager._call_context = (
-                        request_context.call_context
-                    )
-                    self._task_manager.invalidate()
-                    task = await self._task_manager.get_task()
-                # In cluster mode another replica may have finished the task
-                # while this one waited for input.
-                if (
-                    self._event_stream is not None
-                    and task is not None
-                    and task.status.state in TERMINAL_TASK_STATES
-                ):
-                    raise UnsupportedOperationError(
-                        message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
-                    )
-                request_context.current_task = task
-
-                logger.debug(
-                    'Producer[%s]: Executing agent task %s',
-                    self._task_id,
-                    request_context.current_task,
-                )
-
+                if self._released or self._claim_lost:
+                    self._request_lock.release()
+                    self._request_queue.task_done()
+                    break
                 try:
-                    await self._event_queue_agent.enqueue_event(
-                        cast(
-                            'Event',
-                            _RequestStarted(request_id, request_context),
+                    # Drop the cached snapshot and re-read to pick
+                    # up state another replica may have advanced.
+                    async with self._write_lock:
+                        # TODO: Should we create task manager every time?
+                        self._task_manager._call_context = (
+                            request_context.call_context
                         )
+                        self._task_manager.invalidate()
+                        task = await self._task_manager.get_task()
+                    # In cluster mode another replica may have finished the task
+                    # while this one waited for input.
+                    if (
+                        self._event_stream is not None
+                        and task is not None
+                        and task.status.state in TERMINAL_TASK_STATES
+                    ):
+                        raise UnsupportedOperationError(
+                            message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+                        )
+                    request_context.current_task = task
+                    await self._claim.turn_started()
+                    started = _RequestStarted(request_id, request_context)
+                    # Read here: the consumer may have nothing cached yet.
+                    started.version = self._task_manager.current_version
+
+                    logger.debug(
+                        'Producer[%s]: Executing agent task %s',
+                        self._task_id,
+                        request_context.current_task,
+                    )
+
+                    await self._event_queue_agent.enqueue_event(
+                        cast('Event', started)
                     )
                     # Awaiting the child task propagates producer cancellation.
                     await sender_context.run(
@@ -752,6 +838,15 @@ class ActiveTask:
         except QueueShutDown:
             logger.debug('Producer[%s]: Queue shut down', self._task_id)
 
+        except ClaimLostError:
+            # Another replica owns the task now; failing it here could
+            # overwrite that replica's work.
+            self._claim_lost = True
+            logger.warning(
+                'Producer[%s]: Another replica took the task over',
+                self._task_id,
+            )
+
         except Exception as e:
             logger.exception(
                 'Producer[%s]: Execution failed',
@@ -762,10 +857,13 @@ class ActiveTask:
             await self._event_queue_agent.enqueue_event(cast('Event', e))
 
         finally:
-            self._request_queue.shutdown(immediate=True)
-            await self._event_queue_agent.close(immediate=False)
-            await self._event_queue_subscribers.close(immediate=False)
+            await self._close_producer_queues()
             logger.debug('Producer[%s]: Completed', self._task_id)
+
+    async def _close_producer_queues(self) -> None:
+        self._request_queue.shutdown(immediate=True)
+        await self._event_queue_agent.close(immediate=False)
+        await self._event_queue_subscribers.close(immediate=False)
 
     async def _run_consumer(self) -> None:
         """Consumes events from the agent and updates system state."""
@@ -773,9 +871,20 @@ class ActiveTask:
             await EventConsumer(self).run()
         finally:
             self._is_finished.set()
-            self.cancel_idle_release()
+            self._unfinished_turns = 0
             self._request_queue.shutdown(immediate=True)
             await self._event_queue_agent.close(immediate=True)
+            await self._event_queue_subscribers.close(immediate=False)
+            # A turn that failed or was cancelled never sent _RequestCompleted.
+            # When the claim was lost (or FAILED could not be persisted), keep
+            # turn_running=True so recovery/takeover still fails the task.
+            if (
+                self._request_lock.locked()
+                and not self._claim_lost
+                and not self._failed_status_unwritten
+            ):
+                with contextlib.suppress(Exception):
+                    await self._claim.turn_ended()
 
             if self._producer_task and not self._producer_task.done():
                 try:
@@ -794,14 +903,22 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0912, PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0913, PLR0915
         self,
         *,
         request: RequestContext | None = None,
         include_initial_task: bool = False,
         replace_status_update_with_task: bool = False,
+        in_use: bool = False,
+        on_turn_start: Callable[[TaskVersion], None] | None = None,
+        on_turn_end: Callable[[TaskVersion], None] | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Creates a queue tap and yields events as they are produced.
+
+        With `in_use`, the caller's `try_use` ends once the subscription is
+        attached. `on_turn_start` gets the task version before the first
+        saved event of `request`'s turn, and `on_turn_end` the version after
+        its last one, just before the subscription ends.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -810,8 +927,9 @@ class ActiveTask:
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
 
-        self.cancel_idle_release()
-        async with self._lock:
+        async with self._lock_ending_use(in_use):
+            if self._released:
+                raise ActiveTaskReleasedError(self._task_id)
             if self._is_finished.is_set():
                 raise UnsupportedOperationError(
                     f'Task {self._task_id} is already completed.'
@@ -822,16 +940,33 @@ class ActiveTask:
                 self._task_id,
                 self._reference_count,
             )
+            tapped_queue = None
+            try:
+                # Passive observers (request is None) can be evicted if they
+                # fall behind so they cannot wedge dispatch. Request-driving
+                # subscriptions must never be silently evicted mid-turn.
+                tapped_queue = await self._event_queue_subscribers.tap(
+                    evict_on_full=(request is None)
+                )
+                if request is not None:
+                    request_id = await self.enqueue_request(request)
+                    self._unfinished_turns += 1
+                else:
+                    request_id = None
+            except QueueShutDown:
+                # The task finished between the checks above and now.
+                self._reference_count -= 1
+                if tapped_queue is not None:
+                    await tapped_queue.close(immediate=True)
+                raise UnsupportedOperationError(
+                    f'Task {self._task_id} is already completed.'
+                ) from None
 
-        # evict_on_full=True: a subscriber that falls behind is dropped, so it
-        # cannot wedge dispatch for the others. See _deliver_to_sink().
-        tapped_queue = await self._event_queue_subscribers.tap(
-            evict_on_full=True
-        )
-        request_id = await self.enqueue_request(request) if request else None
         # The tap may still receive events the snapshot already includes.
         snapshot_generation = 0
-
+        # A request queued behind a running turn must not take that turn's
+        # events, such as its final state, as its own.
+        own_turn_started = request_id is None
         try:
             if include_initial_task:
                 logger.debug(
@@ -883,6 +1018,8 @@ class ActiveTask:
                                 'Subscriber[%s]: Request completed',
                                 self._task_id,
                             )
+                            if on_turn_end is not None:
+                                on_turn_end(event.version)
                             return
                         continue
                     elif isinstance(event, _RequestStarted):
@@ -890,6 +1027,13 @@ class ActiveTask:
                             'Subscriber[%s]: Request started',
                             self._task_id,
                         )
+                        if event.request_id == request_id:
+                            own_turn_started = True
+                            if on_turn_start is not None:
+                                on_turn_start(event.version)
+                        continue
+                    if not own_turn_started:
+                        tapped_queue.task_done()
                         continue
                     if _included_in_snapshot(event, snapshot_generation):
                         tapped_queue.task_done()
@@ -899,6 +1043,8 @@ class ActiveTask:
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
+                    if request_id is not None and self._claim_lost:
+                        raise ClaimLostError(self._task_id) from None
                     break
         finally:
             logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
@@ -907,7 +1053,34 @@ class ActiveTask:
                 self._reference_count -= 1
             # Evaluate if this was the last subscriber on a finished task.
             await self._maybe_cleanup()
-            self.schedule_idle_release()
+            await self.release_if_idle()
+
+    @contextlib.asynccontextmanager
+    async def _lock_ending_use(
+        self, in_use: bool
+    ) -> AsyncGenerator[None, None]:
+        """Holds `_lock`, ending the caller's `try_use` once it is taken.
+
+        The `try_use` ends even if the caller is cancelled while waiting,
+        or the task would never be released.
+        """
+        try:
+            await self._lock.acquire()
+        finally:
+            if in_use:
+                self.stop_using()
+        try:
+            yield
+        finally:
+            should_cleanup = (
+                in_use
+                and self._is_finished.is_set()
+                and self._reference_count == 0
+                and self._pending_users == 0
+            )
+            self._lock.release()
+            if should_cleanup:
+                await self._maybe_cleanup()
 
     async def cancel(
         self,
@@ -917,10 +1090,7 @@ class ActiveTask:
         """Cancels the running active task.
 
         The returned task carries a terminal state, which is written to the
-        task store. That write is not guaranteed to reach an active subscriber
-        stream: by the time cancel writes it the event queues may already be
-        closed, so a client that was streaming may have to re-read the task to
-        observe the terminal state.
+        task store and sent to every stream of the task.
 
         Concurrency Guarantee:
         Uses `_lock` to ensure we don't attempt to cancel a producer that is
@@ -929,47 +1099,33 @@ class ActiveTask:
         """
         logger.debug('Cancel[%s]: Cancelling task', self._task_id)
 
-        # TODO: Conflicts with call_context on the pending request.
-        self._task_manager._call_context = call_context
-
-        task = await self._task_manager.get_task()
-        request_context = RequestContext(
-            call_context=call_context,
-            request=request,
-            task_id=self._task_id,
-            context_id=task.context_id if task else None,
-            task=task,
-        )
-
+        producer = None
         async with self._lock:
+            # TODO: Conflicts with call_context on the pending request.
+            self._task_manager._call_context = call_context
+            task = await self._task_manager.get_task()
+            request_context = RequestContext(
+                call_context=call_context,
+                request=request,
+                task_id=self._task_id,
+                context_id=task.context_id if task else None,
+                task=task,
+            )
             if not self._is_finished.is_set() and self._producer_task:
+                producer = self._producer_task
                 logger.debug(
                     'Cancel[%s]: Cancelling producer task', self._task_id
                 )
-                # Await the executor's cancel before cancelling the producer,
-                # so the component that owns the task's terminal state can
-                # still write to the still-open event queue. Cancelling the
-                # producer first can tear the queue down first and drop that
-                # write. Mirrors the V1 handler ordering. The producer cancel
-                # is in a finally so it still runs when executor.cancel() raises
-                # a BaseException such as asyncio.CancelledError, which
-                # `except Exception` does not catch; otherwise the producer
-                # would leak as a pending task. Cancelling after
-                # _mark_task_as_failed also keeps the FAILED write ahead of the
-                # queue teardown, so it is not dropped as QueueShutDown.
-                #
-                # Residual: if executor.cancel() raises a BaseException (e.g.
-                # asyncio.CancelledError), it propagates out of cancel() from
-                # the finally before the _is_finished.wait() and the CANCELED
-                # write below, leaving the task non-terminal with no producer
-                # behind it. This is not the #1170 silent-success shape (the
-                # caller receives the exception), and it is recoverable: a
-                # later cancel() takes the else branch and reaches the
-                # terminal write.
                 try:
                     await self._agent_executor.cancel(
                         request_context, self._event_queue_agent
                     )
+                    if task is not None:
+                        # Saved by the consumer, so streams see it. Dropped
+                        # if the executor already ended the task.
+                        await self._event_queue_agent.enqueue_event(
+                            _canceled_event(task)
+                        )
                 except Exception as e:
                     logger.exception(
                         'Cancel[%s]: Agent cancel failed', self._task_id
@@ -986,6 +1142,10 @@ class ActiveTask:
                     self._producer_task,
                 )
 
+        if producer is not None:
+            await asyncio.gather(producer, return_exceptions=True)
+            # A producer cancelled before it first ran never closed its queues.
+            await self._close_producer_queues()
         await self._is_finished.wait()
         async with self._write_lock:
             self._task_manager._call_context = call_context
@@ -1000,13 +1160,14 @@ class ActiveTask:
         that cancelled is never left polling a live task. Another replica
         may write in between; the close-out then applies to its state.
         """
-        while True:
+        for _ in range(_MAX_APPEND_ATTEMPTS):
             self._task_manager.invalidate()
             task = await self._task_manager.get_task()
             if not task:
                 raise RuntimeError('Task should have been created')
             if task.status.state in TERMINAL_TASK_STATES:
                 return task
+            await self._claim.ensure_active()
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
             status.timestamp.FromDatetime(datetime.now(timezone.utc))
             event = TaskStatusUpdateEvent(
@@ -1020,8 +1181,13 @@ class ActiveTask:
                 continue
             if cancelled is None:
                 raise RuntimeError('Task should have been created')
+            # The queues are closed by now, so this write is published here.
+            await self._publish(event)
             await send_push_notification(self._push_sender, cancelled.id, event)
             return cancelled
+        raise InternalError(
+            message=f'Task {self._task_id} could not be cancelled due to concurrent modifications'
+        )
 
     async def append_client_message(
         self,
@@ -1043,6 +1209,7 @@ class ActiveTask:
                 request_context = self._task_manager._call_context
                 self._task_manager._call_context = call_context
                 try:
+                    await self._claim.ensure_active()
                     self._task_manager.invalidate()
                     task = await self._task_manager.get_task()
                     if task is None:
@@ -1057,7 +1224,8 @@ class ActiveTask:
                                 task.id, if_generation_match, task.generation
                             )
                         try:
-                            return (
+                            prev_gen = task.generation
+                            updated = (
                                 await self._task_manager.append_client_message(
                                     message
                                 )
@@ -1065,6 +1233,16 @@ class ActiveTask:
                         except ConcurrentTaskModificationError:
                             # Another replica wrote in between; re-check.
                             continue
+                        if updated.generation != prev_gen:
+                            await self._publish(
+                                TaskMessageUpdateEvent(
+                                    task_id=updated.id,
+                                    context_id=updated.context_id,
+                                    message=message,
+                                    generation=updated.generation,
+                                )
+                            )
+                        return updated
                 finally:
                     self._task_manager._call_context = request_context
             # Finished elsewhere: this copy has nothing left to run.
@@ -1075,6 +1253,20 @@ class ActiveTask:
             )
         raise InternalError(
             message=f'Task {self._task_id} kept changing; message not saved'
+        )
+
+    async def _publish(self, event: StoredEvent) -> None:
+        """Sends a saved event to other replicas."""
+        stream = self._event_stream
+        if stream is None:
+            return
+        versioned_event = VersionedEvent(
+            event=event, version=self._task_manager.current_version
+        )
+        await stream.publish(
+            self._task_id,
+            versioned_event,
+            context=self._task_manager._call_context,
         )
 
     async def aclose(self) -> None:
@@ -1103,7 +1295,6 @@ class ActiveTask:
         # tasks, because their teardown re-acquires it.
         async with self._lock:
             self._is_finished.set()
-            self.cancel_idle_release()
             background_tasks = [
                 task
                 for task in (self._producer_task, self._consumer_task)
@@ -1119,6 +1310,7 @@ class ActiveTask:
                 # CancelledError is a BaseException, so it is excluded here.
                 if isinstance(result, Exception):
                     logger.error('Error during aclose', exc_info=result)
+        await self._release_claim()
 
     async def _finish_stale(self) -> None:
         """Stops a copy whose task reached a terminal state elsewhere."""
@@ -1126,55 +1318,73 @@ class ActiveTask:
             self._is_finished.set()
             self._request_queue.shutdown(immediate=True)
 
-    def schedule_idle_release(self) -> None:
-        """(Re)starts the timer that releases a parked interrupted task."""
-        if self._interrupted_task_timeout is None or self._is_finished.is_set():
-            return
-        self.cancel_idle_release()
-        self._idle_release_task = asyncio.create_task(
-            self._release_when_idle(self._interrupted_task_timeout),
-            name=f'idle-release:{self._task_id}',
-        )
+    def try_use(self) -> bool:
+        """Keeps the task from being released until `stop_using` is called.
 
-    def cancel_idle_release(self) -> None:
-        """Stops the timer that releases a parked interrupted task, if any."""
-        if self._idle_release_task is not None:
-            self._idle_release_task.cancel()
-            self._idle_release_task = None
+        Returns False if it was already released or finished.
+        """
+        if self._is_finished.is_set():
+            return False
+        self._pending_users += 1
+        return True
 
-    async def _release_when_idle(self, timeout: float) -> None:
-        """Finishes the task if it is still parked after `timeout` seconds."""
-        try:
-            await asyncio.sleep(timeout)
-            # Read before `_lock` so the checks and release below cannot suspend.
-            task = await self._task_manager.get_task()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                'ActiveTask[%s]: Idle release check failed', self._task_id
-            )
-            return
+    def stop_using(self) -> None:
+        """Ends a `try_use`."""
+        self._pending_users -= 1
+
+    async def release_if_idle(self) -> None:
+        """Finishes the task if nothing uses it, so its claim is given up.
+
+        Idle means no turn is running or waiting and no subscriber is
+        attached. A follow-up recreates the `ActiveTask` from the store.
+        """
         async with self._lock:
-            if (
-                task is None
-                or task.status.state not in INTERRUPTED_TASK_STATES
-                or self._is_finished.is_set()
-                # The consumer holds one reference; more means subscribers.
-                or self._reference_count != 1
-                or self._request_lock.locked()
-                # A client message is being saved and its turn follows.
-                or self._write_lock.locked()
-                or not self._request_queue.empty()
-            ):
+            if self._is_finished.is_set():
+                # A caller (e.g. cancel close-out) may have held _pending_users
+                # while the consumer exited; trigger deferred cleanup now.
+                should_cleanup = (
+                    self._reference_count == 0 and self._pending_users == 0
+                )
+            else:
+                should_cleanup = False
+                if (
+                    self._producer_task is None
+                    # The consumer holds one reference; more means subscribers.
+                    or self._reference_count != 1
+                    or self._pending_users
+                    or self._unfinished_turns
+                    or self._request_lock.locked()
+                    # A client message is being saved and its turn follows.
+                    or self._write_lock.locked()
+                    or not self._request_queue.empty()
+                ):
+                    return
+                logger.debug(
+                    'ActiveTask[%s]: Releasing idle task', self._task_id
+                )
+                self._released = True
+                self._is_finished.set()
+                self._request_queue.shutdown(immediate=True)
                 return
-            logger.debug(
-                'ActiveTask[%s]: Releasing task parked in %s',
-                self._task_id,
-                TaskState.Name(task.status.state),
-            )
-            self._is_finished.set()
-            self._request_queue.shutdown(immediate=True)
+        if should_cleanup:
+            await self._maybe_cleanup()
+
+    def _on_claim_lost(self) -> None:
+        """Stops the agent: another replica has taken the task over."""
+        logger.warning(
+            'ActiveTask[%s]: Another replica took over the task',
+            self._task_id,
+        )
+        self._claim_lost = True
+        self._is_finished.set()
+        self._request_queue.shutdown(immediate=True)
+        if self._producer_task is not None:
+            self._producer_task.cancel()
+
+    async def _release_claim(self) -> None:
+        if not self._claim_released:
+            self._claim_released = True
+            await self._claim.release(self._on_claim_lost)
 
     async def _maybe_cleanup(self) -> None:
         """Triggers cleanup if task is finished and has no subscribers.
@@ -1191,13 +1401,16 @@ class ActiveTask:
                 self._is_finished.is_set(),
             )
 
-            if (
+            if not (
                 self._is_finished.is_set()
                 and self._reference_count == 0
-                and self._on_cleanup
+                and self._pending_users == 0
             ):
+                return
+            if self._on_cleanup:
                 logger.debug('Cleanup[%s]: Triggering cleanup', self._task_id)
                 self._on_cleanup(self)
+        await self._release_claim()
 
     async def _mark_task_as_failed(self, exception: Exception) -> Task | None:
         logger.debug('Marking task %s as failed: %s', self._task_id, exception)

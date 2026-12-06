@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import warnings
 
+from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
@@ -14,12 +16,23 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
-from a2a.server.agent_execution.active_task import send_push_notification
+from a2a.server.agent_execution.active_task import (
+    ActiveTaskReleasedError,
+)
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
 )
-from a2a.server.cluster.event_stream import VersionedEvent
+from a2a.server.cluster.recovery import fail_task
+from a2a.server.cluster.work_queue import (
+    Admission,
+    ClaimLostError,
+    InMemoryWorkQueue,
+    Outcome,
+    TaskClaim,
+    WorkItem,
+    WorkQueue,
+)
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
@@ -27,10 +40,12 @@ from a2a.server.request_handlers.request_handler import (
     validate,
     validate_request_params,
 )
+from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.version import TaskVersion
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -77,23 +92,21 @@ from a2a.utils.task import (
 
 if TYPE_CHECKING:
     from collections.abc import (
-        AsyncGenerator,
         AsyncIterator,
         Awaitable,
         Callable,
+        Coroutine,
     )
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.active_task import ActiveTask
-    from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
     from a2a.server.events import Event
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
-        StoredTask,
         TaskStore,
-        TaskVersion,
     )
 
 
@@ -116,10 +129,11 @@ def _long_poll_done(task: Task, generation: int) -> bool:
 class DefaultRequestHandler(RequestHandler):
     """Default request handler for all incoming requests.
 
-    ``interrupted_task_timeout`` releases the `ActiveTask` of a task idle in
-    ``input-required`` or ``auth-required`` after that many seconds; a
-    follow-up recreates it from the store. ``None`` (default) never releases;
-    any other value must be greater than 0.
+    ``work_queue`` decides which replica runs a task and delivers every
+    message and cancel for it there. The default, `InMemoryWorkQueue`, runs
+    everything in this process. Several replicas sharing a `TaskStore` and an
+    ``event_stream`` need a shared queue such as `DatabaseWorkQueue`, or two
+    replicas can run the same task at once.
 
     ``plugins`` selects the plugin manager whose hooks run for this handler.
     It defaults to the global manager (`a2a.plugins.get_global()`) at
@@ -163,20 +177,24 @@ class DefaultRequestHandler(RequestHandler):
         | None = validate_push_notification_url,
         validate_input_modes: bool = False,
         event_stream: TaskEventStream | None = None,
-        interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
         validate_required_extensions: bool = True,
         long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
+        work_queue: WorkQueue | None = None,
+        interrupted_task_timeout: float | None = None,
     ) -> None:
-        if (
-            interrupted_task_timeout is not None
-            and interrupted_task_timeout <= 0
-        ):
-            raise ValueError('interrupted_task_timeout must be greater than 0.')
         if long_poll_timeout <= 0:
             raise ValueError('long_poll_timeout must be greater than 0.')
         self._long_poll_timeout = long_poll_timeout
         self._change_notifier = TaskChangeNotifier()
+        if interrupted_task_timeout is not None:
+            message = (
+                'interrupted_task_timeout is deprecated and ignored in '
+                'DefaultRequestHandler: idle tasks are now released '
+                'immediately once no turn or subscriber holds them.'
+            )
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+            logger.warning(message)
         self._plugins: PluginManager = (
             plugins if plugins is not None else get_global()
         )
@@ -191,6 +209,27 @@ class DefaultRequestHandler(RequestHandler):
         self.extended_agent_card = extended_agent_card
         self.extended_card_modifier = extended_card_modifier
         self._event_stream = event_stream
+        if (
+            work_queue is not None
+            and not isinstance(work_queue, InMemoryWorkQueue)
+            and event_stream is None
+        ):
+            raise ValueError(
+                'A shared work_queue requires an event_stream for cross-replica '
+                'streaming and fencing'
+            )
+        if (
+            not isinstance(task_store, InMemoryTaskStore)
+            and event_stream is not None
+            and work_queue is None
+        ):
+            message = (
+                'An event_stream was configured without a shared work_queue; '
+                'single-replica InMemoryWorkQueue will be used, which is '
+                'unsafe across multiple replicas.'
+            )
+            warnings.warn(message, stacklevel=2)
+            logger.warning(message)
         validate_agent_card(
             agent_card, 'agent_card passed to DefaultRequestHandler:'
         )
@@ -215,10 +254,12 @@ class DefaultRequestHandler(RequestHandler):
             task_store=self.task_store,
             push_sender=self._push_sender,
             event_stream=self._event_stream,
-            interrupted_task_timeout=interrupted_task_timeout,
             plugins=self._plugins,
             change_notifier=self._change_notifier,
         )
+        self._background_tasks: set[asyncio.Task] = set()
+        self._work_queue = work_queue or InMemoryWorkQueue()
+        self._work_queue.register(_Worker(self))
 
     @property
     def plugins(self) -> PluginManager:
@@ -249,11 +290,48 @@ class DefaultRequestHandler(RequestHandler):
     async def aclose(self) -> None:
         """Shuts down the handler, draining all active tasks.
 
-        Drains the ``ActiveTaskRegistry`` so a server shutdown leaves no
+        Closes the work queue first: a shared queue fails the turns still
+        running here and hands this replica's tasks to the others. Then
+        drains the ``ActiveTaskRegistry`` so a server shutdown leaves no
         pending ``asyncio.Task``. Intended to be wired into an ASGI
         ``lifespan`` / ``on_shutdown`` hook. Safe to call multiple times.
         """
-        await self._active_task_registry.aclose()
+        try:
+            await self._work_queue.aclose()
+        finally:
+            try:
+                await self._active_task_registry.aclose()
+            finally:
+                background = list(self._background_tasks)
+                for task in background:
+                    task.cancel()
+                await asyncio.gather(*background, return_exceptions=True)
+
+    async def _recover(
+        self, task_id: str, context: ServerCallContext, reason: str
+    ) -> None:
+        """Fails a task whose turn stopped before it ended."""
+        failed = await fail_task(
+            self.task_store,
+            task_id,
+            context,
+            reason=reason,
+            push_sender=self._push_sender,
+            event_stream=self._event_stream,
+        )
+        if failed is not None:
+            self._change_notifier.notify(task_id)
+            if self._plugins.has_task_hooks:
+                await self._plugins.on_task_event(
+                    TaskEventInfo(
+                        task_id=task_id,
+                        from_state=failed.previous_state,
+                        to_state=TaskState.TASK_STATE_FAILED,
+                        event=failed.event,
+                        task=failed.task,
+                        context=context,
+                    )
+                )
 
     @server_plugin_hooks('get_task')
     @validate_request_params
@@ -394,208 +472,221 @@ class DefaultRequestHandler(RequestHandler):
         params: CancelTaskRequest,
         context: ServerCallContext,
     ) -> Task | None:
-        task_id = params.id
-
         # Owner-scoped read of the current state
-        stored = await self.task_store.get(task_id, context)
+        stored = await self.task_store.get(params.id, context)
         if stored is None:
             raise TaskNotFoundError
-
         # Terminal tasks, including already cancelled ones, are not cancelable.
         if stored.task.status.state in TERMINAL_TASK_STATES:
             raise TaskNotCancelableError
 
-        # This replica holds the task, running or waiting for input.
-        if await self._active_task_registry.get(task_id) is not None:
-            return await self._cancel_local(params, context)
+        admission = await self._work_queue.submit(
+            WorkItem(task_id=params.id, request=params, call_context=context)
+        )
+        outcome = await cast('Awaitable[Outcome]', admission.outcome)
+        return cast('Task', outcome.result)
 
-        # Running on another replica (or nowhere): record CANCELED in shared
-        # state; the owner sees the version bump on its next save and aborts.
-        return await self._cancel_remote(task_id, context)
-
-    async def _cancel_local(
-        self, params: CancelTaskRequest, context: ServerCallContext
-    ) -> Task:
-        try:
-            active_task = await self._active_task_registry.get_or_create(
-                params.id, call_context=context, create_task_if_missing=False
-            )
+    async def _handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+        """Runs one work item on the replica that owns its task."""
+        if isinstance(item.request, CancelTaskRequest):
             try:
-                result = await active_task.cancel(context, request=params)
-            finally:
-                # get_or_create stopped the timer; a failed cancel leaves the task parked.
-                active_task.schedule_idle_release()
-        except UnsupportedOperationError as e:
-            raise TaskNotCancelableError from e
-
-        if isinstance(result, Message):
+                active_task = await self._active_task_registry.get_or_create(
+                    item.task_id, call_context=item.call_context, claim=claim
+                )
+            except UnsupportedOperationError as e:
+                raise TaskNotCancelableError from e
+            except ClaimLostError as e:
+                raise InternalError(
+                    message='Task ownership was lost during cancellation'
+                ) from e
+            guard = _UseGuard(active_task)
+            return Admission(
+                outcome=self._as_future(
+                    self._cancel(active_task, item, guard), guard
+                )
+            )
+        try:
+            active_task, request_context = await self._activate(item, claim)
+        except ClaimLostError as e:
             raise InternalError(
-                message='Cancellation returned a message instead of a task.'
-            )
-
-        return result
-
-    async def _cancel_remote(
-        self, task_id: str, context: ServerCallContext
-    ) -> Task:
-        """Writes CANCELED for a task this replica does not run.
-
-        The cancel is applied to the task as stored at write time, so it
-        never overwrites a change it has not seen and takes the next
-        generation. The replica running the task sees the new version on its
-        next save and stops.
-        """
-        written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
-
-        def cancel(current: Task) -> TaskStatusUpdateEvent | None:
-            written.clear()
-            if current.status.state in TERMINAL_TASK_STATES:
-                return None
-            from_state = current.status.state
-            current.status.state = TaskState.TASK_STATE_CANCELED
-            current.generation += 1
-            event = TaskStatusUpdateEvent(
-                task_id=task_id,
-                context_id=current.context_id,
-                status=current.status,
-                generation=current.generation,
-            )
-            written.append((from_state, event))
-            return event
-
-        stored = await self.task_store.update(task_id, cancel, context=context)
-        if stored is None:
-            raise TaskNotFoundError
-        if not written:
-            if stored.task.status.state == TaskState.TASK_STATE_CANCELED:
-                return stored.task
-            raise TaskNotCancelableError
-        from_state, event = written[0]
-        await self._publish_remote_write(stored, from_state, event, context)
-        return stored.task
-
-    async def _publish_remote_write(
-        self,
-        stored: StoredTask,
-        from_state: TaskState,
-        event: TaskStatusUpdateEvent,
-        context: ServerCallContext,
-    ) -> None:
-        """Notifies everything TaskManager would after a write it did not make."""
-        task_id = stored.task.id
-        self._change_notifier.notify(task_id)
-        if self._plugins.has_task_hooks:
-            await self._plugins.on_task_event(
-                TaskEventInfo(
-                    task_id=task_id,
-                    from_state=from_state,
-                    to_state=stored.task.status.state,
-                    event=event,
-                    task=stored.task,
-                    context=context,
+                message='Task ownership was lost during execution'
+            ) from e
+        guard = _UseGuard(active_task)
+        if item.streaming and not item.forwarded:
+            return Admission(
+                events=_GuardedStream(
+                    guard,
+                    self._send_events(
+                        active_task, request_context, item.request, guard
+                    ),
                 )
             )
-        if self._event_stream is not None:
-            versioned_event = VersionedEvent(
-                event=event, version=stored.version
-            )
-            await self._event_stream.publish(
-                task_id,
-                versioned_event,
-                context=context,
-            )
-        await send_push_notification(self._push_sender, task_id, event)
-
-    def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
-        if task_id != event_task_id:
-            logger.error(
-                'Agent generated task_id=%s does not match the RequestContext task_id=%s.',
-                event_task_id,
-                task_id,
-            )
-            raise InternalError(message='Task ID mismatch in agent response')
-
-    async def _setup_active_task(
-        self,
-        params: SendMessageRequest,
-        call_context: ServerCallContext,
-    ) -> tuple[ActiveTask, RequestContext]:
-        validate_history_length(params.configuration)
-        if self._validate_input_modes:
-            validate_input_modes(params.message, self._agent_card)
-
-        original_task_id = params.message.task_id or None
-        original_context_id = params.message.context_id or None
-
-        if original_task_id:
-            stored = await self.task_store.get(original_task_id, call_context)
-            if stored is None:
-                raise TaskNotFoundError(f'Task {original_task_id} not found')
-            task = stored.task
-            # Agents must reject a message whose contextId differs from that
-            # of the task it names.
-            if original_context_id and task.context_id != original_context_id:
-                raise InvalidParamsError(
-                    message=(
-                        f'Context {original_context_id} does not match '
-                        f'context {task.context_id} of task {original_task_id}'
-                    )
+        if not item.streaming:
+            return Admission(
+                outcome=self._as_future(
+                    self._send_outcome(
+                        active_task, request_context, item, guard
+                    ),
+                    guard,
                 )
-            # Agents must infer the contextId from the task when the message
-            # names only a taskId.
-            original_context_id = original_context_id or task.context_id
-
-        # Build context to resolve or generate missing IDs
-        request_context = await self._request_context_builder.build(
-            params=params,
-            task_id=original_task_id,
-            context_id=original_context_id,
-            # We will get the task when we have to process the request to avoid concurrent read/write issues.
-            task=None,
-            context=call_context,
+            )
+        turn_start = asyncio.get_running_loop().create_future()
+        return Admission(
+            outcome=self._as_future(
+                self._stream_bounds(
+                    active_task, request_context, turn_start, guard
+                ),
+                guard,
+            ),
+            turn_start=turn_start,
         )
 
-        task_id = cast('str', request_context.task_id)
-        context_id = cast('str', request_context.context_id)
+    def _as_future(
+        self,
+        coro: Coroutine[Any, Any, Outcome],
+        guard: _UseGuard | None = None,
+    ) -> asyncio.Task:
+        """Runs `coro` in the background, so a forwarded item can be acked."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
 
+        def on_done(done: asyncio.Task) -> None:
+            self._background_tasks.discard(done)
+            if guard is not None and guard.release():
+                release = asyncio.create_task(
+                    guard.active_task.release_if_idle()
+                )
+                self._background_tasks.add(release)
+                release.add_done_callback(self._background_tasks.discard)
+
+        task.add_done_callback(on_done)
+        return task
+
+    async def _cancel(
+        self, active_task: ActiveTask, item: WorkItem, guard: _UseGuard
+    ) -> Outcome:
+        request = cast('CancelTaskRequest', item.request)
+        try:
+            result = await active_task.cancel(
+                item.call_context, request=request
+            )
+        except UnsupportedOperationError as e:
+            raise TaskNotCancelableError from e
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during cancellation'
+            ) from e
+        finally:
+            guard.release()
+            # A failed cancel can leave a task that waits for input idle.
+            await active_task.release_if_idle()
+        return Outcome(result=result)
+
+    async def _validate_send(
+        self, params: SendMessageRequest, call_context: ServerCallContext
+    ) -> str:
+        """Checks a send request and returns the ID of the task it targets.
+
+        A new task gets its ID here, on the replica that received the
+        request, so the queue can route it before any agent runs.
+        """
+        validate_history_length(params.configuration)
         if self._push_config_store and params.configuration.HasField(
             'task_push_notification_config'
         ):
             await self._reject_unsafe_push_url(
                 params.configuration.task_push_notification_config.url
             )
-            await self._push_config_store.set_info(
-                task_id,
-                params.configuration.task_push_notification_config,
-                call_context,
-            )
+        if self._validate_input_modes:
+            validate_input_modes(params.message, self._agent_card)
 
-        active_task = await self._active_task_registry.get_or_create(
-            task_id,
-            context_id=context_id,
-            call_context=call_context,
-            create_task_if_missing=True,
-            initial_message=request_context.message,
+        task_id = params.message.task_id
+        if task_id:
+            stored = await self.task_store.get(task_id, call_context)
+            if stored is None:
+                raise TaskNotFoundError(f'Task {task_id} not found')
+            task = stored.task
+            # Agents must reject a message whose contextId differs from that
+            # of the task it names.
+            context_id = params.message.context_id
+            if context_id and task.context_id != context_id:
+                raise InvalidParamsError(
+                    message=(
+                        f'Context {context_id} does not match '
+                        f'context {task.context_id} of task {task_id}'
+                    )
+                )
+            # Agents must infer the contextId from the task when the message
+            # names only a taskId.
+            params.message.context_id = task.context_id
+            if task.status.state in TERMINAL_TASK_STATES:
+                raise UnsupportedOperationError(
+                    message=f'Task {task_id} is in terminal state: '
+                    f'{TaskState.Name(task.status.state)}'
+                )
+            return task_id
+
+        # Resolves the IDs the same way the request context of the turn will.
+        # Pass a copy so `params.message.task_id` stays empty for new tasks;
+        # `_activate` uses that to distinguish new tasks from follow-ups.
+        probe = SendMessageRequest()
+        probe.CopyFrom(params)
+        request_context = await self._request_context_builder.build(
+            params=probe, context=call_context
+        )
+        return cast('str', request_context.task_id)
+
+    async def _activate(
+        self, item: WorkItem, claim: TaskClaim
+    ) -> tuple[ActiveTask, RequestContext]:
+        """Builds the turn's request context and the task's `ActiveTask`."""
+        params = cast('SendMessageRequest', item.request)
+        is_followup = bool(params.message.task_id)
+        request_context = await self._request_context_builder.build(
+            params=params,
+            task_id=item.task_id,
+            context_id=params.message.context_id or None,
+            # We will get the task when we have to process the request to avoid concurrent read/write issues.
+            task=None,
+            context=item.call_context,
         )
 
-        if original_task_id:
-            # A follow-up is saved before its turn starts, so the
-            # precondition and the terminal check see the task as it is now,
-            # and a rejected message changes nothing. ifGenerationMatch is
-            # ignored for a new task.
-            config = params.configuration
-            try:
+        active_task = await self._active_task_registry.get_or_create(
+            item.task_id,
+            context_id=request_context.context_id,
+            call_context=item.call_context,
+            create_task_if_missing=True,
+            initial_message=request_context.message,
+            claim=claim,
+        )
+
+        try:
+            if is_followup:
+                # A follow-up is saved before its turn starts, so the
+                # precondition and the terminal check see the task as it is now,
+                # and a rejected message changes nothing. ifGenerationMatch is
+                # ignored for a new task.
+                config = params.configuration
                 await active_task.append_client_message(
                     params.message,
                     config.if_generation_match
                     if config.HasField('if_generation_match')
                     else None,
-                    call_context,
+                    item.call_context,
                 )
-            except BaseException:
-                # get_or_create stopped the idle timer and no turn follows.
-                active_task.schedule_idle_release()
-                raise
+
+            if self._push_config_store and params.configuration.HasField(
+                'task_push_notification_config'
+            ):
+                await self._push_config_store.set_info(
+                    item.task_id,
+                    params.configuration.task_push_notification_config,
+                    item.call_context,
+                )
+        except BaseException:
+            active_task.stop_using()
+            await active_task.release_if_idle()
+            raise
 
         return active_task, request_context
 
@@ -607,69 +698,155 @@ class DefaultRequestHandler(RequestHandler):
         params: SendMessageRequest,
         context: ServerCallContext,
     ) -> Message | Task:
-        active_task, request_context = await self._setup_active_task(
-            params, context
+        task_id = await self._validate_send(params, context)
+        admission = await self._work_queue.submit(
+            WorkItem(task_id=task_id, request=params, call_context=context)
         )
-        task_id = cast('str', request_context.task_id)
+        outcome = await cast('Awaitable[Outcome]', admission.outcome)
+        return cast('Message | Task', outcome.result)
 
+    async def _send_outcome(
+        self,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        item: WorkItem,
+        guard: _UseGuard,
+    ) -> Outcome:
+        """Runs a unary send on the owner and returns its result."""
+        params = cast('SendMessageRequest', item.request)
+        task_id = item.task_id
         result: Message | Task | None = None
+        started: list[TaskVersion] = []
+        ended: list[TaskVersion] = []
 
-        async for raw_event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-            replace_status_update_with_task=True,
-        ):
-            event = raw_event
-            logger.debug(
-                'Processing[%s] event [%s] %s',
-                params.message.task_id,
-                type(event).__name__,
-                event,
+        try:
+            events = active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+                replace_status_update_with_task=True,
+                in_use=guard.take(),
+                on_turn_start=started.append,
+                on_turn_end=ended.append,
             )
-            if isinstance(event, Task) and (
-                params.configuration.return_immediately
-                or event.status.state
-                in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
-            ):
-                self._validate_task_id_match(task_id, event.id)
-                result = event
-                # A FAILED task may be followed by a producer exception. Keep
-                # the task as the fallback result, but let the subscription
-                # surface that exception or finish the current request.
-                if (
-                    params.configuration.return_immediately
-                    or event.status.state != TaskState.TASK_STATE_FAILED
-                ):
-                    # AgentExecutor will continue to run in the background
-                    # when return_immediately is set.
-                    break
+            async with aclosing(events):
+                async for event in events:
+                    logger.debug(
+                        'Processing[%s] event [%s] %s',
+                        task_id,
+                        type(event).__name__,
+                        event,
+                    )
+                    if isinstance(event, Message):
+                        result = event
+                        # Do NOT break here as Message is supposed to be the only
+                        # event in "Message-only" interaction.
+                        # ActiveTask consumer (see active_task.py) validates the event
+                        # stream and raises InvalidAgentResponseError if more events
+                        # are pushed after a Message.
+                    elif isinstance(event, Task) and (
+                        params.configuration.return_immediately
+                        or event.status.state
+                        in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
+                    ):
+                        self._validate_task_id_match(task_id, event.id)
+                        result = event
+                        # A FAILED task may be followed by a producer exception. Keep
+                        # the task as the fallback result, but let the subscription
+                        # surface that exception or finish the current request.
+                        if (
+                            params.configuration.return_immediately
+                            or event.status.state != TaskState.TASK_STATE_FAILED
+                        ):
+                            # AgentExecutor will continue to run in the background
+                            # when return_immediately is set.
+                            break
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
 
-            if isinstance(event, Message):
-                result = event
-                # Do NOT break here as Message is supposed to be the only
-                # event in "Message-only" interaction.
-                # ActiveTask consumer (see active_task.py) validates the event
-                # stream and raises InvalidAgentResponseError if more events are
-                # pushed after a Message.
-
+        if not started:
+            raise _ended_before_turn(task_id)
         if result is None:
             if not active_task.task_created:
                 # A silent executor means get_task() would block forever.
                 raise InvalidAgentResponseError(
                     message='Agent execution produced no events'
                 )
-            logger.debug('Missing result for task %s', request_context.task_id)
-            result = await active_task.get_task()
+            task = await active_task.get_task()
+            if not ended and task.status.state not in (
+                TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
+            ):
+                raise InternalError(
+                    message='Task stream ended before the turn completed'
+                )
+            logger.debug('Missing result for task %s', task_id)
+            result = task
 
         if isinstance(result, Task):
             result = apply_history_length(result, params.configuration)
 
-        logger.debug(
-            'Returning result for task %s: %s',
-            request_context.task_id,
-            result,
+        logger.debug('Returning result for task %s: %s', task_id, result)
+        return Outcome(result=result)
+
+    async def _stream_bounds(
+        self,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        turn_start: asyncio.Future[TaskVersion],
+        guard: _UseGuard,
+    ) -> Outcome:
+        """Runs a streaming send forwarded from another replica.
+
+        Reports where the turn starts in `turn_start` as soon as it starts,
+        and returns where it ends, so that replica streams the shared log.
+        """
+        reply: Message | None = None
+        produced_event = False
+        start_versions: list[TaskVersion] = []
+        end_versions: list[TaskVersion] = []
+
+        def started(version: TaskVersion) -> None:
+            start_versions.append(version)
+            if not turn_start.done():
+                turn_start.set_result(version)
+
+        try:
+            async for event in active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+                in_use=guard.take(),
+                on_turn_start=started,
+                on_turn_end=end_versions.append,
+            ):
+                produced_event = True
+                if isinstance(event, Message):
+                    reply = event
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            if not turn_start.done():
+                turn_start.cancel()
+            if guard.release():
+                await active_task.release_if_idle()
+
+        if not start_versions:
+            raise _ended_before_turn(request_context.task_id or '')
+        if reply is not None:
+            return Outcome(result=reply)
+        if not produced_event and not active_task.task_created:
+            raise InvalidAgentResponseError(
+                message='Agent execution produced no events'
+            )
+        return Outcome(
+            start_version=start_versions[0],
+            end_version=end_versions[0] if end_versions else None,
         )
-        return result
 
     @server_plugin_hooks('send_message_streaming')
     @validate_request_params
@@ -683,36 +860,105 @@ class DefaultRequestHandler(RequestHandler):
         params: SendMessageRequest,
         context: ServerCallContext,
     ) -> AsyncGenerator[Event, None]:
-        active_task, request_context = await self._setup_active_task(
-            params, context
+        task_id = await self._validate_send(params, context)
+        # Read before the owner can write, so a forwarded turn is not missed.
+        stored = await self.task_store.get(task_id, context)
+        snapshot_version = stored.version if stored else TaskVersion.MISSING
+        admission = await self._work_queue.submit(
+            WorkItem(
+                task_id=task_id,
+                request=params,
+                call_context=context,
+                streaming=True,
+            )
         )
+        if admission.events is not None:
+            async with aclosing(admission.events) as events:
+                async for event in events:
+                    yield event
+            return
 
+        async for event in self._forwarded_events(
+            task_id, snapshot_version, admission, params, context
+        ):
+            yield event
+
+    async def _send_events(
+        self,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        params: SendMessageRequest,
+        guard: _UseGuard,
+    ) -> AsyncGenerator[Event, None]:
         task_id = cast('str', request_context.task_id)
 
         produced_event = False
-        async for event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-        ):
-            produced_event = True
-            # Do NOT break here as we rely on AgentExecutor to yield control.
-            # ActiveTask consumer (see active_task.py) validates the event
-            # stream and raises InvalidAgentResponseError on misbehaving agents:
-            #   - an event after a Message
-            #   - Message after entering task mode
-            #   - an event after a terminal state
-            if isinstance(event, Task):
-                self._validate_task_id_match(task_id, event.id)
-                yield apply_history_length(event, params.configuration)
-            else:
-                yield event
+        started: list[TaskVersion] = []
+        try:
+            async for event in active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+                in_use=guard.take(),
+                on_turn_start=started.append,
+            ):
+                produced_event = True
+                # Do NOT break here as we rely on AgentExecutor to yield control.
+                # ActiveTask consumer (see active_task.py) validates the event
+                # stream and raises InvalidAgentResponseError on misbehaving agents:
+                #   - an event after a Message
+                #   - Message after entering task mode
+                #   - an event after a terminal state
+                if isinstance(event, Task):
+                    self._validate_task_id_match(task_id, event.id)
+                    yield apply_history_length(event, params.configuration)
+                else:
+                    yield event
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            guard.release()
+            await active_task.release_if_idle()
 
+        if not started:
+            raise _ended_before_turn(task_id)
         if not produced_event and not active_task.task_created:
             # A silent executor would otherwise end the stream without the
             # Task or Message it must start with.
             raise InvalidAgentResponseError(
                 message='Agent execution produced no events'
             )
+
+    async def _forwarded_events(
+        self,
+        task_id: str,
+        snapshot_version: TaskVersion,
+        admission: Admission,
+        params: SendMessageRequest,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[Event, None]:
+        """Streams a turn that runs on another replica.
+
+        The log is read from the version seen before the item was submitted,
+        so nothing the owner writes is missed. Events of turns queued before
+        this one are skipped once the owner reports where this turn starts.
+        """
+        if self._event_stream is None:
+            raise UnsupportedOperationError(
+                message='Streaming a task run by another replica needs an '
+                'event_stream'
+            )
+        subscription = self._stream_subscribe(
+            self._event_stream, task_id, snapshot_version, context
+        )
+        async with aclosing(_turn_events(subscription, admission)) as events:
+            async for event in events:
+                if isinstance(event, Task):
+                    self._validate_task_id_match(task_id, event.id)
+                    yield apply_history_length(event, params.configuration)
+                else:
+                    yield event
 
     @server_plugin_hooks('create_task_push_notification_config')
     @validate_request_params
@@ -790,18 +1036,9 @@ class DefaultRequestHandler(RequestHandler):
         context: ServerCallContext,
     ) -> AsyncGenerator[Event, None]:
         task_id = params.id
-
-        stored = await self.task_store.get(task_id, context)
-        if stored is None:
-            raise TaskNotFoundError
-        task, snapshot_version = stored.task, stored.version
-
-        # A terminal task cannot be resubscribed to (nothing further to stream).
-        if task.status.state in TERMINAL_TASK_STATES:
-            raise UnsupportedOperationError(
-                message=f'Task {task_id} is in terminal state: '
-                f'{TaskState.Name(task.status.state)}'
-            )
+        task, snapshot_version = await self._reload_non_terminal_task(
+            task_id, context
+        )
 
         stream = self._event_stream
         if (
@@ -827,28 +1064,76 @@ class DefaultRequestHandler(RequestHandler):
         if stream is None:
             # Single-process mode
             active = await self._active_task_registry.get_or_create(
-                task_id, call_context=context, create_task_if_missing=False
+                task_id, call_context=context
             )
-            async for event in active.subscribe(include_initial_task=True):
+            async for event in self._subscribe_with_guard(active):
                 yield event
             return
 
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
         local = await self._active_task_registry.get(task_id)
-        if local is not None:
-            async for event in local.subscribe(include_initial_task=True):
-                yield event
-            return
+        if local is not None and local.try_use():
+            yielded_any = False
+            try:
+                async for event in self._subscribe_with_guard(local):
+                    yielded_any = True
+                    yield event
+            except (ActiveTaskReleasedError, UnsupportedOperationError):
+                if yielded_any:
+                    raise
+                task, snapshot_version = await self._reload_non_terminal_task(
+                    task_id, context
+                )
+            else:
+                return
 
         # Not running here: serve the snapshot and tail the remote stream.
+        async for event in self._subscribe_remote(
+            task_id, task, snapshot_version, stream, context
+        ):
+            yield event
+
+    async def _subscribe_with_guard(
+        self, active_task: ActiveTask
+    ) -> AsyncGenerator[Event, None]:
+        guard = _UseGuard(active_task)
+        try:
+            async for event in active_task.subscribe(
+                include_initial_task=True, in_use=guard.take()
+            ):
+                yield event
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
+
+    async def _reload_non_terminal_task(
+        self, task_id: str, context: ServerCallContext
+    ) -> tuple[Task, TaskVersion]:
+        stored = await self.task_store.get(task_id, context)
+        if stored is None:
+            raise TaskNotFoundError
+        if stored.task.status.state in TERMINAL_TASK_STATES:
+            raise UnsupportedOperationError(
+                message=f'Task {task_id} is in terminal state: '
+                f'{TaskState.Name(stored.task.status.state)}'
+            )
+        return stored.task, stored.version
+
+    async def _subscribe_remote(
+        self,
+        task_id: str,
+        task: Task,
+        snapshot_version: TaskVersion,
+        stream: TaskEventStream,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[Event, None]:
+        """Serves a resubscription for a task running on another replica."""
         yield task
-        subscription = stream.subscribe(
-            task_id,
-            after=snapshot_version,
-            context=context,
+        subscription_gen = self._stream_subscribe(
+            stream, task_id, snapshot_version, context
         )
         async for event in self._tail_events(
-            subscription,
+            subscription_gen,
             after=snapshot_version,
             current_generation=task.generation,
         ):
@@ -886,6 +1171,24 @@ class DefaultRequestHandler(RequestHandler):
                         and event.generation >= current_generation
                     ):
                         return
+
+    def _stream_subscribe(
+        self,
+        stream: TaskEventStream,
+        task_id: str,
+        after: TaskVersion,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        return stream.subscribe(task_id, after=after, context=context)
+
+    def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
+        if task_id != event_task_id:
+            logger.error(
+                'Agent generated task_id=%s does not match the RequestContext task_id=%s.',
+                event_task_id,
+                task_id,
+            )
+            raise InternalError(message='Task ID mismatch in agent response')
 
     @server_plugin_hooks('list_task_push_notification_configs')
     @validate_request_params
@@ -968,3 +1271,242 @@ class DefaultRequestHandler(RequestHandler):
             )
 
         return extended_card
+
+
+def _reached_end(outcome: asyncio.Future[Outcome], last: TaskVersion) -> bool:
+    if (
+        not outcome.done()
+        or outcome.cancelled()
+        or outcome.exception() is not None
+    ):
+        return False
+    end_version = outcome.result().end_version
+    return end_version is not None and (
+        end_version == last or not end_version.is_after(last)
+    )
+
+
+async def _turn_events(  # noqa: PLR0912
+    subscription: AsyncGenerator[VersionedEvent, None],
+    admission: Admission,
+) -> AsyncGenerator[Event, None]:
+    """Yields the log events of a turn that runs on another replica.
+
+    Nothing is yielded until the owner reports where the turn starts: until
+    then the log holds turns queued before this one. Events are then passed
+    on as they arrive, up to the version where the turn ended. A turn that
+    did not end on its own, e.g. because it was cancelled, is read up to a
+    final or interrupted state.
+    """
+    log = _LogReader(subscription)
+    outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
+        cast('Awaitable[Outcome]', admission.outcome)
+    )
+    try:
+        start = await log.hold_until(
+            cast('Awaitable[TaskVersion]', admission.turn_start), outcome
+        )
+        if start is None:
+            # The turn ended before its start was reported. Raises if it
+            # never started.
+            end = await outcome
+            if end.start_version is None:
+                # The agent replied with a Message, which never reaches the log.
+                if end.result is not None:
+                    yield end.result
+                return
+            start = end.start_version
+        log.drop_through(start)
+        last = start
+        while True:
+            versioned = await log.next_or(outcome)
+            if versioned is None:
+                end = outcome.result()
+                if end.result is not None and end.end_version is None:
+                    # The agent replied with a direct Message after turn_start.
+                    yield end.result
+                    return
+                if _reached_end(outcome, last):
+                    return
+                versioned = await log.next()
+            if not versioned.version.is_after(start):
+                # From an earlier turn, read after this turn's start was known.
+                continue
+            last = versioned.version
+            if isinstance(versioned.event, TaskMessageUpdateEvent):
+                # Client message updates are not sent on 1.0 streams.
+                continue
+            yield versioned.event
+            if _is_final(versioned.event):
+                if (
+                    outcome.done()
+                    and not outcome.cancelled()
+                    and outcome.exception() is not None
+                ):
+                    outcome.result()
+                return
+            if _reached_end(outcome, last):
+                return
+    finally:
+        outcome.cancel()
+        await asyncio.gather(outcome, return_exceptions=True)
+        await log.aclose()
+
+
+def _ended_before_turn(task_id: str) -> UnsupportedOperationError:
+    return UnsupportedOperationError(
+        message=f'Task {task_id} ended before this message was processed'
+    )
+
+
+def _is_final(event: Event) -> bool:
+    return isinstance(event, Message) or (
+        isinstance(event, TaskStatusUpdateEvent | Task)
+        and event.status.state
+        in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
+    )
+
+
+class _UseGuard:
+    """Releases an `ActiveTask.try_use()` hold at most once."""
+
+    def __init__(self, active_task: ActiveTask) -> None:
+        self.active_task = active_task
+        self._held = True
+
+    def take(self) -> bool:
+        """Transfers the hold to `ActiveTask.subscribe(..., in_use=True)`."""
+        if not self._held:
+            return False
+        self._held = False
+        return True
+
+    def release(self) -> bool:
+        """Releases the hold if still owned. Returns True if released now."""
+        if not self._held:
+            return False
+        self._held = False
+        self.active_task.stop_using()
+        return True
+
+
+class _GuardedStream(AsyncGenerator['Event', None]):
+    """Releases `_UseGuard` on `aclose()` even if iteration never started."""
+
+    def __init__(
+        self, guard: _UseGuard, inner: AsyncGenerator[Event, None]
+    ) -> None:
+        self._guard = guard
+        self._inner = inner
+
+    async def asend(self, value: None) -> Event:
+        return await self._inner.asend(value)
+
+    async def athrow(
+        self,
+        typ: Any,
+        val: Any = None,
+        tb: Any = None,
+    ) -> Event:
+        if val is None and tb is None:
+            return await self._inner.athrow(typ)
+        return await self._inner.athrow(typ, val, tb)
+
+    async def aclose(self) -> None:
+        try:
+            await self._inner.aclose()
+        finally:
+            if self._guard.release():
+                await self._guard.active_task.release_if_idle()
+
+
+class _LogReader:
+    """Reads a log subscription while waiting for other results."""
+
+    def __init__(
+        self, subscription: AsyncGenerator[VersionedEvent, None]
+    ) -> None:
+        self._subscription = subscription
+        self._held: list[VersionedEvent] = []
+        self._pending: asyncio.Future | None = None
+
+    async def hold_until(
+        self, signal: Awaitable[TaskVersion], outcome: asyncio.Future
+    ) -> TaskVersion | None:
+        """Holds events back until `signal` resolves, or the item is done.
+
+        Returns `signal`'s value, or None if it never resolved.
+        """
+        signal_task = asyncio.ensure_future(signal)
+        try:
+            while not signal_task.done() and not outcome.done():
+                await asyncio.wait(
+                    {self._read(), signal_task, outcome},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                self._collect()
+            if signal_task.done() and not signal_task.cancelled():
+                return signal_task.result()
+            return None
+        finally:
+            signal_task.cancel()
+            await asyncio.gather(signal_task, return_exceptions=True)
+
+    async def next_or(self, outcome: asyncio.Future) -> VersionedEvent | None:
+        """Returns the next event, or None once `outcome` is done first."""
+        while not self._held:
+            if outcome.done():
+                return None
+            await asyncio.wait(
+                {self._read(), outcome}, return_when=asyncio.FIRST_COMPLETED
+            )
+            self._collect()
+        return self._held.pop(0)
+
+    async def next(self) -> VersionedEvent:
+        """Returns the next event."""
+        if not self._held:
+            await self._read()
+            self._collect()
+        return self._held.pop(0)
+
+    def drop_through(self, version: TaskVersion) -> None:
+        """Drops the held events up to and including `version`."""
+        self._held = [e for e in self._held if e.version.is_after(version)]
+
+    def _read(self) -> asyncio.Future:
+        if self._pending is None:
+            self._pending = asyncio.ensure_future(anext(self._subscription))
+        return self._pending
+
+    def _collect(self) -> None:
+        if self._pending is not None and self._pending.done():
+            try:
+                self._held.append(self._pending.result())
+            except StopAsyncIteration:
+                raise InternalError(
+                    message='The task event stream ended early'
+                ) from None
+            finally:
+                self._pending = None
+
+    async def aclose(self) -> None:
+        if self._pending is not None:
+            self._pending.cancel()
+            await asyncio.gather(self._pending, return_exceptions=True)
+        await self._subscription.aclose()
+
+
+class _Worker:
+    """Lets the work queue run items on a `DefaultRequestHandler`."""
+
+    def __init__(self, handler: DefaultRequestHandler) -> None:
+        self._handler = handler
+
+    async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+        return await self._handler._handle(item, claim)  # noqa: SLF001
+
+    async def recover(
+        self, task_id: str, context: ServerCallContext, reason: str
+    ) -> None:
+        await self._handler._recover(task_id, context, reason)  # noqa: SLF001

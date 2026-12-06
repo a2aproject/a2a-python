@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.work_queue import TaskClaim
     from a2a.server.context import ServerCallContext
     from a2a.server.tasks.push_notification_sender import PushNotificationSender
     from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from a2a.types.a2a_pb2 import Message
 
 from a2a.server.agent_execution.active_task import ActiveTask
+from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.utils.errors import TaskNotFoundError
 
@@ -34,7 +36,6 @@ class ActiveTaskRegistry:
         task_store: TaskStore,
         push_sender: PushNotificationSender | None = None,
         event_stream: TaskEventStream | None = None,
-        interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
     ):
@@ -43,32 +44,41 @@ class ActiveTaskRegistry:
         self._plugins = plugins
         self._task_store = task_store
         self._push_sender = push_sender
-        self._interrupted_task_timeout = interrupted_task_timeout
         self._event_stream = event_stream
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
-    async def get_or_create(
+    async def get_or_create(  # noqa: PLR0913
         self,
         task_id: str,
         call_context: ServerCallContext,
         context_id: str | None = None,
         create_task_if_missing: bool = False,
         initial_message: Message | None = None,
+        claim: TaskClaim = LOCAL_CLAIM,
     ) -> ActiveTask:
-        """Retrieves an existing ActiveTask or creates a new one."""
+        """Retrieves an existing ActiveTask or creates a new one.
+
+        The ActiveTask is returned in use (see `ActiveTask.try_use`), so it
+        is not released while idle before the caller works with it. The
+        caller must call `stop_using()` once it has subscribed or is done.
+
+        `claim` is this replica's ownership of the task; a new ActiveTask
+        holds it until it is cleaned up.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError('ActiveTaskRegistry is closed')
             existing = self._active_tasks.get(task_id)
-            if existing is not None and existing.is_finished:
-                # Its removal runs asynchronously, so replace it instead.
+            if existing is not None and (
+                existing._claim is not claim  # noqa: SLF001
+                or not existing.try_use()
+            ):
+                # Finished, released, or created under a different claim;
+                # replace it instead.
                 existing = None
-            if existing is not None:
-                # A request is about to use it, so it must not be released.
-                existing.cancel_idle_release()
             if existing is None:
                 task_manager = TaskManager(
                     task_id=task_id,
@@ -87,37 +97,47 @@ class ActiveTaskRegistry:
                     push_sender=self._push_sender,
                     on_cleanup=self._on_active_task_cleanup,
                     event_stream=self._event_stream,
-                    interrupted_task_timeout=self._interrupted_task_timeout,
+                    claim=claim,
                 )
+                # Held before it is visible to others, so it is never idle.
+                # If `claim` was already inactive, hold() fired _on_claim_lost().
+                if not active_task.try_use():
+                    raise ClaimLostError(task_id)
                 self._active_tasks[task_id] = active_task
 
         if existing is not None:
-            # Owner-aware guard on the cache-hit path. The miss path below is
-            # owner-scoped by ActiveTask.start(), which reads through the task
-            # store with call_context and raises TaskNotFoundError when the
-            # task is not owned and create_task_if_missing is false. A cache
-            # hit returned before that check, so resolving a live task by id
-            # was an unauthenticated lookup (issue #1159, CWE-639): every
-            # call site had to guard first. Enforce it here instead, so the
-            # hit path is symmetric with the miss path and no future caller
-            # can reintroduce the gap. Skipped when create_task_if_missing is
-            # set, which is the on_message_send create path establishing
-            # ownership. Masked as not-found so existence is not leaked. Done
-            # outside _lock because the store read is I/O and the miss-path
-            # check runs outside the lock too.
-            if (
-                not create_task_if_missing
-                and await self._task_store.get(task_id, call_context) is None
-            ):
-                existing.schedule_idle_release()
-                raise TaskNotFoundError
+            try:
+                if not create_task_if_missing:
+                    await self._check_owner(task_id, call_context)
+            except BaseException:
+                existing.stop_using()
+                await existing.release_if_idle()
+                raise
             return existing
 
-        await active_task.start(
-            call_context=call_context,
-            create_task_if_missing=create_task_if_missing,
-        )
+        try:
+            await active_task.start(
+                call_context=call_context,
+                create_task_if_missing=create_task_if_missing,
+            )
+        except BaseException:
+            active_task.stop_using()
+            await active_task.release_if_idle()
+            raise
         return active_task
+
+    async def _check_owner(
+        self, task_id: str, call_context: ServerCallContext
+    ) -> None:
+        """Raises TaskNotFoundError unless the caller owns the task.
+
+        A new ActiveTask is owner-scoped by `ActiveTask.start()`, which reads
+        through the task store with `call_context`. A cache hit skips that
+        read, so it is checked here instead (issue #1159, CWE-639). Masked
+        as not-found so existence is not leaked.
+        """
+        if await self._task_store.get(task_id, call_context) is None:
+            raise TaskNotFoundError
 
     def _on_active_task_cleanup(self, active_task: ActiveTask) -> None:
         """Called by ActiveTask when it's finished and has no subscribers."""

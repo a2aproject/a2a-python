@@ -1,0 +1,94 @@
+"""Turns the call context of a forwarded work item into JSON and back.
+
+A message that another replica owns is stored in the database and run there,
+so the request's `ServerCallContext` has to be rebuilt from what was stored.
+Only plain fields cross: the tenant, the requested extensions and the user's
+name and authentication. `state` is not carried; it holds request headers,
+which can contain credentials, and framework objects that do not serialize.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Protocol
+
+from a2a.auth.user import User
+from a2a.server.context import ServerCallContext
+
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+
+class CallContextCodec(Protocol):
+    """Encodes the call context of a forwarded work item."""
+
+    def encode(self, context: ServerCallContext) -> dict[str, Any]:
+        """Returns a JSON-serializable form of `context`."""
+        ...
+
+    def decode(self, data: dict[str, Any]) -> ServerCallContext:
+        """Rebuilds the call context from `encode`'s output."""
+        ...
+
+
+class ForwardedUser(User):
+    """The user of a request received by another replica."""
+
+    def __init__(self, user_name: str, is_authenticated: bool) -> None:
+        self._user_name = user_name
+        self._is_authenticated = is_authenticated
+
+    @property
+    def is_authenticated(self) -> bool:  # noqa: D102
+        return self._is_authenticated
+
+    @property
+    def user_name(self) -> str:  # noqa: D102
+        return self._user_name
+
+
+class DefaultCallContextCodec:
+    """Carries tenant, requested extensions, user identity, and optional state keys.
+
+    Args:
+        state_keys: Optional allow-list of JSON-serializable keys from
+            `ServerCallContext.state` to forward alongside the built-in fields.
+            By default no `state` keys are forwarded so credentials and
+            non-serializable framework objects stay off the database.
+    """
+
+    def __init__(self, *, state_keys: Collection[str] = ()) -> None:
+        self._state_keys = frozenset(state_keys)
+
+    def encode(self, context: ServerCallContext) -> dict[str, Any]:  # noqa: D102
+        data: dict[str, Any] = {
+            'tenant': context.tenant,
+            'extensions': sorted(context.requested_extensions),
+            'user': context.user.user_name,
+            'authenticated': context.user.is_authenticated,
+        }
+        if self._state_keys:
+            carried = {
+                key: context.state[key]
+                for key in self._state_keys
+                if key in context.state
+            }
+            if carried:
+                data['state'] = carried
+        return data
+
+    def decode(self, data: dict[str, Any]) -> ServerCallContext:  # noqa: D102
+        raw_state = data.get('state')
+        state: dict[str, Any] = {}
+        if self._state_keys and isinstance(raw_state, dict):
+            state = {
+                key: raw_state[key]
+                for key in self._state_keys
+                if key in raw_state
+            }
+        return ServerCallContext(
+            state=state,
+            tenant=data['tenant'],
+            requested_extensions=set(data['extensions']),
+            user=ForwardedUser(data['user'], data['authenticated']),
+        )

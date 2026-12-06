@@ -21,10 +21,13 @@ from a2a.server.agent_execution import (
     SimpleRequestContextBuilder,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.cluster.event_stream import VersionedEvent
+from a2a.server.cluster.work_queue import Admission, Outcome
 from a2a.server.context import ServerCallContext
 from a2a.server.events import Event, EventQueue
 from a2a.server.events.event_queue import EventQueueSource
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers.default_request_handler import _turn_events
 from a2a.server.tasks import (
     ConcurrentTaskModificationError,
     InMemoryPushNotificationConfigStore,
@@ -2298,13 +2301,14 @@ async def test_on_message_send_stream_task_id_mismatch():
 
     mismatched_task = create_sample_task(task_id=result_task_id)
 
-    async def mock_subscribe(request=None, include_initial_task=False):
+    async def mock_subscribe(**kwargs):
         yield mismatched_task
 
     mock_active_task = MagicMock()
     mock_active_task.subscribe.side_effect = mock_subscribe
     mock_active_task.start = AsyncMock()
     mock_active_task.enqueue_request = AsyncMock()
+    mock_active_task.release_if_idle = AsyncMock()
 
     with (
         patch.object(
@@ -3699,14 +3703,11 @@ class _InterruptingAgent(AgentExecutor):
         pass
 
 
-def _interrupting_handler(
-    agent: AgentExecutor, interrupted_task_timeout: float | None
-) -> DefaultRequestHandler:
+def _interrupting_handler(agent: AgentExecutor) -> DefaultRequestHandler:
     return DefaultRequestHandler(
         agent_executor=agent,
         task_store=InMemoryTaskStore(),
         agent_card=create_default_agent_card(),
-        interrupted_task_timeout=interrupted_task_timeout,
     )
 
 
@@ -3740,26 +3741,15 @@ async def _wait_for_release(
 
 
 @pytest.mark.asyncio
-async def test_interrupted_task_stays_active_without_timeout() -> None:
-    """The default keeps today's behavior: no timeout, the ActiveTask waits."""
-    handler = _interrupting_handler(_InterruptingAgent(), None)
-
-    task = await _send(handler, 'book a flight')
-
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'state',
     [TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED],
 )
-async def test_interrupted_task_released_after_timeout(
+async def test_interrupted_task_is_released_when_idle(
     state: TaskState,
 ) -> None:
     """A parked task's runtime is released, but the stored task is kept."""
-    handler = _interrupting_handler(_InterruptingAgent(state), 0.1)
+    handler = _interrupting_handler(_InterruptingAgent(state))
     baseline = asyncio.all_tasks()
 
     task = await _send(handler, 'book a flight')
@@ -3784,7 +3774,7 @@ async def test_interrupted_task_released_after_timeout(
 @pytest.mark.asyncio
 async def test_follow_up_after_release_resumes_from_store() -> None:
     """A follow-up to a released task recreates its ActiveTask from the store."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
+    handler = _interrupting_handler(_InterruptingAgent())
     task = await _send(handler, 'book a flight')
     assert await _wait_for_release(handler, task.id)
 
@@ -3799,33 +3789,22 @@ async def test_follow_up_after_release_resumes_from_store() -> None:
 
 
 @pytest.mark.asyncio
-async def test_follow_up_resets_interrupted_task_timeout() -> None:
-    """A follow-up that interrupts again restarts the timer."""
-    handler = _interrupting_handler(
-        _InterruptingAgent(complete_on_follow_up=False), 0.5
-    )
-    task = await _send(handler, 'book a flight')
-    await asyncio.sleep(0.3)
-
-    await _send(handler, 'Friday', task)
-
-    # 0.6s after the first request, but only 0.3s after the follow-up.
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    assert await _wait_for_release(handler, task.id)
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
 async def test_subscriber_keeps_interrupted_task_active() -> None:
-    """The timer only counts while no subscriber is attached."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
-    task = await _send(handler, 'book a flight')
+    """A task is not released while a subscriber is attached."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.3))
+    first = asyncio.create_task(_send(handler, 'book a flight'))
+    for _ in range(100):
+        if handler._active_task_registry._active_tasks:
+            break
+        await asyncio.sleep(0.01)
+    task_id = next(iter(handler._active_task_registry._active_tasks))
 
     subscription = handler.on_subscribe_to_task(
-        SubscribeToTaskRequest(id=task.id), create_server_call_context()
+        SubscribeToTaskRequest(id=task_id), create_server_call_context()
     )
     await anext(subscription)
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
+    task = await first
+    assert not await _wait_for_release(handler, task.id, timeout=0.5)
 
     await subscription.aclose()
     assert await _wait_for_release(handler, task.id)
@@ -3834,8 +3813,8 @@ async def test_subscriber_keeps_interrupted_task_active() -> None:
 
 @pytest.mark.asyncio
 async def test_running_request_keeps_interrupted_task_active() -> None:
-    """The timer only counts once the executor has returned."""
-    handler = _interrupting_handler(_InterruptingAgent(linger=0.4), 0.1)
+    """A task is not released while its executor is still running."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.4))
     task = await _send(handler, 'book a flight')
 
     assert not await _wait_for_release(handler, task.id, timeout=0.3)
@@ -3846,7 +3825,7 @@ async def test_running_request_keeps_interrupted_task_active() -> None:
 @pytest.mark.asyncio
 async def test_follow_up_replaces_finished_registered_active_task() -> None:
     """A finished ActiveTask still in the registry must not reject a follow-up."""
-    handler = _interrupting_handler(_InterruptingAgent(), None)
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.3))
     task = await _send(handler, 'book a flight')
     active_task = handler._active_task_registry._active_tasks[task.id]
     # Finish it the way a release does, before its registry cleanup has run.
@@ -3859,72 +3838,29 @@ async def test_follow_up_replaces_finished_registered_active_task() -> None:
     await handler.aclose()
 
 
-@pytest.mark.parametrize('timeout', [0, -1])
-def test_interrupted_task_timeout_must_be_positive(timeout: float) -> None:
-    """A timeout of 0 or less is rejected."""
-    with pytest.raises(ValueError, match='greater than 0'):
-        _interrupting_handler(_InterruptingAgent(), timeout)
-
-
 @pytest.mark.asyncio
-async def test_near_zero_timeout_releases_and_resumes() -> None:
-    """A tiny timeout releases right after the request; a follow-up resumes."""
-    handler = _interrupting_handler(_InterruptingAgent(), 1e-9)
+async def test_get_or_create_keeps_task_until_the_caller_subscribes() -> None:
+    """Resolving a parked task for a request keeps it from being released."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.2))
     task = await _send(handler, 'book a flight')
-
-    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-    assert await _wait_for_release(handler, task.id)
-    result = await _send(handler, 'Friday', task)
-
-    assert result.status.state == TaskState.TASK_STATE_COMPLETED
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_cancels_idle_release() -> None:
-    """Resolving a parked task for a request stops its timer."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.2)
-    task = await _send(handler, 'book a flight')
-    # Lets the first request's cleanup start the timer before it is cancelled.
-    await asyncio.sleep(0.05)
     registry = handler._active_task_registry
 
     active_task = await registry.get_or_create(
         task.id, call_context=create_server_call_context()
     )
 
-    assert active_task._idle_release_task is None
     assert not await _wait_for_release(handler, task.id, timeout=0.5)
+    active_task.stop_using()
+    await active_task.release_if_idle()
+    assert await _wait_for_release(handler, task.id)
     await handler.aclose()
 
 
 @pytest.mark.asyncio
-async def test_idle_release_check_failure_keeps_task(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A failing store read is logged and leaves the task in place."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
+async def test_failed_cancel_releases_the_parked_task() -> None:
+    """A cancel that fails leaves no runtime behind for the parked task."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.3))
     task = await _send(handler, 'book a flight')
-    active_task = handler._active_task_registry._active_tasks[task.id]
-
-    with patch.object(
-        active_task._task_manager,
-        'get_task',
-        AsyncMock(side_effect=RuntimeError('store down')),
-    ):
-        assert not await _wait_for_release(handler, task.id, timeout=0.3)
-
-    assert 'Idle release check failed' in caplog.text
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_failed_cancel_restarts_idle_release() -> None:
-    """A cancel that fails leaves the parked task to be released later."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
-    task = await _send(handler, 'book a flight')
-    # Lets the first request's cleanup start the timer before it is cancelled.
-    await asyncio.sleep(0.05)
     active_task = handler._active_task_registry._active_tasks[task.id]
 
     with (
@@ -3938,6 +3874,56 @@ async def test_failed_cancel_restarts_idle_release() -> None:
         )
 
     assert await _wait_for_release(handler, task.id)
+    await handler.aclose()
+
+
+class _GatedAgent(AgentExecutor):
+    """Asks for input, after `gate` opens, naming the message it answers."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.gate.set()
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        updater = TaskUpdater(
+            event_queue, context.task_id or '', context.context_id or ''
+        )
+        await updater.start_work()
+        await self.gate.wait()
+        await updater.requires_input(
+            message=updater.new_agent_message(
+                [Part(text=f'reply:{context.message.message_id}')]
+            )
+        )
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
+    """A follow-up waiting behind a running turn must not take that turn's
+    result as its own."""
+    agent = _GatedAgent()
+    handler = _interrupting_handler(agent)
+    task = await _send(handler, 'm1')
+    agent.gate.clear()
+
+    second = asyncio.create_task(_send(handler, 'm2', task))
+    await asyncio.sleep(0.1)
+    third = asyncio.create_task(_send(handler, 'm3', task))
+    await asyncio.sleep(0.1)
+    agent.gate.set()
+    r2, r3 = await asyncio.gather(second, third)
+
+    assert r2.status.message.parts[0].text.startswith('reply:')
+    assert r3.status.message.parts[0].text.startswith('reply:')
+    assert r2.status.message.parts[0].text != r3.status.message.parts[0].text
     await handler.aclose()
 
 
@@ -4724,3 +4710,165 @@ async def test_raising_push_sender_does_not_break_sdk_terminal_writes():
     )
     assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
     await waiting.aclose()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_turn_skips_earlier_events_read_after_its_start() -> (
+    None
+):
+    """The log can deliver an earlier turn's event after the start is known."""
+
+    def status(text: str, version: int) -> VersionedEvent:
+        return VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=new_text_message(text),
+                ),
+            ),
+            version=TaskVersion(version),
+        )
+
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion(2))
+    released = asyncio.Event()
+
+    async def log():
+        await released.wait()
+        yield status('earlier turn', 2)
+        yield status('this turn', 3)
+
+    outcome = asyncio.get_running_loop().create_future()
+    outcome.set_result(Outcome(end_version=TaskVersion(3)))
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = _turn_events(log(), admission)
+    released.set()
+
+    texts = [e.status.message.parts[0].text async for e in events]
+
+    assert texts == ['this turn']
+
+
+@pytest.mark.asyncio
+async def test_turn_events_yields_direct_message_after_turn_start() -> None:
+    """Forwarded streaming direct Message reply yields the Message and returns."""
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion.MISSING)
+    outcome = asyncio.get_running_loop().create_future()
+    reply = new_text_message('direct reply')
+    outcome.set_result(Outcome(result=reply))
+
+    async def empty_log():
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = [e async for e in _turn_events(empty_log(), admission)]
+    assert events == [reply]
+
+
+@pytest.mark.asyncio
+async def test_turn_events_missing_end_version_returns_without_hang() -> None:
+    """end_version == last == MISSING terminates instead of hanging."""
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion.MISSING)
+    outcome = asyncio.get_running_loop().create_future()
+    outcome.set_result(
+        Outcome(
+            start_version=TaskVersion.MISSING,
+            end_version=TaskVersion.MISSING,
+        )
+    )
+
+    async def empty_log():
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = await asyncio.wait_for(
+        _collect(_turn_events(empty_log(), admission)), timeout=2
+    )
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_turn_events_stops_at_interrupted_state() -> None:
+    """A forwarded plain stream stops at INPUT_REQUIRED instead of leaking turn 2."""
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion(1))
+    outcome = asyncio.get_running_loop().create_future()
+
+    async def log():
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            ),
+            version=TaskVersion(2),
+        )
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            ),
+            version=TaskVersion(3),
+        )
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            ),
+            version=TaskVersion(4),
+        )
+
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = [e async for e in _turn_events(log(), admission)]
+    assert [e.status.state for e in events] == [
+        TaskState.TASK_STATE_WORKING,
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+    ]
+
+
+async def _collect(gen):
+    return [item async for item in gen]
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_before_iteration_releases_pending_user() -> None:
+    """Closing a local streaming Admission before __anext__ releases _pending_users."""
+    task_store = InMemoryTaskStore()
+
+    class InputAgent(AgentExecutor):
+        async def execute(self, context, event_queue):
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            updater = TaskUpdater(
+                event_queue, str(context.task_id), str(context.context_id)
+            )
+            await updater.requires_input()
+
+        async def cancel(self, context, event_queue):
+            pass
+
+    handler = DefaultRequestHandler(
+        agent_executor=InputAgent(),
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    try:
+        params = SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id='m-early',
+                parts=[Part(text='hi')],
+            )
+        )
+        stream = handler.on_message_send_stream(params, ServerCallContext())
+        await stream.aclose()
+        # Registry must not hold an active task with leaked _pending_users.
+        for active in handler._active_task_registry._active_tasks.values():  # noqa: SLF001
+            assert active._pending_users == 0  # noqa: SLF001
+    finally:
+        await handler.aclose()
