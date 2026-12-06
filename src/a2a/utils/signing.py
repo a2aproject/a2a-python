@@ -1,18 +1,16 @@
 import binascii
 import json
+import logging
+import re
 
 from collections.abc import Callable
-from typing import Any, TypedDict
-
-from google.protobuf.json_format import MessageToDict
+from typing import Any, TypedDict, cast
 
 
 try:
-    import jwt
-
     from jwt import api_jws
+    from jwt.algorithms import get_default_algorithms
     from jwt.api_jwk import PyJWK
-    from jwt.exceptions import PyJWTError
     from jwt.utils import base64url_decode, base64url_encode
 except ImportError as e:
     raise ImportError(
@@ -22,8 +20,16 @@ except ImportError as e:
     ) from e
 
 from a2a.types import AgentCard, AgentCardSignature
-from a2a.utils._jcs import MAX_DEPTH, CanonicalizationError, canonicalize
-from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils._jcs import CanonicalizationError, canonicalize
+from a2a.utils.proto_utils import (
+    message_to_canonical_dict,
+    warn_on_missing_required_fields,
+)
+
+
+logger = logging.getLogger(__name__)
+
+_BASE64URL_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 
 
 class SignatureVerificationError(Exception):
@@ -43,8 +49,8 @@ class ProtectedHeader(TypedDict):
 
     kid: str
     """ Key identifier. """
-    alg: str | None
-    """ Algorithm used for signing. """
+    alg: str
+    """ Algorithm used for signing (must be a supported non-'none' JWS alg). """
     jku: str | None
     """ JSON Web Key Set URL. """
     typ: str | None
@@ -59,19 +65,44 @@ def create_agent_card_signer(
     protected_header: ProtectedHeader,
     header: dict[str, Any] | None = None,
 ) -> Callable[[AgentCard], AgentCard]:
-    """Creates a function that signs an AgentCard and adds the signature.
+    """Creates a function that signs an AgentCard and adds the signature in place.
 
     Args:
         signing_key: The private key for signing.
-        protected_header: The protected header parameters.
+        protected_header: The protected header parameters. Must specify a
+            supported non-``none`` ``alg`` and must not include unsupported
+            JWS extensions (``crit``, ``b64``).
         header: Unprotected header parameters.
 
     Returns:
-        A callable that takes an AgentCard and returns the modified AgentCard with a signature.
+        A callable that takes an AgentCard, appends a signature in place, and
+        returns it. The callable raises ``CanonicalizationError`` if the card
+        cannot be canonicalized.
+
+    Raises:
+        ValueError: If ``protected_header`` has a missing, unsupported, or
+            ``none`` ``alg``, or contains unsupported ``crit`` / ``b64``
+            parameters.
     """
+    algorithm = protected_header.get('alg')
+    if (
+        not isinstance(algorithm, str)
+        or not algorithm
+        or algorithm.lower() == 'none'
+    ):
+        raise ValueError(
+            "protected_header must specify a supported non-'none' 'alg' parameter."
+        )
+    supported_algorithms = get_default_algorithms()
+    if algorithm not in supported_algorithms:
+        raise ValueError(f'Unsupported JWS signing algorithm: {algorithm!r}.')
+    if 'crit' in protected_header or 'b64' in protected_header:
+        raise ValueError(
+            "protected_header must not contain unsupported 'crit' or 'b64' parameters."
+        )
 
     def agent_card_signer(agent_card: AgentCard) -> AgentCard:
-        """Signs agent card."""
+        """Signs agent card in place and appends the signature."""
         canonical_payload = _canonicalize_agent_card(agent_card)
 
         # The JWS payload has to be the canonical bytes themselves. Handing a
@@ -81,7 +112,7 @@ def create_agent_card_signer(
         jws_string = api_jws.encode(
             payload=canonical_payload.encode('utf-8'),
             key=signing_key,
-            algorithm=protected_header.get('alg', 'HS256'),
+            algorithm=algorithm,
             headers=dict(protected_header),
         )
 
@@ -107,6 +138,16 @@ def create_signature_verifier(
     """Creates a function that verifies the signatures on an AgentCard.
 
     The verifier succeeds if at least one signature is valid. Otherwise, it raises an error.
+
+    Security notes:
+        - ``jku`` comes from the untrusted JWS protected header. If your
+          ``key_provider`` fetches remote JWKS using ``jku``, it MUST strictly
+          allowlist trusted origins/URLs to prevent SSRF and self-hosted key
+          forgery.
+        - Verification covers only schema-defined fields on the parsed
+          ``AgentCard`` protobuf message. Unknown keys discarded during lenient
+          JSON parsing are not covered by verification, and cards signed over
+          unknown fields fail verification closed.
 
     Args:
         key_provider: A callable that accepts a key ID (kid) and a JWK Set URL (jku) and returns the verification key.
@@ -139,32 +180,56 @@ def create_signature_verifier(
         ).decode('utf-8')
 
         for agent_card_signature in agent_card.signatures:
+            if not _BASE64URL_RE.match(
+                agent_card_signature.protected
+            ) or not _BASE64URL_RE.match(agent_card_signature.signature):
+                continue
+
             try:
-                # get verification key
                 protected_header_json = base64url_decode(
-                    agent_card_signature.protected.encode('utf-8')
+                    agent_card_signature.protected.encode('ascii')
                 ).decode('utf-8')
                 protected_header = json.loads(protected_header_json)
-            except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+            except (
+                binascii.Error,
+                UnicodeDecodeError,
+                ValueError,
+                RecursionError,
+            ):
                 continue
 
             if not isinstance(protected_header, dict):
                 continue
 
-            try:
-                kid = protected_header.get('kid')
-                jku = protected_header.get('jku')
-                verification_key = key_provider(kid, jku)
+            # RFC 7515 §4.1.11 / RFC 7797: reject critical extensions we do not
+            # implement and detached/unencoded payload mode (`b64: false`).
+            if 'crit' in protected_header or 'b64' in protected_header:
+                continue
 
+            kid = protected_header.get('kid')
+            jku = protected_header.get('jku')
+            if (kid is not None and not isinstance(kid, str)) or (
+                jku is not None and not isinstance(jku, str)
+            ):
+                continue
+
+            try:
+                verification_key = key_provider(kid, jku)
                 token = f'{agent_card_signature.protected}.{encoded_payload}.{agent_card_signature.signature}'
-                jwt.decode(
+                api_jws.decode(
                     jwt=token,
                     key=verification_key,
                     algorithms=algorithms,
                 )
                 # Found a valid signature, exit the loop and function
                 break
-            except PyJWTError:
+            except Exception as e:  # noqa: BLE001
+                # Key lookup errors, mismatched key/alg types (e.g. HMAC alg
+                # with an EC key object), or invalid signatures skip only this
+                # signature so later valid signatures still get checked.
+                logger.debug(
+                    'Skipping signature that failed verification: %s', e
+                )
                 continue
         else:
             # This block runs only if the loop completes without a break
@@ -173,49 +238,17 @@ def create_signature_verifier(
     return signature_verifier
 
 
-def _clean_empty(d: Any, depth: int = 1) -> Any:
-    """Recursively remove empty strings, lists and dicts from a dictionary.
-
-    Depth is bounded for the same reason canonicalization is: nesting reaches
-    this function from `AgentExtension.params`, and without the bound a deeply
-    nested card exhausts the interpreter stack here, before the canonicalizer
-    ever gets the chance to reject it. `depth` counts open containers on the
-    path to `d`, the outermost at 1, and matches `_jcs.MAX_DEPTH`'s rule.
-    """
-    if isinstance(d, (dict, list)) and depth > MAX_DEPTH:
-        raise CanonicalizationError(
-            f'nesting exceeds the maximum depth of {MAX_DEPTH}'
-        )
-    if isinstance(d, dict):
-        cleaned_dict = {
-            k: cleaned_v
-            for k, v in d.items()
-            if (cleaned_v := _clean_empty(v, depth + 1)) is not None
-        }
-        return cleaned_dict or None
-    if isinstance(d, list):
-        cleaned_list = [
-            cleaned_v
-            for v in d
-            if (cleaned_v := _clean_empty(v, depth + 1)) is not None
-        ]
-        return cleaned_list or None
-    if isinstance(d, str) and not d:
-        return None
-    return d
-
-
 def _canonicalize_agent_card(agent_card: AgentCard) -> str:
-    """Canonicalizes the Agent Card JSON according to RFC 8785 (JCS)."""
+    """Canonicalizes the Agent Card JSON according to A2A §8.4.1 and RFC 8785 (JCS)."""
     warn_on_missing_required_fields(
         agent_card, 'agent_card passed to _canonicalize_agent_card:'
     )
-    card_dict = MessageToDict(
-        agent_card,
+    card_dict = cast(
+        'dict[str, Any]',
+        message_to_canonical_dict(
+            agent_card,
+            depth=1,
+            skip_fields=frozenset({'signatures'}),
+        ),
     )
-    # Remove signatures field if present
-    card_dict.pop('signatures', None)
-
-    # Recursively remove empty values
-    cleaned_dict = _clean_empty(card_dict)
-    return canonicalize(cleaned_dict)
+    return canonicalize(card_dict)

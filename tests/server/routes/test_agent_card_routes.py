@@ -37,7 +37,16 @@ def test_get_agent_card_success(agent_card):
     response = client.get('/.well-known/agent-card.json')
     assert response.status_code == 200
     assert response.headers['content-type'] == 'application/json'
-    assert response.json() == {}  # Empty card serializes to empty dict/json
+    # REQUIRED scalar/repeated fields are preserved at defaults per A2A §8.4.1.
+    assert response.json() == {
+        'name': '',
+        'description': '',
+        'version': '',
+        'supportedInterfaces': [],
+        'defaultInputModes': [],
+        'defaultOutputModes': [],
+        'skills': [],
+    }
 
 
 AGENT_CARD_MEDIA_TYPE = 'application/a2a-agent-card+json'

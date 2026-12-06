@@ -95,8 +95,16 @@ async def test_agent_card_integration(header_val: str | None) -> None:
         'name': 'Test Agent',
         'description': 'An agent for testing agent card serving.',
         'supportedInterfaces': [
-            {'url': 'http://localhost/jsonrpc/', 'protocolBinding': 'JSONRPC'},
-            {'url': 'http://localhost/rest/', 'protocolBinding': 'HTTP+JSON'},
+            {
+                'url': 'http://localhost/jsonrpc/',
+                'protocolBinding': 'JSONRPC',
+                'protocolVersion': '',
+            },
+            {
+                'url': 'http://localhost/rest/',
+                'protocolBinding': 'HTTP+JSON',
+                'protocolVersion': '',
+            },
         ],
         'version': '1.0.0',
         'capabilities': {'streaming': True, 'pushNotifications': True},
