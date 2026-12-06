@@ -77,7 +77,7 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import StoredEvent
+    from a2a.server.events.event_queue import TaskEvent
 
 
 logger = logging.getLogger(__name__)
@@ -307,7 +307,7 @@ class DatabaseTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None = None,
+        event: TaskEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,
@@ -339,7 +339,7 @@ class DatabaseTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None,
+        event: TaskEvent | None,
         prev_version: TaskVersion,
         owner: str,
     ) -> TaskVersion:
@@ -404,7 +404,7 @@ class DatabaseTaskStore(TaskStore):
     async def update(
         self,
         task_id: str,
-        change: Callable[[Task], StoredEvent | None],
+        change: Callable[[Task], TaskEvent | None],
         *,
         context: ServerCallContext,
     ) -> StoredTask | None:
@@ -433,7 +433,7 @@ class DatabaseTaskStore(TaskStore):
     async def _update_once(
         self,
         task_id: str,
-        change: Callable[[Task], StoredEvent | None],
+        change: Callable[[Task], TaskEvent | None],
         owner: str,
     ) -> StoredTask | None:
         async with self.async_session_maker.begin() as session:

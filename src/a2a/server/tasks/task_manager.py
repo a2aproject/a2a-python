@@ -22,7 +22,7 @@ from a2a.utils.errors import InvalidAgentResponseError, InvalidParamsError
 if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import Event, StoredEvent
+    from a2a.server.events.event_queue import Event, TaskEvent
     from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
     from a2a.server.tasks.task_store import TaskStore
 
@@ -139,7 +139,7 @@ class TaskManager:
         # Version of `_current_task` as last read/written.
         self._current_version: TaskVersion = TaskVersion.MISSING
         # Transient: the event currently being persisted, read by _save_task.
-        self._pending_event: StoredEvent | None = None
+        self._pending_event: TaskEvent | None = None
         self._plugins = (
             plugins if plugins is not None and plugins.has_task_hooks else None
         )
@@ -292,11 +292,17 @@ class TaskManager:
             self._pending_event = None
         return task
 
-    async def append_client_message(self, message: Message) -> Task:
+    async def append_client_message(
+        self,
+        message: Message,
+        *,
+        event: TaskMessageUpdateEvent | None = None,
+    ) -> Task:
         """Adds a client message to an existing task as one change.
 
-        The message is saved with a `TaskMessageUpdateEvent`, so it takes its
-        own generation, and the saved task is returned.
+        The message is saved with a `TaskMessageUpdateEvent` carrying the new
+        `generation` (stamping `event` in-place when passed), and the saved
+        task is returned.
 
         Raises:
             ConcurrentTaskModificationError: If the task changed since it was
@@ -307,13 +313,23 @@ class TaskManager:
             raise InvalidParamsError(
                 message=f'Task {self.task_id} does not exist'
             )
+        if any(m.message_id == message.message_id for m in current.history):
+            return current
         task = Task()
         task.CopyFrom(current)
-        self.update_with_message(message, task)
+        if task.status.HasField('message'):
+            task.history.append(task.status.message)
+            task.status.ClearField('message')
+        task.history.append(message)
         self._current_task = current
-        self._pending_event = TaskMessageUpdateEvent(
-            task_id=task.id, context_id=task.context_id, message=message
+        update = (
+            event
+            if event is not None
+            else TaskMessageUpdateEvent(
+                task_id=task.id, context_id=task.context_id, message=message
+            )
         )
+        self._pending_event = update
         try:
             await self._save_task(task)
         finally:
