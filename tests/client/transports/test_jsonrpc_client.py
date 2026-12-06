@@ -832,7 +832,10 @@ class TestCreateJsonRpcError:
                         '@type': ('type.googleapis.com/google.rpc.ErrorInfo'),
                         'reason': 'INVALID_PARAMS',
                         'domain': 'a2a-protocol.org',
-                        'metadata': {'errors': 'stale-value', 'requestId': 'req-1'},
+                        'metadata': {
+                            'errors': 'stale-value',
+                            'requestId': 'req-1',
+                        },
                     },
                     {
                         '@type': ('type.googleapis.com/google.rpc.BadRequest'),

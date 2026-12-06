@@ -328,7 +328,9 @@ class JsonRpcTransport(ClientTransport):
                     # fieldViolations is still authoritative (as in REST and
                     # gRPC), so a stale ErrorInfo `errors` entry or an earlier
                     # non-empty BadRequest must not survive.
-                    validation_errors = bad_request_to_validation_errors(bad_request)
+                    validation_errors = bad_request_to_validation_errors(
+                        bad_request
+                    )
                 elif d.get('@type') == _ERROR_INFO_TYPE:
                     if a2a_data is None:
                         a2a_data = d.get('metadata') or None
