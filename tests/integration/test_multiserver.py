@@ -16,12 +16,12 @@ from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
-from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
 from a2a.server.request_handlers.default_request_handler import (
     DefaultRequestHandler,
 )
+from a2a.server.tasks import DatabaseTaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -118,7 +118,7 @@ def build_send_request(
 
 
 async def wait_for_state(
-    store: VersionedDatabaseTaskStore,
+    store: DatabaseTaskStore,
     task_id: str,
     state: TaskState,
     context: ServerCallContext,
@@ -268,7 +268,7 @@ class Cluster:
     def _make_replica(self, agent: AgentExecutor) -> DefaultRequestHandler:
         engine = create_async_engine(self._dsn)
         self._engines.append(engine)
-        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        store = DatabaseTaskStore(engine=engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.05
         )

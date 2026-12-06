@@ -11,14 +11,12 @@ if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
-    from a2a.server.cluster.task_store import VersionedTaskStore
     from a2a.server.context import ServerCallContext
     from a2a.server.tasks.push_notification_sender import PushNotificationSender
     from a2a.server.tasks.task_store import TaskStore
     from a2a.types.a2a_pb2 import Message
 
 from a2a.server.agent_execution.active_task import ActiveTask
-from a2a.server.cluster.task_store import StoredTask
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.utils.errors import TaskNotFoundError
 
@@ -32,7 +30,7 @@ class ActiveTaskRegistry:
     def __init__(  # noqa: PLR0913
         self,
         agent_executor: AgentExecutor,
-        task_store: TaskStore | VersionedTaskStore,
+        task_store: TaskStore,
         push_sender: PushNotificationSender | None = None,
         event_stream: TaskEventStream | None = None,
         interrupted_task_timeout: float | None = None,
@@ -103,17 +101,12 @@ class ActiveTaskRegistry:
             # ownership. Masked as not-found so existence is not leaked. Done
             # outside _lock because the store read is I/O and the miss-path
             # check runs outside the lock too.
-            if not create_task_if_missing:
-                existing_task = await self._task_store.get(
-                    task_id, call_context
-                )
-                # A VersionedTaskStore returns a StoredTask; a plain store
-                # returns the task (or None). Normalize before the check.
-                if isinstance(existing_task, StoredTask):
-                    existing_task = existing_task.task
-                if not existing_task:
-                    existing.schedule_idle_release()
-                    raise TaskNotFoundError
+            if (
+                not create_task_if_missing
+                and await self._task_store.get(task_id, call_context) is None
+            ):
+                existing.schedule_idle_release()
+                raise TaskNotFoundError
             return existing
 
         await active_task.start(

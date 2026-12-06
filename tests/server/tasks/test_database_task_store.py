@@ -24,7 +24,7 @@ from a2a.auth.user import User
 from a2a.compat.v0_3.model_conversions import core_to_compat_task_model
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base, TaskModel  # Important: To get Base.metadata
-from a2a.server.tasks.database_task_store import DatabaseTaskStore
+from a2a.server.tasks import DatabaseTaskStore, TaskVersion
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
@@ -193,12 +193,13 @@ async def test_save_task(db_store_parameterized: DatabaseTaskStore) -> None:
     task_to_save.id = (
         f'save-task-{db_store_parameterized.engine.url.drivername}'
     )
-    await db_store_parameterized.save(task_to_save, TEST_CONTEXT)
-
-    retrieved_task = await db_store_parameterized.get(
-        task_to_save.id, TEST_CONTEXT
+    await db_store_parameterized.save(
+        task_to_save, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
     )
-    assert retrieved_task is not None
+
+    stored = await db_store_parameterized.get(task_to_save.id, TEST_CONTEXT)
+    assert stored is not None
+    retrieved_task = stored.task
     assert retrieved_task.id == task_to_save.id
     assert MessageToDict(retrieved_task) == MessageToDict(task_to_save)
     await db_store_parameterized.delete(
@@ -213,12 +214,13 @@ async def test_get_task(db_store_parameterized: DatabaseTaskStore) -> None:
     task_to_save = Task()
     task_to_save.CopyFrom(MINIMAL_TASK_OBJ)
     task_to_save.id = task_id
-    await db_store_parameterized.save(task_to_save, TEST_CONTEXT)
-
-    retrieved_task = await db_store_parameterized.get(
-        task_to_save.id, TEST_CONTEXT
+    await db_store_parameterized.save(
+        task_to_save, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
     )
-    assert retrieved_task is not None
+
+    stored = await db_store_parameterized.get(task_to_save.id, TEST_CONTEXT)
+    assert stored is not None
+    retrieved_task = stored.task
     assert retrieved_task.id == task_to_save.id
     assert retrieved_task.context_id == task_to_save.context_id
     assert retrieved_task.status.state == TaskState.TASK_STATE_SUBMITTED
@@ -352,7 +354,9 @@ async def test_list_tasks(
         ),
     ]
     for task in tasks_to_create:
-        await db_store_parameterized.save(task, TEST_CONTEXT)
+        await db_store_parameterized.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     page = await db_store_parameterized.list(params, TEST_CONTEXT)
 
@@ -438,14 +442,36 @@ async def test_list_tasks_filters_mixed_protocol_states(
             ('match', state, legacy_state),
             ('nonmatch', TaskState.TASK_STATE_UNSPECIFIED, 'unknown'),
         ):
-            await store.save(
-                Task(
-                    id=f'{owner}-{prefix}-modern',
-                    context_id='mixed-context',
-                    status=TaskStatus(state=core_state),
-                ),
-                owner_context,
-            )
+            modern_id = f'{owner}-{prefix}-modern'
+            if core_state == TaskState.TASK_STATE_CANCELED:
+                v1 = await store.save(
+                    Task(
+                        id=modern_id,
+                        context_id='mixed-context',
+                        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                    ),
+                    prev_version=TaskVersion.MISSING,
+                    context=owner_context,
+                )
+                await store.save(
+                    Task(
+                        id=modern_id,
+                        context_id='mixed-context',
+                        status=TaskStatus(state=core_state),
+                    ),
+                    prev_version=v1,
+                    context=owner_context,
+                )
+            else:
+                await store.save(
+                    Task(
+                        id=modern_id,
+                        context_id='mixed-context',
+                        status=TaskStatus(state=core_state),
+                    ),
+                    prev_version=TaskVersion.MISSING,
+                    context=owner_context,
+                )
             async with store.async_session_maker.begin() as session:
                 for version in (None, '0.3'):
                     await session.execute(
@@ -532,7 +558,9 @@ async def test_list_tasks_fails(
         ),
     ]
     for task in tasks_to_create:
-        await db_store_parameterized.save(task, TEST_CONTEXT)
+        await db_store_parameterized.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     with pytest.raises(InvalidParamsError) as excinfo:
         await db_store_parameterized.list(params, TEST_CONTEXT)
@@ -562,7 +590,11 @@ async def test_delete_task(db_store_parameterized: DatabaseTaskStore) -> None:
     task_to_save_and_delete = Task()
     task_to_save_and_delete.CopyFrom(MINIMAL_TASK_OBJ)
     task_to_save_and_delete.id = task_id
-    await db_store_parameterized.save(task_to_save_and_delete, TEST_CONTEXT)
+    await db_store_parameterized.save(
+        task_to_save_and_delete,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
 
     assert (
         await db_store_parameterized.get(
@@ -620,12 +652,13 @@ async def test_save_and_get_detailed_task(
         ],
     )
 
-    await db_store_parameterized.save(test_task, TEST_CONTEXT)
-    retrieved_task = await db_store_parameterized.get(
-        test_task.id, TEST_CONTEXT
+    await db_store_parameterized.save(
+        test_task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
     )
+    stored = await db_store_parameterized.get(test_task.id, TEST_CONTEXT)
 
-    assert retrieved_task is not None
+    assert stored is not None
+    retrieved_task = stored.task
     assert retrieved_task.id == test_task.id
     assert retrieved_task.context_id == test_task.context_id
     assert retrieved_task.status.state == TaskState.TASK_STATE_WORKING
@@ -665,12 +698,13 @@ async def test_update_task(db_store_parameterized: DatabaseTaskStore) -> None:
         artifacts=[],
         history=[],
     )
-    await db_store_parameterized.save(original_task, TEST_CONTEXT)
-
-    retrieved_before_update = await db_store_parameterized.get(
-        task_id, TEST_CONTEXT
+    v1 = await db_store_parameterized.save(
+        original_task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
     )
-    assert retrieved_before_update is not None
+
+    stored_before = await db_store_parameterized.get(task_id, TEST_CONTEXT)
+    assert stored_before is not None
+    retrieved_before_update = stored_before.task
     assert (
         retrieved_before_update.status.state == TaskState.TASK_STATE_SUBMITTED
     )
@@ -685,12 +719,13 @@ async def test_update_task(db_store_parameterized: DatabaseTaskStore) -> None:
     updated_task.status.timestamp.FromDatetime(updated_timestamp)
     updated_task.metadata['update_key'] = 'update_value'
 
-    await db_store_parameterized.save(updated_task, TEST_CONTEXT)
-
-    retrieved_after_update = await db_store_parameterized.get(
-        task_id, TEST_CONTEXT
+    await db_store_parameterized.save(
+        updated_task, prev_version=v1, context=TEST_CONTEXT
     )
-    assert retrieved_after_update is not None
+
+    stored_after = await db_store_parameterized.get(task_id, TEST_CONTEXT)
+    assert stored_after is not None
+    retrieved_after_update = stored_after.task
     assert retrieved_after_update.status.state == TaskState.TASK_STATE_COMPLETED
     assert dict(retrieved_after_update.metadata) == {
         'update_key': 'update_value'
@@ -718,13 +753,15 @@ async def test_metadata_field_mapping(
         context_id='session-meta-1',
         status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
     )
-    await db_store_parameterized.save(task_no_metadata, TEST_CONTEXT)
-    retrieved_no_metadata = await db_store_parameterized.get(
+    await db_store_parameterized.save(
+        task_no_metadata, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    stored_no_metadata = await db_store_parameterized.get(
         'task-metadata-test-1', TEST_CONTEXT
     )
-    assert retrieved_no_metadata is not None
+    assert stored_no_metadata is not None
     # Proto Struct is empty, not None
-    assert len(retrieved_no_metadata.metadata) == 0
+    assert len(stored_no_metadata.task.metadata) == 0
 
     # Test 2: Task with simple metadata
     simple_metadata = {'key': 'value', 'number': 42, 'boolean': True}
@@ -734,12 +771,16 @@ async def test_metadata_field_mapping(
         status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
         metadata=simple_metadata,
     )
-    await db_store_parameterized.save(task_simple_metadata, TEST_CONTEXT)
-    retrieved_simple = await db_store_parameterized.get(
+    await db_store_parameterized.save(
+        task_simple_metadata,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    stored_simple = await db_store_parameterized.get(
         'task-metadata-test-2', TEST_CONTEXT
     )
-    assert retrieved_simple is not None
-    assert dict(retrieved_simple.metadata) == simple_metadata
+    assert stored_simple is not None
+    assert dict(stored_simple.task.metadata) == simple_metadata
 
     # Test 3: Task with complex nested metadata
     complex_metadata = {
@@ -759,13 +800,17 @@ async def test_metadata_field_mapping(
         status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
         metadata=complex_metadata,
     )
-    await db_store_parameterized.save(task_complex_metadata, TEST_CONTEXT)
-    retrieved_complex = await db_store_parameterized.get(
+    await db_store_parameterized.save(
+        task_complex_metadata,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    stored_complex = await db_store_parameterized.get(
         'task-metadata-test-3', TEST_CONTEXT
     )
-    assert retrieved_complex is not None
+    assert stored_complex is not None
     # Convert proto Struct to dict for comparison
-    retrieved_meta = MessageToDict(retrieved_complex.metadata)
+    retrieved_meta = MessageToDict(stored_complex.task.metadata)
     assert retrieved_meta == complex_metadata
 
     # Test 4: Update metadata from empty to dict
@@ -774,31 +819,39 @@ async def test_metadata_field_mapping(
         context_id='session-meta-4',
         status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
     )
-    await db_store_parameterized.save(task_update_metadata, TEST_CONTEXT)
+    v1 = await db_store_parameterized.save(
+        task_update_metadata,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
 
     # Update metadata
     task_update_metadata.metadata['updated'] = True
     task_update_metadata.metadata['timestamp'] = '2024-01-01'
-    await db_store_parameterized.save(task_update_metadata, TEST_CONTEXT)
+    v2 = await db_store_parameterized.save(
+        task_update_metadata, prev_version=v1, context=TEST_CONTEXT
+    )
 
-    retrieved_updated = await db_store_parameterized.get(
+    stored_updated = await db_store_parameterized.get(
         'task-metadata-test-4', TEST_CONTEXT
     )
-    assert retrieved_updated is not None
-    assert dict(retrieved_updated.metadata) == {
+    assert stored_updated is not None
+    assert dict(stored_updated.task.metadata) == {
         'updated': True,
         'timestamp': '2024-01-01',
     }
 
     # Test 5: Clear metadata (set to empty)
     task_update_metadata.metadata.Clear()
-    await db_store_parameterized.save(task_update_metadata, TEST_CONTEXT)
+    await db_store_parameterized.save(
+        task_update_metadata, prev_version=v2, context=TEST_CONTEXT
+    )
 
-    retrieved_none = await db_store_parameterized.get(
+    stored_none = await db_store_parameterized.get(
         'task-metadata-test-4', TEST_CONTEXT
     )
-    assert retrieved_none is not None
-    assert len(retrieved_none.metadata) == 0
+    assert stored_none is not None
+    assert len(stored_none.task.metadata) == 0
 
     # Cleanup
     await db_store_parameterized.delete('task-metadata-test-1', TEST_CONTEXT)
@@ -829,9 +882,15 @@ async def test_owner_resource_scoping(
     task1_user2.CopyFrom(MINIMAL_TASK_OBJ)
     task1_user2.id = 'u2-task1'
 
-    await task_store.save(task1_user1, context_user1)
-    await task_store.save(task2_user1, context_user1)
-    await task_store.save(task1_user2, context_user2)
+    await task_store.save(
+        task1_user1, prev_version=TaskVersion.MISSING, context=context_user1
+    )
+    await task_store.save(
+        task2_user1, prev_version=TaskVersion.MISSING, context=context_user1
+    )
+    await task_store.save(
+        task1_user2, prev_version=TaskVersion.MISSING, context=context_user2
+    )
 
     # Test GET
     assert await task_store.get('u1-task1', context_user1) is not None
@@ -957,10 +1016,11 @@ async def test_get_0_3_task_detailed(
 
     # 3. Retrieve the task using the standard store.get()
     # This will trigger conversion from legacy to 1.0 format in the _from_orm method
-    retrieved_task = await db_store_parameterized.get(task_id, context_user)
+    stored = await db_store_parameterized.get(task_id, context_user)
 
     # 4. Verify the conversion to modern Protobuf
-    assert retrieved_task is not None
+    assert stored is not None
+    retrieved_task = stored.task
     assert retrieved_task.id == task_id
     assert retrieved_task.context_id == 'legacy-ctx-1'
 
@@ -1053,7 +1113,9 @@ async def test_core_to_0_3_model_conversion(
     )
 
     # 1. Save the task (will use core_to_compat_task_model)
-    await store.save(original_task, TEST_CONTEXT)
+    await store.save(
+        original_task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
 
     # 2. Verify it's stored in v0.3 format directly in DB
     async with store.async_session_maker() as session:
@@ -1065,8 +1127,9 @@ async def test_core_to_0_3_model_conversion(
         assert db_task.status['state'] == 'working'
 
     # 3. Retrieve the task (will use compat_task_model_to_core)
-    retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
-    assert retrieved_task is not None
+    stored = await store.get(task_id, context=TEST_CONTEXT)
+    assert stored is not None
+    retrieved_task = stored.task
     assert retrieved_task.id == original_task.id
     assert retrieved_task.status.state == TaskState.TASK_STATE_WORKING
     assert dict(retrieved_task.metadata) == {'key': 'value'}
@@ -1118,13 +1181,23 @@ async def test_list_tasks_page_token_survives_task_changes(
 ) -> None:
     """Regression test for #1280: the token is a position, not a task lookup."""
     store = db_store_parameterized
+    versions: dict[str, TaskVersion] = {}
     for i in range(1, 6):
-        await store.save(_task(f't{i}', 1_700_000_000 + i), TEST_CONTEXT)
+        tid = f't{i}'
+        versions[tid] = await store.save(
+            _task(tid, 1_700_000_000 + i),
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
     first = await store.list(ListTasksRequest(page_size=2), TEST_CONTEXT)
     assert [task.id for task in first.tasks] == ['t5', 't4']
 
     if change == 'update':
-        await store.save(_task(task_id, 1_800_000_000), TEST_CONTEXT)
+        await store.save(
+            _task(task_id, 1_800_000_000),
+            prev_version=versions[task_id],
+            context=TEST_CONTEXT,
+        )
     else:
         await store.delete(task_id, TEST_CONTEXT)
     second = await store.list(
@@ -1150,7 +1223,9 @@ async def test_list_tasks_pages_through_ties_and_missing_timestamps(
         _task('undated-a', None),
         _task('undated-b', None),
     ):
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     assert await _list_all(store, page_size) == [
         'newest',

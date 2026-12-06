@@ -28,6 +28,7 @@ CORE_MODULES = [
     'a2a.plugins.types',
     'a2a.server',
     'a2a.server.agent_execution',
+    'a2a.server.cluster',
     'a2a.server.context',
     'a2a.server.events',
     'a2a.server.request_handlers',
@@ -76,6 +77,7 @@ TELEMETRY_MODULES = [
 
 SQL_MODULES = [
     'a2a.server.models',
+    'a2a.server.cluster.database_event_stream',
     'a2a.server.tasks.database_task_store',
     'a2a.server.tasks.database_push_notification_config_store',
 ]

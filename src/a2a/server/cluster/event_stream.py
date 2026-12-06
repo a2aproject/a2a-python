@@ -6,8 +6,8 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
-from a2a.server.cluster.version import TaskVersion
 from a2a.server.events.event_queue import Event
+from a2a.server.tasks.version import TaskVersion
 
 
 logger = logging.getLogger(__name__)

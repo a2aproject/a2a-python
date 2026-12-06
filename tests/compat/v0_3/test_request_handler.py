@@ -9,7 +9,12 @@ from a2a.server.agent_execution import AgentExecutor
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.request_handlers.request_handler import RequestHandler
-from a2a.server.tasks import InMemoryPushNotificationConfigStore, TaskStore
+from a2a.server.tasks import (
+    InMemoryPushNotificationConfigStore,
+    StoredTask,
+    TaskStore,
+    TaskVersion,
+)
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -248,7 +253,9 @@ async def test_on_get_task_push_notification_config(
 @pytest.fixture
 def v03_handler_with_push_store():
     task_store = AsyncMock(spec=TaskStore)
-    task_store.get.return_value = V10Task(id='task-1', context_id='ctx-1')
+    task_store.get.return_value = StoredTask(
+        V10Task(id='task-1', context_id='ctx-1'), TaskVersion(1)
+    )
     core_handler = DefaultRequestHandler(
         agent_executor=MagicMock(spec=AgentExecutor),
         task_store=task_store,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import warnings
 
 from contextlib import aclosing
 from typing import TYPE_CHECKING, cast
@@ -22,11 +21,6 @@ from a2a.server.cluster.event_stream import (
     VersionedEvent,
     _stream_accepts_context,
 )
-from a2a.server.cluster.task_store import (
-    ConcurrentTaskModificationError,
-    LegacyTaskStoreAdapter,
-    VersionedTaskStore,
-)
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
@@ -36,6 +30,7 @@ from a2a.server.request_handlers.request_handler import (
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
+from a2a.server.tasks.task_store import ConcurrentTaskModificationError
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -86,13 +81,13 @@ if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream
-    from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
     from a2a.server.events import Event
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
         TaskStore,
+        TaskVersion,
     )
 
 
@@ -118,7 +113,7 @@ class DefaultRequestHandler(RequestHandler):
     def __init__(  # noqa: PLR0913
         self,
         agent_executor: AgentExecutor,
-        task_store: TaskStore | VersionedTaskStore,
+        task_store: TaskStore,
         agent_card: AgentCard,
         *,
         push_config_store: PushNotificationConfigStore | None = None,
@@ -145,12 +140,7 @@ class DefaultRequestHandler(RequestHandler):
             plugins if plugins is not None else get_global()
         )
         self.agent_executor = agent_executor
-        self.task_store: TaskStore | VersionedTaskStore = task_store
-        self._versioned_store: VersionedTaskStore = (
-            task_store
-            if isinstance(task_store, VersionedTaskStore)
-            else LegacyTaskStoreAdapter(task_store)
-        )
+        self.task_store: TaskStore = task_store
         self._agent_card = agent_card
         self._push_config_store = push_config_store
         self._push_sender = push_sender
@@ -160,13 +150,6 @@ class DefaultRequestHandler(RequestHandler):
         self.extended_agent_card = extended_agent_card
         self.extended_card_modifier = extended_card_modifier
         self._event_stream = event_stream
-        if isinstance(task_store, VersionedTaskStore) and event_stream is None:
-            message = (
-                'A VersionedTaskStore was configured without an event_stream, '
-                'so cross-replica streaming is disabled'
-            )
-            warnings.warn(message, stacklevel=2)
-            logger.warning(message)
         warn_on_missing_required_fields(
             agent_card, 'agent_card passed to DefaultRequestHandler:'
         )
@@ -188,7 +171,7 @@ class DefaultRequestHandler(RequestHandler):
                 if self._plugins.has_execution_hooks
                 else agent_executor
             ),
-            task_store=self._versioned_store,
+            task_store=self.task_store,
             push_sender=self._push_sender,
             event_stream=self._event_stream,
             interrupted_task_timeout=interrupted_task_timeout,
@@ -231,7 +214,7 @@ class DefaultRequestHandler(RequestHandler):
         validate_history_length(params)
 
         task_id = params.id
-        stored = await self._versioned_store.get(task_id, context)
+        stored = await self.task_store.get(task_id, context)
         if stored is None:
             raise TaskNotFoundError
 
@@ -248,7 +231,7 @@ class DefaultRequestHandler(RequestHandler):
         if params.HasField('page_size'):
             validate_page_size(params.page_size)
 
-        page = await self._versioned_store.list(params, context)
+        page = await self.task_store.list(params, context)
         for task in page.tasks:
             if not params.include_artifacts:
                 task.ClearField('artifacts')
@@ -269,7 +252,7 @@ class DefaultRequestHandler(RequestHandler):
         task_id = params.id
 
         # Owner-scoped read of the current state
-        stored = await self._versioned_store.get(task_id, context)
+        stored = await self.task_store.get(task_id, context)
         if stored is None:
             raise TaskNotFoundError
         task, version = stored.task, stored.version
@@ -318,7 +301,7 @@ class DefaultRequestHandler(RequestHandler):
         try:
             return await self._write_cancel(task_id, task, version, context)
         except ConcurrentTaskModificationError:
-            reloaded_stored = await self._versioned_store.get(task_id, context)
+            reloaded_stored = await self.task_store.get(task_id, context)
             if reloaded_stored is None:
                 raise TaskNotFoundError from None
             if (
@@ -343,7 +326,7 @@ class DefaultRequestHandler(RequestHandler):
             context_id=current.context_id,
             status=cancelled.status,
         )
-        new_version = await self._versioned_store.save(
+        new_version = await self.task_store.save(
             cancelled,
             event=event,
             prev=current,
@@ -401,9 +384,7 @@ class DefaultRequestHandler(RequestHandler):
         original_context_id = params.message.context_id or None
 
         if original_task_id:
-            stored = await self._versioned_store.get(
-                original_task_id, call_context
-            )
+            stored = await self.task_store.get(original_task_id, call_context)
             if stored is None:
                 raise TaskNotFoundError(f'Task {original_task_id} not found')
             task = stored.task
@@ -584,7 +565,7 @@ class DefaultRequestHandler(RequestHandler):
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
-        if await self._versioned_store.get(task_id, context) is None:
+        if await self.task_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         await self._reject_unsafe_push_url(params.url)
@@ -616,7 +597,7 @@ class DefaultRequestHandler(RequestHandler):
 
         task_id = params.task_id
         config_id = params.id
-        if await self._versioned_store.get(task_id, context) is None:
+        if await self.task_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         push_notification_configs: list[TaskPushNotificationConfig] = (
@@ -642,7 +623,7 @@ class DefaultRequestHandler(RequestHandler):
     ) -> AsyncGenerator[Event, None]:
         task_id = params.id
 
-        stored = await self._versioned_store.get(task_id, context)
+        stored = await self.task_store.get(task_id, context)
         if stored is None:
             raise TaskNotFoundError
         task, snapshot_version = stored.task, stored.version
@@ -729,7 +710,7 @@ class DefaultRequestHandler(RequestHandler):
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
-        if await self._versioned_store.get(task_id, context) is None:
+        if await self.task_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         push_notification_config_list = await self._push_config_store.get_info(
@@ -757,7 +738,7 @@ class DefaultRequestHandler(RequestHandler):
 
         task_id = params.task_id
         config_id = params.id
-        if await self._versioned_store.get(task_id, context) is None:
+        if await self.task_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         await self._push_config_store.delete_info(task_id, context, config_id)

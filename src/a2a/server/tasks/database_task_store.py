@@ -1,12 +1,24 @@
+from __future__ import annotations
+
+import asyncio
 import logging
 
-from collections.abc import Callable
-from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 
 try:
-    from sqlalchemy import Table, and_, case, delete, func, or_, select
+    from sqlalchemy import (
+        Table,
+        and_,
+        case,
+        delete,
+        func,
+        insert,
+        or_,
+        select,
+        update,
+    )
+    from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -29,14 +41,30 @@ from a2a.compat.v0_3.conversions import to_compat_task_status
 from a2a.compat.v0_3.model_conversions import (
     compat_task_model_to_core,
 )
-from a2a.server.context import ServerCallContext
-from a2a.server.models import Base, TaskModel, create_task_model
+from a2a.server.models import (
+    Base,
+    TaskEventModel,
+    TaskModel,
+    TaskVersionModel,
+    create_task_event_model,
+    create_task_model,
+    create_task_version_model,
+)
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks.task_store import (
+    ConcurrentTaskModificationError,
+    StoredTask,
+    TaskStore,
+)
+from a2a.server.tasks.version import TaskVersion
 from a2a.types import a2a_pb2
-from a2a.types.a2a_pb2 import Task
-from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
+from a2a.types.a2a_pb2 import Task, TaskState
+from a2a.utils.constants import (
+    DEFAULT_LIST_TASKS_PAGE_SIZE,
+    TERMINAL_TASK_STATES,
+)
 from a2a.utils.errors import InvalidParamsError
+from a2a.utils.proto_utils import to_stream_response
 from a2a.utils.task import (
     ListTasksCursor,
     decode_list_tasks_cursor,
@@ -45,7 +73,30 @@ from a2a.utils.task import (
 )
 
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import datetime
+
+    from a2a.server.context import ServerCallContext
+    from a2a.server.events.event_queue import Event
+
+
 logger = logging.getLogger(__name__)
+
+# DB contention retry
+_MAX_ATTEMPTS = 5
+_RETRY_DELAY_S = 0.02
+# Postgres deadlock and serialization failure. asyncpg reports these as a
+# generic DBAPIError rather than OperationalError.
+_TRANSIENT_ERROR_CODES = frozenset({'40P01', '40001'})
+
+
+def _is_transient(error: DBAPIError) -> bool:
+    """Whether `error` is DB contention that is safe to retry."""
+    return (
+        isinstance(error, OperationalError)
+        or getattr(error.orig, 'sqlstate', None) in _TRANSIENT_ERROR_CODES
+    )
 
 
 def _datetime_to_ns(value: datetime) -> int:
@@ -62,10 +113,23 @@ def _ns_to_datetime(timestamp_ns: int) -> datetime:
     return timestamp.ToDatetime()
 
 
-class DatabaseTaskStore(TaskStore):
-    """SQLAlchemy-based implementation of TaskStore.
+def _as_int(version: TaskVersion) -> int:
+    """Extracts the integer value of a version, or raises if not an int."""
+    value = version._value  # noqa: SLF001
+    if not isinstance(value, int):
+        raise TypeError(
+            'DatabaseTaskStore requires integer versions, got '
+            f'{type(value).__name__}'
+        )
+    return value
 
-    Stores task objects in a database supported by SQLAlchemy.
+
+class DatabaseTaskStore(TaskStore):
+    """Versioned SQLAlchemy-based implementation of `TaskStore`.
+
+    Persists tasks in ``tasks`` with optimistic concurrency control via the
+    ``task_versions`` side table, and optionally records stream events in
+    ``task_events`` (controlled by ``record_events``, defaulting to ``True``).
     """
 
     engine: AsyncEngine
@@ -73,6 +137,8 @@ class DatabaseTaskStore(TaskStore):
     create_table: bool
     _initialized: bool
     task_model: type[TaskModel]
+    _version_model: type[TaskVersionModel]
+    _event_model: type[TaskEventModel]
     owner_resolver: OwnerResolver
     core_to_model_conversion: Callable[[Task, str], TaskModel] | None = None
     model_to_core_conversion: Callable[[TaskModel], Task] | None = None
@@ -86,16 +152,35 @@ class DatabaseTaskStore(TaskStore):
         core_to_model_conversion: Callable[[Task, str], TaskModel]
         | None = None,
         model_to_core_conversion: Callable[[TaskModel], Task] | None = None,
+        event_table_name: str = 'task_events',
+        version_table_name: str = 'task_versions',
+        record_events: bool = True,
+        max_attempts: int = _MAX_ATTEMPTS,
+        retry_delay_s: float = _RETRY_DELAY_S,
     ) -> None:
         """Initializes the DatabaseTaskStore.
 
         Args:
-            engine: An existing SQLAlchemy AsyncEngine to be used by Task Store
-            create_table: If true, create tasks table on initialization.
-            table_name: Name of the database table. Defaults to 'tasks'.
+            engine: An existing SQLAlchemy AsyncEngine to be used by Task Store.
+            create_table: If true, create task/version/event tables on
+                initialization. Set to False when managing schema with Alembic
+                (requires migration ``b5e3d1c8a2f7`` or later).
+            table_name: Name of the tasks table. Defaults to ``'tasks'``.
             owner_resolver: Function to resolve the owner from the context.
-            core_to_model_conversion: Optional function to convert a Task to a TaskModel.
-            model_to_core_conversion: Optional function to convert a TaskModel to a Task.
+            core_to_model_conversion: Optional function to convert a Task to a
+                TaskModel.
+            model_to_core_conversion: Optional function to convert a TaskModel
+                to a Task.
+            event_table_name: Name of the task events table. Defaults to
+                ``'task_events'``.
+            version_table_name: Name of the task versions table. Defaults to
+                ``'task_versions'``.
+            record_events: Whether to append saved events to the event table
+                (required for ``DatabaseTaskEventStream``). Single-replica
+                deployments that do not use an event stream can pass ``False``
+                to avoid writing ``task_events`` rows.
+            max_attempts: Maximum attempts on transient DB contention.
+            retry_delay_s: Linear backoff base in seconds between retries.
         """
         logger.debug(
             'Initializing DatabaseTaskStore with existing engine, table: %s',
@@ -110,24 +195,44 @@ class DatabaseTaskStore(TaskStore):
         self.owner_resolver = owner_resolver
         self.core_to_model_conversion = core_to_model_conversion
         self.model_to_core_conversion = model_to_core_conversion
+        self._record_events = record_events
+        self._max_attempts = max_attempts
+        self._retry_delay_s = retry_delay_s
 
         self.task_model = (  # ty:ignore[invalid-assignment]
             TaskModel
             if table_name == 'tasks'
             else create_task_model(table_name)
         )
+        self._version_model = (  # ty:ignore[invalid-assignment]
+            TaskVersionModel
+            if version_table_name == 'task_versions'
+            else create_task_version_model(version_table_name)
+        )
+        self._event_model = (  # ty:ignore[invalid-assignment]
+            TaskEventModel
+            if event_table_name == 'task_events'
+            else create_task_event_model(event_table_name)
+        )
 
     async def initialize(self) -> None:
-        """Initialize the database and create the table if needed."""
+        """Initializes the database schema (task, version, and event tables)."""
         if self._initialized:
             return
 
         logger.debug('Initializing database schema...')
         if self.create_table:
+            models: tuple[type[Any], ...] = (
+                (self.task_model, self._version_model, self._event_model)
+                if self._record_events
+                else (self.task_model, self._version_model)
+            )
             async with self.engine.begin() as conn:
-                mapper = class_mapper(self.task_model)
                 tables_to_create = [
-                    table for table in mapper.tables if isinstance(table, Table)
+                    table
+                    for model in models
+                    for table in class_mapper(model).tables
+                    if isinstance(table, Table)
                 ]
                 await conn.run_sync(
                     Base.metadata.create_all, tables=tables_to_create
@@ -195,47 +300,218 @@ class DatabaseTaskStore(TaskStore):
         # Legacy conversion
         return compat_task_model_to_core(task_model)
 
-    async def save(self, task: Task, context: ServerCallContext) -> None:
-        """Saves or updates a task in the database for the resolved owner."""
+    async def save(
+        self,
+        task: Task,
+        *,
+        event: Event | None = None,
+        prev: Task | None = None,
+        prev_version: TaskVersion,
+        context: ServerCallContext,
+    ) -> TaskVersion:
+        """Persists `task` with a compare-and-swap on the version side table.
+
+        The version lives in ``task_versions``, not on the tasks row, and
+        counts writes to the task: the first write sets 1 and every later
+        write adds 1. Updates CAS on it; cancel overwrites a non-terminal
+        task. When `event` is provided and `record_events` is True, it is
+        appended to ``task_events`` in the same transaction.
+        """
+        del prev
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
-        db_task = self._to_orm(task, owner)
+
+        # Retry only transient DB contention (e.g. lock/serialization errors).
+        # A ConcurrentTaskModificationError is the real signal and is never
+        # retried - it propagates so the caller can reload and decide.
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return await self._save_once(
+                    task, event=event, prev_version=prev_version, owner=owner
+                )
+            except DBAPIError as e:
+                if not _is_transient(e) or attempts >= self._max_attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay_s * attempts)
+
+    async def _save_once(
+        self,
+        task: Task,
+        *,
+        event: Event | None,
+        prev_version: TaskVersion,
+        owner: str,
+    ) -> TaskVersion:
+        model = self._to_orm(task, owner)
+
+        # Every branch locks the task_versions row before the tasks row, so
+        # concurrent writers cannot deadlock.
         async with self.async_session_maker.begin() as session:
-            await session.merge(db_task)
-            logger.debug(
-                'Task %s for owner %s saved/updated successfully.',
-                task.id,
-                owner,
-            )
+            if task.status.state == TaskState.TASK_STATE_CANCELED:
+                stored = await self._lock_version(session, task.id, owner)
+                current = await self._current_task(session, task.id, owner)
+                if current is None:
+                    if not prev_version.is_missing:
+                        raise ConcurrentTaskModificationError(task.id)
+                    new_version = 1
+                    await self._insert_version(
+                        session, task.id, owner, new_version
+                    )
+                else:
+                    if current.status.state in TERMINAL_TASK_STATES:
+                        raise ConcurrentTaskModificationError(task.id)
+                    # Preserve concurrent history/artifact writes on the stored task.
+                    current.status.CopyFrom(task.status)
+                    model = self._to_orm(current, owner)
+                    new_version = (stored or 0) + 1
+                    if stored is None:
+                        await self._insert_version(
+                            session, task.id, owner, new_version
+                        )
+                    else:
+                        await session.execute(
+                            update(self._version_model)
+                            .where(
+                                and_(
+                                    self._version_model.task_id == task.id,
+                                    self._version_model.owner == owner,
+                                )
+                            )
+                            .values(version=new_version)
+                        )
+            elif prev_version.is_missing:
+                new_version = 1
+                await self._insert_version(session, task.id, owner, new_version)
+            else:
+                new_version = _as_int(prev_version) + 1
+                result = await session.execute(
+                    update(self._version_model)
+                    .where(
+                        and_(
+                            self._version_model.task_id == task.id,
+                            self._version_model.owner == owner,
+                            self._version_model.version
+                            == _as_int(prev_version),
+                        )
+                    )
+                    .values(version=new_version)
+                )
+                if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
+                    raise ConcurrentTaskModificationError(task.id)
+
+            await session.merge(model)
+
+            if event is not None and self._record_events:
+                await session.execute(
+                    insert(self._event_model).values(
+                        task_id=task.id,
+                        owner=owner,
+                        task_version=new_version,
+                        event_data=to_stream_response(
+                            event
+                        ).SerializeToString(),
+                    )
+                )
+
+        return TaskVersion(new_version)
 
     async def get(
         self, task_id: str, context: ServerCallContext
-    ) -> Task | None:
-        """Retrieves a task from the database by ID, for the given owner."""
+    ) -> StoredTask | None:
+        """Returns the task with its stored version, or None if absent.
+
+        Retries transient contention (e.g. a lock held while another writer
+        commits) rather than failing the read.
+        """
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
-        async with self.async_session_maker() as session:
-            stmt = select(self.task_model).where(
-                and_(
-                    self.task_model.id == task_id,
-                    self.task_model.owner == owner,
-                )
-            )
-            result = await session.execute(stmt)
-            task_model = result.scalar_one_or_none()
-            if task_model:
-                task = self._from_orm(task_model)
-                logger.debug(
-                    'Task %s retrieved successfully for owner %s.',
-                    task_id,
-                    owner,
-                )
-                return task
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return await self._get_once(task_id, owner)
+            except DBAPIError as e:
+                if not _is_transient(e) or attempts >= self._max_attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay_s * attempts)
 
-            logger.debug(
-                'Task %s not found in store for owner %s.', task_id, owner
+    async def _get_once(self, task_id: str, owner: str) -> StoredTask | None:
+        task_model = self.task_model
+        version_model = self._version_model
+        async with self.async_session_maker() as session:
+            stmt = (
+                select(task_model, version_model.version)
+                .outerjoin(
+                    version_model,
+                    and_(
+                        version_model.task_id == task_model.id,
+                        version_model.owner == task_model.owner,
+                    ),
+                )
+                .where(
+                    and_(
+                        task_model.id == task_id,
+                        task_model.owner == owner,
+                    )
+                )
             )
-            return None
+            result = (await session.execute(stmt)).one_or_none()
+            if result is None:
+                return None
+            row, version_value = result
+            task = self._from_orm(row)
+            version = (
+                TaskVersion(version_value)
+                if version_value is not None
+                else TaskVersion.MISSING
+            )
+            return StoredTask(task, version)
+
+    async def _current_task(
+        self, session: AsyncSession, task_id: str, owner: str
+    ) -> Task | None:
+        task_model = self.task_model
+        row = (
+            await session.execute(
+                select(task_model)
+                .where(
+                    and_(task_model.id == task_id, task_model.owner == owner)
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        return self._from_orm(row) if row is not None else None
+
+    async def _lock_version(
+        self, session: AsyncSession, task_id: str, owner: str
+    ) -> int | None:
+        return (
+            await session.execute(
+                select(self._version_model.version)
+                .where(
+                    and_(
+                        self._version_model.task_id == task_id,
+                        self._version_model.owner == owner,
+                    )
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+    async def _insert_version(
+        self, session: AsyncSession, task_id: str, owner: str, version: int
+    ) -> None:
+        # The insert is what makes one of two concurrent first writers lose.
+        try:
+            await session.execute(
+                insert(self._version_model).values(
+                    task_id=task_id, owner=owner, version=version
+                )
+            )
+        except IntegrityError as e:
+            raise ConcurrentTaskModificationError(task_id) from e
 
     async def list(
         self,
@@ -287,10 +563,6 @@ class DatabaseTaskStore(TaskStore):
                 self.task_model.id.desc(),
             )
 
-            # Get paginated results. The page token carries the position of the
-            # last task returned, so it stays valid if that task is updated or
-            # deleted. A task updated mid-listing can move above the cursor and
-            # be skipped.
             if params.page_token:
                 cursor = decode_list_tasks_cursor(params.page_token)
                 if cursor is None:
@@ -391,20 +663,48 @@ class DatabaseTaskStore(TaskStore):
         )
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
-        """Deletes a task from the database by ID, for the given owner."""
+        """Deletes a task, its version row, and recorded events in one transaction."""
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return await self._delete_once(task_id, owner)
+            except DBAPIError as e:
+                if not _is_transient(e) or attempts >= self._max_attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay_s * attempts)
 
+    async def _delete_once(self, task_id: str, owner: str) -> None:
+        # Lock task_versions before tasks to match _save_once's lock order and
+        # prevent deadlocks or resurrection races between concurrent save/delete.
         async with self.async_session_maker.begin() as session:
-            stmt = delete(self.task_model).where(
-                and_(
-                    self.task_model.id == task_id,
-                    self.task_model.owner == owner,
+            await session.execute(
+                delete(self._version_model).where(
+                    and_(
+                        self._version_model.task_id == task_id,
+                        self._version_model.owner == owner,
+                    )
                 )
             )
-            result = await session.execute(stmt)
-            # Commit is automatic when using session.begin()
-
+            if self._record_events:
+                await session.execute(
+                    delete(self._event_model).where(
+                        and_(
+                            self._event_model.task_id == task_id,
+                            self._event_model.owner == owner,
+                        )
+                    )
+                )
+            result = await session.execute(
+                delete(self.task_model).where(
+                    and_(
+                        self.task_model.id == task_id,
+                        self.task_model.owner == owner,
+                    )
+                )
+            )
             if result.rowcount > 0:  # ty:ignore[unresolved-attribute]
                 logger.info(
                     'Task %s deleted successfully for owner %s.', task_id, owner

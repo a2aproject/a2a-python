@@ -17,8 +17,13 @@ from a2a.server.tasks.push_notification_sender import (
     PushNotificationSender,
 )
 from a2a.server.tasks.task_manager import TaskManager
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks.task_store import (
+    ConcurrentTaskModificationError,
+    StoredTask,
+    TaskStore,
+)
 from a2a.server.tasks.task_updater import TaskUpdater
+from a2a.server.tasks.version import TaskVersion
 
 
 logger = logging.getLogger(__name__)
@@ -28,7 +33,7 @@ try:
         DatabaseTaskStore,
     )
 except ImportError as e:
-    _original_error = e
+    _db_task_store_import_error = e
     # If the database task store is not available, we can still use in-memory stores.
     logger.debug(
         'DatabaseTaskStore not loaded. This is expected if database dependencies are not installed. Error: %s',
@@ -42,7 +47,7 @@ except ImportError as e:
             raise ImportError(
                 'To use DatabaseTaskStore, its dependencies must be installed. '
                 'You can install them with \'pip install "a2a-sdk[sql]"\''
-            ) from _original_error
+            ) from _db_task_store_import_error
 
 
 try:
@@ -50,7 +55,7 @@ try:
         DatabasePushNotificationConfigStore,
     )
 except ImportError as e:
-    _original_error = e
+    _db_push_store_import_error = e
     # If the database push notification config store is not available, we can still use in-memory stores.
     logger.debug(
         'DatabasePushNotificationConfigStore not loaded. This is expected if database dependencies are not installed. Error: %s',
@@ -64,11 +69,12 @@ except ImportError as e:
             raise ImportError(
                 'To use DatabasePushNotificationConfigStore, its dependencies must be installed. '
                 'You can install them with \'pip install "a2a-sdk[sql]"\''
-            ) from _original_error
+            ) from _db_push_store_import_error
 
 
 __all__ = [
     'BasePushNotificationSender',
+    'ConcurrentTaskModificationError',
     'DatabasePushNotificationConfigStore',
     'DatabaseTaskStore',
     'InMemoryPushNotificationConfigStore',
@@ -76,7 +82,9 @@ __all__ = [
     'PushNotificationConfigStore',
     'PushNotificationEvent',
     'PushNotificationSender',
+    'StoredTask',
     'TaskManager',
     'TaskStore',
     'TaskUpdater',
+    'TaskVersion',
 ]

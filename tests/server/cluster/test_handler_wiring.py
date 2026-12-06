@@ -1,19 +1,12 @@
 import pytest
 
 from a2a.server.agent_execution.agent_executor import AgentExecutor
-from a2a.server.cluster import (
-    LegacyTaskStoreAdapter,
-    TaskEventStream,
-)
+from a2a.server.cluster import TaskEventStream
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks import DatabaseTaskStore, InMemoryTaskStore
 from a2a.types.a2a_pb2 import AgentCard
 
-from .conftest import (
-    InMemoryTaskEventStream,
-    VersionedInMemoryTaskStore,
-    make_context,
-)
+from .conftest import InMemoryTaskEventStream, make_context
 
 
 class NoopExecutor(AgentExecutor):
@@ -33,9 +26,7 @@ def make_handler(event_stream: TaskEventStream | None = None):
     )
 
 
-def test_plain_store_kept_as_is_and_adapted_for_versioned() -> None:
-    # A plain TaskStore is exposed unchanged as `task_store`; internal cluster
-    # code sees it wrapped in a LegacyTaskStoreAdapter.
+def test_store_kept_as_is() -> None:
     store = InMemoryTaskStore()
     handler = DefaultRequestHandler(
         agent_executor=NoopExecutor(),
@@ -43,21 +34,6 @@ def test_plain_store_kept_as_is_and_adapted_for_versioned() -> None:
         agent_card=AgentCard(),
     )
     assert handler.task_store is store
-    assert isinstance(handler._versioned_store, LegacyTaskStoreAdapter)  # noqa: SLF001
-    assert handler._versioned_store.store is store  # noqa: SLF001
-
-
-def test_versioned_store_used_directly_and_not_swapped() -> None:
-    # LegacyTaskStoreAdapter is itself a VersionedTaskStore, so this asserts the
-    # no-swap contract without a test double.
-    store = LegacyTaskStoreAdapter(InMemoryTaskStore())
-    handler = DefaultRequestHandler(
-        agent_executor=NoopExecutor(),
-        task_store=store,
-        agent_card=AgentCard(),
-    )
-    assert handler.task_store is store
-    assert handler._versioned_store is store  # noqa: SLF001
 
 
 def test_default_handler_has_no_stream() -> None:
@@ -125,37 +101,47 @@ async def test_none_event_stream_propagates_none_to_active_task() -> None:
         await handler.aclose()
 
 
-def test_versioned_store_without_stream_warns() -> None:
-    # A versioned store signals cluster intent; without a shared stream,
-    # cross-replica streaming is disabled, so construction warns once.
-    with pytest.warns(UserWarning, match='cross-replica streaming is disabled'):
-        DefaultRequestHandler(
-            agent_executor=NoopExecutor(),
-            task_store=VersionedInMemoryTaskStore(),
-            agent_card=AgentCard(),
-        )
-
-
-def test_versioned_store_with_stream_does_not_warn(recwarn) -> None:  # noqa: ANN001
-    # Supplying a shared stream is the multi-replica configuration: no warning.
-    DefaultRequestHandler(
-        agent_executor=NoopExecutor(),
-        task_store=VersionedInMemoryTaskStore(),
-        agent_card=AgentCard(),
-        event_stream=InMemoryTaskEventStream(),
+def test_inmemory_store_without_stream_does_not_warn(recwarn) -> None:  # noqa: ANN001
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandler(
+        NoopExecutor(),
+        store,
+        AgentCard(),
+        event_stream=None,
     )
-    assert not [
-        w
-        for w in recwarn
-        if 'cross-replica streaming is disabled' in str(w.message)
-    ]
+    assert handler.task_store is store
+    assert handler._event_stream is None  # noqa: SLF001
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
 
 
-def test_plain_store_without_stream_does_not_warn(recwarn) -> None:  # noqa: ANN001
-    # A plain store is the single-process default: no cluster intent, no warning.
-    make_handler()
-    assert not [
-        w
-        for w in recwarn
-        if 'cross-replica streaming is disabled' in str(w.message)
-    ]
+@pytest.mark.asyncio
+async def test_database_store_without_stream_does_not_warn(recwarn) -> None:  # noqa: ANN001
+    sa_asyncio = pytest.importorskip('sqlalchemy.ext.asyncio')
+    engine = sa_asyncio.create_async_engine('sqlite+aiosqlite:///:memory:')
+    try:
+        store = DatabaseTaskStore(engine=engine)
+        handler = DefaultRequestHandler(
+            NoopExecutor(),
+            store,
+            AgentCard(),
+            event_stream=None,
+        )
+        assert handler.task_store is store
+        assert handler._event_stream is None  # noqa: SLF001
+        assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+    finally:
+        await engine.dispose()
+
+
+def test_inmemory_store_with_stream_does_not_warn(recwarn) -> None:  # noqa: ANN001
+    store = InMemoryTaskStore()
+    stream = InMemoryTaskEventStream()
+    handler = DefaultRequestHandler(
+        NoopExecutor(),
+        store,
+        AgentCard(),
+        event_stream=stream,
+    )
+    assert handler.task_store is store
+    assert handler._event_stream is stream  # noqa: SLF001
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]

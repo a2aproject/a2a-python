@@ -95,11 +95,10 @@ def agent_card() -> AgentCard:
 class ClientSetup(NamedTuple):
     client: Client
     task_store: InMemoryTaskStore
-    use_copying: bool
 
 
-def setup_client(agent_card: AgentCard, use_copying: bool) -> ClientSetup:
-    task_store = InMemoryTaskStore(use_copying=use_copying)
+def setup_client(agent_card: AgentCard) -> ClientSetup:
+    task_store = InMemoryTaskStore()
     handler = DefaultRequestHandler(
         agent_executor=MockMutatingAgentExecutor(),
         task_store=task_store,
@@ -127,23 +126,17 @@ def setup_client(agent_card: AgentCard, use_copying: bool) -> ClientSetup:
     return ClientSetup(
         client=client,
         task_store=task_store,
-        use_copying=use_copying,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('use_copying', [True, False])
-async def test_mutation_observability(agent_card: AgentCard, use_copying: bool):
-    """Tests that task mutations are observable when copying is disabled.
+async def test_mutation_observability(agent_card: AgentCard):
+    """Tests that unsaved task mutations are not observable by the client.
 
-    When copying is disabled, the agent mutates the task in-place and the
-    changes are observable by the client. When copying is enabled, the agent
-    mutates a copy of the task and the changes are not observable by the client.
-
-    It is ok to remove the `use_copying` parameter from the system in the future
-    to make InMemoryTaskStore consistent with other task stores.
+    InMemoryTaskStore always copies tasks on save/get, so an agent mutating its
+    in-memory task without saving does not leak changes to the client.
     """
-    client_setup = setup_client(agent_card, use_copying)
+    client_setup = setup_client(agent_card)
     client = client_setup.client
 
     # 1. First message to create the task
@@ -181,11 +174,5 @@ async def test_mutation_observability(agent_card: AgentCard, use_copying: bool):
     # 3. Get task via client
     retrieved_task = await client.get_task(request=GetTaskRequest(id=task_id))
 
-    # 4. Assert behavior based on `use_copying`
-    if use_copying:
-        # The un-saved artifact IS NOT leaked to the client
-        assert len(retrieved_task.artifacts) == 0
-    else:
-        # The un-saved artifact IS leaked to the client
-        assert len(retrieved_task.artifacts) == 1
-        assert retrieved_task.artifacts[0].name == 'leaked-artifact'
+    # 4. The un-saved artifact is NOT leaked to the client
+    assert len(retrieved_task.artifacts) == 0

@@ -9,8 +9,20 @@ import pytest
 
 from a2a.auth.user import User
 from a2a.server.context import ServerCallContext
-from a2a.server.tasks import InMemoryTaskStore
-from a2a.types.a2a_pb2 import ListTasksRequest, Task, TaskState, TaskStatus
+from a2a.server.tasks import (
+    ConcurrentTaskModificationError,
+    InMemoryTaskStore,
+    StoredTask,
+    TaskStore,
+    TaskVersion,
+)
+from a2a.types.a2a_pb2 import (
+    ListTasksRequest,
+    Task,
+    TaskState,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+)
 from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import decode_list_tasks_cursor
@@ -65,9 +77,13 @@ async def test_in_memory_task_store_save_and_get() -> None:
     """Test saving and retrieving a task from the in-memory store."""
     store = InMemoryTaskStore()
     task = create_minimal_task()
-    await store.save(task, TEST_CONTEXT)
-    retrieved_task = await store.get('task-abc', TEST_CONTEXT)
-    assert retrieved_task == task
+    v1 = await store.save(
+        task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    stored = await store.get('task-abc', TEST_CONTEXT)
+    assert isinstance(stored, StoredTask)
+    assert stored.task == task
+    assert stored.version == v1
 
 
 @pytest.mark.asyncio
@@ -203,7 +219,9 @@ async def test_list_tasks(
         ),
     ]
     for task in tasks_to_create:
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     page = await store.list(params, TEST_CONTEXT)
 
@@ -262,7 +280,9 @@ async def test_list_tasks_fails(
         ),
     ]
     for task in tasks_to_create:
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     with pytest.raises(InvalidParamsError) as excinfo:
         await store.list(params, TEST_CONTEXT)
@@ -299,9 +319,19 @@ async def test_list_tasks_timestamp_filter_precision(
     store = InMemoryTaskStore()
     task = create_minimal_task()
     task.status.timestamp.FromJsonString(f'2025-01-01T00:00:{task_time}')
-    await store.save(task, TEST_CONTEXT)
-    await store.save(create_minimal_task('no-timestamp'), TEST_CONTEXT)
-    await store.save(Task(id='no-status'), TEST_CONTEXT)
+    await store.save(
+        task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    await store.save(
+        create_minimal_task('no-timestamp'),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    await store.save(
+        Task(id='no-status'),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
     params = ListTasksRequest()
     params.status_timestamp_after.FromJsonString(
         f'2025-01-01T00:00:{threshold}'
@@ -337,9 +367,19 @@ async def test_list_tasks_timestamp_ordering_and_pagination(
     for index, timestamp in enumerate(timestamps):
         task = create_minimal_task(f'task-{index}')
         task.status.timestamp.FromJsonString(timestamp)
-        await store.save(task, TEST_CONTEXT)
-    await store.save(create_minimal_task('no-timestamp'), TEST_CONTEXT)
-    await store.save(Task(id='no-status'), TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
+    await store.save(
+        create_minimal_task('no-timestamp'),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    await store.save(
+        Task(id='no-status'),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
     expected_ids = [
         *(f'task-{index}' for index in reversed(range(len(timestamps)))),
         'no-timestamp',
@@ -365,7 +405,9 @@ async def _store_with_five_tasks() -> InMemoryTaskStore:
     for i in range(1, 6):
         task = create_minimal_task(f't{i}')
         task.status.timestamp.FromSeconds(1_700_000_000 + i)
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
     return store
 
 
@@ -391,9 +433,13 @@ async def test_list_tasks_page_token_survives_task_changes(
     assert [task.id for task in first.tasks] == ['t5', 't4']
 
     if change == 'update':
+        stored = await store.get(task_id, TEST_CONTEXT)
+        assert stored is not None
         task = create_minimal_task(task_id)
         task.status.timestamp.FromSeconds(1_800_000_000)
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=stored.version, context=TEST_CONTEXT
+        )
     else:
         await store.delete(task_id, TEST_CONTEXT)
     second = await store.list(
@@ -416,7 +462,9 @@ async def test_list_tasks_pages_through_tasks_without_timestamps() -> None:
         create_minimal_task('undated-b'),
         Task(id='no-status'),
     ):
-        await store.save(task, TEST_CONTEXT)
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
 
     seen: list[str] = []
     params = ListTasksRequest(page_size=1)
@@ -446,7 +494,9 @@ async def test_in_memory_task_store_delete() -> None:
     """Test deleting a task from the store."""
     store = InMemoryTaskStore()
     task = create_minimal_task()
-    await store.save(task, TEST_CONTEXT)
+    await store.save(
+        task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
     await store.delete('task-abc', TEST_CONTEXT)
     retrieved_task = await store.get('task-abc', TEST_CONTEXT)
     assert retrieved_task is None
@@ -484,9 +534,15 @@ async def test_owner_resource_scoping() -> None:
     task1_user2.CopyFrom(task)
     task1_user2.id = 'u2-task1'
 
-    await store.save(task1_user1, context_user1)
-    await store.save(task2_user1, context_user1)
-    await store.save(task1_user2, context_user2)
+    await store.save(
+        task1_user1, prev_version=TaskVersion.MISSING, context=context_user1
+    )
+    await store.save(
+        task2_user1, prev_version=TaskVersion.MISSING, context=context_user1
+    )
+    await store.save(
+        task1_user2, prev_version=TaskVersion.MISSING, context=context_user2
+    )
 
     # Test GET
     assert await store.get('u1-task1', context_user1) is not None
@@ -523,41 +579,6 @@ async def test_owner_resource_scoping() -> None:
     await store.delete('u2-task1', context_user2)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('use_copying', [True, False])
-async def test_inmemory_task_store_copying_behavior(use_copying: bool):
-    """Verify that tasks are copied (or not) based on use_copying parameter."""
-    store = InMemoryTaskStore(use_copying=use_copying)
-
-    original_task = Task(
-        id='test_task', status=TaskStatus(state=TaskState.TASK_STATE_WORKING)
-    )
-    await store.save(original_task, TEST_CONTEXT)
-
-    # Retrieve it
-    retrieved_task = await store.get('test_task', TEST_CONTEXT)
-    assert retrieved_task is not None
-
-    if use_copying:
-        assert retrieved_task is not original_task
-    else:
-        assert retrieved_task is original_task
-
-    # Modify retrieved task
-    retrieved_task.status.state = TaskState.TASK_STATE_COMPLETED
-
-    # Retrieve it again, it should NOT be modified in the store if use_copying=True
-    retrieved_task_2 = await store.get('test_task', TEST_CONTEXT)
-    assert retrieved_task_2 is not None
-
-    if use_copying:
-        assert retrieved_task_2.status.state == TaskState.TASK_STATE_WORKING
-        assert retrieved_task_2 is not retrieved_task
-    else:
-        assert retrieved_task_2.status.state == TaskState.TASK_STATE_COMPLETED
-        assert retrieved_task_2 is retrieved_task
-
-
 def _lock_is_owned(lock: threading.RLock) -> bool:
     is_owned = getattr(lock, '_is_owned', None)
     return bool(is_owned()) if callable(is_owned) else False
@@ -568,39 +589,51 @@ def _save_task_in_thread(
     task_id: str,
     context: ServerCallContext,
 ) -> None:
-    asyncio.run(store.save(create_minimal_task(task_id=task_id), context))
+    asyncio.run(
+        store.save(
+            create_minimal_task(task_id=task_id),
+            prev_version=TaskVersion.MISSING,
+            context=context,
+        )
+    )
 
 
 def test_save_creates_owner_bucket_under_lock() -> None:
     """Creating the first owner bucket must happen while the RLock is held."""
-    store = InMemoryTaskStore(use_copying=False)
-    impl = store._impl
+    store = InMemoryTaskStore()
+    assert isinstance(store.lock, type(threading.RLock()))
     lock_held: list[bool] = []
 
-    class _LockHeldOwnerMap(dict[str, dict[str, Task]]):
+    class _LockHeldOwnerMap(dict[str, dict]):
         def setdefault(
             self,
             key: str,
-            default: dict[str, Task] | None = None,
-        ) -> dict[str, Task]:
-            lock_held.append(_lock_is_owned(impl.lock))
+            default: dict | None = None,
+        ) -> dict:
+            lock_held.append(_lock_is_owned(store.lock))
             if default is None:
                 default = {}
             return super().setdefault(key, default)
 
-        def __setitem__(self, key: str, value: dict[str, Task]) -> None:
-            lock_held.append(_lock_is_owned(impl.lock))
+        def __setitem__(self, key: str, value: dict) -> None:
+            lock_held.append(_lock_is_owned(store.lock))
             super().__setitem__(key, value)
 
-    impl.tasks = _LockHeldOwnerMap()
-    asyncio.run(store.save(create_minimal_task(), TEST_CONTEXT))
+    store._entries = _LockHeldOwnerMap()  # noqa: SLF001
+    asyncio.run(
+        store.save(
+            create_minimal_task(),
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
+    )
     assert lock_held
     assert all(lock_held)
 
 
 def test_concurrent_first_owner_saves_keep_both_tasks() -> None:
     """Concurrent first saves for a new owner must keep both tasks."""
-    store = InMemoryTaskStore(use_copying=False)
+    store = InMemoryTaskStore()
     context = ServerCallContext(user=SampleUser('race-owner'))
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
@@ -614,3 +647,207 @@ def test_concurrent_first_owner_saves_keep_both_tasks() -> None:
     assert {task.id for task in page.tasks} == {'task-a', 'task-b'}
     assert asyncio.run(store.get('task-a', context)) is not None
     assert asyncio.run(store.get('task-b', context)) is not None
+
+
+@pytest.mark.asyncio
+async def test_cas_versioning_and_cancel_semantics() -> None:
+    """Test CAS version checks, stale conflicts, MISSING on existing, and CANCELED."""
+    store = InMemoryTaskStore()
+    task = create_minimal_task()
+
+    # Initial save: MISSING -> v1
+    v1 = await store.save(
+        task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    assert v1 == TaskVersion(1)
+
+    # MISSING on an already-existing task raises ConcurrentTaskModificationError
+    with pytest.raises(ConcurrentTaskModificationError) as exc_info:
+        await store.save(
+            task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
+    assert exc_info.value.task_id == task.id
+
+    # Update with matching v1 -> v2
+    working = Task(
+        id=task.id,
+        context_id=task.context_id,
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    v2 = await store.save(working, prev_version=v1, context=TEST_CONTEXT)
+    assert v2 == TaskVersion(2)
+    assert v2.is_after(v1)
+
+    # Stale prev_version raises ConcurrentTaskModificationError and keeps v2
+    with pytest.raises(ConcurrentTaskModificationError) as stale_exc:
+        await store.save(
+            Task(
+                id=task.id,
+                context_id=task.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            ),
+            prev_version=v1,
+            context=TEST_CONTEXT,
+        )
+    assert stale_exc.value.task_id == task.id
+    stored = await store.get(task.id, TEST_CONTEXT)
+    assert stored is not None
+    assert stored.version == v2
+    assert stored.task.status.state == TaskState.TASK_STATE_WORKING
+
+    # CANCELED overwrites non-terminal ignoring stale prev_version
+    canceled = Task(
+        id=task.id,
+        context_id=task.context_id,
+        status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+    )
+    v3 = await store.save(canceled, prev_version=v1, context=TEST_CONTEXT)
+    assert v3 == TaskVersion(3)
+    stored_canceled = await store.get(task.id, TEST_CONTEXT)
+    assert stored_canceled is not None
+    assert stored_canceled.task.status.state == TaskState.TASK_STATE_CANCELED
+
+    # CANCELED on terminal task raises ConcurrentTaskModificationError
+    with pytest.raises(ConcurrentTaskModificationError):
+        await store.save(canceled, prev_version=v3, context=TEST_CONTEXT)
+
+    # CANCELED on absent task with a non-MISSING version (remote cancel racing delete)
+    # raises ConcurrentTaskModificationError
+    with pytest.raises(ConcurrentTaskModificationError) as absent_exc:
+        await store.save(
+            Task(
+                id='absent-task',
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+            ),
+            prev_version=TaskVersion(1),
+            context=TEST_CONTEXT,
+        )
+    assert absent_exc.value.task_id == 'absent-task'
+
+    # First-write CANCELED with prev_version=MISSING succeeds at v1
+    first_canceled_v = await store.save(
+        Task(
+            id='first-canceled-task',
+            context_id='ctx',
+            status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        ),
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    assert first_canceled_v == TaskVersion(1)
+
+    # Cancel write preserves concurrent artifacts written after stale read
+    t_art = Task(
+        id='cancel-preserves-art',
+        context_id='ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    tv1 = await store.save(
+        t_art, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    t_with_art = Task()
+    t_with_art.CopyFrom(t_art)
+    t_with_art.artifacts.add(artifact_id='art-1')
+    await store.save(t_with_art, prev_version=tv1, context=TEST_CONTEXT)
+    stale_cancel = Task(
+        id=t_art.id,
+        context_id='ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+    )
+    await store.save(stale_cancel, prev_version=tv1, context=TEST_CONTEXT)
+    stored_after = await store.get(t_art.id, TEST_CONTEXT)
+    assert stored_after is not None
+    assert stored_after.task.status.state == TaskState.TASK_STATE_CANCELED
+    assert [a.artifact_id for a in stored_after.task.artifacts] == ['art-1']
+
+
+def test_concurrent_task_modification_error_carries_task_id() -> None:
+    """ConcurrentTaskModificationError exposes .task_id."""
+    err = ConcurrentTaskModificationError('task-42')
+    assert err.task_id == 'task-42'
+
+
+def test_task_store_init_subclass_rejects_unversioned_save() -> None:
+    """Subclasses defining save() without prev_version raise TypeError."""
+    with pytest.raises(TypeError, match='prev_version'):
+
+        class LegacyTaskStore(TaskStore):
+            async def save(self, task, context):  # type: ignore[override]
+                return None
+
+            async def get(self, task_id, context):  # type: ignore[override]
+                return None
+
+            async def list(self, params, context):  # type: ignore[override]
+                raise NotImplementedError
+
+            async def delete(self, task_id, context):  # type: ignore[override]
+                return None
+
+
+@pytest.mark.asyncio
+async def test_copy_isolation_on_save_get_and_list() -> None:
+    """Mutating tasks passed to save or returned from get/list does not mutate store."""
+    store = InMemoryTaskStore()
+    original = Task(
+        id='iso-task',
+        context_id='ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    await store.save(
+        original, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+
+    # Mutating original after save does not mutate stored copy
+    original.status.state = TaskState.TASK_STATE_FAILED
+
+    stored = await store.get('iso-task', TEST_CONTEXT)
+    assert stored is not None
+    assert stored.task is not original
+    assert stored.task.status.state == TaskState.TASK_STATE_WORKING
+
+    # Mutating task returned from get does not mutate stored copy
+    stored.task.status.state = TaskState.TASK_STATE_COMPLETED
+
+    page = await store.list(ListTasksRequest(), TEST_CONTEXT)
+    assert len(page.tasks) == 1
+    assert page.tasks[0].status.state == TaskState.TASK_STATE_WORKING
+
+    # Mutating task returned from list() does not mutate stored copy
+    page.tasks[0].status.state = TaskState.TASK_STATE_CANCELED
+
+    stored_again = await store.get('iso-task', TEST_CONTEXT)
+    assert stored_again is not None
+    assert stored_again.task.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
+async def test_save_with_event_does_not_retain_event_log() -> None:
+    """Passing event= on save does not retain an unbounded event log."""
+    store = InMemoryTaskStore()
+    task = create_minimal_task()
+    version = await store.save(
+        task, event=task, prev_version=TaskVersion.MISSING, context=TEST_CONTEXT
+    )
+    for i in range(50):
+        event = TaskStatusUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
+        updated = Task(
+            id=task.id,
+            context_id=task.context_id,
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
+        version = await store.save(
+            updated, event=event, prev_version=version, context=TEST_CONTEXT
+        )
+        assert version == TaskVersion(i + 2)
+
+    assert set(store.__dict__.keys()) == {'_entries', 'lock', 'owner_resolver'}
+    owner = store.owner_resolver(TEST_CONTEXT)
+    assert list(store._entries[owner].keys()) == [task.id]  # noqa: SLF001
+    entry = store._entries[owner][task.id]  # noqa: SLF001
+    assert set(entry.__dict__.keys()) == {'task', 'version'}

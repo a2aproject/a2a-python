@@ -24,7 +24,6 @@ except ImportError as e:
     ) from e
 
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
-from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
 from a2a.server.models import (
@@ -33,6 +32,7 @@ from a2a.server.models import (
     create_task_event_model,
 )
 from a2a.server.owner_resolver import OwnerResolver
+from a2a.server.tasks.version import TaskVersion
 from a2a.types.a2a_pb2 import StreamResponse
 
 

@@ -5,6 +5,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from a2a.plugins.types import TaskEventInfo
+from a2a.server.tasks.version import TaskVersion
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
@@ -20,8 +21,6 @@ from a2a.utils.telemetry import trace_function
 
 if TYPE_CHECKING:
     from a2a.plugins.manager import PluginManager
-    from a2a.server.cluster.task_store import VersionedTaskStore
-    from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
     from a2a.server.events.event_queue import Event
     from a2a.server.tasks.task_store import TaskStore
@@ -107,18 +106,17 @@ class TaskManager:
 
     def __init__(  # noqa: PLR0913
         self,
-        task_store: TaskStore | VersionedTaskStore,
-        context: ServerCallContext,
         task_id: str | None,
         context_id: str | None,
+        task_store: TaskStore,
         initial_message: Message | None,
+        context: ServerCallContext,
         plugins: PluginManager | None = None,
     ):
         """Initializes the TaskManager.
 
         Args:
-            task_store: The `TaskStore` (or `VersionedTaskStore`) for
-                persistence.
+            task_store: The `TaskStore` for persistence.
             context: The `ServerCallContext` that this task is produced under.
             task_id: The ID of the task, if known from the request.
             context_id: The ID of the context, if known from the request.
@@ -130,27 +128,13 @@ class TaskManager:
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')
 
-        # Imported lazily to avoid an import cycle: the cluster package imports
-        # from a2a.server.tasks, which imports this module.
-        from a2a.server.cluster.task_store import (  # noqa: PLC0415
-            LegacyTaskStoreAdapter,
-            VersionedTaskStore,
-        )
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
         self.task_store = task_store
-        self._versioned_store: VersionedTaskStore = (
-            task_store
-            if isinstance(task_store, VersionedTaskStore)
-            else LegacyTaskStoreAdapter(task_store)
-        )
         self._call_context: ServerCallContext = context
         self.task_id = task_id
         self.context_id = context_id
         self._initial_message = initial_message
         self._current_task: Task | None = None
-        # Version of `_current_task` as last read/written. MISSING until a
-        # versioned store reports a real version.
+        # Version of `_current_task` as last read/written.
         self._current_version: TaskVersion = TaskVersion.MISSING
         # Transient: the event currently being persisted, read by _save_task.
         self._pending_event: Event | None = None
@@ -173,8 +157,6 @@ class TaskManager:
         Only safe at a request boundary; used to pick up state another replica
         may have advanced.
         """
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
         self._current_task = None
         self._current_version = TaskVersion.MISSING
         self._persisted_state = None
@@ -203,11 +185,7 @@ class TaskManager:
         logger.debug(
             'Attempting to get task from store with id: %s', self.task_id
         )
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
-        stored = await self._versioned_store.get(
-            self.task_id, self._call_context
-        )
+        stored = await self.task_store.get(self.task_id, self._call_context)
         if stored is not None:
             self._current_task = stored.task
             self._current_version = stored.version
@@ -304,16 +282,12 @@ class TaskManager:
         Returns:
             An existing or newly created `Task` object.
         """
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
         task: Task | None = self._current_task
         if not task and self.task_id:
             logger.debug(
                 'Attempting to retrieve existing task with id: %s', self.task_id
             )
-            stored = await self._versioned_store.get(
-                self.task_id, self._call_context
-            )
+            stored = await self.task_store.get(self.task_id, self._call_context)
             if stored is not None:
                 task = stored.task
                 self._current_version = stored.version
@@ -393,12 +367,12 @@ class TaskManager:
     async def _save_task(self, task: Task) -> None:
         """Saves the task and updates the snapshot.
 
-        Threads `_current_version` so a VersionedTaskStore can compare-and-swap;
+        Threads `_current_version` so `TaskStore` can compare-and-swap;
         raises ConcurrentTaskModificationError on a stale write.
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task
-        self._current_version = await self._versioned_store.save(
+        self._current_version = await self.task_store.save(
             task,
             event=self._pending_event,
             prev=prev,

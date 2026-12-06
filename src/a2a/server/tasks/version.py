@@ -2,7 +2,7 @@ from typing import ClassVar
 
 
 class TaskVersion:
-    """A version marker a `VersionedTaskStore` assigns to a stored `Task`.
+    """A version marker a `TaskStore` assigns to a stored `Task`.
 
     Prevents concurrent state re-writes. The wrapped value is the store's
     choice - a counter, a commit timestamp, etc. Callers do not read it or do

@@ -31,6 +31,7 @@ from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
     TaskUpdater,
+    TaskVersion,
 )
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
@@ -628,7 +629,8 @@ async def test_remote_cancel_reports_task_event():
             context_id='c-1',
             status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
         ),
-        context,
+        prev_version=TaskVersion.MISSING,
+        context=context,
     )
     handler = make_handler(recorder, task_store=store)
 
