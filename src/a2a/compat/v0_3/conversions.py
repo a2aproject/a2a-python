@@ -1,4 +1,5 @@
 import base64
+import logging
 
 from typing import Any
 
@@ -25,6 +26,21 @@ _COMPAT_TO_CORE_TASK_STATE: dict[types_v03.TaskState, Any] = {
 _CORE_TO_COMPAT_TASK_STATE: dict[Any, types_v03.TaskState] = {
     v: k for k, v in _COMPAT_TO_CORE_TASK_STATE.items()
 }
+
+# A v0.3 `OAuthFlows` object may describe several flows at once, but v1.0
+# `OAuthFlows` is a `oneof`, so at most one of them survives the conversion.
+# Which one is a security decision, not an ordering accident: keep the flow
+# with the strongest credential handling, the same precedence
+# `a2a.client.card_resolver._keep_single_legacy_oauth_flow` applies when it
+# narrows a legacy JSON card. Safest first.
+_LEGACY_OAUTH_FLOW_PRECEDENCE = (
+    'authorization_code',
+    'client_credentials',
+    'implicit',
+    'password',
+)
+
+logger = logging.getLogger(__name__)
 
 
 def to_core_part(compat_part: types_v03.Part) -> pb2_v10.Part:  # noqa: PLR0912
@@ -462,43 +478,71 @@ def to_compat_security_requirement(
 def to_core_oauth_flows(
     compat_flows: types_v03.OAuthFlows,
 ) -> pb2_v10.OAuthFlows:
-    """Convert oauth flows to v1.0 core type."""
+    """Convert oauth flows to v1.0 core type.
+
+    v1.0 `OAuthFlows` is a `oneof`, so a v0.3 object declaring more than one
+    flow has to be narrowed to a single one. The flow is chosen by
+    `_LEGACY_OAUTH_FLOW_PRECEDENCE` rather than by assignment order, which
+    would otherwise keep whichever flow is written last.
+    """
     core_flows = pb2_v10.OAuthFlows()
-    if compat_flows.authorization_code:
-        f = pb2_v10.AuthorizationCodeOAuthFlow(
-            authorization_url=compat_flows.authorization_code.authorization_url,
-            token_url=compat_flows.authorization_code.token_url,
-            scopes=compat_flows.authorization_code.scopes,
+    present = [
+        name
+        for name in _LEGACY_OAUTH_FLOW_PRECEDENCE
+        if getattr(compat_flows, name) is not None
+    ]
+    if not present:
+        return core_flows
+
+    kept = present[0]
+    if len(present) > 1:
+        logger.warning(
+            'v0.3 OAuth2 security scheme declares multiple flows %s; '
+            'v1.0 OAuthFlows holds only one, so keeping %r.',
+            present,
+            kept,
         )
-        if compat_flows.authorization_code.refresh_url:
-            f.refresh_url = compat_flows.authorization_code.refresh_url
+
+    auth_code = compat_flows.authorization_code
+    client_credentials = compat_flows.client_credentials
+    implicit = compat_flows.implicit
+    password = compat_flows.password
+
+    if kept == 'authorization_code' and auth_code is not None:
+        f = pb2_v10.AuthorizationCodeOAuthFlow(
+            authorization_url=auth_code.authorization_url,
+            token_url=auth_code.token_url,
+            scopes=auth_code.scopes,
+        )
+        if auth_code.refresh_url:
+            f.refresh_url = auth_code.refresh_url
         core_flows.authorization_code.CopyFrom(f)
 
-    if compat_flows.client_credentials:
+    elif kept == 'client_credentials' and client_credentials is not None:
         f_client = pb2_v10.ClientCredentialsOAuthFlow(
-            token_url=compat_flows.client_credentials.token_url,
-            scopes=compat_flows.client_credentials.scopes,
+            token_url=client_credentials.token_url,
+            scopes=client_credentials.scopes,
         )
-        if compat_flows.client_credentials.refresh_url:
-            f_client.refresh_url = compat_flows.client_credentials.refresh_url
+        if client_credentials.refresh_url:
+            f_client.refresh_url = client_credentials.refresh_url
         core_flows.client_credentials.CopyFrom(f_client)
 
-    if compat_flows.implicit:
+    elif kept == 'implicit' and implicit is not None:
         f_impl = pb2_v10.ImplicitOAuthFlow(
-            authorization_url=compat_flows.implicit.authorization_url,
-            scopes=compat_flows.implicit.scopes,
+            authorization_url=implicit.authorization_url,
+            scopes=implicit.scopes,
         )
-        if compat_flows.implicit.refresh_url:
-            f_impl.refresh_url = compat_flows.implicit.refresh_url
+        if implicit.refresh_url:
+            f_impl.refresh_url = implicit.refresh_url
         core_flows.implicit.CopyFrom(f_impl)
 
-    if compat_flows.password:
+    elif kept == 'password' and password is not None:
         f_pass = pb2_v10.PasswordOAuthFlow(
-            token_url=compat_flows.password.token_url,
-            scopes=compat_flows.password.scopes,
+            token_url=password.token_url,
+            scopes=password.scopes,
         )
-        if compat_flows.password.refresh_url:
-            f_pass.refresh_url = compat_flows.password.refresh_url
+        if password.refresh_url:
+            f_pass.refresh_url = password.refresh_url
         core_flows.password.CopyFrom(f_pass)
 
     return core_flows
