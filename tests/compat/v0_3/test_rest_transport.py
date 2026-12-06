@@ -1023,6 +1023,7 @@ class TestCompatRestTransportPathEncoding:
             task_store,
             agent_card,
             push_config_store=InMemoryPushNotificationConfigStore(),
+            push_url_validator=None,
         )
         app = Starlette(
             routes=create_rest_routes(

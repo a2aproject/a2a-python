@@ -67,6 +67,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         self.sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
             config_store=self.mock_config_store,
+            push_url_validator=None,
         )
 
     def test_constructor_stores_client_and_config_store(self) -> None:
@@ -94,6 +95,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config.url,
             content=_expected_push_bytes(StreamResponse(task=task_data)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
         mock_response.raise_for_status.assert_called_once()
 
@@ -123,6 +125,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
                 'Content-Type': A2A_JSON_MEDIA_TYPE,
                 'X-A2A-Notification-Token': 'unique_token',
             },
+            follow_redirects=False,
         )
         mock_response.raise_for_status.assert_called_once()
 
@@ -218,6 +221,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
             config_store=self.mock_config_store,
+            push_url_validator=None,
             plugins=SequentialPluginManager(_OverrideContentType()),
         )
         task_data = _create_sample_task(task_id='task_ct')
@@ -283,6 +287,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config.url,
             content=_expected_push_bytes(StreamResponse(task=task_data)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
         mock_logger.exception.assert_called_once()
 
@@ -316,12 +321,14 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config1.url,
             content=_expected_push_bytes(StreamResponse(task=task_data)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
         # Check calls for config2
         self.mock_httpx_client.post.assert_any_call(
             config2.url,
             content=_expected_push_bytes(StreamResponse(task=task_data)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
         mock_response.raise_for_status.call_count = 2
 
@@ -347,6 +354,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config.url,
             content=_expected_push_bytes(StreamResponse(status_update=event)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
 
     async def test_send_notification_artifact_update_event(self) -> None:
@@ -371,6 +379,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config.url,
             content=_expected_push_bytes(StreamResponse(artifact_update=event)),
             headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
+            follow_redirects=False,
         )
 
     @patch('a2a.server.tasks.base_push_notification_sender.logger')
@@ -493,10 +502,26 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
             await self._dispatch('http://notify.me/here')
         self.mock_httpx_client.post.assert_awaited_once()
 
-    async def test_default_hook_none_skips_validation(self) -> None:
+    async def test_default_validator_blocks_localhost(self) -> None:
+        """Default push_url_validator is validate_push_notification_url (blocks loopback)."""
         sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
             config_store=self.mock_config_store,
+        )
+        assert sender._push_url_validator is validate_push_notification_url
+        task = _create_sample_task()
+        config = _create_sample_push_config(url='http://localhost:9000/hook')
+        self.mock_config_store.get_info_for_dispatch.return_value = [config]
+        with self._patch_gai(return_value=_gai_result('127.0.0.1')):
+            await sender.send_notification(task.id, task)
+        self.mock_httpx_client.post.assert_not_called()
+
+    async def test_explicit_validator_none_skips_validation(self) -> None:
+        """Passing push_url_validator=None opts out of SSRF screening."""
+        sender = BasePushNotificationSender(
+            httpx_client=self.mock_httpx_client,
+            config_store=self.mock_config_store,
+            push_url_validator=None,
         )
         task = _create_sample_task()
         config = _create_sample_push_config(url='http://localhost:9000/hook')
@@ -506,3 +531,81 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
         self.mock_httpx_client.post.return_value = mock_response
         await sender.send_notification(task.id, task)
         self.mock_httpx_client.post.assert_awaited_once()
+
+    async def test_dns_timeout_fails_closed(self) -> None:
+        """Slow DNS resolution exceeding timeout fails closed."""
+
+        async def _slow_gai(*_args, **_kwargs):
+            await asyncio.sleep(5)
+            return _gai_result('93.184.216.34')
+
+        with self._patch_gai(side_effect=_slow_gai):
+            assert (
+                await validate_push_notification_url(
+                    'http://slow.example.com/hook', dns_timeout=0.05
+                )
+                is False
+            )
+
+    async def test_nat64_embedded_private_ipv4_blocked(self) -> None:
+        """NAT64 well-known prefix wrapping private/metadata IPv4 is blocked."""
+        for addr in ('64:ff9b::10.0.0.1', '64:ff9b::169.254.169.254'):
+            with self._patch_gai(return_value=_gai_result(addr)):
+                assert (
+                    await validate_push_notification_url(
+                        'http://nat64.example/hook'
+                    )
+                    is False
+                )
+
+    async def test_idna_2008_punycode_normalization_and_long_label_fail_closed(
+        self,
+    ) -> None:
+        """IDNA 2008 host matches httpx2.URL (no IDNA 2003 split) and invalid labels fail closed."""
+        seen_hosts: list[str] = []
+
+        async def _capture_gai(host, *_args, **_kwargs):
+            seen_hosts.append(host)
+            return _gai_result('93.184.216.34')
+
+        with self._patch_gai(side_effect=_capture_gai):
+            assert (
+                await validate_push_notification_url('https://faß.example/hook')
+                is True
+            )
+        assert seen_hosts == ['xn--fa-hia.example']
+
+        assert (
+            await validate_push_notification_url(f'https://{"a" * 64}.com/hook')
+            is False
+        )
+
+    async def test_redirects_are_not_followed_even_when_client_enables_them(
+        self,
+    ) -> None:
+        """follow_redirects=False blocks 302 redirects to internal IPs on real httpx2 client."""
+        seen_urls: list[str] = []
+
+        def _handler(request: httpx_lib.Request) -> httpx_lib.Response:
+            seen_urls.append(str(request.url))
+            return httpx_lib.Response(
+                302, headers={'Location': 'http://169.254.169.254/latest'}
+            )
+
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(_handler),
+            follow_redirects=True,
+        ) as client:
+            sender = BasePushNotificationSender(
+                httpx_client=client,
+                config_store=self.mock_config_store,
+                push_url_validator=None,
+            )
+            task = _create_sample_task()
+            config = _create_sample_push_config(
+                url='https://public.example/hook'
+            )
+            self.mock_config_store.get_info_for_dispatch.return_value = [config]
+            await sender.send_notification(task.id, task)
+
+        assert seen_urls == ['https://public.example/hook']

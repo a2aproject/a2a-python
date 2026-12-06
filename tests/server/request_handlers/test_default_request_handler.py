@@ -745,6 +745,7 @@ async def test_create_task_push_notification_config_returns_stored_id(
         agent_executor=MockAgentExecutor(),
         task_store=task_store,
         push_config_store=push_config_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     params = TaskPushNotificationConfig(
@@ -781,6 +782,7 @@ async def test_create_task_push_notification_config_normalizes_when_store_return
         agent_executor=MockAgentExecutor(),
         task_store=task_store,
         push_config_store=push_config_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     params = TaskPushNotificationConfig(
@@ -877,6 +879,7 @@ async def test_get_task_push_notification_config_info_with_config():
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
         push_config_store=push_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     set_config_params = TaskPushNotificationConfig(
@@ -912,6 +915,7 @@ async def test_get_task_push_notification_config_info_with_config_no_id():
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
         push_config_store=push_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     set_config_params = TaskPushNotificationConfig(
@@ -1097,6 +1101,7 @@ async def test_list_task_push_notification_config_info_with_config_and_no_id():
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
         push_config_store=push_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     set_config_params1 = TaskPushNotificationConfig(
@@ -2361,6 +2366,7 @@ async def test_on_message_send_with_push_notification():
         agent_executor=HelloAgentExecutor(),
         task_store=task_store,
         push_config_store=push_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     push_config = TaskPushNotificationConfig(url='http://example.com/webhook')
@@ -2394,6 +2400,7 @@ async def test_on_message_send_stores_inline_push_config_under_its_task():
         agent_executor=HelloAgentExecutor(),
         task_store=task_store,
         push_config_store=push_store,
+        push_url_validator=None,
         agent_card=create_default_agent_card(),
     )
     # SendMessageConfiguration carries neither task_id nor id for the config.
@@ -4281,8 +4288,8 @@ async def test_on_create_task_push_notification_config_rejects_invalid_url():
 
 
 @pytest.mark.asyncio
-async def test_on_create_task_push_notification_config_skips_when_validator_none():
-    """Default push_url_validator is None, so library screening is off."""
+async def test_on_create_task_push_notification_config_rejects_loopback_by_default():
+    """Default push_url_validator is validate_push_notification_url (SSRF screening ON)."""
     mock_task_store = AsyncMock(spec=TaskStore)
     mock_task_store.get.return_value = StoredTask(
         Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
@@ -4293,6 +4300,34 @@ async def test_on_create_task_push_notification_config_skips_when_validator_none
         task_store=mock_task_store,
         push_config_store=push_store,
         agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    set_config_params = TaskPushNotificationConfig(
+        task_id='task_1', id='config_id', url='http://127.0.0.1/hook'
+    )
+    with pytest.raises(
+        InvalidParamsError, match='Invalid push notification URL'
+    ):
+        await request_handler.on_create_task_push_notification_config(
+            set_config_params, context
+        )
+
+
+@pytest.mark.asyncio
+async def test_on_create_task_push_notification_config_skips_when_validator_none():
+    """Passing push_url_validator=None opts out of library screening."""
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
+    push_store = InMemoryPushNotificationConfigStore()
+    request_handler = DefaultRequestHandler(
+        agent_executor=MockAgentExecutor(),
+        task_store=mock_task_store,
+        push_config_store=push_store,
+        agent_card=create_default_agent_card(),
+        push_url_validator=None,
     )
     context = create_server_call_context()
     set_config_params = TaskPushNotificationConfig(

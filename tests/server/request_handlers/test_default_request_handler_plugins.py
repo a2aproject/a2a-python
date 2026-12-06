@@ -663,6 +663,7 @@ def push_setup(
     sender = BasePushNotificationSender(
         httpx_lib.AsyncClient(transport=httpx_lib.MockTransport(handle)),
         config_store,
+        push_url_validator=None,
         plugins=manager,
     )
     return config_store, sender, received
@@ -685,7 +686,10 @@ async def test_push_hooks_run_for_deliveries():
         {'http://hook/fail': 500}, plugins.sequential(recorder)
     )
     handler = make_handler(
-        recorder, push_config_store=config_store, push_sender=sender
+        recorder,
+        push_config_store=config_store,
+        push_sender=sender,
+        push_url_validator=None,
     )
 
     await handler.on_message_send(
@@ -741,6 +745,7 @@ async def test_push_skip_and_rejection():
             agent_card=CARD,
             push_config_store=config_store,
             push_sender=sender,
+            push_url_validator=None,
         )
         await handler.on_message_send(
             push_request('http://hook/x'), ServerCallContext()
@@ -769,7 +774,10 @@ async def test_push_url_validator_rejection_runs_no_hooks():
         plugins=plugins.sequential(recorder),
     )
     handler = make_handler(
-        recorder, push_config_store=config_store, push_sender=sender
+        recorder,
+        push_config_store=config_store,
+        push_sender=sender,
+        push_url_validator=None,
     )
 
     await handler.on_message_send(
@@ -805,7 +813,10 @@ async def test_handler_plugins_do_not_reach_a_sender_with_its_own_manager():
     recorder = Recorder()
     config_store, sender, received = push_setup({})  # global: no plugins
     handler = make_handler(
-        recorder, push_config_store=config_store, push_sender=sender
+        recorder,
+        push_config_store=config_store,
+        push_sender=sender,
+        push_url_validator=None,
     )
 
     await handler.on_message_send(

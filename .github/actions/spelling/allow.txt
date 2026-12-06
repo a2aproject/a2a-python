@@ -59,6 +59,8 @@ FastAPI
 fernet
 fetchrow
 fetchval
+ffff
+ffffffff
 GBP
 genai
 getkwargs
@@ -164,6 +166,7 @@ taskupdate
 testuuid
 Tful
 tiangolo
+toctou
 TResponse
 typ
 typeerror

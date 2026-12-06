@@ -114,6 +114,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         self.notifier = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
             config_store=self.config_store,
+            push_url_validator=None,
         )
 
     def test_constructor_stores_client(self) -> None:
@@ -587,6 +588,7 @@ class TestPushNotificationDispatchAcrossOwners(
         self.sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
             config_store=self.config_store,
+            push_url_validator=None,
         )
 
     async def test_multi_registrar_fan_out(self) -> None:
@@ -676,6 +678,7 @@ class TestPushNotificationDispatchAcrossOwners(
                 'Content-Type': A2A_JSON_MEDIA_TYPE,
                 'X-A2A-Notification-Token': 'alice-token',
             },
+            follow_redirects=False,
         )
 
     async def test_cross_user_dispatch_alice_registers_bob_triggers(
@@ -711,6 +714,7 @@ class TestPushNotificationDispatchAcrossOwners(
                 'Content-Type': A2A_JSON_MEDIA_TYPE,
                 'X-A2A-Notification-Token': 'alice-token',
             },
+            follow_redirects=False,
         )
 
 

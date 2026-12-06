@@ -192,6 +192,7 @@ async def main_async(http_port: int, grpc_port: int):
         task_store,
         agent_card,
         push_config_store=InMemoryPushNotificationConfigStore(),
+        push_url_validator=None,
         extended_agent_card=agent_card,
     )
 

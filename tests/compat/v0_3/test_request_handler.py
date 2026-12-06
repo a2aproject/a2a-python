@@ -263,6 +263,7 @@ def v03_handler_with_push_store():
         agent_card=AgentCard(
             capabilities=AgentCapabilities(push_notifications=True)
         ),
+        push_url_validator=None,
     )
     return RequestHandler03(request_handler=core_handler)
 
