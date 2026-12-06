@@ -68,7 +68,6 @@ from a2a.utils.proto_utils import to_stream_response
 from a2a.utils.task import (
     ListTasksCursor,
     decode_list_tasks_cursor,
-    decode_page_token,
     encode_list_tasks_cursor,
 )
 
@@ -519,6 +518,12 @@ class DatabaseTaskStore(TaskStore):
         context: ServerCallContext,
     ) -> a2a_pb2.ListTasksResponse:
         """Retrieves tasks from the database based on provided parameters, for the given owner."""
+        cursor: ListTasksCursor | None = None
+        if params.page_token:
+            cursor = decode_list_tasks_cursor(params.page_token)
+            if cursor is None:
+                raise InvalidParamsError(message='Invalid page token')
+
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
         logger.debug('Listing tasks for owner %s with params %s', owner, params)
@@ -563,16 +568,8 @@ class DatabaseTaskStore(TaskStore):
                 self.task_model.id.desc(),
             )
 
-            if params.page_token:
-                cursor = decode_list_tasks_cursor(params.page_token)
-                if cursor is None:
-                    stmt = stmt.where(
-                        await self._legacy_page_clause(
-                            session, owner, params.page_token
-                        )
-                    )
-                else:
-                    stmt = stmt.where(self._after_cursor(cursor))
+            if cursor is not None:
+                stmt = stmt.where(self._after_cursor(cursor))
 
             page_size = params.page_size or DEFAULT_LIST_TASKS_PAGE_SIZE
             stmt = stmt.limit(page_size + 1)  # Add 1 for next page token
@@ -626,40 +623,6 @@ class DatabaseTaskStore(TaskStore):
                 self.task_model.id < cursor.task_id,
             ),
             timestamp_col.is_(None),
-        )
-
-    async def _legacy_page_clause(
-        self, session: AsyncSession, owner: str, page_token: str
-    ) -> Any:
-        """Resolves a legacy page token, which names the first task of the page."""
-        timestamp_col = self.task_model.last_updated
-        start_task_id = decode_page_token(page_token)
-        start_task = (
-            await session.execute(
-                select(self.task_model).where(
-                    and_(
-                        self.task_model.id == start_task_id,
-                        self.task_model.owner == owner,
-                    )
-                )
-            )
-        ).scalar_one_or_none()
-        if not start_task:
-            raise InvalidParamsError(f'Invalid page token: {page_token}')
-
-        start_task_timestamp = start_task.last_updated
-        if start_task_timestamp:
-            return or_(
-                and_(
-                    timestamp_col == start_task_timestamp,
-                    self.task_model.id <= start_task_id,
-                ),
-                timestamp_col < start_task_timestamp,
-                timestamp_col.is_(None),
-            )
-        return and_(
-            timestamp_col.is_(None),
-            self.task_model.id <= start_task_id,
         )
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:

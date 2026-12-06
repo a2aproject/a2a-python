@@ -3,7 +3,7 @@
 import binascii
 import json
 
-from base64 import b64decode, b64encode, urlsafe_b64decode, urlsafe_b64encode
+from base64 import b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
@@ -87,40 +87,7 @@ def validate_page_size(page_size: int) -> None:
 
 
 _ENCODING = 'utf-8'
-
-
-def encode_page_token(task_id: str) -> str:
-    """Encodes page token for tasks pagination.
-
-    Args:
-        task_id: The ID of the task.
-
-    Returns:
-        The encoded page token.
-    """
-    return b64encode(task_id.encode(_ENCODING)).decode(_ENCODING)
-
-
-def decode_page_token(page_token: str) -> str:
-    """Decodes page token for tasks pagination.
-
-    Args:
-        page_token: The encoded page token.
-
-    Returns:
-        The decoded task ID.
-    """
-    encoded_str = page_token
-    missing_padding = len(encoded_str) % 4
-    if missing_padding:
-        encoded_str += '=' * (4 - missing_padding)
-    try:
-        decoded = b64decode(encoded_str.encode(_ENCODING)).decode(_ENCODING)
-    except (binascii.Error, UnicodeDecodeError) as e:
-        raise InvalidParamsError(
-            'Token is not a valid base64-encoded cursor.'
-        ) from e
-    return decoded
+_MAX_PAGE_TOKEN_LENGTH = 8192
 
 
 @dataclass(frozen=True)
@@ -151,6 +118,7 @@ def encode_list_tasks_cursor(cursor: ListTasksCursor) -> str:
     payload = json.dumps(
         {'ts': cursor.timestamp_ns, 'id': cursor.task_id},
         separators=(',', ':'),
+        ensure_ascii=False,
     )
     return (
         urlsafe_b64encode(payload.encode(_ENCODING))
@@ -166,14 +134,18 @@ def decode_list_tasks_cursor(page_token: str) -> ListTasksCursor | None:
         page_token: The page token from a previous `ListTasks` response.
 
     Returns:
-        The decoded cursor, or None if the token is not a valid cursor token.
-        Callers treat None as a legacy task-ID token (see
-        `decode_page_token`), which also rejects tampered or unknown tokens.
+        The decoded cursor, or None if the token is malformed, oversized,
+        or not a valid keyset cursor token.
     """
+    if not page_token or len(page_token) > _MAX_PAGE_TOKEN_LENGTH:
+        return None
     padded = page_token + '=' * (-len(page_token) % 4)
     try:
-        data = json.loads(urlsafe_b64decode(padded.encode(_ENCODING)))
-    except (binascii.Error, ValueError):
+        raw_bytes = b64decode(
+            padded.encode('ascii'), altchars=b'-_', validate=True
+        )
+        data = json.loads(raw_bytes.decode(_ENCODING))
+    except (binascii.Error, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.keys() != {'ts', 'id'}:
         return None
@@ -182,6 +154,15 @@ def decode_list_tasks_cursor(page_token: str) -> ListTasksCursor | None:
     timestamp_is_valid = timestamp_ns is None or (
         isinstance(timestamp_ns, int) and not isinstance(timestamp_ns, bool)
     )
-    if not timestamp_is_valid or not isinstance(task_id, str) or not task_id:
+    if (
+        not timestamp_is_valid
+        or not isinstance(task_id, str)
+        or not task_id
+        or '\x00' in task_id
+    ):
+        return None
+    try:
+        task_id.encode(_ENCODING)
+    except UnicodeEncodeError:
         return None
     return ListTasksCursor(timestamp_ns=timestamp_ns, task_id=task_id)
