@@ -409,6 +409,135 @@ async def test_abort_context_rich_error_format(
 
 
 @pytest.mark.asyncio
+async def test_abort_context_preserves_error_info_metadata(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    error = types.TaskNotFoundError(
+        'Could not find the task',
+        data={'taskId': 'job-1', 'attempt': 2, 'retryable': False},
+    )
+    mock_request_handler.on_get_task.side_effect = error
+    await grpc_handler.GetTask(
+        a2a_pb2.GetTaskRequest(id='job-1'), mock_grpc_context
+    )
+
+    metadata = mock_grpc_context.set_trailing_metadata.call_args[0][0]
+    bin_values = [v for k, v in metadata if k == 'grpc-status-details-bin']
+    assert len(bin_values) == 1
+
+    status = status_pb2.Status.FromString(bin_values[0])
+    assert len(status.details) == 1
+
+    error_info = error_details_pb2.ErrorInfo()
+    status.details[0].Unpack(error_info)
+
+    assert error_info.reason == 'TASK_NOT_FOUND'
+    assert error_info.domain == 'a2a-protocol.org'
+    assert dict(error_info.metadata) == {
+        'taskId': 'job-1',
+        'attempt': '2',
+        'retryable': 'false',
+    }
+
+
+@pytest.mark.asyncio
+async def test_abort_context_invalid_params_keeps_errors_in_bad_request_only(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    error = types.InvalidParamsError(
+        'Validation failed',
+        data={
+            'errors': [{'field': 'message', 'message': 'Field is required.'}],
+            'requestId': 'req-42',
+        },
+    )
+    mock_request_handler.on_message_send.side_effect = error
+    await grpc_handler.SendMessage(
+        a2a_pb2.SendMessageRequest(), mock_grpc_context
+    )
+
+    metadata = mock_grpc_context.set_trailing_metadata.call_args[0][0]
+    bin_values = [v for k, v in metadata if k == 'grpc-status-details-bin']
+    assert len(bin_values) == 1
+
+    status = status_pb2.Status.FromString(bin_values[0])
+    assert len(status.details) == 2
+
+    error_info = error_details_pb2.ErrorInfo()
+    status.details[0].Unpack(error_info)
+    assert dict(error_info.metadata) == {'requestId': 'req-42'}
+
+    bad_request = error_details_pb2.BadRequest()
+    status.details[1].Unpack(bad_request)
+    assert len(bad_request.field_violations) == 1
+    assert bad_request.field_violations[0].field == 'message'
+    assert bad_request.field_violations[0].description == 'Field is required.'
+    # abort_context must not mutate error.data in place.
+    assert error.data == {
+        'errors': [{'field': 'message', 'message': 'Field is required.'}],
+        'requestId': 'req-42',
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('streaming', [False, True], ids=['unary', 'stream'])
+async def test_grpc_handler_to_transport_error_metadata_roundtrip(
+    streaming: bool,
+) -> None:
+    from a2a.client.transports.grpc import GrpcTransport
+    from a2a.types import a2a_pb2_grpc
+
+    handler = AsyncMock(spec=RequestHandler)
+    err = types.TaskNotFoundError(
+        'Task not found', data={'taskId': 'job-99', 'retryCount': 3}
+    )
+    handler.on_get_task.side_effect = err
+
+    async def failing_stream(*_args: Any, **_kwargs: Any):
+        raise err
+        yield  # pragma: no cover
+
+    handler.on_subscribe_to_task = MagicMock(side_effect=failing_stream)
+
+    server = grpc.aio.server()
+    a2a_pb2_grpc.add_A2AServiceServicer_to_server(
+        GrpcHandler(request_handler=handler), server
+    )
+    port = server.add_insecure_port('127.0.0.1:0')
+    assert port > 0
+    await server.start()
+    try:
+        async with grpc.aio.insecure_channel(f'127.0.0.1:{port}') as channel:
+            transport = GrpcTransport(channel, None)
+            with pytest.raises(types.TaskNotFoundError) as exc_info:
+                if streaming:
+                    _ = [
+                        event
+                        async for event in transport.subscribe(
+                            a2a_pb2.SubscribeToTaskRequest(id='job-99')
+                        )
+                    ]
+                else:
+                    await transport.get_task(
+                        a2a_pb2.GetTaskRequest(id='job-99')
+                    )
+            assert exc_info.value.message == 'Task not found'
+            # ErrorInfo.metadata is map<string, string>, so non-string values
+            # arrive JSON-encoded on the client.
+            assert exc_info.value.data == {
+                'taskId': 'job-99',
+                'retryCount': '3',
+            }
+    finally:
+        await server.stop(None)
+
+
+@pytest.mark.asyncio
 class TestGrpcExtensions:
     async def test_send_message_with_extensions(
         self,
