@@ -71,8 +71,7 @@ class ClientRequest:
     """An outgoing call, passed to `ClientPlugin.before_client_request`.
 
     Attributes:
-        method: Method name, the same as on the server side and as passed
-            to interceptors.
+        method: Method name, matching the server-side method name.
         payload: The request proto. Plugins may replace it.
         agent_card: The card of the remote agent.
         context: The call context. ``service_parameters`` holds the outgoing

@@ -9,7 +9,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 from typing_extensions import Self
 
-from a2a.client.interceptors import ClientCallInterceptor
 from a2a.client.optionals import Channel
 from a2a.client.service_parameters import ServiceParameters
 from a2a.types.a2a_pb2 import (
@@ -93,17 +92,6 @@ class Client(ABC):
     agent, regardless of the underlying transport protocol (e.g., gRPC, JSON-RPC).
     It supports sending messages, managing tasks, and handling event streams.
     """
-
-    def __init__(
-        self,
-        interceptors: list[ClientCallInterceptor] | None = None,
-    ):
-        """Initializes the client with interceptors.
-
-        Args:
-            interceptors: A list of interceptors to process requests and responses.
-        """
-        self._interceptors = interceptors or []
 
     async def __aenter__(self) -> Self:
         """Enters the async context manager."""
@@ -217,10 +205,6 @@ class Client(ABC):
         signature_verifier: Callable[[AgentCard], None] | None = None,
     ) -> AgentCard:
         """Retrieves the agent's card."""
-
-    async def add_interceptor(self, interceptor: ClientCallInterceptor) -> None:
-        """Attaches additional interceptors to the `Client`."""
-        self._interceptors.append(interceptor)
 
     @abstractmethod
     async def close(self) -> None:

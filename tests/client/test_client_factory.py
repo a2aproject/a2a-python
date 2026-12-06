@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from a2a import plugins
 from a2a.client import ClientConfig, ClientFactory, create_client
 from a2a.client.client_factory import TransportProducer
 from a2a.client.errors import A2AClientError
@@ -19,6 +20,8 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    GetTaskRequest,
+    Task,
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import (
@@ -649,22 +652,98 @@ async def test_client_factory_create_from_url_uses_registered_transports(
         assert isinstance(client._transport, CustomTransport)  # type: ignore[attr-defined]
 
 
-def test_client_factory_create_with_interceptors(
+@pytest.mark.asyncio
+async def test_client_factory_create_with_plugins(
     base_agent_card: AgentCard,
 ):
-    """Verify interceptors are passed through correctly."""
-    interceptor1 = MagicMock()
+    """Verify plugins= is passed through on create, create_from_url, and create_client."""
+    manager = plugins.sequential(plugins.ClientPlugin())
 
     with patch('a2a.client.client_factory.BaseClient') as mock_base_client:
         factory = ClientFactory()
-        factory.create(
-            base_agent_card,
-            interceptors=[interceptor1],
-        )
-
+        factory.create(base_agent_card, plugins=manager)
         mock_base_client.assert_called_once()
-        call_args = mock_base_client.call_args[0]
-        assert call_args[3] == [interceptor1]
+        assert mock_base_client.call_args.kwargs['plugins'] is manager
+
+    with (
+        patch('a2a.client.client_factory.A2ACardResolver') as mock_resolver,
+        patch('a2a.client.client_factory.BaseClient') as mock_base_client,
+    ):
+        mock_resolver.return_value.get_agent_card = AsyncMock(
+            return_value=base_agent_card
+        )
+        factory = ClientFactory()
+        await factory.create_from_url('http://example.com', plugins=manager)
+        mock_base_client.assert_called_once()
+        assert mock_base_client.call_args.kwargs['plugins'] is manager
+
+    with (
+        patch('a2a.client.client_factory.A2ACardResolver') as mock_resolver,
+        patch('a2a.client.client_factory.BaseClient') as mock_base_client,
+    ):
+        mock_resolver.return_value.get_agent_card = AsyncMock(
+            return_value=base_agent_card
+        )
+        await create_client(base_agent_card, plugins=manager)
+        assert mock_base_client.call_args.kwargs['plugins'] is manager
+
+        mock_base_client.reset_mock()
+        await create_client('http://example.com', plugins=manager)
+        assert mock_base_client.call_args.kwargs['plugins'] is manager
+
+
+@pytest.mark.asyncio
+async def test_client_factory_plugins_are_keyword_only(
+    base_agent_card: AgentCard,
+):
+    """Verify positional arguments after card/url/client_config raise TypeError."""
+    manager = plugins.sequential(plugins.ClientPlugin())
+    factory = ClientFactory()
+
+    with pytest.raises(TypeError):
+        factory.create(base_agent_card, manager)  # type: ignore[misc]
+
+    with pytest.raises(TypeError):
+        await factory.create_from_url('http://example.com', manager)  # type: ignore[misc]
+
+    with pytest.raises(TypeError):
+        await create_client(base_agent_card, None, manager)  # type: ignore[misc]
+
+
+@pytest.mark.asyncio
+async def test_client_factory_layers_global_and_local_plugins(
+    base_agent_card: AgentCard,
+):
+    """Verify layering global and local plugins runs both in registration order."""
+    calls: list[str] = []
+
+    class TagPlugin(plugins.ClientPlugin):
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        async def before_client_request(self, request):
+            calls.append(self._label)
+
+    previous = plugins.get_global()
+    plugins.set_global(plugins.sequential(TagPlugin('global')))
+    try:
+        async with httpx_lib.AsyncClient() as httpx_client:
+            factory = ClientFactory(ClientConfig(httpx_client=httpx_client))
+            client = factory.create(
+                base_agent_card,
+                plugins=plugins.sequential(
+                    plugins.get_global(), TagPlugin('local')
+                ),
+            )
+            mock_transport = MagicMock()
+            mock_transport.get_task = AsyncMock(return_value=Task(id='t-1'))
+            client._transport = mock_transport  # type: ignore[attr-defined]
+
+            await client.get_task(GetTaskRequest(id='t-1'))
+    finally:
+        plugins.set_global(previous)
+
+    assert calls == ['global', 'local']
 
 
 def test_client_factory_applies_tenant_decorator(base_agent_card: AgentCard):

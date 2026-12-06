@@ -2,11 +2,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from a2a import plugins
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientConfig
 from a2a.client.errors import A2AClientError
-from a2a.client.interceptors import ClientCallInterceptor
 from a2a.client.transports.base import ClientTransport
+from a2a.plugins.base import ClientPlugin
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -69,7 +70,6 @@ def base_client(
         card=sample_agent_card,
         config=config,
         transport=mock_transport,
-        interceptors=[],
     )
 
 
@@ -81,7 +81,6 @@ def v1_0_client(
         card=sample_agent_card,
         config=ClientConfig(streaming=True),
         transport=mock_transport,
-        interceptors=[],
         protocol_version='1.0',
     )
 
@@ -402,19 +401,27 @@ class TestFeatureGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('streaming', [False, True])
-    async def test_interceptor_not_called_when_guard_raises(
+    async def test_plugin_not_called_when_guard_raises(
         self,
         sample_agent_card: AgentCard,
         mock_transport: AsyncMock,
         sample_message: Message,
         streaming: bool,
     ) -> None:
-        interceptor = AsyncMock(spec=ClientCallInterceptor)
+        calls: list[str] = []
+
+        class _SpyPlugin(ClientPlugin):
+            async def before_client_request(self, request) -> None:
+                calls.append('before')
+
+            async def after_client_request(self, response) -> None:
+                calls.append('after')
+
         client = BaseClient(
             card=sample_agent_card,
             config=ClientConfig(streaming=streaming),
             transport=mock_transport,
-            interceptors=[interceptor],
+            plugins=plugins.sequential(_SpyPlugin()),
             protocol_version='1.0',
         )
 
@@ -424,8 +431,7 @@ class TestFeatureGuard:
             ):
                 pass
 
-        interceptor.before.assert_not_called()
-        interceptor.after.assert_not_called()
+        assert calls == []
 
     @pytest.mark.asyncio
     async def test_1_0_client_get_task_reaches_transport(

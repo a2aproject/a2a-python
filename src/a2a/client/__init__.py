@@ -1,7 +1,7 @@
 """Client-side components for interacting with an A2A agent."""
 
 from a2a.client.auth import (
-    AuthInterceptor,
+    AuthPlugin,
     CredentialService,
     InMemoryContextCredentialStore,
 )
@@ -22,7 +22,6 @@ from a2a.client.errors import (
     A2AClientTimeoutError,
     AgentCardResolutionError,
 )
-from a2a.client.interceptors import ClientCallInterceptor
 
 
 __all__ = [
@@ -30,11 +29,10 @@ __all__ = [
     'A2AClientError',
     'A2AClientTimeoutError',
     'AgentCardResolutionError',
-    'AuthInterceptor',
+    'AuthPlugin',
     'BaseClient',
     'Client',
     'ClientCallContext',
-    'ClientCallInterceptor',
     'ClientConfig',
     'ClientFactory',
     'CredentialService',

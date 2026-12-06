@@ -4,11 +4,11 @@ from a2a.client.auth.credentials import (
     CredentialService,
     InMemoryContextCredentialStore,
 )
-from a2a.client.auth.interceptor import AuthInterceptor
+from a2a.client.auth.plugin import AuthPlugin
 
 
 __all__ = [
-    'AuthInterceptor',
+    'AuthPlugin',
     'CredentialService',
     'InMemoryContextCredentialStore',
 ]
