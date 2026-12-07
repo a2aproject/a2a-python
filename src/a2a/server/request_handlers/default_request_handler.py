@@ -1,36 +1,37 @@
-import asyncio
+from __future__ import annotations
+
 import logging
-import threading
+import warnings
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import cast
+from contextlib import aclosing
+from typing import TYPE_CHECKING, cast
 
+from a2a.plugins.manager import get_global
+from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
-from a2a.server.context import ServerCallContext
-from a2a.server.events import (
-    Event,
-    EventConsumer,
-    EventQueueLegacy,
-    InMemoryQueueManager,
-    QueueManager,
+from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.agent_execution.plugin_agent_executor import (
+    PluginAgentExecutor,
 )
+from a2a.server.cluster.event_stream import (
+    VersionedEvent,
+    _stream_accepts_context,
+)
+from a2a.server.cluster.task_store import (
+    ConcurrentTaskModificationError,
+    LegacyTaskStoreAdapter,
+    VersionedTaskStore,
+)
+from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
     validate,
     validate_request_params,
-)
-from a2a.server.tasks import (
-    PushNotificationConfigStore,
-    PushNotificationEvent,
-    PushNotificationSender,
-    ResultAggregator,
-    TaskManager,
-    TaskStore,
 )
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
@@ -52,11 +53,16 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
     TaskState,
+    TaskStatusUpdateEvent,
 )
-from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.constants import (
+    INTERRUPTED_TASK_STATES,
+    TERMINAL_TASK_STATES,
+)
 from a2a.utils.errors import (
     ExtendedAgentCardNotConfiguredError,
     InternalError,
+    InvalidAgentResponseError,
     InvalidParamsError,
     PushNotificationNotSupportedError,
     TaskNotCancelableError,
@@ -74,27 +80,47 @@ from a2a.utils.task import (
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Awaitable, Callable
+
+    from a2a.plugins.manager import PluginManager
+    from a2a.server.agent_execution.active_task import ActiveTask
+    from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.version import TaskVersion
+    from a2a.server.context import ServerCallContext
+    from a2a.server.events import Event
+    from a2a.server.tasks import (
+        PushNotificationConfigStore,
+        PushNotificationSender,
+        TaskStore,
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
 @trace_class(kind=SpanKind.SERVER)
-class LegacyRequestHandler(RequestHandler):
+class DefaultRequestHandler(RequestHandler):
     """Default request handler for all incoming requests.
 
-    This handler provides default implementations for all A2A JSON-RPC methods,
-    coordinating between the `AgentExecutor`, `TaskStore`, `QueueManager`,
-    and optional `PushNotifier`.
-    """
+    ``interrupted_task_timeout`` releases the `ActiveTask` of a task idle in
+    ``input-required`` or ``auth-required`` after that many seconds; a
+    follow-up recreates it from the store. ``None`` (default) never releases;
+    any other value must be greater than 0.
 
-    _running_agents: dict[str, asyncio.Task]
-    _background_tasks: set[asyncio.Task]
+    ``plugins`` selects the plugin manager whose hooks run for this handler.
+    It defaults to the global manager (`a2a.plugins.get_global()`) at
+    construction time.
+
+    Parameters after ``agent_card`` are keyword-only.
+    """
 
     def __init__(  # noqa: PLR0913
         self,
         agent_executor: AgentExecutor,
-        task_store: TaskStore,
+        task_store: TaskStore | VersionedTaskStore,
         agent_card: AgentCard,
-        queue_manager: QueueManager | None = None,
+        *,
         push_config_store: PushNotificationConfigStore | None = None,
         push_sender: PushNotificationSender | None = None,
         request_context_builder: RequestContextBuilder | None = None,
@@ -105,44 +131,27 @@ class LegacyRequestHandler(RequestHandler):
         | None = None,
         push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
         validate_input_modes: bool = False,
+        event_stream: TaskEventStream | None = None,
+        interrupted_task_timeout: float | None = None,
+        plugins: PluginManager | None = None,
         validate_required_extensions: bool = False,
     ) -> None:
-        """Initializes the DefaultRequestHandler.
-
-        Args:
-            agent_executor: The `AgentExecutor` instance to run agent logic.
-            task_store: The `TaskStore` instance to manage task persistence.
-            agent_card: The `AgentCard` describing the agent's capabilities.
-            queue_manager: The `QueueManager` instance to manage event queues. Defaults to `InMemoryQueueManager`.
-            push_config_store: The `PushNotificationConfigStore` instance for managing push notification configurations. Defaults to None.
-            push_sender: The `PushNotificationSender` instance for sending push notifications. Defaults to None.
-            request_context_builder: The `RequestContextBuilder` instance used
-              to build request contexts. Defaults to `SimpleRequestContextBuilder`.
-            extended_agent_card: An optional, distinct `AgentCard` to be served at the extended card endpoint.
-            extended_card_modifier: An optional callback to dynamically modify the extended `AgentCard` before it is served.
-            push_url_validator: Async callable that returns True to accept
-              a push URL, or False to reject it. Defaults to None (no
-              library screening). The spec lists these checks as SHOULD,
-              so deployments that want the built-in policy should pass
-              ``validate_push_notification_url``.
-            validate_input_modes: Reject message parts whose ``media_type``
-              the card declares nowhere -- neither in
-              ``default_input_modes`` nor in any skill's ``input_modes`` --
-              with ``ContentTypeNotSupportedError``. Defaults to False,
-              because an agent whose declared modes do not spell the media
-              types its clients really send would start refusing traffic it
-              previously accepted.
-            validate_required_extensions: Reject a message whose request
-              does not declare every extension the card marks ``required``
-              with ``ExtensionSupportRequiredError``. Defaults to False,
-              because a card that marks an extension required its clients
-              do not yet send would start refusing traffic it previously
-              accepted.
-        """
+        if (
+            interrupted_task_timeout is not None
+            and interrupted_task_timeout <= 0
+        ):
+            raise ValueError('interrupted_task_timeout must be greater than 0.')
+        self._plugins: PluginManager = (
+            plugins if plugins is not None else get_global()
+        )
         self.agent_executor = agent_executor
-        self.task_store = task_store
+        self.task_store: TaskStore | VersionedTaskStore = task_store
+        self._versioned_store: VersionedTaskStore = (
+            task_store
+            if isinstance(task_store, VersionedTaskStore)
+            else LegacyTaskStoreAdapter(task_store)
+        )
         self._agent_card = agent_card
-        self._queue_manager = queue_manager or InMemoryQueueManager()
         self._push_config_store = push_config_store
         self._push_sender = push_sender
         self._push_url_validator = push_url_validator
@@ -150,6 +159,14 @@ class LegacyRequestHandler(RequestHandler):
         self._validate_required_extensions = validate_required_extensions
         self.extended_agent_card = extended_agent_card
         self.extended_card_modifier = extended_card_modifier
+        self._event_stream = event_stream
+        if isinstance(task_store, VersionedTaskStore) and event_stream is None:
+            message = (
+                'A VersionedTaskStore was configured without an event_stream, '
+                'so cross-replica streaming is disabled'
+            )
+            warnings.warn(message, stacklevel=2)
+            logger.warning(message)
         warn_on_missing_required_fields(
             agent_card, 'agent_card passed to DefaultRequestHandler:'
         )
@@ -161,15 +178,32 @@ class LegacyRequestHandler(RequestHandler):
         self._request_context_builder = (
             request_context_builder
             or SimpleRequestContextBuilder(
-                should_populate_referred_tasks=False, task_store=self.task_store
+                should_populate_referred_tasks=False,
+                task_store=None,
             )
         )
-        # TODO: Likely want an interface for managing this, like AgentExecutionManager.
-        self._running_agents = {}
-        self._running_agents_lock = threading.RLock()
-        # Tracks background tasks (e.g., deferred cleanups) to avoid orphaning
-        # asyncio tasks and to surface unexpected exceptions.
-        self._background_tasks = set()
+        self._active_task_registry = ActiveTaskRegistry(
+            agent_executor=(
+                PluginAgentExecutor(agent_executor, self._plugins)
+                if self._plugins.has_execution_hooks
+                else agent_executor
+            ),
+            task_store=self._versioned_store,
+            push_sender=self._push_sender,
+            event_stream=self._event_stream,
+            interrupted_task_timeout=interrupted_task_timeout,
+            plugins=self._plugins,
+        )
+
+    @property
+    def plugins(self) -> PluginManager:
+        """The plugin manager whose hooks run for this handler."""
+        return self._plugins
+
+    @property
+    def agent_card(self) -> AgentCard:
+        """The agent card served by this handler."""
+        return self._agent_card
 
     async def _reject_unsafe_push_url(self, url: str) -> None:
         """Apply the configured push-URL policy, if any."""
@@ -178,34 +212,43 @@ class LegacyRequestHandler(RequestHandler):
         if not await self._push_url_validator(url):
             raise InvalidParamsError(message='Invalid push notification URL')
 
+    async def aclose(self) -> None:
+        """Shuts down the handler, draining all active tasks.
+
+        Drains the ``ActiveTaskRegistry`` so a server shutdown leaves no
+        pending ``asyncio.Task``. Intended to be wired into an ASGI
+        ``lifespan`` / ``on_shutdown`` hook. Safe to call multiple times.
+        """
+        await self._active_task_registry.aclose()
+
+    @server_plugin_hooks('get_task')
     @validate_request_params
-    async def on_get_task(
+    async def on_get_task(  # noqa: D102
         self,
         params: GetTaskRequest,
         context: ServerCallContext,
     ) -> Task | None:
-        """Default handler for 'tasks/get'."""
         validate_history_length(params)
 
         task_id = params.id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+        stored = await self._versioned_store.get(task_id, context)
+        if stored is None:
             raise TaskNotFoundError
 
-        return apply_history_length(task, params)
+        return apply_history_length(stored.task, params)
 
+    @server_plugin_hooks('list_tasks')
     @validate_request_params
-    async def on_list_tasks(
+    async def on_list_tasks(  # noqa: D102
         self,
         params: ListTasksRequest,
         context: ServerCallContext,
     ) -> ListTasksResponse:
-        """Default handler for 'tasks/list'."""
         validate_history_length(params)
         if params.HasField('page_size'):
             validate_page_size(params.page_size)
 
-        page = await self.task_store.list(params, context)
+        page = await self._versioned_store.list(params, context)
         for task in page.tasks:
             if not params.include_artifacts:
                 task.ClearField('artifacts')
@@ -216,140 +259,179 @@ class LegacyRequestHandler(RequestHandler):
 
         return page
 
+    @server_plugin_hooks('cancel_task')
     @validate_request_params
-    async def on_cancel_task(
+    async def on_cancel_task(  # noqa: D102
         self,
         params: CancelTaskRequest,
         context: ServerCallContext,
     ) -> Task | None:
-        """Default handler for 'tasks/cancel'.
-
-        Attempts to cancel the task managed by the `AgentExecutor`.
-        """
         task_id = params.id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+
+        # Owner-scoped read of the current state
+        stored = await self._versioned_store.get(task_id, context)
+        if stored is None:
             raise TaskNotFoundError
+        task, version = stored.task, stored.version
 
-        # Check if task is in a non-cancelable state (completed, canceled, failed, rejected)
+        # Terminal tasks, including already cancelled ones, are not cancelable.
         if task.status.state in TERMINAL_TASK_STATES:
-            raise TaskNotCancelableError(
-                message=f'Task cannot be canceled - current state: {TaskState.Name(task.status.state)}'
+            raise TaskNotCancelableError
+
+        # This replica holds the task, running or waiting for input.
+        if await self._active_task_registry.get(task_id) is not None:
+            return await self._cancel_local(params, context)
+
+        # Running on another replica (or nowhere): record CANCELED in shared
+        # state; the owner sees the version bump on its next save and aborts.
+        return await self._cancel_remote(task_id, task, version, context)
+
+    async def _cancel_local(
+        self, params: CancelTaskRequest, context: ServerCallContext
+    ) -> Task:
+        try:
+            active_task = await self._active_task_registry.get_or_create(
+                params.id, call_context=context, create_task_if_missing=False
             )
+            try:
+                result = await active_task.cancel(context, request=params)
+            finally:
+                # get_or_create stopped the timer; a failed cancel leaves the task parked.
+                active_task.schedule_idle_release()
+        except UnsupportedOperationError as e:
+            raise TaskNotCancelableError from e
 
-        task_manager = TaskManager(
-            task_id=task.id,
-            context_id=task.context_id,
-            task_store=self.task_store,
-            initial_message=None,
-            context=context,
-        )
-        result_aggregator = ResultAggregator(task_manager)
-
-        queue = await self._queue_manager.tap(task.id)
-        if not queue:
-            queue = EventQueueLegacy()
-
-        await self.agent_executor.cancel(
-            RequestContext(
-                call_context=context,
-                request=params,
-                task_id=task.id,
-                context_id=task.context_id,
-                task=task,
-            ),
-            queue,
-        )
-        # Cancel the ongoing task, if one exists.
-        if producer_task := self._running_agents.get(task.id):
-            producer_task.cancel()
-
-        consumer = EventConsumer(queue)
-        result = await result_aggregator.consume_all(consumer)
-        if not isinstance(result, Task):
+        if isinstance(result, Message):
             raise InternalError(
-                message='Agent did not return valid response for cancel'
-            )
-
-        if result.status.state != TaskState.TASK_STATE_CANCELED:
-            raise TaskNotCancelableError(
-                message=f'Task cannot be canceled - current state: {TaskState.Name(result.status.state)}'
+                message='Cancellation returned a message instead of a task.'
             )
 
         return result
 
-    async def _run_event_stream(
-        self, request: RequestContext, queue: EventQueueLegacy
-    ) -> None:
-        """Runs the agent's `execute` method and closes the queue afterwards.
+    async def _cancel_remote(
+        self,
+        task_id: str,
+        task: Task,
+        version: TaskVersion,
+        context: ServerCallContext,
+    ) -> Task:
+        try:
+            return await self._write_cancel(task_id, task, version, context)
+        except ConcurrentTaskModificationError:
+            reloaded_stored = await self._versioned_store.get(task_id, context)
+            if reloaded_stored is None:
+                raise TaskNotFoundError from None
+            if (
+                reloaded_stored.task.status.state
+                == TaskState.TASK_STATE_CANCELED
+            ):
+                return reloaded_stored.task
+            raise TaskNotCancelableError from None
 
-        Args:
-            request: The request context for the agent.
-            queue: The event queue for the agent to publish to.
-        """
-        await self.agent_executor.execute(request, queue)
-        await queue.close()
+    async def _write_cancel(
+        self,
+        task_id: str,
+        current: Task,
+        version: TaskVersion,
+        context: ServerCallContext,
+    ) -> Task:
+        cancelled = Task()
+        cancelled.CopyFrom(current)
+        cancelled.status.state = TaskState.TASK_STATE_CANCELED
+        event = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id=current.context_id,
+            status=cancelled.status,
+        )
+        new_version = await self._versioned_store.save(
+            cancelled,
+            event=event,
+            prev=current,
+            prev_version=version,
+            context=context,
+        )
+        if self._plugins.has_task_hooks:
+            # Remote cancel writes the store directly, bypassing TaskManager.
+            await self._plugins.on_task_event(
+                TaskEventInfo(
+                    task_id=task_id,
+                    from_state=current.status.state,
+                    to_state=cancelled.status.state,
+                    event=event,
+                    task=cancelled,
+                    context=context,
+                )
+            )
+        if self._event_stream is not None:
+            versioned_event = VersionedEvent(event=event, version=new_version)
+            if _stream_accepts_context(self._event_stream, 'publish'):
+                # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
+                await self._event_stream.publish(
+                    task_id,
+                    versioned_event,
+                    context=context,  # ty:ignore[unknown-argument]
+                )
+            else:
+                await self._event_stream.publish(task_id, versioned_event)
+        return cancelled
 
-    async def _setup_message_execution(
+    def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
+        if task_id != event_task_id:
+            logger.error(
+                'Agent generated task_id=%s does not match the RequestContext task_id=%s.',
+                event_task_id,
+                task_id,
+            )
+            raise InternalError(message='Task ID mismatch in agent response')
+
+    async def _setup_active_task(
         self,
         params: SendMessageRequest,
-        context: ServerCallContext,
-    ) -> tuple[
-        TaskManager, str, EventQueueLegacy, ResultAggregator, asyncio.Task
-    ]:
-        """Common setup logic for both streaming and non-streaming message handling.
-
-        Returns:
-            A tuple of (task_manager, task_id, queue, result_aggregator, producer_task)
-        """
+        call_context: ServerCallContext,
+    ) -> tuple[ActiveTask, RequestContext]:
+        validate_history_length(params.configuration)
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
         if self._validate_required_extensions:
             validate_required_extensions(
-                context.requested_extensions, self._agent_card
+                call_context.requested_extensions, self._agent_card
             )
 
-        # Create task manager and validate existing task
-        # Proto empty strings should be treated as None
-        task_id = params.message.task_id or None
-        context_id = params.message.context_id or None
-        task_manager = TaskManager(
-            task_id=task_id,
-            context_id=context_id,
-            task_store=self.task_store,
-            initial_message=params.message,
-            context=context,
-        )
-        task: Task | None = await task_manager.get_task()
+        original_task_id = params.message.task_id or None
+        original_context_id = params.message.context_id or None
 
-        if task:
-            if task.status.state in TERMINAL_TASK_STATES:
-                raise UnsupportedOperationError(
-                    message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+        if original_task_id:
+            stored = await self._versioned_store.get(
+                original_task_id, call_context
+            )
+            if stored is None:
+                raise TaskNotFoundError(f'Task {original_task_id} not found')
+            task = stored.task
+            # Agents must reject a message whose contextId differs from that
+            # of the task it names.
+            if original_context_id and task.context_id != original_context_id:
+                raise InvalidParamsError(
+                    message=(
+                        f'Context {original_context_id} does not match '
+                        f'context {task.context_id} of task {original_task_id}'
+                    )
                 )
-
-            task = task_manager.update_with_message(params.message, task)
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
-            context_id = context_id or task.context_id
-        elif params.message.task_id:
-            raise TaskNotFoundError(
-                message=f'Task {params.message.task_id} was specified but does not exist'
-            )
+            original_context_id = original_context_id or task.context_id
 
-        # Build request context
+        # Build context to resolve or generate missing IDs
         request_context = await self._request_context_builder.build(
             params=params,
-            task_id=task.id if task else None,
-            context_id=context_id,
-            task=task,
-            context=context,
+            task_id=original_task_id,
+            context_id=original_context_id,
+            # We will get the task when we have to process the request to avoid concurrent read/write issues.
+            task=None,
+            context=call_context,
         )
 
         task_id = cast('str', request_context.task_id)
-        # Always assign a task ID. We may not actually upgrade to a task, but
-        # dictating the task ID at this layer is useful for tracking running
-        # agents.
+        context_id = cast('str', request_context.context_id)
 
         if self._push_config_store and params.configuration.HasField(
             'task_push_notification_config'
@@ -360,237 +442,149 @@ class LegacyRequestHandler(RequestHandler):
             await self._push_config_store.set_info(
                 task_id,
                 params.configuration.task_push_notification_config,
-                context,
+                call_context,
             )
 
-        queue = await self._queue_manager.create_or_tap(task_id)
-        result_aggregator = ResultAggregator(task_manager)
-        # TODO: to manage the non-blocking flows.
-        producer_task = asyncio.create_task(
-            self._run_event_stream(request_context, queue)
+        active_task = await self._active_task_registry.get_or_create(
+            task_id,
+            context_id=context_id,
+            call_context=call_context,
+            create_task_if_missing=True,
+            initial_message=request_context.message,
         )
-        await self._register_producer(task_id, producer_task)
 
-        return task_manager, task_id, queue, result_aggregator, producer_task
+        return active_task, request_context
 
-    def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
-        """Validates that agent-generated task ID matches the expected task ID."""
-        if task_id != event_task_id:
-            logger.error(
-                'Agent generated task_id=%s does not match the RequestContext task_id=%s.',
-                event_task_id,
-                task_id,
-            )
-            raise InternalError(message='Task ID mismatch in agent response')
-
-    async def _send_push_notification_if_needed(
-        self, task_id: str, event: Event
-    ) -> None:
-        """Sends push notification if configured."""
-        if (
-            self._push_sender
-            and task_id
-            and isinstance(event, PushNotificationEvent)
-        ):
-            try:
-                await self._push_sender.send_notification(task_id, event)
-            except Exception:
-                # Push delivery is best-effort: a sender failure must not
-                # fail the task or disturb the event stream.
-                logger.exception(
-                    'Push notification sender raised for task_id=%s; '
-                    'ignoring the failure.',
-                    task_id,
-                )
-
+    @server_plugin_hooks('send_message')
     @validate_request_params
-    async def on_message_send(
+    async def on_message_send(  # noqa: D102
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
     ) -> Message | Task:
-        """Default handler for 'message/send' interface (non-streaming).
+        active_task, request_context = await self._setup_active_task(
+            params, context
+        )
+        task_id = cast('str', request_context.task_id)
 
-        Starts the agent execution for the message and waits for the final
-        result (Task or Message).
-        """
-        validate_history_length(params.configuration)
+        result: Message | Task | None = None
 
-        (
-            _task_manager,
-            task_id,
-            queue,
-            result_aggregator,
-            producer_task,
-        ) = await self._setup_message_execution(params, context)
-
-        consumer = EventConsumer(queue)
-        producer_task.add_done_callback(consumer.agent_task_callback)
-
-        blocking = not params.configuration.return_immediately
-
-        interrupted_or_non_blocking = False
-        try:
-            # Create async callback for push notifications
-            async def push_notification_callback(event: Event) -> None:
-                await self._send_push_notification_if_needed(task_id, event)
-
-            (
-                result,
-                interrupted_or_non_blocking,
-                bg_consume_task,
-            ) = await result_aggregator.consume_and_break_on_interrupt(
-                consumer,
-                blocking=blocking,
-                event_callback=push_notification_callback,
+        async for raw_event in active_task.subscribe(
+            request=request_context,
+            include_initial_task=False,
+            replace_status_update_with_task=True,
+        ):
+            event = raw_event
+            logger.debug(
+                'Processing[%s] event [%s] %s',
+                params.message.task_id,
+                type(event).__name__,
+                event,
             )
+            if isinstance(event, Task) and (
+                params.configuration.return_immediately
+                or event.status.state
+                in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
+            ):
+                self._validate_task_id_match(task_id, event.id)
+                result = event
+                # A FAILED task may be followed by a producer exception. Keep
+                # the task as the fallback result, but let the subscription
+                # surface that exception or finish the current request.
+                if (
+                    params.configuration.return_immediately
+                    or event.status.state != TaskState.TASK_STATE_FAILED
+                ):
+                    # AgentExecutor will continue to run in the background
+                    # when return_immediately is set.
+                    break
 
-            if bg_consume_task is not None:
-                bg_consume_task.set_name(f'continue_consuming:{task_id}')
-                self._track_background_task(bg_consume_task)
+            if isinstance(event, Message):
+                result = event
+                # Do NOT break here as Message is supposed to be the only
+                # event in "Message-only" interaction.
+                # ActiveTask consumer (see active_task.py) validates the event
+                # stream and raises InvalidAgentResponseError if more events are
+                # pushed after a Message.
 
-        except Exception:
-            logger.exception('Agent execution failed')
-            producer_task.cancel()
-            raise
-        finally:
-            if interrupted_or_non_blocking:
-                cleanup_task = asyncio.create_task(
-                    self._cleanup_producer(producer_task, task_id)
+        if result is None:
+            if not active_task.task_created:
+                # A silent executor means get_task() would block forever.
+                raise InvalidAgentResponseError(
+                    message='Agent execution produced no events'
                 )
-                cleanup_task.set_name(f'cleanup_producer:{task_id}')
-                self._track_background_task(cleanup_task)
-            else:
-                await self._cleanup_producer(producer_task, task_id)
-
-        if not result:
-            raise InternalError
+            logger.debug('Missing result for task %s', request_context.task_id)
+            result = await active_task.get_task()
 
         if isinstance(result, Task):
-            self._validate_task_id_match(task_id, result.id)
-            if params.configuration:
-                result = apply_history_length(result, params.configuration)
+            result = apply_history_length(result, params.configuration)
 
+        logger.debug(
+            'Returning result for task %s: %s',
+            request_context.task_id,
+            result,
+        )
         return result
 
+    @server_plugin_hooks('send_message_streaming')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
-    async def on_message_send_stream(
+    async def on_message_send_stream(  # noqa: D102
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event]:
-        """Default handler for 'message/stream' (streaming).
+    ) -> AsyncGenerator[Event, None]:
+        active_task, request_context = await self._setup_active_task(
+            params, context
+        )
 
-        Starts the agent execution and yields events as they are produced
-        by the agent.
-        """
-        validate_history_length(params.configuration)
+        task_id = cast('str', request_context.task_id)
 
-        (
-            _task_manager,
-            task_id,
-            queue,
-            result_aggregator,
-            producer_task,
-        ) = await self._setup_message_execution(params, context)
-        consumer = EventConsumer(queue)
-        producer_task.add_done_callback(consumer.agent_task_callback)
+        produced_event = False
+        async for event in active_task.subscribe(
+            request=request_context,
+            include_initial_task=False,
+        ):
+            produced_event = True
+            # Do NOT break here as we rely on AgentExecutor to yield control.
+            # ActiveTask consumer (see active_task.py) validates the event
+            # stream and raises InvalidAgentResponseError on misbehaving agents:
+            #   - an event after a Message
+            #   - Message after entering task mode
+            #   - an event after a terminal state
+            if isinstance(event, Task):
+                self._validate_task_id_match(task_id, event.id)
+                yield apply_history_length(event, params.configuration)
+            else:
+                yield event
 
-        try:
-            async for event in result_aggregator.consume_and_emit(consumer):
-                response = event
-                if isinstance(event, Task):
-                    self._validate_task_id_match(task_id, event.id)
-                    response = apply_history_length(event, params.configuration)
-
-                await self._send_push_notification_if_needed(task_id, event)
-                yield response
-        except (asyncio.CancelledError, GeneratorExit):
-            # Client disconnected: continue consuming and persisting events in the background
-            bg_task = asyncio.create_task(
-                result_aggregator.consume_all(consumer)
+        if not produced_event and not active_task.task_created:
+            # A silent executor would otherwise end the stream without the
+            # Task or Message it must start with.
+            raise InvalidAgentResponseError(
+                message='Agent execution produced no events'
             )
-            bg_task.set_name(f'background_consume:{task_id}')
-            self._track_background_task(bg_task)
-            raise
-        finally:
-            cleanup_task = asyncio.create_task(
-                self._cleanup_producer(producer_task, task_id)
-            )
-            cleanup_task.set_name(f'cleanup_producer:{task_id}')
-            self._track_background_task(cleanup_task)
 
-    async def _register_producer(
-        self, task_id: str, producer_task: asyncio.Task
-    ) -> None:
-        """Registers the agent execution task with the handler."""
-        with self._running_agents_lock:
-            self._running_agents[task_id] = producer_task
-
-    def _track_background_task(self, task: asyncio.Task) -> None:
-        """Tracks a background task and logs exceptions on completion.
-
-        This avoids unreferenced tasks (and associated lint warnings) while
-        ensuring any exceptions are surfaced in logs.
-        """
-        self._background_tasks.add(task)
-
-        def _on_done(completed: asyncio.Task) -> None:
-            try:
-                # Retrieve result to raise exceptions, if any
-                completed.result()
-            except asyncio.CancelledError:
-                name = completed.get_name()
-                logger.debug('Background task %s cancelled', name)
-            except Exception:
-                name = completed.get_name()
-                logger.exception('Background task %s failed', name)
-            finally:
-                self._background_tasks.discard(completed)
-
-        task.add_done_callback(_on_done)
-
-    async def _cleanup_producer(
-        self,
-        producer_task: asyncio.Task,
-        task_id: str,
-    ) -> None:
-        """Cleans up the agent execution task and queue manager entry."""
-        try:
-            await producer_task
-        except asyncio.CancelledError:
-            logger.debug(
-                'Producer task %s was cancelled during cleanup', task_id
-            )
-        await self._queue_manager.close(task_id)
-        with self._running_agents_lock:
-            self._running_agents.pop(task_id, None)
-
+    @server_plugin_hooks('create_task_push_notification_config')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.push_notifications,
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
-    async def on_create_task_push_notification_config(
+    async def on_create_task_push_notification_config(  # noqa: D102
         self,
         params: TaskPushNotificationConfig,
         context: ServerCallContext,
     ) -> TaskPushNotificationConfig:
-        """Default handler for 'tasks/pushNotificationConfig/create'.
-
-        Requires a `PushNotifier` to be configured.
-        """
         if not self._push_config_store:
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+        if await self._versioned_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         await self._reject_unsafe_push_url(params.url)
@@ -605,28 +599,24 @@ class LegacyRequestHandler(RequestHandler):
         # Custom stores written before set_info returned the stored config.
         return normalize_push_notification_config(task_id, params)
 
+    @server_plugin_hooks('get_task_push_notification_config')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.push_notifications,
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
-    async def on_get_task_push_notification_config(
+    async def on_get_task_push_notification_config(  # noqa: D102
         self,
         params: GetTaskPushNotificationConfigRequest,
         context: ServerCallContext,
     ) -> TaskPushNotificationConfig:
-        """Default handler for 'tasks/pushNotificationConfig/get'.
-
-        Requires a `PushConfigStore` to be configured.
-        """
         if not self._push_config_store:
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
         config_id = params.id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+        if await self._versioned_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         push_notification_configs: list[TaskPushNotificationConfig] = (
@@ -639,74 +629,107 @@ class LegacyRequestHandler(RequestHandler):
 
         raise TaskNotFoundError
 
+    @server_plugin_hooks('subscribe')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
-    async def on_subscribe_to_task(
+    async def on_subscribe_to_task(  # noqa: D102
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
     ) -> AsyncGenerator[Event, None]:
-        """Default handler for 'SubscribeToTask'.
-
-        Allows a client to re-attach to a running streaming task's event stream.
-        Requires the task and its queue to still be active.
-        """
         task_id = params.id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
-            raise TaskNotFoundError
 
+        stored = await self._versioned_store.get(task_id, context)
+        if stored is None:
+            raise TaskNotFoundError
+        task, snapshot_version = stored.task, stored.version
+
+        # A terminal task cannot be resubscribed to (nothing further to stream).
         if task.status.state in TERMINAL_TASK_STATES:
             raise UnsupportedOperationError(
-                message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+                message=f'Task {task_id} is in terminal state: '
+                f'{TaskState.Name(task.status.state)}'
             )
 
-        # The operation MUST return a Task object as the first event in the stream
-        # https://a2a-protocol.org/latest/specification/#316-subscribe-to-task
-        yield task
+        if self._event_stream is None:
+            # Single-process mode
+            active = await self._active_task_registry.get_or_create(
+                task_id, call_context=context, create_task_if_missing=False
+            )
+            async for event in active.subscribe(include_initial_task=True):
+                yield event
+            return
 
-        task_manager = TaskManager(
-            task_id=task.id,
-            context_id=task.context_id,
-            task_store=self.task_store,
-            initial_message=None,
-            context=context,
-        )
+        # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
+        stream = self._event_stream
+        local = await self._active_task_registry.get(task_id)
+        if local is not None:
+            async for event in local.subscribe(include_initial_task=True):
+                yield event
+            return
 
-        result_aggregator = ResultAggregator(task_manager)
-
-        queue = await self._queue_manager.tap(task.id)
-        if not queue:
-            raise TaskNotFoundError
-
-        consumer = EventConsumer(queue)
-        async for event in result_aggregator.consume_and_emit(consumer):
+        # Not running here: serve the snapshot and tail the remote stream.
+        async for event in self._subscribe_remote(
+            task_id, task, snapshot_version, stream, context
+        ):
             yield event
 
+    async def _subscribe_remote(
+        self,
+        task_id: str,
+        task: Task,
+        snapshot_version: TaskVersion,
+        stream: TaskEventStream,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[Event, None]:
+        """Serves a resubscription for a task running on another replica."""
+        yield task
+
+        if _stream_accepts_context(stream, 'subscribe'):
+            # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
+            subscription_gen = stream.subscribe(
+                task_id,
+                after=snapshot_version,
+                context=context,  # ty:ignore[unknown-argument]
+            )
+        else:
+            subscription_gen = stream.subscribe(task_id, after=snapshot_version)
+
+        async with aclosing(subscription_gen) as subscription:
+            async for versioned in subscription:
+                if not versioned.version.is_after(snapshot_version):
+                    continue
+                event = versioned.event
+                yield event
+                # Stop tailing once the stream ends: a Message, or a status
+                # update / Task in a terminal or interrupted state.
+                if isinstance(event, Message) or (
+                    isinstance(event, TaskStatusUpdateEvent | Task)
+                    and event.status.state
+                    in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
+                ):
+                    return
+
+    @server_plugin_hooks('list_task_push_notification_configs')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.push_notifications,
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
-    async def on_list_task_push_notification_configs(
+    async def on_list_task_push_notification_configs(  # noqa: D102
         self,
         params: ListTaskPushNotificationConfigsRequest,
         context: ServerCallContext,
     ) -> ListTaskPushNotificationConfigsResponse:
-        """Default handler for 'ListTaskPushNotificationConfigs'.
-
-        Requires a `PushConfigStore` to be configured.
-        """
         if not self._push_config_store:
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+        if await self._versioned_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         push_notification_config_list = await self._push_config_store.get_info(
@@ -717,32 +740,29 @@ class LegacyRequestHandler(RequestHandler):
             configs=push_notification_config_list
         )
 
+    @server_plugin_hooks('delete_task_push_notification_config')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.push_notifications,
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
-    async def on_delete_task_push_notification_config(
+    async def on_delete_task_push_notification_config(  # noqa: D102
         self,
         params: DeleteTaskPushNotificationConfigRequest,
         context: ServerCallContext,
     ) -> None:
-        """Default handler for 'tasks/pushNotificationConfig/delete'.
-
-        Requires a `PushConfigStore` to be configured.
-        """
         if not self._push_config_store:
             raise PushNotificationNotSupportedError
 
         task_id = params.task_id
         config_id = params.id
-        task: Task | None = await self.task_store.get(task_id, context)
-        if not task:
+        if await self._versioned_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
         await self._push_config_store.delete_info(task_id, context, config_id)
 
+    @server_plugin_hooks('get_extended_agent_card')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.extended_agent_card,

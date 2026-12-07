@@ -35,6 +35,9 @@ CORE_MODULES = [
     'a2a.utils.versions',
     'a2a.utils.proto_utils',
     'a2a.utils.task',
+    'a2a.compat.v0_3.jsonrpc_transport',
+    'a2a.compat.v0_3.request_handler',
+    'a2a.compat.v0_3.rest_transport',
     'a2a.helpers.agent_card',
     'a2a.helpers.proto_helpers',
 ]
@@ -47,6 +50,9 @@ HTTP_SERVER_MODULES = [
     'a2a.server.routes.jsonrpc_routes',
     'a2a.server.routes.rest_dispatcher',
     'a2a.server.routes.rest_routes',
+    'a2a.compat.v0_3.jsonrpc_adapter',
+    'a2a.compat.v0_3.rest_adapter',
+    'a2a.compat.v0_3.rest_handler',
 ]
 
 FASTAPI_MODULES = [

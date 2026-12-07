@@ -38,7 +38,7 @@ class Plugin:
 
 
 class ServerPlugin(Plugin):
-    """Hooks around each request handled by `DefaultRequestHandlerV2`."""
+    """Hooks around each request handled by `DefaultRequestHandler`."""
 
     async def before_handler_run(self, request: ServerRequest) -> None:
         """Called before the handler processes a request.

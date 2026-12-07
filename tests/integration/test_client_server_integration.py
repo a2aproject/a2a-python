@@ -25,7 +25,7 @@ from a2a.compat.v0_3 import a2a_v0_3_pb2_grpc
 from a2a.compat.v0_3.grpc_handler import CompatGrpcHandler
 from a2a.server.request_handlers import GrpcHandler, RequestHandler
 from a2a.server.request_handlers.default_request_handler import (
-    LegacyRequestHandler,
+    DefaultRequestHandler,
 )
 from a2a.server.routes import (
     create_agent_card_routes,
@@ -1306,7 +1306,7 @@ async def test_validate_decorator_push_notifications_disabled(
     """Integration test for @validate decorator with push notifications disabled."""
     client = error_handling_setups.client
 
-    real_handler = LegacyRequestHandler(
+    real_handler = DefaultRequestHandler(
         agent_executor=AsyncMock(),
         task_store=AsyncMock(),
         agent_card=agent_card,
@@ -1336,7 +1336,7 @@ async def test_validate_streaming_disabled(
 
     agent_card.capabilities.streaming = False
 
-    real_handler = LegacyRequestHandler(
+    real_handler = DefaultRequestHandler(
         agent_executor=AsyncMock(),
         task_store=AsyncMock(),
         agent_card=agent_card,
