@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 
@@ -17,10 +18,28 @@ from a2a.server.tasks.push_notification_sender import (
 )
 from a2a.types.a2a_pb2 import TaskPushNotificationConfig
 from a2a.utils._httpx_compat import AsyncClient
+from a2a.utils.constants import A2A_JSON_MEDIA_TYPE
 from a2a.utils.proto_utils import to_stream_response
 
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_content_type_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Ensures `Content-Type` appears once (case-insensitively), defaulting to A2A JSON."""
+    ct_keys = [k for k in headers if k.lower() == 'content-type']
+    if not ct_keys:
+        return {'Content-Type': A2A_JSON_MEDIA_TYPE, **headers}
+    if len(ct_keys) == 1:
+        return headers
+    # A plugin added a differently-cased Content-Type header alongside the
+    # default 'Content-Type'; keep the last-added entry so plugin overrides win.
+    keep_key = ct_keys[-1]
+    return {
+        k: v
+        for k, v in headers.items()
+        if k.lower() != 'content-type' or k == keep_key
+    }
 
 
 class BasePushNotificationSender(PushNotificationSender):
@@ -80,8 +99,17 @@ class BasePushNotificationSender(PushNotificationSender):
         if not push_configs:
             return
 
+        payload_bytes = json.dumps(
+            MessageToDict(to_stream_response(event)),
+            separators=(',', ':'),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode('utf-8')
+
         awaitables = [
-            self._dispatch_notification(event, push_info, task_id)
+            self._dispatch_notification(
+                event, payload_bytes, push_info, task_id
+            )
             for push_info in push_configs
         ]
         results = await asyncio.gather(*awaitables)
@@ -94,6 +122,7 @@ class BasePushNotificationSender(PushNotificationSender):
     async def _dispatch_notification(
         self,
         event: PushNotificationEvent,
+        payload_bytes: bytes,
         push_info: TaskPushNotificationConfig,
         task_id: str,
     ) -> bool:
@@ -142,13 +171,14 @@ class BasePushNotificationSender(PushNotificationSender):
                 )
                 return True
 
+        request.headers = _normalize_content_type_headers(request.headers)
         start = time.monotonic()
         status_code: int | None = None
         error: Exception | None = None
         try:
             response = await self._client.post(
                 url,
-                json=MessageToDict(to_stream_response(event)),
+                content=payload_bytes,
                 headers=request.headers,
             )
             status_code = response.status_code
@@ -177,7 +207,7 @@ class BasePushNotificationSender(PushNotificationSender):
         self, push_info: TaskPushNotificationConfig, task_id: str
     ) -> dict[str, str]:
         """Builds the delivery headers from the push config."""
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {'Content-Type': A2A_JSON_MEDIA_TYPE}
         if push_info.token:
             headers['X-A2A-Notification-Token'] = push_info.token
         auth = push_info.authentication

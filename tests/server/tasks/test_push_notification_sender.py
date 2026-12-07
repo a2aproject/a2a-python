@@ -1,10 +1,12 @@
 import asyncio
+import json
 import unittest
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from a2a.plugins import PushPlugin, PushRequest, SequentialPluginManager
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
 )
@@ -19,11 +21,21 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.constants import A2A_JSON_MEDIA_TYPE
 from a2a.utils.push_url_validator import validate_push_notification_url
 from google.protobuf.json_format import MessageToDict
 
 
 pytestmark = pytest.mark.httpx2
+
+
+def _expected_push_bytes(response: StreamResponse) -> bytes:
+    return json.dumps(
+        MessageToDict(response),
+        separators=(',', ':'),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode('utf-8')
 
 
 def _create_sample_task(
@@ -80,8 +92,8 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         # assert httpx_client post method got invoked with right parameters
         self.mock_httpx_client.post.assert_awaited_once_with(
             config.url,
-            json=MessageToDict(StreamResponse(task=task_data)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(task=task_data)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
         mock_response.raise_for_status.assert_called_once()
 
@@ -106,8 +118,11 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         # assert httpx_client post method got invoked with right parameters
         self.mock_httpx_client.post.assert_awaited_once_with(
             config.url,
-            json=MessageToDict(StreamResponse(task=task_data)),
-            headers={'X-A2A-Notification-Token': 'unique_token'},
+            content=_expected_push_bytes(StreamResponse(task=task_data)),
+            headers={
+                'Content-Type': A2A_JSON_MEDIA_TYPE,
+                'X-A2A-Notification-Token': 'unique_token',
+            },
         )
         mock_response.raise_for_status.assert_called_once()
 
@@ -133,7 +148,10 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        assert headers == {'Authorization': 'Bearer test-token'}
+        assert headers == {
+            'Content-Type': A2A_JSON_MEDIA_TYPE,
+            'Authorization': 'Bearer test-token',
+        }
 
     async def test_authentication_and_token_are_sent_together(self) -> None:
         headers = await self._post_headers_for(
@@ -144,6 +162,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         )
 
         assert headers == {
+            'Content-Type': A2A_JSON_MEDIA_TYPE,
             'X-A2A-Notification-Token': 'notification-token',
             'Authorization': 'Bearer test-token',
         }
@@ -156,7 +175,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             authentication=AuthenticationInfo(scheme='Bearer')
         )
 
-        assert headers == {}
+        assert headers == {'Content-Type': A2A_JSON_MEDIA_TYPE}
 
     async def test_authentication_without_credentials_warns(self) -> None:
         """A scheme with no credentials is valid to send, so say why it was dropped."""
@@ -187,7 +206,35 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         headers = await self._post_headers_for()
 
-        assert headers == {}
+        assert headers == {'Content-Type': A2A_JSON_MEDIA_TYPE}
+
+    async def test_plugin_content_type_override_is_deduplicated(self) -> None:
+        """A plugin setting lowercase 'content-type' overrides default without duplicating it."""
+
+        class _OverrideContentType(PushPlugin):
+            async def before_push_send(self, request: PushRequest) -> None:
+                request.headers['content-type'] = 'application/json'
+
+        sender = BasePushNotificationSender(
+            httpx_client=self.mock_httpx_client,
+            config_store=self.mock_config_store,
+            plugins=SequentialPluginManager(_OverrideContentType()),
+        )
+        task_data = _create_sample_task(task_id='task_ct')
+        self.mock_config_store.get_info_for_dispatch.return_value = [
+            _create_sample_push_config()
+        ]
+        self.mock_httpx_client.post.return_value = AsyncMock(
+            spec=httpx_lib.Response, status_code=200
+        )
+
+        await sender.send_notification(task_data.id, task_data)
+
+        headers = self.mock_httpx_client.post.await_args.kwargs['headers']
+        ct_entries = [
+            (k, v) for k, v in headers.items() if k.lower() == 'content-type'
+        ]
+        assert ct_entries == [('content-type', 'application/json')]
 
     async def test_context_kwarg_removed(self) -> None:
         """The deprecated 1.x `context` constructor argument is removed in 2.0."""
@@ -234,8 +281,8 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_httpx_client.post.assert_awaited_once_with(
             config.url,
-            json=MessageToDict(StreamResponse(task=task_data)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(task=task_data)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
         mock_logger.exception.assert_called_once()
 
@@ -267,14 +314,14 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         # Check calls for config1
         self.mock_httpx_client.post.assert_any_call(
             config1.url,
-            json=MessageToDict(StreamResponse(task=task_data)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(task=task_data)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
         # Check calls for config2
         self.mock_httpx_client.post.assert_any_call(
             config2.url,
-            json=MessageToDict(StreamResponse(task=task_data)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(task=task_data)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
         mock_response.raise_for_status.call_count = 2
 
@@ -298,8 +345,8 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_httpx_client.post.assert_awaited_once_with(
             config.url,
-            json=MessageToDict(StreamResponse(status_update=event)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(status_update=event)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
 
     async def test_send_notification_artifact_update_event(self) -> None:
@@ -322,8 +369,8 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_httpx_client.post.assert_awaited_once_with(
             config.url,
-            json=MessageToDict(StreamResponse(artifact_update=event)),
-            headers={},
+            content=_expected_push_bytes(StreamResponse(artifact_update=event)),
+            headers={'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
 
     @patch('a2a.server.tasks.base_push_notification_sender.logger')
