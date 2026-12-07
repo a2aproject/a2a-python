@@ -193,15 +193,6 @@ def parse_string_integers_in_dict(value: Any, max_safe_digits: int = 15) -> Any:
     return value
 
 
-def _field_is_repeated(field: FieldDescriptor) -> bool:
-    """protobuf>=6.31.0 exposes `is_repeated`; older (floor >=5.29.5) does not."""
-    is_repeated = getattr(field, 'is_repeated', None)
-    if is_repeated is not None:
-        return is_repeated
-    # protobuf 7 removed `label`; only reached on the <6.31 fallback path.
-    return getattr(field, 'label', None) == FieldDescriptor.LABEL_REPEATED
-
-
 def parse_params(params: QueryParams, message: ProtobufMessage) -> None:
     """Converts REST query parameters back into a Protobuf message.
 
@@ -228,7 +219,7 @@ def parse_params(params: QueryParams, message: ProtobufMessage) -> None:
         field = fields[k]
         v_list = params.getlist(k)
 
-        if _field_is_repeated(field):
+        if field.is_repeated:
             accumulated: list[Any] = []
             for v in v_list:
                 if not v:
@@ -266,7 +257,7 @@ def _check_required_field_violation(
 ) -> ValidationDetail | None:
     """Check if a required field is missing or invalid."""
     val = getattr(msg, field.name)
-    if _field_is_repeated(field):
+    if field.is_repeated:
         if not val:
             return ValidationDetail(
                 field=field.name,
@@ -307,7 +298,7 @@ def _recurse_validation(
         return errors
 
     val = getattr(msg, field.name)
-    if not _field_is_repeated(field):
+    if not field.is_repeated:
         if msg.HasField(field.name):
             sub_errs = _validate_proto_required_fields_internal(val)
             _append_nested_errors(errors, field.name, sub_errs)
@@ -594,7 +585,7 @@ def _field_to_canonical(
         return True, _map_field_to_canonical(field, mapping, depth + 1)
 
     # 2. Repeated fields (non-map).
-    if _field_is_repeated(field):
+    if field.is_repeated:
         items = getattr(msg, field.name)
         if not items and not required:
             return False, None
