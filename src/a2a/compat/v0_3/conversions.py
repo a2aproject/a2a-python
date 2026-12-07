@@ -1,5 +1,4 @@
 import base64
-import binascii
 
 from typing import Any
 
@@ -55,12 +54,7 @@ def to_core_part(compat_part: types_v03.Part) -> pb2_v10.Part:  # noqa: PLR0912
 
     elif isinstance(root, types_v03.FilePart):
         if isinstance(root.file, types_v03.FileWithBytes):
-            try:
-                core_part.raw = base64.b64decode(root.file.bytes)
-            except binascii.Error as e:
-                raise errors.InvalidParamsError(
-                    message=f'Invalid base64 file bytes: {e}'
-                ) from e
+            core_part.raw = base64.b64decode(root.file.bytes)
             if root.file.mime_type:
                 core_part.media_type = root.file.mime_type
             if root.file.name:
@@ -1045,7 +1039,15 @@ def to_core_send_message_request(
     """Convert send message request to v1.0 core type."""
     core_req = pb2_v10.SendMessageRequest()
     if compat_req.params.message:
-        core_req.message.CopyFrom(to_core_message(compat_req.params.message))
+        try:
+            core_msg = to_core_message(compat_req.params.message)
+        except ValueError as e:
+            # Raised by base64 decoding of file bytes, which v0.3 model
+            # validation does not check.
+            raise errors.InvalidParamsError(
+                message=f'Failed to parse message field: {e}.'
+            ) from e
+        core_req.message.CopyFrom(core_msg)
     if compat_req.params.configuration:
         core_req.configuration.CopyFrom(
             to_core_send_message_configuration(compat_req.params.configuration)

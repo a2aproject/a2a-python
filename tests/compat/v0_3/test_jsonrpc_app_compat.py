@@ -249,8 +249,9 @@ def test_invalid_params_v03_compat(
     mock_handler.on_message_send.assert_not_called()
 
 
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
 def test_invalid_file_bytes_v03_compat(
-    client: TestClient, mock_handler: AsyncMock
+    client: TestClient, mock_handler: AsyncMock, file_bytes: str
 ) -> None:
     # `bytes` passes v0.3 model validation as a plain string, so invalid
     # base64 is only caught during conversion and must return -32602.
@@ -262,7 +263,7 @@ def test_invalid_file_bytes_v03_compat(
             'message': {
                 'messageId': 'req',
                 'role': 'user',
-                'parts': [{'kind': 'file', 'file': {'bytes': 'a'}}],
+                'parts': [{'kind': 'file', 'file': {'bytes': file_bytes}}],
             }
         },
     }
@@ -274,6 +275,37 @@ def test_invalid_file_bytes_v03_compat(
     assert data['id'] == '8'
     assert data['error']['code'] == -32602
     mock_handler.on_message_send.assert_not_called()
+
+
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
+def test_message_stream_invalid_file_bytes_v03_compat(
+    client: TestClient, mock_handler: AsyncMock, file_bytes: str
+) -> None:
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '9',
+        'method': 'message/stream',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'kind': 'file', 'file': {'bytes': file_bytes}}],
+            }
+        },
+    }
+
+    response = client.post('/', json=request_payload)
+    assert response.status_code == 200
+    events = [
+        json.loads(line.removeprefix('data:'))
+        for line in response.text.splitlines()
+        if line.startswith('data:')
+    ]
+
+    assert len(events) == 1
+    assert events[0]['id'] == '9'
+    assert events[0]['error']['code'] == -32602
+    mock_handler.on_message_send_stream.assert_not_called()
 
 
 @pytest.mark.parametrize(
