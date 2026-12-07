@@ -249,6 +249,33 @@ def test_invalid_params_v03_compat(
     mock_handler.on_message_send.assert_not_called()
 
 
+def test_invalid_file_bytes_v03_compat(
+    client: TestClient, mock_handler: AsyncMock
+) -> None:
+    # `bytes` passes v0.3 model validation as a plain string, so invalid
+    # base64 is only caught during conversion and must return -32602.
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '8',
+        'method': 'message/send',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'kind': 'file', 'file': {'bytes': 'a'}}],
+            }
+        },
+    }
+
+    response = client.post('/', json=request_payload)
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data['id'] == '8'
+    assert data['error']['code'] == -32602
+    mock_handler.on_message_send.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ('error', 'expected_code'),
     [

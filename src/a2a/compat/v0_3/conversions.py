@@ -1,4 +1,5 @@
 import base64
+import binascii
 
 from typing import Any
 
@@ -54,7 +55,12 @@ def to_core_part(compat_part: types_v03.Part) -> pb2_v10.Part:  # noqa: PLR0912
 
     elif isinstance(root, types_v03.FilePart):
         if isinstance(root.file, types_v03.FileWithBytes):
-            core_part.raw = base64.b64decode(root.file.bytes)
+            try:
+                core_part.raw = base64.b64decode(root.file.bytes)
+            except binascii.Error as e:
+                raise errors.InvalidParamsError(
+                    message=f'Invalid base64 file bytes: {e}'
+                ) from e
             if root.file.mime_type:
                 core_part.media_type = root.file.mime_type
             if root.file.name:

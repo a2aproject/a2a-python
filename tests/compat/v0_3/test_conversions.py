@@ -81,7 +81,7 @@ from a2a.compat.v0_3.model_conversions import (
     core_to_compat_task_model,
 )
 from a2a.types import a2a_pb2 as pb2_v10
-from a2a.utils.errors import VersionNotSupportedError
+from a2a.utils.errors import InvalidParamsError, VersionNotSupportedError
 from cryptography.fernet import Fernet
 from google.protobuf.json_format import ParseDict
 
@@ -1696,6 +1696,14 @@ def test_to_core_part_file_with_bytes_minimal():
     assert core_part.raw == b'base64'
     assert not core_part.media_type
     assert not core_part.filename
+
+
+def test_to_core_part_file_with_invalid_bytes_raises_invalid_params():
+    v03_part = types_v03.Part(
+        root=types_v03.FilePart(file=types_v03.FileWithBytes(bytes='a'))
+    )
+    with pytest.raises(InvalidParamsError):
+        to_core_part(v03_part)
 
 
 def test_to_core_part_file_with_uri_minimal():
