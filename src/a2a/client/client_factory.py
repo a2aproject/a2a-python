@@ -17,6 +17,7 @@ from a2a.client.transports.jsonrpc import JsonRpcTransport
 from a2a.client.transports.rest import RestTransport
 from a2a.client.transports.tenant_decorator import TenantTransportDecorator
 from a2a.compat.v0_3.versions import is_legacy_version
+from a2a.plugins.manager import PluginManager  # noqa: TC001
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -32,7 +33,6 @@ from a2a.utils.versions import major_minor
 
 
 if TYPE_CHECKING:
-    from a2a.client.interceptors import ClientCallInterceptor
     from a2a.utils._httpx_compat import AsyncClient
 
 
@@ -95,7 +95,7 @@ class ClientFactory:
         # Optionally register custom transport implementations
         factory.register('my_custom_transport', custom_transport_producer)
         # Create a client from an AgentCard
-        client = factory.create(card, interceptors)
+        client = factory.create(card)
         # Or resolve an AgentCard from a URL and create a client
         client = await factory.create_from_url('https://example.com')
 
@@ -329,7 +329,8 @@ class ClientFactory:
     async def create_from_url(
         self,
         url: str,
-        interceptors: list[ClientCallInterceptor] | None = None,
+        *,
+        plugins: PluginManager | None = None,
         relative_card_path: str | None = None,
         resolver_http_kwargs: dict[str, Any] | None = None,
         signature_verifier: Callable[[AgentCard], None] | None = None,
@@ -346,9 +347,12 @@ class ClientFactory:
         Args:
           url: The base URL of the agent. The agent card will be fetched
             from `<url>/.well-known/agent-card.json` by default.
-          interceptors: A list of interceptors to use for each request.
-            These are used for things like attaching credentials or http
-            headers to all outbound requests.
+          plugins: Optional plugin manager whose client hooks run for every
+            call. Defaults to the global manager (`a2a.plugins.get_global()`)
+            at construction time. Passing a manager overrides the global
+            manager (pass an empty `PluginManager()` to opt out); to layer on
+            top of global plugins, pass
+            ``a2a.plugins.sequential(a2a.plugins.get_global(), ...)``.
           relative_card_path: The relative path when resolving the agent
             card. See `A2ACardResolver.get_agent_card` for details.
           resolver_http_kwargs: Dictionary of arguments to provide to the
@@ -372,7 +376,7 @@ class ClientFactory:
         finally:
             if not is_shared_httpx:
                 await httpx_client.aclose()
-        return self.create(card, interceptors)
+        return self.create(card, plugins=plugins)
 
     def register(self, label: str, generator: TransportProducer) -> None:
         """Register a new transport producer for a given transport label."""
@@ -381,15 +385,19 @@ class ClientFactory:
     def create(
         self,
         card: AgentCard,
-        interceptors: list[ClientCallInterceptor] | None = None,
+        *,
+        plugins: PluginManager | None = None,
     ) -> Client:
         """Create a new `Client` for the provided `AgentCard`.
 
         Args:
           card: An `AgentCard` defining the characteristics of the agent.
-          interceptors: A list of interceptors to use for each request. These
-            are used for things like attaching credentials or http headers
-            to all outbound requests.
+          plugins: Optional plugin manager whose client hooks run for every
+            call. Defaults to the global manager (`a2a.plugins.get_global()`)
+            at construction time. Passing a manager overrides the global
+            manager (pass an empty `PluginManager()` to opt out); to layer on
+            top of global plugins, pass
+            ``a2a.plugins.sequential(a2a.plugins.get_global(), ...)``.
 
         Returns:
           A `Client` object.
@@ -426,8 +434,8 @@ class ClientFactory:
             card,
             self._config,
             transport,
-            interceptors or [],
             interface=selected_interface,
+            plugins=plugins,
             protocol_version=protocol_version,
         )
 
@@ -435,7 +443,8 @@ class ClientFactory:
 async def create_client(  # noqa: PLR0913
     agent: str | AgentCard,
     client_config: ClientConfig | None = None,
-    interceptors: list[ClientCallInterceptor] | None = None,
+    *,
+    plugins: PluginManager | None = None,
     relative_card_path: str | None = None,
     resolver_http_kwargs: dict[str, Any] | None = None,
     signature_verifier: Callable[[AgentCard], None] | None = None,
@@ -451,7 +460,11 @@ async def create_client(  # noqa: PLR0913
         directly.
       client_config: Optional `ClientConfig`. A default config is
         created if not provided.
-      interceptors: A list of interceptors to use for each request.
+      plugins: Optional plugin manager whose client hooks run for every
+        call. Defaults to the global manager (`a2a.plugins.get_global()`).
+        Passing a manager overrides the global manager; to layer on top
+        of global plugins, pass
+        ``a2a.plugins.sequential(a2a.plugins.get_global(), ...)``.
       relative_card_path: The relative path when resolving the agent
         card. Only used when `agent` is a URL.
       resolver_http_kwargs: Dictionary of arguments to provide to the
@@ -466,12 +479,12 @@ async def create_client(  # noqa: PLR0913
     if isinstance(agent, str):
         return await factory.create_from_url(
             agent,
-            interceptors=interceptors,
+            plugins=plugins,
             relative_card_path=relative_card_path,
             resolver_http_kwargs=resolver_http_kwargs,
             signature_verifier=signature_verifier,
         )
-    return factory.create(agent, interceptors)
+    return factory.create(agent, plugins=plugins)
 
 
 def minimal_agent_card(

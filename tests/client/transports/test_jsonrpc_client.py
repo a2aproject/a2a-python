@@ -509,10 +509,6 @@ class TestStreamingErrors:
                 pass
 
 
-class TestInterceptors:
-    """Tests for interceptor functionality."""
-
-
 class TestExtensions:
     """Tests for extension header functionality."""
 

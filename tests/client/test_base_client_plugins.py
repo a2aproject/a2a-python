@@ -8,7 +8,6 @@ from a2a import plugins
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
-from a2a.client.interceptors import AfterArgs, BeforeArgs, ClientCallInterceptor
 from a2a.client.transports.base import ClientTransport
 from a2a.plugins import ClientRequest, ClientResponse
 from a2a.types.a2a_pb2 import (
@@ -84,14 +83,12 @@ def card(streaming: bool = True) -> AgentCard:
 def client(
     recorder: Recorder | None,
     transport: AsyncMock,
-    interceptors: list[ClientCallInterceptor] | None = None,
     streaming: bool = True,
 ) -> BaseClient:
     return BaseClient(
         card(streaming),
         ClientConfig(streaming=streaming),
         transport,
-        interceptors or [],
         plugins=plugins.sequential(recorder) if recorder else None,
     )
 
@@ -294,42 +291,76 @@ async def test_transport_errors_reach_after_client_request():
 
 
 @pytest.mark.asyncio
-async def test_plugins_wrap_interceptors_including_early_return():
-    order: list[str] = []
+async def test_wrap_client_call_can_short_circuit_unary_call():
+    cached = Task(id='cached')
 
-    class Order(plugins.ClientPlugin):
-        async def before_client_request(self, request):
-            order.append('plugin.before')
+    class Cache(plugins.ClientPlugin):
+        async def wrap_client_call(self, request, call):
+            return cached
 
-        async def after_client_request(self, response):
-            order.append('plugin.after')
-
-    class Cached(ClientCallInterceptor):
-        async def before(self, args: BeforeArgs) -> None:
-            order.append('interceptor.before')
-            args.early_return = Task(id='cached')
-
-        async def after(self, args: AfterArgs) -> None:
-            order.append('interceptor.after')
-
+    recorder = Recorder()
     transport = AsyncMock(spec=ClientTransport)
     c = BaseClient(
         card(),
         ClientConfig(),
         transport,
-        [Cached()],
-        plugins=plugins.sequential(Order()),
+        plugins=plugins.sequential(recorder, Cache()),
     )
 
     result = await c.get_task(GetTaskRequest(id='t-1'))
 
-    assert result.id == 'cached'
+    assert result is cached
     transport.get_task.assert_not_called()
-    assert order == [
-        'plugin.before',
-        'interceptor.before',
-        'interceptor.after',
-        'plugin.after',
+    (response,) = recorder.hooks('after_client_request')
+    assert response.payload is cached
+    assert response.is_final
+    assert response.error is None
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_invokes_transport_lazily_inside_wrap():
+    timeline: list[str] = []
+
+    class Probe(plugins.ClientPlugin):
+        async def wrap_client_call(self, request, call):
+            timeline.append('wrap_enter')
+            result = await call()
+            timeline.append('wrap_exit')
+            return result
+
+    transport = AsyncMock(spec=ClientTransport)
+
+    def open_stream(request, *, context=None):
+        timeline.append('transport_call')
+
+        async def gen():
+            yield status_event(TaskState.TASK_STATE_COMPLETED)
+
+        return gen()
+
+    transport.send_message_streaming = open_stream
+    c = BaseClient(
+        card(),
+        ClientConfig(streaming=True),
+        transport,
+        plugins=plugins.sequential(Probe()),
+    )
+
+    events = [e async for e in c.send_message(send_request())]
+
+    assert len(events) == 1
+    assert timeline == [
+        'wrap_enter',
+        'transport_call',
+        'wrap_exit',
+        'wrap_enter',
+        'wrap_exit',
     ]
 
 
@@ -344,7 +375,6 @@ async def test_before_client_request_can_cancel_the_call():
         card(),
         ClientConfig(),
         transport,
-        [],
         plugins=plugins.sequential(Deny()),
     )
 
@@ -476,7 +506,6 @@ async def test_wraps_nest_in_registration_order(streaming):
         card(),
         ClientConfig(streaming=True),
         transport,
-        [],
         plugins=plugins.sequential(
             wrapping('a', log),
             # A plugin that does not override the hook adds no layer.
@@ -511,7 +540,6 @@ async def test_error_raised_inside_the_wrap_reaches_the_caller():
         card(),
         ClientConfig(),
         transport,
-        [],
         plugins=plugins.sequential(recorder, Boom()),
     )
 

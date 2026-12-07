@@ -4,26 +4,32 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
 
+from a2a import plugins
 from a2a.client import (
-    AuthInterceptor,
+    AuthPlugin,
+    BaseClient,
     Client,
     ClientCallContext,
     ClientConfig,
     ClientFactory,
+    CredentialService,
     InMemoryContextCredentialStore,
 )
-from a2a.client.interceptors import BeforeArgs
+from a2a.client.transports.base import ClientTransport
+from a2a.plugins.types import ClientRequest
 from a2a.types.a2a_pb2 import (
     APIKeySecurityScheme,
     AgentCapabilities,
     AgentCard,
     AgentInterface,
     AuthorizationCodeOAuthFlow,
+    GetTaskRequest,
     HTTPAuthSecurityScheme,
     Message,
     OAuth2SecurityScheme,
@@ -93,22 +99,22 @@ def store():
 
 
 @pytest.mark.asyncio
-async def test_auth_interceptor_skips_when_no_agent_card(
+async def test_auth_plugin_skips_when_no_agent_card(
     store: InMemoryContextCredentialStore,
 ) -> None:
-    """Tests that the AuthInterceptor does not modify the request when no AgentCard is provided."""
-    auth_interceptor = AuthInterceptor(credential_service=store)
-    request = SendMessageRequest(message=Message())
+    """Tests that the AuthPlugin does not modify the request when no AgentCard is provided."""
+    auth_plugin = AuthPlugin(credential_service=store)
+    request_proto = SendMessageRequest(message=Message())
     context = ClientCallContext(state={})
-    args = BeforeArgs(
-        input=request,
+    request = ClientRequest(
         method='send_message',
+        payload=request_proto,
         agent_card=AgentCard(),
         context=context,
     )
 
-    await auth_interceptor.before(args)
-    assert context.service_parameters is None
+    await auth_plugin.before_client_request(request)
+    assert request.context.service_parameters is None
 
 
 @pytest.mark.asyncio
@@ -163,7 +169,7 @@ def wrap_security_scheme(scheme: Any) -> SecurityScheme:
 
 @dataclass
 class AuthTestCase:
-    """Represents a test scenario for verifying authentication behavior in AuthInterceptor."""
+    """Represents a test scenario for verifying authentication behavior in AuthPlugin."""
 
     url: str
     """The endpoint URL of the agent to which the request is sent."""
@@ -176,7 +182,7 @@ class AuthTestCase:
     security_scheme: Any
     """The security scheme object (e.g., APIKeySecurityScheme, OAuth2SecurityScheme, etc.) to define behavior."""
     expected_header_key: str
-    """The expected HTTP header name to be set by the interceptor."""
+    """The expected HTTP header name to be set by the plugin."""
     expected_header_value_func: Callable[[str], str]
     """A function that maps the credential to its expected header value (e.g., lambda c: f"Bearer {c}")."""
 
@@ -245,14 +251,14 @@ bearer_test_case = AuthTestCase(
     [api_key_test_case, oauth2_test_case, oidc_test_case, bearer_test_case],
 )
 @respx.mock
-async def test_auth_interceptor_variants(
+async def test_auth_plugin_variants(
     test_case: AuthTestCase, store: InMemoryContextCredentialStore
 ) -> None:
-    """Parametrized test verifying that AuthInterceptor correctly attaches credentials based on the defined security scheme in the AgentCard."""
+    """Parametrized test verifying that AuthPlugin correctly attaches credentials based on the defined security scheme in the AgentCard."""
     await store.set_credentials(
         test_case.session_id, test_case.scheme_name, test_case.credential
     )
-    auth_interceptor = AuthInterceptor(credential_service=store)
+    auth_plugin = AuthPlugin(credential_service=store)
     agent_card = AgentCard(
         supported_interfaces=[
             AgentInterface(
@@ -282,7 +288,9 @@ async def test_auth_interceptor_variants(
             supported_protocol_bindings=[TransportProtocol.JSONRPC],
         )
         factory = ClientFactory(config)
-        client = factory.create(agent_card, interceptors=[auth_interceptor])
+        client = factory.create(
+            agent_card, plugins=plugins.sequential(auth_plugin)
+        )
 
         request = await send_message(
             client, test_case.url, test_case.session_id
@@ -293,15 +301,15 @@ async def test_auth_interceptor_variants(
 
 
 @pytest.mark.asyncio
-async def test_auth_interceptor_skips_when_scheme_not_in_security_schemes(
+async def test_auth_plugin_skips_when_scheme_not_in_security_schemes(
     store: InMemoryContextCredentialStore,
 ) -> None:
-    """Tests that AuthInterceptor skips a scheme if it's listed in security requirements but not defined in security_schemes."""
+    """Tests that AuthPlugin skips a scheme if it's listed in security requirements but not defined in security_schemes."""
     scheme_name = 'missing'
     session_id = 'session-id'
     credential = 'test-token'
     await store.set_credentials(session_id, scheme_name, credential)
-    auth_interceptor = AuthInterceptor(credential_service=store)
+    auth_plugin = AuthPlugin(credential_service=store)
     agent_card = AgentCard(
         supported_interfaces=[
             AgentInterface(
@@ -321,14 +329,144 @@ async def test_auth_interceptor_skips_when_scheme_not_in_security_schemes(
         ],
         security_schemes={},
     )
-    request = SendMessageRequest(message=Message())
+    request_proto = SendMessageRequest(message=Message())
     context = ClientCallContext(state={'sessionId': session_id})
-    args = BeforeArgs(
-        input=request,
+    request = ClientRequest(
         method='send_message',
+        payload=request_proto,
         agent_card=agent_card,
         context=context,
     )
 
-    await auth_interceptor.before(args)
-    assert context.service_parameters is None
+    await auth_plugin.before_client_request(request)
+    assert request.context.service_parameters is None
+
+
+def _bearer_agent_card() -> AgentCard:
+    return AgentCard(
+        supported_interfaces=[
+            AgentInterface(
+                url='http://agent.com/rpc',
+                protocol_binding=TransportProtocol.JSONRPC,
+            )
+        ],
+        name='bearerbot',
+        description='A bot that uses bearer auth',
+        version='1.0',
+        default_input_modes=[],
+        default_output_modes=[],
+        skills=[],
+        capabilities=AgentCapabilities(),
+        security_requirements=[
+            SecurityRequirement(schemes={'bearer': StringList()})
+        ],
+        security_schemes={
+            'bearer': wrap_security_scheme(
+                HTTPAuthSecurityScheme(scheme='bearer')
+            )
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_auth_plugin_does_not_mutate_reused_context(
+    store: InMemoryContextCredentialStore,
+) -> None:
+    """Tests that AuthPlugin copies request.context instead of mutating a reused ClientCallContext in place."""
+    session_id = 'session-id'
+    credential = 'secret-token'
+    await store.set_credentials(session_id, 'bearer', credential)
+    auth_plugin = AuthPlugin(credential_service=store)
+    original_ctx = ClientCallContext(
+        state={'sessionId': session_id},
+        service_parameters={'x-existing': '1'},
+    )
+    request = ClientRequest(
+        method='send_message',
+        payload=SendMessageRequest(message=Message()),
+        agent_card=_bearer_agent_card(),
+        context=original_ctx,
+    )
+
+    await auth_plugin.before_client_request(request)
+
+    assert original_ctx.service_parameters == {'x-existing': '1'}
+    assert request.context is not original_ctx
+    assert request.context.service_parameters == {
+        'x-existing': '1',
+        'Authorization': f'Bearer {credential}',
+    }
+
+
+@pytest.mark.asyncio
+async def test_auth_plugin_preserves_case_sensitive_header_keys(
+    store: InMemoryContextCredentialStore,
+) -> None:
+    """Tests that pre-existing lowercase 'authorization' stays alongside 'Authorization'."""
+    session_id = 'session-id'
+    credential = 'secret-token'
+    await store.set_credentials(session_id, 'bearer', credential)
+    auth_plugin = AuthPlugin(credential_service=store)
+    original_ctx = ClientCallContext(
+        state={'sessionId': session_id},
+        service_parameters={'authorization': 'existing-lowercase'},
+    )
+    request = ClientRequest(
+        method='send_message',
+        payload=SendMessageRequest(message=Message()),
+        agent_card=_bearer_agent_card(),
+        context=original_ctx,
+    )
+
+    await auth_plugin.before_client_request(request)
+
+    assert request.context.service_parameters == {
+        'authorization': 'existing-lowercase',
+        'Authorization': f'Bearer {credential}',
+    }
+    assert original_ctx.service_parameters == {
+        'authorization': 'existing-lowercase'
+    }
+
+
+@pytest.mark.asyncio
+async def test_auth_plugin_credential_service_error_propagates() -> None:
+    """Tests that raising CredentialService.get_credentials propagates out of BaseClient calls."""
+
+    class FailingCredentialService(CredentialService):
+        async def get_credentials(
+            self,
+            security_scheme_name: str,
+            context: ClientCallContext | None,
+        ) -> str | None:
+            raise RuntimeError('credential lookup failed')
+
+    agent_card = _bearer_agent_card()
+    agent_card.capabilities.streaming = True
+    transport = AsyncMock(spec=ClientTransport)
+    auth_plugins = plugins.sequential(
+        AuthPlugin(credential_service=FailingCredentialService())
+    )
+
+    unary_client = BaseClient(
+        agent_card,
+        ClientConfig(streaming=False),
+        transport,
+        plugins=auth_plugins,
+    )
+    with pytest.raises(RuntimeError, match='credential lookup failed'):
+        await unary_client.get_task(GetTaskRequest(id='t-1'))
+    transport.get_task.assert_not_called()
+
+    streaming_client = BaseClient(
+        agent_card,
+        ClientConfig(streaming=True),
+        transport,
+        plugins=auth_plugins,
+    )
+    with pytest.raises(RuntimeError, match='credential lookup failed'):
+        async for _ in streaming_client.send_message(
+            SendMessageRequest(message=build_message())
+        ):
+            pass
+    transport.send_message_streaming.assert_not_called()

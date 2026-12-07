@@ -1,3 +1,5 @@
+import asyncio
+
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
@@ -7,11 +9,6 @@ from a2a.client.client import (
     Client,
     ClientCallContext,
     ClientConfig,
-)
-from a2a.client.interceptors import (
-    AfterArgs,
-    BeforeArgs,
-    ClientCallInterceptor,
 )
 from a2a.client.transports.base import ClientTransport
 from a2a.plugins._sentinels import STREAM_END, StreamEnd
@@ -42,16 +39,15 @@ class BaseClient(Client):
     """Base implementation of the A2A client, containing transport-independent logic.
 
     Client plugin hooks run around every call: ``before_client_request`` before
-    the interceptors, ``after_client_request`` after them, and
-    ``wrap_client_call``
+    the transport call, ``wrap_client_call`` around each call or stream step,
+    and ``after_client_request`` after the result or on error.
     """
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         card: AgentCard,
         config: ClientConfig,
         transport: ClientTransport,
-        interceptors: list[ClientCallInterceptor],
         *,
         interface: AgentInterface | None = None,
         plugins: PluginManager | None = None,
@@ -63,17 +59,14 @@ class BaseClient(Client):
             card: The card of the agent to call.
             config: The client configuration.
             transport: The transport used for calls.
-            interceptors: Interceptors applied to every call.
             interface: The card interface this client talks to.
             plugins: Plugin manager whose client hooks run for every call.
                 Defaults to the global manager at construction time.
             protocol_version: The A2A version negotiated with `interface`
         """
-        super().__init__(interceptors)
         self._card = card
         self._config = config
         self._transport = transport
-        self._interceptors = interceptors
         self._interface = interface
         self._plugins = plugins if plugins is not None else get_global()
         self._feature_guard = FeatureGuard(protocol_version)
@@ -99,7 +92,7 @@ class BaseClient(Client):
         """
         self._apply_client_config(request)
         if not self._config.streaming or not self._card.capabilities.streaming:
-            response = await self._execute_with_interceptors(
+            response = await self._execute(
                 input_data=request,
                 method='send_message',
                 context=context,
@@ -124,13 +117,14 @@ class BaseClient(Client):
         # aclosing() closes the inner stream (and the transport stream) as
         # soon as the caller stops iterating.
         async with aclosing(
-            self._execute_stream_with_interceptors(
+            self._execute_stream(
                 input_data=request,
                 method='send_message_streaming',
                 context=context,
                 transport_call=lambda req, ctx: (
                     self._transport.send_message_streaming(req, context=ctx)
                 ),
+                stop_on_message=True,
             )
         ) as events:
             async for event in events:
@@ -153,23 +147,6 @@ class BaseClient(Client):
                 self._config.accepted_output_modes
             )
 
-    async def _process_stream(
-        self,
-        stream: AsyncIterator[StreamResponse],
-        before_args: BeforeArgs,
-    ) -> AsyncGenerator[StreamResponse, None]:
-        async for stream_response in stream:
-            after_args = AfterArgs(
-                result=stream_response,
-                method=before_args.method,
-                agent_card=self._card,
-                context=before_args.context,
-            )
-            await self._intercept_after(after_args)
-            yield after_args.result
-            if after_args.result.HasField('message'):
-                return
-
     async def get_task(
         self,
         request: GetTaskRequest,
@@ -185,7 +162,7 @@ class BaseClient(Client):
         Returns:
             A `Task` object representing the current state of the task.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='get_task',
             context=context,
@@ -201,7 +178,7 @@ class BaseClient(Client):
         context: ClientCallContext | None = None,
     ) -> ListTasksResponse:
         """Retrieves tasks for an agent."""
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='list_tasks',
             context=context,
@@ -225,7 +202,7 @@ class BaseClient(Client):
         Returns:
             A `Task` object containing the updated task status.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='cancel_task',
             context=context,
@@ -249,7 +226,7 @@ class BaseClient(Client):
         Returns:
             The created or updated `TaskPushNotificationConfig` object.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='create_task_push_notification_config',
             context=context,
@@ -275,7 +252,7 @@ class BaseClient(Client):
         Returns:
             A `TaskPushNotificationConfig` object containing the configuration.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='get_task_push_notification_config',
             context=context,
@@ -301,7 +278,7 @@ class BaseClient(Client):
         Returns:
             A `ListTaskPushNotificationConfigsResponse` object.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='list_task_push_notification_configs',
             context=context,
@@ -324,7 +301,7 @@ class BaseClient(Client):
             request: The `DeleteTaskPushNotificationConfigRequest` object specifying the request.
             context: Optional client call context.
         """
-        return await self._execute_with_interceptors(
+        return await self._execute(
             input_data=request,
             method='delete_task_push_notification_config',
             context=context,
@@ -361,13 +338,14 @@ class BaseClient(Client):
             )
 
         async with aclosing(
-            self._execute_stream_with_interceptors(
+            self._execute_stream(
                 input_data=request,
                 method='subscribe',
                 context=context,
                 transport_call=lambda req, ctx: self._transport.subscribe(
                     req, context=ctx
                 ),
+                stop_on_message=True,
             )
         ) as events:
             async for event in events:
@@ -393,7 +371,7 @@ class BaseClient(Client):
         Returns:
             The `AgentCard` for the agent.
         """
-        card = await self._execute_with_interceptors(
+        card = await self._execute(
             input_data=request,
             method='get_extended_agent_card',
             context=context,
@@ -425,7 +403,7 @@ class BaseClient(Client):
             interface=self._interface,
         )
 
-    async def _execute_with_interceptors(
+    async def _execute(
         self,
         input_data: Any,
         method: str,
@@ -434,27 +412,20 @@ class BaseClient(Client):
             [Any, ClientCallContext | None], Awaitable[Any]
         ],
     ) -> Any:
-        """Runs a unary call through plugins, interceptors and the transport.
-
-        ``method`` is reported to both plugins and interceptors.
-        """
+        """Runs a unary call through plugins and the transport."""
         self._feature_guard.check(method, input_data)
         plugins = self._plugins
         if not plugins.has_client_hooks:
-            return await self._call_through_interceptors(
-                input_data, method, context, transport_call
-            )
+            return await transport_call(input_data, context)
 
         request = self._client_request(input_data, method, context)
         await plugins.before_client_request(request)
         try:
             result = await plugins.wrap_client_call(
                 request,
-                lambda: self._call_through_interceptors(
-                    request.payload, method, request.context, transport_call
-                ),
+                lambda: transport_call(request.payload, request.context),
             )
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             await plugins.after_client_request(
                 ClientResponse(request.method, None, request.context, error=e)
             )
@@ -464,49 +435,29 @@ class BaseClient(Client):
         )
         return result
 
-    async def _call_through_interceptors(
+    async def _stream(
         self,
-        input_data: Any,
-        method: str,
-        context: ClientCallContext | None,
         transport_call: Callable[
-            [Any, ClientCallContext | None], Awaitable[Any]
+            [Any, ClientCallContext | None], AsyncIterator[StreamResponse]
         ],
-    ) -> Any:
-        before_args = BeforeArgs(
-            input=input_data,
-            method=method,
-            agent_card=self._card,
-            context=context,
-        )
-        before_result = await self._intercept_before(before_args)
+        payload: Any,
+        context: ClientCallContext | None,
+        *,
+        stop_on_message: bool,
+    ) -> AsyncGenerator[StreamResponse, None]:
+        """Lazily opens the transport stream and closes it on exit."""
+        stream = transport_call(payload, context)
+        try:
+            async for event in stream:
+                yield event
+                if stop_on_message and event.HasField('message'):
+                    return
+        finally:
+            aclose = getattr(stream, 'aclose', None)
+            if aclose is not None:
+                await aclose()
 
-        if before_result is not None:
-            early_after_args = AfterArgs(
-                result=before_result['early_return'],
-                method=method,
-                agent_card=self._card,
-                context=before_args.context,
-            )
-            await self._intercept_after(
-                early_after_args,
-                before_result['executed'],
-            )
-            return early_after_args.result
-
-        result = await transport_call(before_args.input, before_args.context)
-
-        after_args = AfterArgs(
-            result=result,
-            method=method,
-            agent_card=self._card,
-            context=before_args.context,
-        )
-        await self._intercept_after(after_args)
-
-        return after_args.result
-
-    async def _execute_stream_with_interceptors(
+    async def _execute_stream(
         self,
         input_data: Any,
         method: str,
@@ -514,17 +465,19 @@ class BaseClient(Client):
         transport_call: Callable[
             [Any, ClientCallContext | None], AsyncIterator[StreamResponse]
         ],
+        *,
+        stop_on_message: bool,
     ) -> AsyncGenerator[StreamResponse, None]:
-        """Runs a streaming call through plugins, interceptors and the transport.
-
-        ``method`` is reported to both plugins and interceptors.
-        """
+        """Runs a streaming call through plugins and the transport."""
         self._feature_guard.check(method, input_data)
         plugins = self._plugins
         if not plugins.has_client_hooks:
             async with aclosing(
-                self._stream_through_interceptors(
-                    input_data, method, context, transport_call
+                self._stream(
+                    transport_call,
+                    input_data,
+                    context,
+                    stop_on_message=stop_on_message,
                 )
             ) as events:
                 async for event in events:
@@ -536,8 +489,11 @@ class BaseClient(Client):
         error: BaseException | None = None
         try:
             async with aclosing(
-                self._stream_through_interceptors(
-                    request.payload, method, request.context, transport_call
+                self._stream(
+                    transport_call,
+                    request.payload,
+                    request.context,
+                    stop_on_message=stop_on_message,
                 )
             ) as events:
                 while True:
@@ -556,7 +512,7 @@ class BaseClient(Client):
                         )
                     )
                     yield event
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             error = e
             raise
         finally:
@@ -566,69 +522,3 @@ class BaseClient(Client):
                     request.method, None, request.context, error=error
                 )
             )
-
-    async def _stream_through_interceptors(
-        self,
-        input_data: Any,
-        method: str,
-        context: ClientCallContext | None,
-        transport_call: Callable[
-            [Any, ClientCallContext | None], AsyncIterator[StreamResponse]
-        ],
-    ) -> AsyncGenerator[StreamResponse, None]:
-        before_args = BeforeArgs(
-            input=input_data,
-            method=method,
-            agent_card=self._card,
-            context=context,
-        )
-        before_result = await self._intercept_before(before_args)
-
-        if before_result is not None:
-            after_args = AfterArgs(
-                result=before_result['early_return'],
-                method=method,
-                agent_card=self._card,
-                context=before_args.context,
-            )
-            await self._intercept_after(after_args, before_result['executed'])
-
-            yield after_args.result
-            return
-
-        stream = transport_call(before_args.input, before_args.context)
-
-        async for client_event in self._process_stream(stream, before_args):
-            yield client_event
-
-    async def _intercept_before(
-        self,
-        args: BeforeArgs,
-    ) -> dict[str, Any] | None:
-        if not self._interceptors:
-            return None
-        executed: list[ClientCallInterceptor] = []
-        for interceptor in self._interceptors:
-            await interceptor.before(args)
-            executed.append(interceptor)
-            if args.early_return:
-                return {
-                    'early_return': args.early_return,
-                    'executed': executed,
-                }
-        return None
-
-    async def _intercept_after(
-        self,
-        args: AfterArgs,
-        interceptors: list[ClientCallInterceptor] | None = None,
-    ) -> None:
-        interceptors_to_use = (
-            interceptors if interceptors is not None else self._interceptors
-        )
-
-        reversed_interceptors = list(reversed(interceptors_to_use))
-        for interceptor in reversed_interceptors:
-            await interceptor.after(args)
-            if args.early_return:
-                return

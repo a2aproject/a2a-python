@@ -402,7 +402,6 @@ def grpc_03_setup(
         card=agent_card,
         config=ClientConfig(),
         transport=transport,
-        interceptors=[],
     )
     return TransportSetup(client=client, handler=handler)
 
@@ -642,7 +641,6 @@ async def test_json_transport_base_client_send_message_with_extensions(
         card=agent_card,
         config=ClientConfig(streaming=False),
         transport=transport,
-        interceptors=[],
     )
 
     message_to_send = Message(
@@ -817,7 +815,6 @@ async def test_client_get_signed_extended_card(
         card=agent_card,
         config=ClientConfig(streaming=False),
         transport=transport,
-        interceptors=[],
     )
 
     signature_verifier = create_signature_verifier(
@@ -915,7 +912,6 @@ async def test_client_get_signed_base_and_extended_cards(
         card=base_card,
         config=ClientConfig(streaming=False),
         transport=transport,
-        interceptors=[],
     )
 
     # 3. Fetch extended card via client
