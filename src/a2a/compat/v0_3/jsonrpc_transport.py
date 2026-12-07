@@ -480,7 +480,21 @@ class CompatJsonRpcTransport(ClientTransport):
                 raise A2AClientError(
                     f'Invalid JSON-RPC response in SSE stream: {e}'
                 ) from e
-            data = self._check_jsonrpc_response(data, allow_null_result=True)
+            # _check_jsonrpc_response skips a falsy error, but the stream
+            # raises for any error that is not null.
+            has_error = isinstance(data, dict) and 'error' in data
+            if has_error and data['error'] is not None:
+                error = data['error']
+                if not isinstance(error, dict):
+                    raise A2AClientError(
+                        f'Invalid JSON-RPC response: error is not an object: '
+                        f'{error!r}'
+                    )
+                raise self._create_jsonrpc_error(error)
+            # A null error is no error only beside a real result.
+            data = self._check_jsonrpc_response(
+                data, allow_null_result=not has_error
+            )
 
             result_dict = data.get('result', {})
             if not isinstance(result_dict, dict):

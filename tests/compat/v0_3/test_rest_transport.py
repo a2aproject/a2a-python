@@ -1,3 +1,4 @@
+import contextlib
 import json
 
 from collections.abc import AsyncGenerator
@@ -987,7 +988,10 @@ async def test_compat_rest_transport_send_stream_request(
 
 
 @pytest.mark.asyncio
-async def test_compat_rest_transport_unparsable_stream_event(transport):
+@pytest.mark.parametrize('mock_parse', [False, True], ids=['real', 'mock'])
+async def test_compat_rest_transport_unparsable_stream_event(
+    transport, mock_parse
+):
     async def events(*args, **kwargs):
         yield '{not json'
 
@@ -998,11 +1002,17 @@ async def test_compat_rest_transport_unparsable_stream_event(transport):
         patch(
             'a2a.compat.v0_3.rest_transport.Parse',
             side_effect=ParseError('Failed to load JSON'),
-        ),
-        pytest.raises(A2AClientError, match='Invalid response in SSE stream'),
+        )
+        if mock_parse
+        else contextlib.nullcontext(),
+        pytest.raises(
+            A2AClientError, match='Invalid response in SSE stream'
+        ) as exc_info,
     ):
         async for _ in transport._send_stream_request('POST', '/test'):
             pass
+
+    assert isinstance(exc_info.value.__cause__, ParseError)
 
 
 @pytest.mark.asyncio
