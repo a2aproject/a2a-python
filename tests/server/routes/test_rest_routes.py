@@ -104,6 +104,67 @@ def test_rest_endpoints_routing_tenant(agent_card, mock_handler):
     assert context.tenant == 'my-tenant'
 
 
+@pytest.mark.parametrize('path_prefix', ['/api/v1/', '/api/v1', 'api/v1'])
+def test_rest_path_prefix_precedes_tenant(mock_handler, path_prefix):
+    """#1376: Tenant routes mount under `{path_prefix}/{tenant}/...`, matching RestTransport."""
+    mock_handler.on_message_send.return_value = Task(id='prefixed-tenant')
+
+    routes = create_rest_routes(
+        request_handler=mock_handler,
+        path_prefix=path_prefix,
+        enable_v0_3_compat=True,
+    )
+    app = Starlette(routes=routes)
+    client = TestClient(app)
+
+    # Non-tenant prefixed route
+    r_base = client.post(
+        '/api/v1/message:send', json={}, headers={'A2A-Version': '1.0'}
+    )
+    assert r_base.status_code == 200
+    assert mock_handler.on_message_send.call_args[0][1].tenant == ''
+
+    # Tenant route under path_prefix: /api/v1/{tenant}/message:send
+    r_tenant = client.post(
+        '/api/v1/my-tenant/message:send',
+        json={},
+        headers={'A2A-Version': '1.0'},
+    )
+    assert r_tenant.status_code == 200
+    assert mock_handler.on_message_send.call_args[0][1].tenant == 'my-tenant'
+
+    # Old inverted order /{tenant}{path_prefix}/... no longer matches
+    r_old = client.post(
+        '/my-tenant/api/v1/message:send',
+        json={},
+        headers={'A2A-Version': '1.0'},
+    )
+    assert r_old.status_code == 404
+
+
+def test_rest_slash_path_prefix_matches_root(mock_handler):
+    """`path_prefix='/'` behaves identically to `path_prefix=''`."""
+    mock_handler.on_message_send.return_value = Task(id='root-slash')
+    app = Starlette(
+        routes=create_rest_routes(request_handler=mock_handler, path_prefix='/')
+    )
+    client = TestClient(app)
+
+    assert (
+        client.post(
+            '/message:send', json={}, headers={'A2A-Version': '1.0'}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            '/t1/message:send', json={}, headers={'A2A-Version': '1.0'}
+        ).status_code
+        == 200
+    )
+    assert mock_handler.on_message_send.call_args[0][1].tenant == 't1'
+
+
 def test_rest_list_tasks(agent_card, mock_handler):
     """Tests that list tasks endpoint is routed to the handler."""
     mock_handler.on_list_tasks.return_value = ListTasksResponse()
