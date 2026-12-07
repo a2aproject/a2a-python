@@ -30,7 +30,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.version_validator import validate_version
+from a2a.utils.versions import resolve_requested_version
 
 
 if TYPE_CHECKING:
@@ -108,6 +108,15 @@ class RestDispatcher:
         call_context = self._context_builder.build(request)
         if 'tenant' in request.path_params:
             call_context.tenant = request.path_params['tenant']
+        requested_versions = request.headers.getlist(constants.VERSION_HEADER)
+        if len(requested_versions) > 1:
+            raise InvalidRequestError(
+                message=f'{len(requested_versions)} {constants.VERSION_HEADER} values specified'
+            )
+        call_context.protocol_version = resolve_requested_version(
+            requested_versions[0] if requested_versions else None,
+            constants.PROTOCOL_VERSION_CURRENT,
+        )
         return call_context
 
     async def _handle_non_streaming(
@@ -174,7 +183,6 @@ class RestDispatcher:
     async def on_message_send(self, request: Request) -> Response:
         """Handles the 'message/send' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.SendMessageResponse:
@@ -197,7 +205,6 @@ class RestDispatcher:
     ) -> EventSourceResponse:
         """Handles the 'message/stream' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> AsyncIterator[dict[str, Any]]:
@@ -216,7 +223,6 @@ class RestDispatcher:
     async def on_cancel_task(self, request: Request) -> Response:
         """Handles the 'tasks/cancel' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(context: ServerCallContext) -> a2a_pb2.Task:
             params = CancelTaskRequest()
             body = await request.body()
@@ -238,7 +244,6 @@ class RestDispatcher:
         """Handles the 'SubscribeToTask' REST method."""
         task_id = request.path_params['id']
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> AsyncIterator[dict[str, Any]]:
@@ -254,7 +259,6 @@ class RestDispatcher:
     async def on_get_task(self, request: Request) -> Response:
         """Handles the 'tasks/{id}' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(context: ServerCallContext) -> a2a_pb2.Task:
             params = a2a_pb2.GetTaskRequest()
             proto_utils.parse_params(request.query_params, params)
@@ -271,7 +275,6 @@ class RestDispatcher:
     async def get_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/get' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.TaskPushNotificationConfig:
@@ -293,7 +296,6 @@ class RestDispatcher:
     async def delete_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/delete' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(context: ServerCallContext) -> None:
             task_id = request.path_params['id']
             push_id = request.path_params['push_id']
@@ -311,7 +313,6 @@ class RestDispatcher:
     async def set_push_notification(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/set' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.TaskPushNotificationConfig:
@@ -330,7 +331,6 @@ class RestDispatcher:
     async def list_push_notifications(self, request: Request) -> Response:
         """Handles the 'tasks/pushNotificationConfig/list' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.ListTaskPushNotificationConfigsResponse:
@@ -349,7 +349,6 @@ class RestDispatcher:
         """Handles the 'tasks/list' REST method."""
         params = a2a_pb2.ListTasksRequest()
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.ListTasksResponse:
@@ -369,7 +368,6 @@ class RestDispatcher:
     ) -> Response:
         """Handles the 'agentCard' REST method."""
 
-        @validate_version(constants.PROTOCOL_VERSION_CURRENT)
         async def _handler(
             context: ServerCallContext,
         ) -> a2a_pb2.AgentCard:

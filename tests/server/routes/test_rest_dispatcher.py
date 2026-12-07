@@ -142,6 +142,7 @@ class TestRestDispatcherContextManagement:
         assert isinstance(context, ServerCallContext)
         assert context.tenant == 'my-tenant'
         assert context.state['headers']['a2a-version'] == '1.0'
+        assert context.protocol_version == '1.0'
 
 
 @pytest.mark.asyncio

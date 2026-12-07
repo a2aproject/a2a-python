@@ -1190,8 +1190,8 @@ async def test_rest_malformed_payload(
 
 
 @pytest.mark.asyncio
-async def test_validate_version_unsupported(http_transport_setups) -> None:
-    """Integration test for @validate_version decorator."""
+async def test_unsupported_version_is_rejected(http_transport_setups) -> None:
+    """Integration test for the server-side A2A-Version check."""
     client = http_transport_setups.client
 
     service_params = {'A2A-Version': '2.0.0'}

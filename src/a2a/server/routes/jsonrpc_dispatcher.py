@@ -49,7 +49,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.version_validator import validate_version
+from a2a.utils.versions import resolve_requested_version
 
 
 INTERNAL_ERROR_CODE = -32603
@@ -165,6 +165,19 @@ class JsonRpcDispatcher:
                 context_builder=self._context_builder,
                 shutdown_grace_period=shutdown_grace_period,
             )
+
+    def _build_call_context(self, request: Request) -> ServerCallContext:
+        call_context = self._context_builder.build(request)
+        requested_versions = request.headers.getlist(constants.VERSION_HEADER)
+        if len(requested_versions) > 1:
+            raise InvalidRequestError(
+                message=f'{len(requested_versions)} {constants.VERSION_HEADER} values specified'
+            )
+        call_context.protocol_version = resolve_requested_version(
+            requested_versions[0] if requested_versions else None,
+            constants.PROTOCOL_VERSION_CURRENT,
+        )
+        return call_context
 
     def _generate_error_response(
         self,
@@ -316,7 +329,7 @@ class JsonRpcDispatcher:
                 )
 
             # 3) Build call context and wrap the request for downstream handling
-            call_context = self._context_builder.build(request)
+            call_context = self._build_call_context(request)
             call_context.tenant = getattr(specific_request, 'tenant', '')
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id
@@ -359,7 +372,6 @@ class JsonRpcDispatcher:
                 request_id, InternalError(message=str(e))
             )
 
-    @validate_version(constants.PROTOCOL_VERSION_CURRENT)
     async def _process_streaming_request(
         self,
         request_id: str | int | None,
@@ -510,7 +522,6 @@ class JsonRpcDispatcher:
         )
         return MessageToDict(card, preserving_proto_field_name=False)
 
-    @validate_version(constants.PROTOCOL_VERSION_CURRENT)
     async def _process_non_streaming_request(  # noqa: PLR0911
         self,
         request_obj: Any,

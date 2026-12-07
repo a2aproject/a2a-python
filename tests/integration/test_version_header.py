@@ -224,3 +224,63 @@ def test_version_header_integration(  # noqa: PLR0913
     assert test_app.state.protocol_versions == (
         [expected_version] if expect_success else []
     )
+
+
+_V03_PARAMS = {
+    'message': {'messageId': 'm', 'role': 'user', 'parts': [{'text': 'hi'}]}
+}
+
+
+@pytest.mark.parametrize(
+    ('url', 'payload', 'expected_code'),
+    [
+        ('/rest/message:send', {}, 400),
+        ('/rest/message:stream', {}, 400),
+        ('/rest/v1/message:send', {}, 400),
+        ('/rest/v1/message:stream', {}, 400),
+        (
+            '/jsonrpc',
+            {'jsonrpc': '2.0', 'id': '1', 'method': 'SendMessage'},
+            -32600,
+        ),
+        (
+            '/jsonrpc',
+            {'jsonrpc': '2.0', 'id': '1', 'method': 'SendStreamingMessage'},
+            -32600,
+        ),
+        (
+            '/jsonrpc',
+            {
+                'jsonrpc': '2.0',
+                'id': '1',
+                'method': 'message/send',
+                'params': _V03_PARAMS,
+            },
+            -32600,
+        ),
+        (
+            '/jsonrpc',
+            {
+                'jsonrpc': '2.0',
+                'id': '1',
+                'method': 'message/stream',
+                'params': _V03_PARAMS,
+            },
+            -32600,
+        ),
+    ],
+)
+def test_duplicate_version_header_is_rejected(
+    client, test_app, url, payload, expected_code
+):
+    """A repeated A2A-Version header is rejected even when the values match."""
+    headers = [(VERSION_HEADER, '1.0'), (VERSION_HEADER, '1.0')]
+
+    response = client.post(url, json=payload, headers=headers)
+
+    if url.startswith('/rest'):
+        assert response.status_code == expected_code, response.text
+    else:
+        assert response.json()['error']['code'] == expected_code, response.text
+    assert 'A2A-Version values specified' in response.text
+    assert test_app.state.protocol_versions == []
