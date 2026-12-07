@@ -57,10 +57,7 @@ if TYPE_CHECKING:
     )
     from a2a.server.tasks.task_manager import TaskManager
 
-from a2a.server.cluster.event_stream import (
-    VersionedEvent,
-    _stream_accepts_context,
-)
+from a2a.server.cluster.event_stream import VersionedEvent
 from a2a.server.events.event_queue import (
     AsyncQueue,
     Event,
@@ -457,15 +454,11 @@ class EventConsumer:
             version = self.active_task._task_manager.current_version
             versioned_event = VersionedEvent(event=event, version=version)
             task_id = self.active_task._task_id
-            if _stream_accepts_context(stream, 'publish'):
-                # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-                await stream.publish(
-                    task_id,
-                    versioned_event,
-                    context=self.active_task._task_manager._call_context,  # ty:ignore[unknown-argument]
-                )
-            else:
-                await stream.publish(task_id, versioned_event)
+            await stream.publish(
+                task_id,
+                versioned_event,
+                context=self.active_task._task_manager._call_context,
+            )
 
         self.active_task._event_queue_agent.task_done()
 

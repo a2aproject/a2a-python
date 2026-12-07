@@ -112,7 +112,8 @@ class DatabaseTaskEventStream(TaskEventStream):
         self,
         task_id: str,
         event: VersionedEvent,
-        context: ServerCallContext | None = None,
+        *,
+        context: ServerCallContext,
     ) -> None:
         """No-op: events are persisted transactionally by the task store."""
         del task_id, event, context
@@ -147,12 +148,12 @@ class DatabaseTaskEventStream(TaskEventStream):
         task_id: str,
         *,
         after: TaskVersion,
-        context: ServerCallContext | None = None,
+        context: ServerCallContext,
     ) -> AsyncGenerator[VersionedEvent, None]:
         """Polls the log for events of `task_id` newer than `after`."""
         await self._ensure_initialized()
         owner = (
-            self.owner_resolver(context or ServerCallContext())
+            self.owner_resolver(context)
             if self.owner_resolver is not None
             else None
         )
@@ -206,7 +207,10 @@ class DatabaseTaskEventStream(TaskEventStream):
                 await asyncio.sleep(self._poll_interval_s)
 
     async def destroy(
-        self, task_id: str, context: ServerCallContext | None = None
+        self,
+        task_id: str,
+        *,
+        context: ServerCallContext,
     ) -> None:
         """No-op: the append-only log is retained; subscribers stop on their own."""
         del task_id, context

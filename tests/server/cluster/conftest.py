@@ -42,17 +42,29 @@ class InMemoryTaskEventStream(TaskEventStream):
         self._subscribers: dict[str, set[asyncio.Queue[VersionedEvent]]] = {}
         self._lock = asyncio.Lock()
 
-    async def publish(self, task_id: str, event: VersionedEvent) -> None:
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        *,
+        context: ServerCallContext,
+    ) -> None:
         """Delivers `event` to all current subscribers of `task_id`."""
+        del context
         async with self._lock:
             queues = list(self._subscribers.get(task_id, ()))
         for queue in queues:
             await queue.put(event)
 
     async def subscribe(  # type: ignore[override]
-        self, task_id: str, *, after: TaskVersion
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext,
     ) -> AsyncGenerator[VersionedEvent, None]:
         """Yields events for `task_id` published after this call, newer than `after`."""
+        del context
         queue: asyncio.Queue[VersionedEvent] = asyncio.Queue()
         async with self._lock:
             self._subscribers.setdefault(task_id, set()).add(queue)
@@ -69,8 +81,11 @@ class InMemoryTaskEventStream(TaskEventStream):
                     if not subs:
                         del self._subscribers[task_id]
 
-    async def destroy(self, task_id: str) -> None:
+    async def destroy(
+        self, task_id: str, *, context: ServerCallContext
+    ) -> None:
         """Drops all subscribers for `task_id`."""
+        del context
         async with self._lock:
             self._subscribers.pop(task_id, None)
 

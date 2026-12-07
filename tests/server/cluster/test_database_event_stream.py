@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import os
 import uuid
-import warnings
 
 from collections.abc import AsyncGenerator
 
@@ -21,10 +20,6 @@ from a2a.server.cluster import VersionedEvent
 from a2a.server.cluster.database_event_stream import (
     DatabaseTaskEventStream,
     stream_response_to_event,
-)
-from a2a.server.cluster.event_stream import (
-    TaskEventStream,
-    _stream_accepts_context,
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
@@ -187,32 +182,6 @@ def test_as_int_rejects_non_integer_version() -> None:
         _as_int(TaskVersion('etag'))
 
 
-class _LegacyStream(TaskEventStream):
-    """A `TaskEventStream` with no `context` support, for compat testing."""
-
-    async def publish(self, task_id: str, event: VersionedEvent) -> None:
-        pass
-
-    async def subscribe(
-        self, task_id: str, *, after: TaskVersion
-    ) -> AsyncGenerator[VersionedEvent, None]:
-        return
-        yield  # unreachable; makes this an async generator function
-
-    async def destroy(self, task_id: str) -> None:
-        pass
-
-
-def test_stream_accepts_context_warns_once_per_type() -> None:
-    """A non-updated stream is detected once and cached, not re-warned per call."""
-    stream = _LegacyStream()
-    with pytest.warns(DeprecationWarning, match='does not accept'):
-        assert _stream_accepts_context(stream, 'publish') is False
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        assert _stream_accepts_context(stream, 'publish') is False
-
-
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_initialize_creates_table_and_is_idempotent(
@@ -228,7 +197,9 @@ async def test_initialize_creates_table_and_is_idempotent(
         # Second call is a no-op (already initialized) -> early-return path.
         await stream.initialize()
         # Subscribing seeds the cursor from an empty table (0) without error.
-        agen = stream.subscribe('task-abc', after=TaskVersion.MISSING)
+        agen = stream.subscribe(
+            'task-abc', after=TaskVersion.MISSING, context=TEST_CONTEXT
+        )
         consumer = asyncio.ensure_future(agen.__anext__())
         await asyncio.sleep(0.05)
         consumer.cancel()
@@ -274,7 +245,9 @@ async def test_stream_delivers_events_written_by_store(db_url: str) -> None:
         received: list[TaskState] = []
 
         async def consume() -> None:
-            async for ve in stream.subscribe('task-abc', after=v1):
+            async for ve in stream.subscribe(
+                'task-abc', after=v1, context=TEST_CONTEXT
+            ):
                 received.append(ve.event.status.state)
                 if ve.event.status.state == TaskState.TASK_STATE_COMPLETED:
                     return
@@ -413,8 +386,10 @@ async def test_publish_is_noop(db_url: str) -> None:
         await stream.initialize()
         # publish is a no-op for the DB stream; must not raise.
         await stream.publish(
-            'task-abc', VersionedEvent(create_task(), TaskVersion(1))
+            'task-abc',
+            VersionedEvent(create_task(), TaskVersion(1)),
+            context=TEST_CONTEXT,
         )
-        await stream.destroy('task-abc')  # also a no-op
+        await stream.destroy('task-abc', context=TEST_CONTEXT)  # also a no-op
     finally:
         await stream_engine.dispose()

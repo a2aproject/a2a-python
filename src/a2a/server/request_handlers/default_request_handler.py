@@ -17,10 +17,7 @@ from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
 )
-from a2a.server.cluster.event_stream import (
-    VersionedEvent,
-    _stream_accepts_context,
-)
+from a2a.server.cluster.event_stream import VersionedEvent
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
@@ -345,15 +342,11 @@ class DefaultRequestHandler(RequestHandler):
             )
         if self._event_stream is not None:
             versioned_event = VersionedEvent(event=event, version=new_version)
-            if _stream_accepts_context(self._event_stream, 'publish'):
-                # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-                await self._event_stream.publish(
-                    task_id,
-                    versioned_event,
-                    context=context,  # ty:ignore[unknown-argument]
-                )
-            else:
-                await self._event_stream.publish(task_id, versioned_event)
+            await self._event_stream.publish(
+                task_id,
+                versioned_event,
+                context=context,
+            )
         return cancelled
 
     def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
@@ -667,15 +660,11 @@ class DefaultRequestHandler(RequestHandler):
         """Serves a resubscription for a task running on another replica."""
         yield task
 
-        if _stream_accepts_context(stream, 'subscribe'):
-            # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            subscription_gen = stream.subscribe(
-                task_id,
-                after=snapshot_version,
-                context=context,  # ty:ignore[unknown-argument]
-            )
-        else:
-            subscription_gen = stream.subscribe(task_id, after=snapshot_version)
+        subscription_gen = stream.subscribe(
+            task_id,
+            after=snapshot_version,
+            context=context,
+        )
 
         async with aclosing(subscription_gen) as subscription:
             async for versioned in subscription:
