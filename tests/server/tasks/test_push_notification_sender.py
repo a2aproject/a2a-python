@@ -189,6 +189,15 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
 
         assert headers == {}
 
+    async def test_context_kwarg_removed(self) -> None:
+        """The deprecated 1.x `context` constructor argument is removed in 2.0."""
+        with self.assertRaises(TypeError):
+            BasePushNotificationSender(  # type: ignore[call-arg]
+                httpx_client=self.mock_httpx_client,
+                config_store=self.mock_config_store,
+                context=None,
+            )
+
     async def test_send_notification_no_config(self) -> None:
         task_id = 'task_send_no_config'
         task_data = _create_sample_task(task_id=task_id)
