@@ -42,8 +42,12 @@ from a2a.server.routes.common import (
     create_event_source_response,
 )
 from a2a.utils import constants
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, A2AError
-from a2a.utils.version_validator import validate_version
+from a2a.utils.errors import (
+    JSON_RPC_ERROR_CODE_MAP,
+    A2AError,
+    InvalidRequestError,
+)
+from a2a.utils.versions import resolve_requested_version
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +86,19 @@ class JSONRPC03Adapter:
     def supports_method(self, method: str) -> bool:
         """Returns True if the v0.3 adapter supports the given method name."""
         return method in self.METHOD_TO_MODEL
+
+    def _build_call_context(self, request: Request) -> ServerCallContext:
+        call_context = self._context_builder.build(request)
+        requested_versions = request.headers.getlist(constants.VERSION_HEADER)
+        if len(requested_versions) > 1:
+            raise InvalidRequestError(
+                message=f'{len(requested_versions)} {constants.VERSION_HEADER} values specified'
+            )
+        call_context.protocol_version = resolve_requested_version(
+            requested_versions[0] if requested_versions else None,
+            constants.PROTOCOL_VERSION_0_3,
+        )
+        return call_context
 
     def _generate_error_response(
         self,
@@ -131,7 +148,7 @@ class JSONRPC03Adapter:
                     CoreInvalidParamsError(data=str(e)),
                 )
 
-            call_context = self._context_builder.build(request)
+            call_context = self._build_call_context(request)
             call_context.tenant = (
                 getattr(specific_request.params, 'tenant', '')
                 if hasattr(specific_request, 'params')
@@ -156,7 +173,6 @@ class JSONRPC03Adapter:
                 request_id, CoreInternalError(message=str(e))
             )
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def _process_non_streaming_request(
         self,
         request_id: 'str | int | None',
@@ -248,7 +264,6 @@ class JSONRPC03Adapter:
         content.setdefault('result', None)
         return JSONResponse(content=content)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def _process_streaming_request(
         self,
         request_id: 'str | int | None',

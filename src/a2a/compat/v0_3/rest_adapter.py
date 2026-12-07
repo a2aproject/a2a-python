@@ -38,6 +38,7 @@ from a2a.server.routes.common import (
     create_event_source_response,
 )
 from a2a.utils import json_utils
+from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.error_handlers import (
     rest_error_handler,
     rest_stream_error_handler,
@@ -45,6 +46,7 @@ from a2a.utils.error_handlers import (
 from a2a.utils.errors import (
     InvalidRequestError,
 )
+from a2a.utils.versions import resolve_requested_version
 
 
 logger = logging.getLogger(__name__)
@@ -68,13 +70,26 @@ class REST03Adapter:
         )
         self._shutdown_grace_period = shutdown_grace_period
 
+    def _build_call_context(self, request: Request) -> 'ServerCallContext':
+        call_context = self._context_builder.build(request)
+        requested_versions = request.headers.getlist(VERSION_HEADER)
+        if len(requested_versions) > 1:
+            raise InvalidRequestError(
+                message=f'{len(requested_versions)} {VERSION_HEADER} values specified'
+            )
+        call_context.protocol_version = resolve_requested_version(
+            requested_versions[0] if requested_versions else None,
+            PROTOCOL_VERSION_0_3,
+        )
+        return call_context
+
     @rest_error_handler
     async def _handle_request(
         self,
         method: 'Callable[[Request, ServerCallContext], Awaitable[Any]]',
         request: Request,
     ) -> Response:
-        call_context = self._context_builder.build(request)
+        call_context = self._build_call_context(request)
         response = await method(request, call_context)
         return JSONResponse(content=response)
 
@@ -91,7 +106,7 @@ class REST03Adapter:
                 message=f'Failed to pre-consume request body: {e}'
             ) from e
 
-        call_context = self._context_builder.build(request)
+        call_context = self._build_call_context(request)
 
         # Fetch the first item before starting the SSE response so that
         # errors raised before any event (e.g. a malformed body) are mapped

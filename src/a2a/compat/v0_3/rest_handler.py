@@ -27,11 +27,9 @@ from a2a.compat.v0_3 import proto_utils
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.request_handler import RequestHandler03
 from a2a.server.context import ServerCallContext
-from a2a.utils import constants
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.proto_utils import parse_lenient
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.version_validator import validate_version
 
 
 logger = logging.getLogger(__name__)
@@ -52,7 +50,6 @@ class REST03Handler:
         """
         self.handler03 = RequestHandler03(request_handler=request_handler)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_message_send(
         self,
         request: Request,
@@ -78,7 +75,6 @@ class REST03Handler:
         pb2_v03_resp = proto_utils.ToProto.task_or_message(v03_resp)
         return MessageToDict(pb2_v03_resp)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_message_send_stream(
         self,
         request: Request,
@@ -107,7 +103,6 @@ class REST03Handler:
             )
             yield MessageToDict(v03_pb_resp)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_cancel_task(
         self,
         request: Request,
@@ -132,7 +127,6 @@ class REST03Handler:
         pb2_v03_task = proto_utils.ToProto.task(v03_resp)
         return MessageToDict(pb2_v03_task)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_subscribe_to_task(
         self,
         request: Request,
@@ -161,7 +155,6 @@ class REST03Handler:
             )
             yield MessageToDict(v03_pb_resp)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def get_push_notification(
         self,
         request: Request,
@@ -194,7 +187,6 @@ class REST03Handler:
         )
         return MessageToDict(pb2_v03_config)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def delete_push_notification(
         self,
         request: Request,
@@ -224,7 +216,6 @@ class REST03Handler:
         )
         return {}
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def set_push_notification(
         self,
         request: Request,
@@ -267,7 +258,6 @@ class REST03Handler:
         )
         return MessageToDict(pb2_v03_config)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_get_task(
         self,
         request: Request,
@@ -304,7 +294,6 @@ class REST03Handler:
         pb2_v03_task = proto_utils.ToProto.task(v03_resp)
         return MessageToDict(pb2_v03_task)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def list_push_notifications(
         self,
         request: Request,
@@ -331,7 +320,6 @@ class REST03Handler:
 
         return MessageToDict(pb2_v03_resp)
 
-    @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def on_get_extended_agent_card(
         self,
         request: Request,
