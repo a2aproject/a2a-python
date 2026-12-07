@@ -3,7 +3,7 @@ import logging
 
 from collections.abc import AsyncGenerator
 from typing import Any, NoReturn
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -135,11 +135,38 @@ class RestTransport(ClientTransport):
         url: str,
         is_shared_httpx: bool = False,
     ):
-        """Initializes the RestTransport."""
-        self.url = url.removesuffix('/')
+        """Initializes the RestTransport.
+
+        A query string on `url` (e.g. a gateway key such as ``?code=...``) is
+        kept apart from the path, so the method paths are appended to the
+        path and the query is sent with every request.
+        """
+        parts = urlsplit(url)
+        self._base_query: list[tuple[str, str]] = parse_qsl(
+            parts.query, keep_blank_values=True
+        )
+        self.url = urlunsplit(parts._replace(query='', fragment='')).rstrip('/')
         self.httpx_client = httpx_client
         self.agent_card = agent_card
         self.is_shared_httpx = is_shared_httpx
+
+    def _with_base_query(
+        self, params: dict[str, Any] | None
+    ) -> dict[str, Any] | list[tuple[str, Any]] | None:
+        """Adds the interface URL's own query parameters to a request's.
+
+        httpx replaces a URL's query string when `params` is given, so the
+        query from the interface URL has to travel in `params` instead.
+        """
+        if not self._base_query:
+            return params
+        merged: list[tuple[str, Any]] = list(self._base_query)
+        for key, value in (params or {}).items():
+            if isinstance(value, list | tuple):
+                merged.extend((key, item) for item in value)
+            else:
+                merged.append((key, value))
+        return merged
 
     async def send_message(
         self,
@@ -336,7 +363,7 @@ class RestTransport(ClientTransport):
         http_request: Request = self.httpx_client.build_request(
             'DELETE',
             f'{self.url}{path}',
-            params=params,
+            params=self._with_base_query(params),
             **get_http_args(context),
         )
         if self.httpx_client.is_closed:
@@ -446,6 +473,7 @@ class RestTransport(ClientTransport):
             self._handle_http_error,
             self._handle_sse_error,
             json=json,
+            params=self._with_base_query(None),
             **http_kwargs,
         ):
             event: StreamResponse = parse_lenient(sse_data, StreamResponse())
@@ -487,7 +515,7 @@ class RestTransport(ClientTransport):
             method,
             f'{self.url}{path}',
             json=json,
-            params=params,
+            params=self._with_base_query(params),
             **http_kwargs,
         )
         return await self._send_request(request)
