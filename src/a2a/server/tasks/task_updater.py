@@ -125,29 +125,42 @@ class TaskUpdater:
             append: Optional boolean indicating if this chunk appends to a previous one.
             last_chunk: Optional boolean indicating if this is the last chunk.
             extensions: Optional list of extensions for the artifact.
+
+        Raises:
+            RuntimeError: If this updater has already published a terminal
+                status. The server drops artifact updates for a terminal
+                task, so the chunk would otherwise be lost without an error.
         """
-        if not artifact_id:
-            artifact_id = self._artifact_id_generator.generate(
-                IDGeneratorContext(
-                    task_id=self.task_id, context_id=self.context_id
+        async with self._lock:
+            if self._terminal_state_reached:
+                raise RuntimeError(
+                    f'Task {self.task_id} is already in a terminal state; '
+                    'add artifacts before calling complete(), failed(), '
+                    'reject() or cancel().'
+                )
+
+            if not artifact_id:
+                artifact_id = self._artifact_id_generator.generate(
+                    IDGeneratorContext(
+                        task_id=self.task_id, context_id=self.context_id
+                    )
+                )
+
+            await self.event_queue.enqueue_event(
+                TaskArtifactUpdateEvent(
+                    task_id=self.task_id,
+                    context_id=self.context_id,
+                    artifact=Artifact(
+                        artifact_id=artifact_id,
+                        name=name,
+                        parts=parts,
+                        metadata=metadata,
+                        extensions=extensions,
+                    ),
+                    append=append,
+                    last_chunk=last_chunk,
                 )
             )
-
-        await self.event_queue.enqueue_event(
-            TaskArtifactUpdateEvent(
-                task_id=self.task_id,
-                context_id=self.context_id,
-                artifact=Artifact(
-                    artifact_id=artifact_id,
-                    name=name,
-                    parts=parts,
-                    metadata=metadata,
-                    extensions=extensions,
-                ),
-                append=append,
-                last_chunk=last_chunk,
-            )
-        )
 
     async def complete(self, message: Message | None = None) -> None:
         """Marks the task as completed and publishes a final status update."""

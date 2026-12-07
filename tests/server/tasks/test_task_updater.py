@@ -622,6 +622,22 @@ async def test_update_status_raises_error_if_terminal_state_reached(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'finish',
+    ['complete', 'failed', 'reject', 'cancel'],
+)
+async def test_add_artifact_raises_error_if_terminal_state_reached(
+    task_updater: TaskUpdater, event_queue: AsyncMock, finish: str
+) -> None:
+    """The server drops artifacts for a terminal task, so refuse them here."""
+    await getattr(task_updater, finish)()
+    event_queue.reset_mock()
+    with pytest.raises(RuntimeError, match='already in a terminal state'):
+        await task_updater.add_artifact([Part(text='late')])
+    event_queue.enqueue_event.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_updates_race_condition(
     event_queue: AsyncMock,
 ) -> None:
