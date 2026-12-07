@@ -173,6 +173,9 @@ class TestResponseHelpers(unittest.TestCase):
             'name': 'Modern Agent',
             'description': 'Agent with only 1.0 interfaces',
             'version': '2.0.0',
+            'defaultInputModes': [],
+            'defaultOutputModes': [],
+            'skills': [],
             'supportedInterfaces': [
                 {
                     'url': 'http://jsonrpc.v10.com',
@@ -207,6 +210,7 @@ class TestResponseHelpers(unittest.TestCase):
                 {
                     'url': 'http://jsonrpc.legacy.com',
                     'protocolBinding': 'JSONRPC',
+                    'protocolVersion': '',
                 },
             ],
             # Compatibility fields (v0.3)

@@ -87,11 +87,8 @@ def test_vector_must_accept(vector):
     value = vector['input']
     if vector['group'] == 'a2-signatures-exclusion':
         # Spec 8.4.1 rule 3: the signatures key is excluded unconditionally.
-        # This mirrors the two steps _canonicalize_agent_card applies to the
-        # card dict before serializing it.
         value = dict(value)
         value.pop('signatures', None)
-        value = signing._clean_empty(value)
 
     actual = canonicalize(value).encode('utf-8')
     assert actual.hex() == vector['canonical_utf8_hex'], vector['rationale']
@@ -130,7 +127,6 @@ def test_vector_agrees_with_independent_implementation(vector):
     if vector['group'] == 'a2-signatures-exclusion':
         value = dict(value)
         value.pop('signatures', None)
-        value = signing._clean_empty(value)
     assert canonicalize(value).encode('utf-8') == rfc8785.dumps(value)
 
 
@@ -355,11 +351,23 @@ def test_nesting_beyond_the_limit_is_rejected(depth):
         canonicalize(_nest(depth))
 
 
-@pytest.mark.parametrize('depth', [MAX_DEPTH + 1, 5000])
-def test_clean_empty_is_bounded_too(depth):
-    """_clean_empty runs first, so an uncapped one makes the cap unreachable."""
+def _nest_struct(depth: int) -> struct_pb2.Struct:
+    """Builds a protobuf Struct nested `depth` containers deep."""
+    cur = struct_pb2.Struct()
+    for _ in range(depth - 1):
+        outer = struct_pb2.Struct()
+        outer.fields['a'].struct_value.CopyFrom(cur)
+        cur = outer
+    return cur
+
+
+@pytest.mark.parametrize('depth', [MAX_DEPTH + 1, 500])
+def test_canonical_dict_serializer_is_bounded_too(depth):
+    """message_to_canonical_dict runs before canonicalize, so it must hold MAX_DEPTH too."""
+    from a2a.utils.proto_utils import message_to_canonical_dict
+
     with pytest.raises(CanonicalizationError):
-        signing._clean_empty(_nest(depth))
+        message_to_canonical_dict(_nest_struct(depth))
 
 
 def test_deep_arrays_are_bounded():
@@ -464,11 +472,13 @@ def test_an_empty_container_leaf_is_its_own_level():
         canonicalize(_empty_leaf_nest(MAX_DEPTH))
 
 
-def test_clean_empty_counts_containers_too():
-    """`_clean_empty` runs first, so it has to hold the same bound."""
-    signing._clean_empty(_empty_leaf_nest(MAX_DEPTH - 1))
+def test_canonical_dict_serializer_counts_empty_leaf_containers_too():
+    """`message_to_canonical_dict` must count empty leaf Structs at MAX_DEPTH identically to `_jcs`."""
+    from a2a.utils.proto_utils import message_to_canonical_dict
+
+    message_to_canonical_dict(_nest_struct(MAX_DEPTH))
     with pytest.raises(CanonicalizationError):
-        signing._clean_empty(_empty_leaf_nest(MAX_DEPTH))
+        message_to_canonical_dict(_nest_struct(MAX_DEPTH + 1))
 
 
 # --- Types with no canonical form ---
@@ -582,11 +592,7 @@ def test_protected_header_is_unchanged_by_the_detached_payload_encoding():
 
 
 def test_non_finite_numbers_cannot_reach_the_canonicalizer_through_a_card():
-    """protobuf refuses NaN in a Struct, so the guard in _format_number is depth.
-
-    Recording where the first refusal happens keeps a later protobuf change
-    from quietly moving the only rejection of NaN out of the stack.
-    """
+    """NaN in AgentExtension.params is rejected cleanly as CanonicalizationError."""
     params = struct_pb2.Struct()
     params.fields['x'].number_value = float('nan')
     card = _agent_card()
@@ -594,6 +600,5 @@ def test_non_finite_numbers_cannot_reach_the_canonicalizer_through_a_card():
         AgentExtension(uri='https://example.com/ext')
     )
     card.capabilities.extensions[0].params.CopyFrom(params)
-    with pytest.raises(Exception) as excinfo:
+    with pytest.raises(CanonicalizationError, match='nan'):
         signing._canonicalize_agent_card(card)
-    assert 'NaN' in str(excinfo.value)

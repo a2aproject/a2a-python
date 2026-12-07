@@ -17,6 +17,7 @@
 This module provides helper functions for common proto type operations.
 """
 
+import base64
 import logging
 
 from typing import TYPE_CHECKING, Any, TypeVar, TypedDict, cast
@@ -27,6 +28,7 @@ from google.protobuf.json_format import Parse, ParseDict, ParseError
 from google.protobuf.message import Message as ProtobufMessage
 from google.rpc import error_details_pb2
 
+from a2a.utils._jcs import MAX_DEPTH, CanonicalizationError
 from a2a.utils.errors import InvalidParamsError
 
 
@@ -329,6 +331,12 @@ def _validate_proto_required_fields_internal(
 ) -> list[ValidationDetail]:
     """Internal validation that returns a list of error dictionaries."""
     desc = msg.DESCRIPTOR
+    # Well-known google.protobuf types (e.g. Struct / Value / ListValue) carry
+    # no google.api.field_behavior REQUIRED annotations and may be attacker-
+    # controlled arbitrary JSON trees (AgentExtension.params); skipping them
+    # avoids unbounded recursion on deeply nested Struct payloads.
+    if desc.full_name.startswith('google.protobuf.'):
+        return []
     errors: list[ValidationDetail] = []
 
     for raw_field in desc.fields:
@@ -420,3 +428,249 @@ def bad_request_to_validation_errors(
         ValidationDetail(field=v.field, message=v.description)
         for v in bad_request.field_violations
     ]
+
+
+_INT64_FIELD_TYPES = frozenset(
+    {
+        FieldDescriptor.TYPE_INT64,
+        FieldDescriptor.TYPE_UINT64,
+        FieldDescriptor.TYPE_SINT64,
+        FieldDescriptor.TYPE_FIXED64,
+        FieldDescriptor.TYPE_SFIXED64,
+    }
+)
+_STRUCT_FULL_NAME = 'google.protobuf.Struct'
+_VALUE_FULL_NAME = 'google.protobuf.Value'
+_LIST_VALUE_FULL_NAME = 'google.protobuf.ListValue'
+
+
+def _check_canonical_depth(depth: int) -> None:
+    if depth > MAX_DEPTH:
+        raise CanonicalizationError(
+            f'nesting exceeds the maximum depth of {MAX_DEPTH}'
+        )
+
+
+def _field_is_required(field: FieldDescriptor) -> bool:
+    options = field.GetOptions()
+    return FieldBehavior.REQUIRED in options.Extensions[field_behavior]  # type: ignore[index]  # ty: ignore[invalid-argument-type]
+
+
+def _field_is_real_oneof(field: FieldDescriptor) -> bool:
+    """Returns True for a real proto `oneof` (excluding synthetic proto3 optional)."""
+    oneof = field.containing_oneof
+    if oneof is None:
+        return False
+    # Proto3 `optional` fields are represented as single-field synthetic oneofs
+    # named `_{field.name}`. Real oneofs never use that synthetic wrapper.
+    return not (len(oneof.fields) == 1 and oneof.name == f'_{field.name}')
+
+
+def _struct_to_canonical(msg: Any, depth: int) -> dict[str, Any]:
+    """Converts a `google.protobuf.Struct` preserving every JSON value verbatim."""
+    _check_canonical_depth(depth)
+    return {
+        key: _value_to_canonical(val, depth + 1)
+        for key, val in msg.fields.items()
+    }
+
+
+def _list_value_to_canonical(msg: Any, depth: int) -> list[Any]:
+    """Converts a `google.protobuf.ListValue` preserving every JSON element verbatim."""
+    _check_canonical_depth(depth)
+    return [_value_to_canonical(item, depth + 1) for item in msg.values]
+
+
+def _value_to_canonical(msg: Any, depth: int) -> Any:
+    """Converts a `google.protobuf.Value` preserving null, empty string/list/dict, and numbers."""
+    kind = msg.WhichOneof('kind')
+    if kind is None or kind == 'null_value':
+        return None
+    if kind == 'number_value':
+        # Pass raw float to `_jcs.canonicalize`: casting large whole floats
+        # (>= 2**53) to int would trip `_jcs`'s safe-int check instead of using
+        # the IEEE 754 ECMAScript formatter.
+        return float(msg.number_value)
+    if kind == 'string_value':
+        return str(msg.string_value)
+    if kind == 'bool_value':
+        return bool(msg.bool_value)
+    if kind == 'struct_value':
+        return _struct_to_canonical(msg.struct_value, depth)
+    if kind == 'list_value':
+        return _list_value_to_canonical(msg.list_value, depth)
+    raise CanonicalizationError(f'Unsupported protobuf Value kind: {kind!r}')
+
+
+def _scalar_to_canonical(field: FieldDescriptor, value: Any) -> Any:
+    """Serializes a single protobuf scalar/enum value per ProtoJSON."""
+    field_type = field.type
+    if field_type == FieldDescriptor.TYPE_ENUM:
+        enum_val = (
+            field.enum_type.values_by_number.get(value)
+            if field.enum_type is not None
+            else None
+        )
+        return enum_val.name if enum_val is not None else int(value)
+    if field_type == FieldDescriptor.TYPE_BYTES:
+        return base64.b64encode(bytes(value)).decode('ascii')
+    if field_type in _INT64_FIELD_TYPES:
+        return str(int(value))
+    if field_type in (FieldDescriptor.TYPE_DOUBLE, FieldDescriptor.TYPE_FLOAT):
+        return float(value)
+    if field_type == FieldDescriptor.TYPE_BOOL:
+        return bool(value)
+    if field_type == FieldDescriptor.TYPE_STRING:
+        return str(value)
+    if field_type in (
+        FieldDescriptor.TYPE_INT32,
+        FieldDescriptor.TYPE_UINT32,
+        FieldDescriptor.TYPE_SINT32,
+        FieldDescriptor.TYPE_FIXED32,
+        FieldDescriptor.TYPE_SFIXED32,
+    ):
+        return int(value)
+    raise CanonicalizationError(
+        f'Unsupported protobuf field type {field_type} for field {field.full_name}'
+    )
+
+
+def _map_key_to_canonical(key: Any) -> str:
+    if isinstance(key, bool):
+        return 'true' if key else 'false'
+    return str(key)
+
+
+def _map_field_to_canonical(
+    field: FieldDescriptor, mapping: Any, depth: int
+) -> dict[str, Any]:
+    _check_canonical_depth(depth)
+    if field.message_type is None:
+        raise CanonicalizationError(
+            f'Map field {field.full_name} is missing a message descriptor'
+        )
+    val_field = field.message_type.fields_by_name['value']
+    if val_field.type == FieldDescriptor.TYPE_MESSAGE:
+        return {
+            _map_key_to_canonical(k): message_to_canonical_dict(
+                v, depth=depth + 1
+            )
+            for k, v in mapping.items()
+        }
+    return {
+        _map_key_to_canonical(k): _scalar_to_canonical(val_field, v)
+        for k, v in mapping.items()
+    }
+
+
+def _repeated_field_to_canonical(
+    field: FieldDescriptor, items: Any, depth: int
+) -> list[Any]:
+    _check_canonical_depth(depth)
+    if field.type == FieldDescriptor.TYPE_MESSAGE:
+        return [
+            message_to_canonical_dict(item, depth=depth + 1) for item in items
+        ]
+    return [_scalar_to_canonical(field, item) for item in items]
+
+
+def _field_to_canonical(
+    msg: ProtobufMessage,
+    field: FieldDescriptor,
+    *,
+    required: bool,
+    depth: int,
+) -> tuple[bool, Any]:
+    """Serializes one field of `msg`. Returns `(include, canonical_value)`."""
+    # 1. Map fields (encoded in protobuf as repeated map_entry messages).
+    if (
+        field.type == FieldDescriptor.TYPE_MESSAGE
+        and field.message_type is not None
+        and field.message_type.GetOptions().map_entry
+    ):
+        mapping = getattr(msg, field.name)
+        if not mapping and not required:
+            return False, None
+        return True, _map_field_to_canonical(field, mapping, depth + 1)
+
+    # 2. Repeated fields (non-map).
+    if _field_is_repeated(field):
+        items = getattr(msg, field.name)
+        if not items and not required:
+            return False, None
+        return True, _repeated_field_to_canonical(field, items, depth + 1)
+
+    # 3. Singular sub-message fields (including `oneof` message arms).
+    # Singular messages always carry explicit presence in proto3; emit if and
+    # only if present (`HasField`), preserving `{}` when explicitly set without
+    # fabricating `{}` for absent messages.
+    if field.type == FieldDescriptor.TYPE_MESSAGE:
+        if not msg.HasField(field.name):
+            return False, None
+        return True, message_to_canonical_dict(
+            getattr(msg, field.name), depth=depth + 1
+        )
+
+    # 4. Singular scalar/enum fields with explicit presence (`proto3 optional`
+    # or scalar `oneof` arm).
+    if field.has_presence:
+        if not msg.HasField(field.name):
+            return False, None
+        return True, _scalar_to_canonical(field, getattr(msg, field.name))
+
+    # 5. Singular implicit-presence scalar/enum fields.
+    val = getattr(msg, field.name)
+    if val != field.default_value or required:
+        return True, _scalar_to_canonical(field, val)
+    return False, None
+
+
+def message_to_canonical_dict(
+    msg: ProtobufMessage,
+    *,
+    depth: int = 1,
+    skip_fields: frozenset[str] = frozenset(),
+) -> Any:
+    """Converts a Protobuf message into a schema-aware JSON value per A2A §8.4.1.
+
+    Rules enforced:
+    - `google.protobuf.Struct` / `Value` / `ListValue` preserve all JSON values
+      verbatim (`null`, `""`, `[]`, `{}`, `0`, `false`, numbers, strings).
+    - `REQUIRED` fields with implicit presence (scalars, repeated, map) are
+      always emitted even when at their default value (`""`, `[]`, `{}`).
+    - Explicit-presence fields (`proto3 optional` scalars, singular messages,
+      and selected `oneof` arms) are emitted if and only if `HasField` is True,
+      preserving empty messages (`{}`) and default scalars (`""`, `false`).
+    - Non-empty `map` and `repeated` fields preserve every entry/element
+      verbatim, including `{}` message values (`{"bearer": {}}`, `[{}]`) and
+      `""` string values (`scopes={"read": ""}`).
+    - Non-`REQUIRED` implicit-presence fields at their default value (and empty
+      non-`REQUIRED` repeated/map fields) are omitted.
+    """
+    full_name = msg.DESCRIPTOR.full_name
+    if full_name == _STRUCT_FULL_NAME:
+        return _struct_to_canonical(msg, depth)
+    if full_name == _VALUE_FULL_NAME:
+        return _value_to_canonical(msg, depth)
+    if full_name == _LIST_VALUE_FULL_NAME:
+        return _list_value_to_canonical(msg, depth)
+    if full_name.startswith('google.protobuf.'):
+        raise CanonicalizationError(
+            f'Unsupported well-known protobuf type for canonicalization: {full_name}'
+        )
+
+    _check_canonical_depth(depth)
+    result: dict[str, Any] = {}
+
+    for raw_field in msg.DESCRIPTOR.fields:
+        field = cast('FieldDescriptor', raw_field)
+        if field.name in skip_fields:
+            continue
+        required = _field_is_required(field) and not _field_is_real_oneof(field)
+        include, value = _field_to_canonical(
+            msg, field, required=required, depth=depth
+        )
+        if include:
+            result[field.json_name] = value
+
+    return result

@@ -44,7 +44,10 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
     VersionNotSupportedError,
 )
-from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils.proto_utils import (
+    message_to_canonical_dict,
+    warn_on_missing_required_fields,
+)
 
 
 EXCEPTION_MAP: dict[type[A2AError], type[JSONRPCError]] = {
@@ -90,7 +93,10 @@ def agent_card_to_dict(card: AgentCard) -> dict[str, Any]:
     warn_on_missing_required_fields(
         card, 'agent_card passed to agent_card_to_dict:'
     )
-    result = MessageToDict(card)
+    # Use the schema-aware serializer so served JSON retains REQUIRED fields
+    # at their defaults and explicit-presence empty messages, matching what
+    # `a2a.utils.signing` signs.
+    result = message_to_canonical_dict(card)
 
     try:
         compat_card = to_compat_agent_card(card)

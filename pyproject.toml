@@ -41,7 +41,7 @@ grpc = ["grpcio>=1.60", "grpcio-tools>=1.60", "grpcio_reflection>=1.7.0"]
 telemetry = ["opentelemetry-api>=1.33.0", "opentelemetry-sdk>=1.33.0"]
 postgresql = ["sqlalchemy[asyncio,postgresql-asyncpg]>=2.0.0"]
 mysql = ["sqlalchemy[asyncio,aiomysql]>=2.0.0"]
-signing = ["PyJWT>=2.0.0"]
+signing = ["PyJWT[crypto]>=2.8.0"]
 sqlite = ["sqlalchemy[asyncio,aiosqlite]>=2.0.0"]
 db-cli = ["alembic>=1.14.0"]
 
@@ -110,7 +110,7 @@ style = "pep440"
 httpx2 = ["httpx2>=2.0.0,<3 ; python_version >= '3.11'"]
 dev = [
   "fastapi>=0.115.2",
-  "PyJWT>=2.0.0",
+  "PyJWT[crypto]>=2.8.0",
   "pytest>=8.3.5",
   "pytest-asyncio>=0.26.0",
   "pytest-cov>=6.1.1",
