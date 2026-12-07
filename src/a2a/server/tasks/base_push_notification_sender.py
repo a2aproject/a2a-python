@@ -8,7 +8,6 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import PluginManager, get_global
 from a2a.plugins.types import PushRequest, PushResult
-from a2a.server.context import ServerCallContext
 from a2a.server.tasks.push_notification_config_store import (
     PushNotificationConfigStore,
 )
@@ -31,7 +30,6 @@ class BasePushNotificationSender(PushNotificationSender):
         self,
         httpx_client: AsyncClient,
         config_store: PushNotificationConfigStore,
-        context: ServerCallContext | None = None,
         *,
         push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
         plugins: PluginManager | None = None,
@@ -42,12 +40,6 @@ class BasePushNotificationSender(PushNotificationSender):
             httpx_client: An async HTTP client instance to send notifications.
             config_store: A PushNotificationConfigStore instance to
               retrieve configurations.
-            context: Deprecated and ignored. Accepted only for
-              backward compatibility with 1.0 callers that constructed
-              the sender with a (typically dummy) ServerCallContext.
-              Pass None (the default) in new code. A non-None
-              value logs a deprecation warning and is otherwise
-              ignored.
             push_url_validator: Async callable that returns True to
               accept a push URL, or False to reject it. Defaults to
               None (no library screening). The spec lists these checks
@@ -58,16 +50,6 @@ class BasePushNotificationSender(PushNotificationSender):
               Defaults to the global manager at construction time; it is
               independent of the manager passed to the request handler.
         """
-        if context is not None:
-            logger.warning(
-                'BasePushNotificationSender no longer uses the context '
-                'parameter; it is accepted only for backward compatibility '
-                'with 1.0 and will be removed in a future major version. '
-                'Push notifications now fan out across all owners via '
-                'PushNotificationConfigStore.get_info_for_dispatch; the '
-                'caller identity is not carried into dispatch. Drop the '
-                'context argument from the constructor call.'
-            )
         self._client = httpx_client
         self._config_store = config_store
         self._push_url_validator = push_url_validator
