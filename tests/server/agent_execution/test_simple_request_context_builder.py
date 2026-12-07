@@ -11,7 +11,7 @@ from a2a.server.agent_execution.simple_request_context_builder import (
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.id_generator import IDGenerator
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks import StoredTask, TaskStore, TaskVersion
 from a2a.types.a2a_pb2 import (
     Message,
     Part,
@@ -134,9 +134,9 @@ class TestSimpleRequestContextBuilder(unittest.IsolatedAsyncioTestCase):
         # A simple way is a list of return values, or a function.
         async def get_side_effect(task_id, server_call_context):
             if task_id == ref_task_id1:
-                return mock_ref_task1
+                return StoredTask(mock_ref_task1, TaskVersion(1))
             if task_id == ref_task_id3:
-                return mock_ref_task3
+                return StoredTask(mock_ref_task3, TaskVersion(1))
             return None
 
         self.mock_task_store.get = AsyncMock(side_effect=get_side_effect)

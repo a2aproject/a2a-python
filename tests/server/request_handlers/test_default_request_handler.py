@@ -26,12 +26,15 @@ from a2a.server.events import Event, EventQueue
 from a2a.server.events.event_queue import EventQueueSource
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import (
+    ConcurrentTaskModificationError,
     InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
     PushNotificationConfigStore,
     PushNotificationSender,
+    StoredTask,
     TaskStore,
     TaskUpdater,
+    TaskVersion,
 )
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
@@ -194,7 +197,7 @@ async def test_status_validation_failure_returns_failed_task() -> None:
         assert result.status.state == TaskState.TASK_STATE_FAILED
         stored = await store.get(result.id, context)
         assert stored is not None
-        assert stored.status.state == TaskState.TASK_STATE_FAILED
+        assert stored.task.status.state == TaskState.TASK_STATE_FAILED
     finally:
         await handler.aclose()
 
@@ -228,14 +231,28 @@ class _FailCompletedSaveTaskStore(InMemoryTaskStore):
         super().__init__()
         self.failed_save = False
 
-    async def save(self, task: Task, context: ServerCallContext) -> None:
+    async def save(
+        self,
+        task: Task,
+        *,
+        event: Event | None = None,
+        prev: Task | None = None,
+        prev_version: TaskVersion,
+        context: ServerCallContext,
+    ) -> TaskVersion:
         if (
             task.status.state == TaskState.TASK_STATE_COMPLETED
             and not self.failed_save
         ):
             self.failed_save = True
             raise ConnectionError('database connection lost')
-        await super().save(task, context)
+        return await super().save(
+            task,
+            event=event,
+            prev=prev,
+            prev_version=prev_version,
+            context=context,
+        )
 
 
 @pytest.mark.asyncio
@@ -719,7 +736,9 @@ async def test_create_task_push_notification_config_returns_stored_id(
     task = create_sample_task()
     task_store = InMemoryTaskStore()
     context = create_server_call_context()
-    await task_store.save(task, context)
+    await task_store.save(
+        task, prev_version=TaskVersion.MISSING, context=context
+    )
 
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -753,7 +772,9 @@ async def test_create_task_push_notification_config_normalizes_when_store_return
     task = create_sample_task()
     task_store = InMemoryTaskStore()
     context = create_server_call_context()
-    await task_store.save(task, context)
+    await task_store.save(
+        task, prev_version=TaskVersion.MISSING, context=context
+    )
 
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -820,7 +841,7 @@ async def test_get_task_push_notification_config_info_not_found():
     """Test on_get_task_push_notification_config when push_config_store.get_info returns None."""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='non_existent_task')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     mock_push_store = AsyncMock(spec=PushNotificationConfigStore)
     mock_push_store.get_info.return_value = None
     request_handler = DefaultRequestHandler(
@@ -847,7 +868,9 @@ async def test_get_task_push_notification_config_info_not_found():
 async def test_get_task_push_notification_config_info_with_config():
     """Test on_get_task_push_notification_config with valid push config id"""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(id='task_1', context_id='ctx_1')
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -880,7 +903,9 @@ async def test_get_task_push_notification_config_info_with_config():
 async def test_get_task_push_notification_config_info_with_config_no_id():
     """Test on_get_task_push_notification_config with no push config id"""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(id='task_1', context_id='ctx_1')
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -1010,7 +1035,7 @@ async def test_list_no_task_push_notification_config_info():
     """Test on_get_task_push_notification_config when push_config_store.get_info returns []"""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='non_existent_task')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -1030,7 +1055,7 @@ async def test_list_task_push_notification_config_info_with_config():
     """Test on_list_task_push_notification_configs with push config+id"""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='non_existent_task')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     push_config1 = TaskPushNotificationConfig(
         task_id='task_1', id='config_1', url='http://example.com'
     )
@@ -1063,7 +1088,9 @@ async def test_list_task_push_notification_config_info_with_config():
 async def test_list_task_push_notification_config_info_with_config_and_no_id():
     """Test on_list_task_push_notification_configs with no push config id"""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(id='task_1', context_id='ctx_1')
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -1141,7 +1168,7 @@ async def test_delete_no_task_push_notification_config_info():
     """Test on_delete_task_push_notification_config without config info"""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='task_1')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     push_store = InMemoryPushNotificationConfigStore()
     await push_store.set_info(
         'task_2',
@@ -1175,7 +1202,7 @@ async def test_delete_task_push_notification_config_info_with_config():
     """Test on_list_task_push_notification_configs with push config+id"""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='non_existent_task')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     push_config1 = TaskPushNotificationConfig(
         task_id='task_1', id='config_1', url='http://example.com'
     )
@@ -1214,7 +1241,7 @@ async def test_delete_task_push_notification_config_info_with_config_and_no_id()
     """Test on_list_task_push_notification_configs with no push config id"""
     mock_task_store = AsyncMock(spec=TaskStore)
     sample_task = create_sample_task(task_id='non_existent_task')
-    mock_task_store.get.return_value = sample_task
+    mock_task_store.get.return_value = StoredTask(sample_task, TaskVersion(1))
     push_config = TaskPushNotificationConfig(url='http://example.com')
     push_store = InMemoryPushNotificationConfigStore()
     context = create_server_call_context()
@@ -1399,7 +1426,7 @@ async def test_on_message_send_task_in_terminal_state(terminal_state):
         task_id=task_id, status_state=terminal_state
     )
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = terminal_task
+    mock_task_store.get.return_value = StoredTask(terminal_task, TaskVersion(1))
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
@@ -1440,7 +1467,7 @@ async def test_on_message_send_stream_task_in_terminal_state(terminal_state):
         task_id=task_id, status_state=terminal_state
     )
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = terminal_task
+    mock_task_store.get.return_value = StoredTask(terminal_task, TaskVersion(1))
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
@@ -1485,7 +1512,7 @@ async def test_on_message_send_rejects_context_id_not_matching_task():
     """
     task = create_sample_task(task_id='task-1', context_id='real-context')
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = task
+    mock_task_store.get.return_value = StoredTask(task, TaskVersion(1))
     executor = HelloAgentExecutor()
     executor.execute = AsyncMock(wraps=executor.execute)
     request_handler = DefaultRequestHandler(
@@ -1519,7 +1546,8 @@ async def test_on_message_send_rejects_context_id_not_matching_task():
 async def test_on_message_send_accepts_context_id_matching_task():
     task = create_sample_task(task_id='task-1', context_id='real-context')
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = task
+    mock_task_store.get.return_value = StoredTask(task, TaskVersion(1))
+    mock_task_store.save.return_value = TaskVersion(1)
     request_handler = DefaultRequestHandler(
         agent_executor=HelloAgentExecutor(),
         task_store=mock_task_store,
@@ -1578,7 +1606,7 @@ async def test_on_subscribe_to_task_in_terminal_state(terminal_state):
         task_id=task_id, status_state=terminal_state
     )
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = terminal_task
+    mock_task_store.get.return_value = StoredTask(terminal_task, TaskVersion(1))
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
         task_store=mock_task_store,
@@ -1767,9 +1795,9 @@ async def test_on_message_send_limit_history():
     assert result.status.state == TaskState.TASK_STATE_COMPLETED
 
     # verify that history is still persisted to the store
-    task = await task_store.get(result.id, context)
-    assert task is not None
-    assert task.history is not None and len(task.history) > 1
+    stored = await task_store.get(result.id, context)
+    assert stored is not None
+    assert stored.task.history is not None and len(stored.task.history) > 1
 
 
 @pytest.mark.asyncio
@@ -1800,8 +1828,9 @@ async def test_on_message_send_early_producer_exception_marks_task_failed_and_pr
     ):
         await send_message_with_early_failure(request_handler, params, context)
 
-    stored_task = await task_store.get(params.message.task_id, context)
-    assert stored_task is not None
+    stored = await task_store.get(params.message.task_id, context)
+    assert stored is not None
+    stored_task = stored.task
     assert stored_task.status.state == TaskState.TASK_STATE_FAILED
     assert len(stored_task.history) == 1
     assert stored_task.history[0].message_id == 'msg_early_failure_state'
@@ -1851,9 +1880,9 @@ async def test_on_message_send_late_producer_exception_preserves_persisted_termi
         await agent_executor.raised.wait()
         await asyncio.sleep(0)
 
-    stored_task = await task_store.get(params.message.task_id, context)
-    assert stored_task is not None
-    assert stored_task.status.state == terminal_state
+    stored = await task_store.get(params.message.task_id, context)
+    assert stored is not None
+    assert stored.task.status.state == terminal_state
 
 
 @pytest.mark.asyncio
@@ -1907,14 +1936,14 @@ async def test_on_message_send_failure_right_after_task_is_recorded_on_that_task
             with pytest.raises(RuntimeError, match='model call failed'):
                 await request_handler.on_message_send(params, context)
         assert agent_executor.task_id is not None
-        stored_task = await task_store.get(agent_executor.task_id, context)
+        stored = await task_store.get(agent_executor.task_id, context)
     finally:
         await engine.dispose()
 
     assert held
-    assert stored_task is not None
-    assert stored_task.status.state == TaskState.TASK_STATE_FAILED
-    assert stored_task.metadata['agent_key'] == 'kept'
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_FAILED
+    assert stored.task.metadata['agent_key'] == 'kept'
 
 
 @pytest.mark.asyncio
@@ -1940,8 +1969,9 @@ async def test_on_message_send_failure_after_work_stamps_failure_time():
         await request_handler.on_message_send(params, context)
 
     assert agent_executor.task_id is not None
-    stored_task = await task_store.get(agent_executor.task_id, context)
-    assert stored_task is not None
+    stored = await task_store.get(agent_executor.task_id, context)
+    assert stored is not None
+    stored_task = stored.task
     assert stored_task.status.state == TaskState.TASK_STATE_FAILED
     assert agent_executor.raised_at is not None
     failed_at = stored_task.status.timestamp.ToDatetime(tzinfo=timezone.utc)
@@ -1958,7 +1988,9 @@ async def test_on_message_send_failure_after_message_reply_marks_task_failed():
         context_id='ctx_awaiting_input',
         status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
     )
-    await task_store.save(task, context)
+    await task_store.save(
+        task, prev_version=TaskVersion.MISSING, context=context
+    )
     request_handler = DefaultRequestHandler(
         agent_executor=RepliesThenFailsAgentExecutor(),
         task_store=task_store,
@@ -1977,9 +2009,9 @@ async def test_on_message_send_failure_after_message_reply_marks_task_failed():
     with pytest.raises(RuntimeError, match='model call failed'):
         await request_handler.on_message_send(params, context)
 
-    stored_task = await task_store.get(task.id, context)
-    assert stored_task is not None
-    assert stored_task.status.state == TaskState.TASK_STATE_FAILED
+    stored = await task_store.get(task.id, context)
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_FAILED
 
 
 @pytest.mark.asyncio
@@ -2049,8 +2081,9 @@ async def test_on_message_send_early_producer_exception_preserves_originating_me
 
     await send_message_with_early_failure(request_handler, params, context)
 
-    stored_task = await task_store.get(params.message.task_id, context)
-    assert stored_task is not None
+    stored = await task_store.get(params.message.task_id, context)
+    assert stored is not None
+    stored_task = stored.task
     assert stored_task.history is not None
     assert len(stored_task.history) == 1
     assert stored_task.history[0].message_id == 'msg_early_failure_history'
@@ -2432,8 +2465,8 @@ def _ctx(user_name: str) -> ServerCallContext:
 async def test_on_list_task_push_notification_configs_is_owner_scoped():
     """v2 handler: Bob must not see Alice's configs via .../list."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(
-        id='shared-task', context_id='ctx_1'
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='shared-task', context_id='ctx_1'), TaskVersion(1)
     )
 
     push_store = InMemoryPushNotificationConfigStore()
@@ -2483,8 +2516,8 @@ async def test_on_list_task_push_notification_configs_is_owner_scoped():
 async def test_on_get_task_push_notification_config_is_owner_scoped():
     """v2 handler: Bob cannot fetch Alice's config by ID via .../get."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(
-        id='shared-task', context_id='ctx_1'
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='shared-task', context_id='ctx_1'), TaskVersion(1)
     )
 
     push_store = InMemoryPushNotificationConfigStore()
@@ -2770,12 +2803,13 @@ async def test_on_cancel_of_parked_task_is_owner_scoped():
         alice_view = await store.get(task_id, alice)
         if (
             alice_view is not None
-            and alice_view.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            and alice_view.task.status.state
+            == TaskState.TASK_STATE_INPUT_REQUIRED
         ):
             break
         await asyncio.sleep(0.01)
     assert alice_view is not None
-    assert alice_view.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert alice_view.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
     # Bob (non-owner) is rejected...
     with pytest.raises(TaskNotFoundError):
@@ -2784,7 +2818,7 @@ async def test_on_cancel_of_parked_task_is_owner_scoped():
     # ...and Alice's task is untouched: still input-required, not CANCELED.
     alice_view = await store.get(task_id, alice)
     assert alice_view is not None
-    assert alice_view.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert alice_view.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
     agent.release.set()
     await handler.aclose()
@@ -3168,7 +3202,9 @@ async def test_task_only_message_infers_context_id_from_task(streaming):
         context_id='ctx-from-stored-task',
         status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
     )
-    await task_store.save(task, call_context)
+    await task_store.save(
+        task, prev_version=TaskVersion.MISSING, context=call_context
+    )
     handler = DefaultRequestHandler(
         agent_executor=agent,
         task_store=task_store,
@@ -3199,7 +3235,7 @@ async def test_task_only_message_infers_context_id_from_task(streaming):
     assert params.message.context_id == task.context_id
     stored = await task_store.get(task.id, call_context)
     assert stored is not None
-    assert stored.context_id == task.context_id
+    assert stored.task.context_id == task.context_id
     await handler.aclose()
 
 
@@ -3786,8 +3822,11 @@ async def test_on_message_send_stream_raises_when_agent_produces_no_events():
 async def test_on_cancel_task_already_terminal():
     """Test on_cancel_task when the task is already in a terminal state."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = create_sample_task(
-        task_id='finished_task', status_state=TaskState.TASK_STATE_FAILED
+    mock_task_store.get.return_value = StoredTask(
+        create_sample_task(
+            task_id='finished_task', status_state=TaskState.TASK_STATE_FAILED
+        ),
+        TaskVersion(1),
     )
     mock_agent_executor = AsyncMock(spec=AgentExecutor)
     request_handler = DefaultRequestHandler(
@@ -3839,9 +3878,9 @@ async def test_on_message_send_stream_limit_history():
     assert all(len(task.history) == 0 for task in tasks)
 
     # verify that history is still persisted to the store
-    task = await task_store.get(tasks[0].id, context)
-    assert task is not None
-    assert len(task.history) > 0
+    stored = await task_store.get(tasks[0].id, context)
+    assert stored is not None
+    assert len(stored.task.history) > 0
 
 
 @pytest.mark.asyncio
@@ -3999,7 +4038,9 @@ async def test_on_subscribe_to_task_unsupported():
 async def test_on_list_task_push_notification_configs_returns_empty_for_third_user():
     """A third user with task access but no registered configs sees an empty list."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = create_sample_task(task_id='shared-task')
+    mock_task_store.get.return_value = StoredTask(
+        create_sample_task(task_id='shared-task'), TaskVersion(1)
+    )
 
     push_store = InMemoryPushNotificationConfigStore()
     await push_store.set_info(
@@ -4032,7 +4073,9 @@ async def test_on_list_task_push_notification_configs_returns_empty_for_third_us
 async def test_on_create_task_push_notification_config_rejects_invalid_url():
     """Test on_create_task_push_notification_config rejects non-public URLs."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(id='task_1', context_id='ctx_1')
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -4068,7 +4111,9 @@ async def test_on_create_task_push_notification_config_rejects_invalid_url():
 async def test_on_create_task_push_notification_config_skips_when_validator_none():
     """Default push_url_validator is None, so library screening is off."""
     mock_task_store = AsyncMock(spec=TaskStore)
-    mock_task_store.get.return_value = Task(id='task_1', context_id='ctx_1')
+    mock_task_store.get.return_value = StoredTask(
+        Task(id='task_1', context_id='ctx_1'), TaskVersion(1)
+    )
     push_store = InMemoryPushNotificationConfigStore()
     request_handler = DefaultRequestHandler(
         agent_executor=MockAgentExecutor(),
@@ -4117,3 +4162,197 @@ async def test_on_message_send_rejects_invalid_push_url():
         InvalidParamsError, match='Invalid push notification URL'
     ):
         await request_handler.on_message_send(params, context)
+
+
+class _StreamingCancellableAgent(AgentExecutor):
+    """Emits SUBMITTED -> WORKING, signals readiness, and waits to complete."""
+
+    def __init__(self) -> None:
+        self.working = asyncio.Event()
+        self.proceed = asyncio.Event()
+        self.cancel_calls = 0
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        task = new_task_from_user_message(context.message)
+        await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        self.working.set()
+        await self.proceed.wait()
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.cancel_calls += 1
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_cancel_during_active_streaming_turn_cas() -> None:
+    """Cancelling during an active streaming turn advances the task via CAS."""
+    store = InMemoryTaskStore()
+    agent = _StreamingCancellableAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    ctx = create_server_call_context()
+    events: list[Event] = []
+    first_working = asyncio.Event()
+
+    async def consume() -> None:
+        async for event in handler.on_message_send_stream(
+            _hanging_send_request('stream-cancel-cas'), ctx
+        ):
+            events.append(event)
+            if (
+                isinstance(event, TaskStatusUpdateEvent)
+                and event.status.state == TaskState.TASK_STATE_WORKING
+            ):
+                first_working.set()
+
+    stream_task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(first_working.wait(), timeout=5)
+        await asyncio.wait_for(agent.working.wait(), timeout=5)
+
+        task_id = next(e.id for e in events if isinstance(e, Task))
+        before = await store.get(task_id, ctx)
+        assert before is not None
+        assert before.task.status.state == TaskState.TASK_STATE_WORKING
+
+        cancelled = await handler.on_cancel_task(
+            CancelTaskRequest(id=task_id), ctx
+        )
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        assert agent.cancel_calls == 1
+
+        await asyncio.wait_for(stream_task, timeout=5)
+
+        after = await store.get(task_id, ctx)
+        assert after is not None
+        assert after.task.status.state == TaskState.TASK_STATE_CANCELED
+        assert after.version.is_after(before.version)
+
+        with pytest.raises(TaskNotCancelableError):
+            await handler.on_cancel_task(CancelTaskRequest(id=task_id), ctx)
+    finally:
+        agent.proceed.set()
+        if not stream_task.done():
+            stream_task.cancel()
+            await asyncio.gather(stream_task, return_exceptions=True)
+        await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_streaming_turn_observes_concurrent_cancel_via_cas() -> None:
+    """A concurrent CANCELED write during a streaming turn triggers CAS reload."""
+    store = InMemoryTaskStore()
+    agent = _StreamingCancellableAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    ctx = create_server_call_context()
+    events: list[Event] = []
+    first_working = asyncio.Event()
+
+    async def consume() -> None:
+        async for event in handler.on_message_send_stream(
+            _hanging_send_request('stream-concurrent-cas'), ctx
+        ):
+            events.append(event)
+            if (
+                isinstance(event, TaskStatusUpdateEvent)
+                and event.status.state == TaskState.TASK_STATE_WORKING
+            ):
+                first_working.set()
+
+    stream_task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(first_working.wait(), timeout=5)
+        await asyncio.wait_for(agent.working.wait(), timeout=5)
+
+        task_id = next(e.id for e in events if isinstance(e, Task))
+        before = await store.get(task_id, ctx)
+        assert before is not None
+        assert before.task.status.state == TaskState.TASK_STATE_WORKING
+
+        canceled_task = Task()
+        canceled_task.CopyFrom(before.task)
+        canceled_task.status.state = TaskState.TASK_STATE_CANCELED
+        canceled_version = await store.save(
+            canceled_task, prev_version=before.version, context=ctx
+        )
+        assert canceled_version.is_after(before.version)
+
+        # Unblock the agent so its COMPLETED write hits CAS conflict in store.
+        agent.proceed.set()
+        await asyncio.wait_for(stream_task, timeout=5)
+
+        last = events[-1]
+        assert isinstance(last, Task)
+        assert last.status.state == TaskState.TASK_STATE_CANCELED
+
+        after = await store.get(task_id, ctx)
+        assert after is not None
+        assert after.task.status.state == TaskState.TASK_STATE_CANCELED
+        assert after.version == canceled_version
+    finally:
+        agent.proceed.set()
+        if not stream_task.done():
+            stream_task.cancel()
+            await asyncio.gather(stream_task, return_exceptions=True)
+        await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_cancel_after_interrupted_task_timeout_idle_release_cas() -> None:
+    """Cancelling after idle release takes the CAS store path on InMemoryTaskStore."""
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandler(
+        agent_executor=_InterruptingAgent(),
+        task_store=store,
+        agent_card=create_default_agent_card(),
+        interrupted_task_timeout=0.05,
+    )
+    ctx = create_server_call_context()
+    try:
+        task = await _send(handler, 'book a flight')
+        assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert await _wait_for_release(handler, task.id)
+        assert await handler._active_task_registry.get(task.id) is None
+
+        before = await store.get(task.id, ctx)
+        assert before is not None
+        assert before.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+        cancelled = await handler.on_cancel_task(
+            CancelTaskRequest(id=task.id), ctx
+        )
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+
+        after = await store.get(task.id, ctx)
+        assert after is not None
+        assert after.task.status.state == TaskState.TASK_STATE_CANCELED
+        assert after.version.is_after(before.version)
+
+        with pytest.raises(ConcurrentTaskModificationError):
+            await store.save(
+                before.task, prev_version=before.version, context=ctx
+            )
+
+        with pytest.raises(TaskNotCancelableError):
+            await handler.on_cancel_task(CancelTaskRequest(id=task.id), ctx)
+        with pytest.raises(UnsupportedOperationError, match='terminal state'):
+            await _send(handler, 'Friday', task)
+    finally:
+        await handler.aclose()

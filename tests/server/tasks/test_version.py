@@ -2,7 +2,7 @@
 
 import pytest
 
-from a2a.server.cluster import TaskVersion
+from a2a.server.tasks import TaskVersion
 
 
 def test_missing_is_missing() -> None:

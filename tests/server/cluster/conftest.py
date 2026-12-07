@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import threading
 
 from collections.abc import AsyncGenerator
 
@@ -9,129 +8,25 @@ import pytest
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
-from a2a.server.cluster import (
-    ConcurrentTaskModificationError,
-    StoredTask,
-    TaskEventStream,
-    TaskVersion,
-    VersionedEvent,
-    VersionedTaskStore,
-)
+from a2a.server.cluster import TaskEventStream, VersionedEvent
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
-from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.request_handlers.default_request_handler import (
     DefaultRequestHandler,
 )
-from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskVersion
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
-    ListTasksRequest,
-    ListTasksResponse,
     Message,
     Part,
     Role,
     SendMessageRequest,
-    Task,
     TaskState,
 )
-from a2a.utils.constants import TERMINAL_TASK_STATES
 
 
 # --- In-memory cluster doubles ----------------------------------------------
-
-
-class VersionedInMemoryTaskStore(VersionedTaskStore):
-    """`VersionedTaskStore` backed by in-process dictionaries.
-
-    Holds one integer version per (owner, task_id). `save` performs a
-    compare-and-swap against `prev_version` and raises
-    `ConcurrentTaskModificationError` on mismatch. Reads and list operations
-    delegate to a wrapped `InMemoryTaskStore` for the task data itself.
-    """
-
-    def __init__(
-        self, owner_resolver: OwnerResolver = resolve_user_scope
-    ) -> None:
-        self._owner_resolver = owner_resolver
-        self._store = InMemoryTaskStore()
-        # Maps owner to a mapping of task_id to its current integer version.
-        self._versions: dict[str, dict[str, int]] = {}
-        self._lock = threading.RLock()
-
-    def _current_version_locked(self, owner: str, task_id: str) -> int:
-        return self._versions.get(owner, {}).get(task_id, 0)
-
-    async def save(
-        self,
-        task: Task,
-        *,
-        event: Event | None,
-        prev: Task | None,
-        prev_version: TaskVersion,
-        context: ServerCallContext,
-    ) -> TaskVersion:
-        """Persists `task`, bumping its version, with a compare-and-swap.
-
-        Raises `ConcurrentTaskModificationError` if `prev_version` does not
-        match the currently stored version. `TaskVersion.MISSING` skips the
-        check; a write moving `task` to CANCELED overwrites a non-terminal
-        stored task without a version check, and raises when it is terminal
-        or absent.
-        """
-        del event, prev  # in-memory store keeps no event log
-        owner = self._owner_resolver(context)
-        with self._lock:
-            stored = self._current_version_locked(owner, task_id=task.id)
-            if task.status.state == TaskState.TASK_STATE_CANCELED:
-                current = await self._store.get(task.id, context)
-                if (
-                    current is None
-                    or current.status.state in TERMINAL_TASK_STATES
-                ):
-                    raise ConcurrentTaskModificationError(task.id)
-            elif not prev_version.is_missing:
-                if stored == 0:
-                    raise ConcurrentTaskModificationError(task.id)
-                if TaskVersion(stored) != prev_version:
-                    raise ConcurrentTaskModificationError(task.id)
-            new_version = stored + 1
-            await self._store.save(task, context)
-            self._versions.setdefault(owner, {})[task.id] = new_version
-            return TaskVersion(new_version)
-
-    async def get(
-        self, task_id: str, context: ServerCallContext
-    ) -> StoredTask | None:
-        """Returns the task with its current version, or None if absent."""
-        owner = self._owner_resolver(context)
-        with self._lock:
-            task = await self._store.get(task_id, context)
-            if task is None:
-                return None
-            stored = self._current_version_locked(owner, task_id)
-            return StoredTask(task, TaskVersion(stored))
-
-    async def list(
-        self,
-        params: ListTasksRequest,
-        context: ServerCallContext,
-    ) -> ListTasksResponse:
-        """Lists tasks via the wrapped in-memory store."""
-        return await self._store.list(params, context)
-
-    async def delete(self, task_id: str, context: ServerCallContext) -> None:
-        """Deletes a task and forgets its version."""
-        owner = self._owner_resolver(context)
-        with self._lock:
-            await self._store.delete(task_id, context)
-            owner_versions = self._versions.get(owner)
-            if owner_versions is not None:
-                owner_versions.pop(task_id, None)
-                if not owner_versions:
-                    del self._versions[owner]
 
 
 class InMemoryTaskEventStream(TaskEventStream):
@@ -235,7 +130,7 @@ async def drain(agen) -> None:  # noqa: ANN001
 
 
 async def wait_for_state(
-    store: VersionedTaskStore,
+    store: TaskStore,
     task_id: str,
     state: TaskState,
     context: ServerCallContext,
@@ -382,7 +277,7 @@ class InputRequiredThenCompleteAgent(AgentExecutor):
 
 
 def make_replica(
-    store: VersionedTaskStore,
+    store: TaskStore,
     stream: TaskEventStream,
     agent: AgentExecutor,
 ) -> DefaultRequestHandler:
@@ -399,9 +294,9 @@ def make_replica(
 
 
 @pytest.fixture
-def shared_store() -> VersionedInMemoryTaskStore:
-    """A versioned in-memory store shared across replicas in a test."""
-    return VersionedInMemoryTaskStore()
+def shared_store() -> InMemoryTaskStore:
+    """An in-memory task store shared across replicas in a test."""
+    return InMemoryTaskStore()
 
 
 @pytest.fixture

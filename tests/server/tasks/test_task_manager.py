@@ -4,9 +4,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from a2a.auth.user import User
-from a2a.server.cluster import VersionedTaskStore
 from a2a.server.context import ServerCallContext
-from a2a.server.tasks import TaskManager
+from a2a.server.tasks import StoredTask, TaskManager, TaskStore, TaskVersion
 from a2a.server.tasks.task_manager import append_artifact_to_task
 from a2a.types.a2a_pb2 import (
     Artifact,
@@ -59,7 +58,9 @@ MINIMAL_CONTEXT_ID = 'session-xyz'
 @pytest.fixture
 def mock_task_store() -> AsyncMock:
     """Fixture for a mock TaskStore."""
-    return AsyncMock()
+    store = AsyncMock(spec=TaskStore)
+    store.save.return_value = TaskVersion(1)
+    return store
 
 
 @pytest.fixture
@@ -95,7 +96,7 @@ async def test_get_task_existing(
 ) -> None:
     """Test getting an existing task."""
     expected_task = create_minimal_task()
-    mock_task_store.get.return_value = expected_task
+    mock_task_store.get.return_value = StoredTask(expected_task, TaskVersion(1))
     retrieved_task = await task_manager.get_task()
     assert retrieved_task == expected_task
     mock_task_store.get.assert_called_once_with(MINIMAL_TASK_ID, TEST_CONTEXT)
@@ -119,7 +120,13 @@ async def test_save_task_event_new_task(
     """Test saving a new task."""
     task = create_minimal_task()
     await task_manager.save_task_event(task)
-    mock_task_store.save.assert_called_once_with(task, TEST_CONTEXT)
+    mock_task_store.save.assert_called_once_with(
+        task,
+        event=task,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
 
 
 @pytest.mark.asyncio
@@ -128,7 +135,7 @@ async def test_save_task_event_status_update(
 ) -> None:
     """Test saving a status update for an existing task."""
     initial_task = create_minimal_task()
-    mock_task_store.get.return_value = initial_task
+    mock_task_store.get.return_value = StoredTask(initial_task, TaskVersion(1))
     new_status = TaskStatus(
         state=TaskState.TASK_STATE_WORKING,
         message=Message(
@@ -148,6 +155,10 @@ async def test_save_task_event_status_update(
     assert call_args is not None
     saved_task = call_args[0][0]
     assert saved_task.status.state == TaskState.TASK_STATE_WORKING
+    assert call_args.kwargs['event'] is event
+    assert call_args.kwargs['prev'] is None
+    assert call_args.kwargs['prev_version'] == TaskVersion(1)
+    assert call_args.kwargs['context'] is TEST_CONTEXT
 
 
 @pytest.mark.asyncio
@@ -156,7 +167,7 @@ async def test_save_task_event_artifact_update(
 ) -> None:
     """Test saving an artifact update for an existing task."""
     initial_task = create_minimal_task()
-    mock_task_store.get.return_value = initial_task
+    mock_task_store.get.return_value = StoredTask(initial_task, TaskVersion(1))
     new_artifact = Artifact(
         artifact_id='artifact-id',
         name='artifact1',
@@ -174,6 +185,10 @@ async def test_save_task_event_artifact_update(
     saved_task = call_args[0][0]
     assert len(saved_task.artifacts) == 1
     assert saved_task.artifacts[0].artifact_id == 'artifact-id'
+    assert call_args.kwargs['event'] is event
+    assert call_args.kwargs['prev'] is None
+    assert call_args.kwargs['prev_version'] == TaskVersion(1)
+    assert call_args.kwargs['context'] is TEST_CONTEXT
 
 
 @pytest.mark.asyncio
@@ -182,7 +197,7 @@ async def test_save_task_event_metadata_update(
 ) -> None:
     """Test saving an updated metadata for an existing task."""
     initial_task = create_minimal_task()
-    mock_task_store.get.return_value = initial_task
+    mock_task_store.get.return_value = StoredTask(initial_task, TaskVersion(1))
     new_metadata = {'meta_key_test': 'meta_value_test'}
 
     event = TaskStatusUpdateEvent(
@@ -222,7 +237,9 @@ async def test_save_task_event_failed_save_keeps_cached_task(
     event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
 ) -> None:
     """A rejected write leaves the cached task as it was last persisted."""
-    mock_task_store.get.return_value = create_minimal_task()
+    mock_task_store.get.return_value = StoredTask(
+        create_minimal_task(), TaskVersion(1)
+    )
     await task_manager.get_task()
     mock_task_store.save.side_effect = ConnectionError('connection lost')
 
@@ -238,7 +255,8 @@ async def test_save_task_event_failed_save_keeps_cached_task(
 @pytest.mark.asyncio
 async def test_save_task_event_passes_previous_task_as_prev() -> None:
     """A versioned store receives the task as it was before the event."""
-    store = AsyncMock(spec=VersionedTaskStore)
+    store = AsyncMock(spec=TaskStore)
+    store.save.return_value = TaskVersion(1)
     task_manager = TaskManager(
         task_id=MINIMAL_TASK_ID,
         context_id=MINIMAL_CONTEXT_ID,
@@ -259,6 +277,7 @@ async def test_save_task_event_passes_previous_task_as_prev() -> None:
     call = store.save.call_args
     assert call.args[0].status.state == TaskState.TASK_STATE_WORKING
     assert call.kwargs['prev'].status.state == TaskState.TASK_STATE_SUBMITTED
+    assert call.kwargs['prev_version'] == TaskVersion(1)
 
 
 @pytest.mark.asyncio
@@ -267,7 +286,7 @@ async def test_ensure_task_existing(
 ) -> None:
     """Test ensuring an existing task."""
     expected_task = create_minimal_task()
-    mock_task_store.get.return_value = expected_task
+    mock_task_store.get.return_value = StoredTask(expected_task, TaskVersion(1))
     event = TaskStatusUpdateEvent(
         task_id=MINIMAL_TASK_ID,
         context_id=MINIMAL_CONTEXT_ID,
@@ -300,7 +319,13 @@ async def test_ensure_task_nonexistent(
     assert new_task.id == 'new-task'
     assert new_task.context_id == 'some-context'
     assert new_task.status.state == TaskState.TASK_STATE_SUBMITTED
-    mock_task_store.save.assert_called_once_with(new_task, TEST_CONTEXT)
+    mock_task_store.save.assert_called_once_with(
+        new_task,
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
     assert task_manager_without_id.task_id == 'new-task'
     assert task_manager_without_id.context_id == 'some-context'
 
@@ -321,7 +346,13 @@ async def test_save_task(
     """Test saving a task."""
     task = create_minimal_task()
     await task_manager._save_task(task)  # type: ignore
-    mock_task_store.save.assert_called_once_with(task, TEST_CONTEXT)
+    mock_task_store.save.assert_called_once_with(
+        task,
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
 
 
 @pytest.mark.asyncio
@@ -359,7 +390,13 @@ async def test_save_task_event_new_task_no_task_id(
         status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
     )
     await task_manager_without_id.save_task_event(task)
-    mock_task_store.save.assert_called_once_with(task, TEST_CONTEXT)
+    mock_task_store.save.assert_called_once_with(
+        task,
+        event=task,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
     assert task_manager_without_id.task_id == 'new-task-id'
     assert task_manager_without_id.context_id == 'some-context'
     # initial submit should be updated to working

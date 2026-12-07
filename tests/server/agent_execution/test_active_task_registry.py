@@ -11,7 +11,7 @@ from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import EventQueue
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks import InMemoryTaskStore, TaskVersion
 from a2a.types.a2a_pb2 import Task, TaskState, TaskStatus
 from a2a.utils.errors import TaskNotFoundError
 
@@ -150,7 +150,8 @@ async def test_get_or_create_cache_hit_is_owner_scoped():
             id='task-1',
             status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
         ),
-        alice,
+        prev_version=TaskVersion.MISSING,
+        context=alice,
     )
     active = await registry.get_or_create(
         'task-1', call_context=alice, create_task_if_missing=True

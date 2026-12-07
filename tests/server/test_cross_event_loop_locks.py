@@ -11,7 +11,7 @@ from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.tasks.inmemory_push_notification_config_store import (
     InMemoryPushNotificationConfigStore,
 )
-from a2a.server.tasks.inmemory_task_store import _InMemoryTaskStoreImpl
+from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 
 
 _RLOCK_TYPE = type(threading.RLock())
@@ -63,7 +63,7 @@ def test_active_task_registry_lock_is_threading_lock() -> None:
 
 
 def test_inmemory_task_store_lock_is_threading_lock() -> None:
-    store = _InMemoryTaskStoreImpl()
+    store = InMemoryTaskStore()
     assert not isinstance(store.lock, asyncio.Lock)
     assert isinstance(store.lock, _RLOCK_TYPE)
 
@@ -127,7 +127,7 @@ def _acquire_release(lock) -> None:
 
 
 def test_task_store_lock_contended_across_loops(two_loops) -> None:
-    _contended_acquire(_InMemoryTaskStoreImpl().lock, two_loops)
+    _contended_acquire(InMemoryTaskStore().lock, two_loops)
 
 
 def test_active_task_registry_lock_contended_across_loops(two_loops) -> None:

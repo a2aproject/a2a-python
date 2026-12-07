@@ -206,9 +206,8 @@ class PushNotificationConfigModel(PushNotificationConfigMixin, Base):
 class TaskEventMixin:
     """Mixin providing columns for an append-only task-event log.
 
-    Written transactionally with the task row by the clustered
-    `VersionedTaskStore` and read by `DatabaseTaskEventStream`. Only used by
-    `a2a.server.cluster`; unused by the default single-process stores.
+    Written transactionally with the task row by `DatabaseTaskStore` when
+    `record_events=True` and read by `DatabaseTaskEventStream`.
     """
 
     seq: Mapped[int] = mapped_column(

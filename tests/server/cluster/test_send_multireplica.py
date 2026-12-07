@@ -2,14 +2,17 @@ import asyncio
 
 import pytest
 
-from a2a.server.cluster import ConcurrentTaskModificationError, TaskVersion
+from a2a.server.tasks import (
+    ConcurrentTaskModificationError,
+    InMemoryTaskStore,
+    TaskVersion,
+)
 from a2a.types.a2a_pb2 import Role, Task, TaskState
 from a2a.utils.errors import InternalError
 
 from .conftest import (
     CompletingAgent,
     InputRequiredThenCompleteAgent,
-    VersionedInMemoryTaskStore,
     build_send_request,
     make_replica,
 )
@@ -114,7 +117,7 @@ async def test_stale_version_save_raises_conflict_directly(
         await handler.aclose()
 
 
-class _ContendedStore(VersionedInMemoryTaskStore):
+class _ContendedStore(InMemoryTaskStore):
     """Rejects every save while `contended` is set, as if other replicas kept
     writing the task."""
 

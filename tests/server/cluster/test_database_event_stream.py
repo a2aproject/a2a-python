@@ -17,12 +17,11 @@ from _pytest.mark.structures import ParameterSet
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.auth.user import User
-from a2a.server.cluster import TaskVersion, VersionedEvent
+from a2a.server.cluster import VersionedEvent
 from a2a.server.cluster.database_event_stream import (
     DatabaseTaskEventStream,
     stream_response_to_event,
 )
-from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.cluster.event_stream import (
     TaskEventStream,
     _stream_accepts_context,
@@ -30,6 +29,7 @@ from a2a.server.cluster.event_stream import (
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
 from a2a.server.owner_resolver import resolve_user_scope
+from a2a.server.tasks import DatabaseTaskStore, TaskVersion
 from a2a.types.a2a_pb2 import (
     Message,
     Part,
@@ -255,9 +255,7 @@ async def test_stream_delivers_events_written_by_store(db_url: str) -> None:
     _enforce_sqlite_foreign_keys(store_engine)
     _enforce_sqlite_foreign_keys(stream_engine)
     try:
-        store = VersionedDatabaseTaskStore(
-            engine=store_engine, create_table=False
-        )
+        store = DatabaseTaskStore(engine=store_engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=stream_engine, create_table=False, poll_interval_s=0.05
         )
@@ -320,9 +318,7 @@ async def test_owner_context_succeeds_on_all_methods(db_url: str) -> None:
     _enforce_sqlite_foreign_keys(store_engine)
     _enforce_sqlite_foreign_keys(stream_engine)
     try:
-        store = VersionedDatabaseTaskStore(
-            engine=store_engine, create_table=False
-        )
+        store = DatabaseTaskStore(engine=store_engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=stream_engine,
             create_table=False,
@@ -372,9 +368,7 @@ async def test_other_owner_context_does_not_receive_events(db_url: str) -> None:
     _enforce_sqlite_foreign_keys(store_engine)
     _enforce_sqlite_foreign_keys(stream_engine)
     try:
-        store = VersionedDatabaseTaskStore(
-            engine=store_engine, create_table=False
-        )
+        store = DatabaseTaskStore(engine=store_engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=stream_engine,
             create_table=False,

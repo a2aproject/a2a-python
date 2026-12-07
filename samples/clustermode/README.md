@@ -7,7 +7,7 @@ work regardless of which replica a request lands on — no sticky routing needed
 
 ## What it shows
 
-- **Shared, versioned task store** (`VersionedDatabaseTaskStore`) — concurrent
+- **Shared, versioned task store** (`DatabaseTaskStore`) — concurrent
   writes across replicas are serialized by optimistic concurrency (CAS); no lost
   updates.
 - **Shared event stream** (`DatabaseTaskEventStream`) — a subscription on one replica
@@ -58,12 +58,12 @@ OK: one task was started, observed, and cancelled across three different replica
 ## How it maps to the API
 
 Every replica builds its handler the same way — the only multi-server-specific
-part is passing a shared `event_stream` and a shared `VersionedTaskStore`:
+part is passing a shared `event_stream` and a shared `DatabaseTaskStore`:
 
 ```python
 handler = DefaultRequestHandler(
     agent_executor=SlowEchoAgent(...),
-    task_store=VersionedDatabaseTaskStore(engine=..., create_table=False),
+    task_store=DatabaseTaskStore(engine=..., create_table=False),
     agent_card=agent_card,
     event_stream=DatabaseTaskEventStream(engine=..., create_table=False),
 )

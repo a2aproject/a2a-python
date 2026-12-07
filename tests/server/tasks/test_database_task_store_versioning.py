@@ -1,4 +1,4 @@
-"""Tests for `VersionedDatabaseTaskStore` (CAS over SQLAlchemy)."""
+"""Tests for `DatabaseTaskStore` (CAS over SQLAlchemy)."""
 
 import asyncio
 import os
@@ -15,21 +15,23 @@ from _pytest.mark.structures import ParameterSet
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.auth.user import User
-from a2a.server.cluster import (
-    ConcurrentTaskModificationError,
-    TaskVersion,
-    VersionedTaskStore,
-)
-from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
+from a2a.server.tasks import (
+    ConcurrentTaskModificationError,
+    DatabaseTaskStore,
+    StoredTask,
+    TaskStore,
+    TaskVersion,
+)
 from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     Task,
     TaskState,
     TaskStatus,
+    TaskStatusUpdateEvent,
 )
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -117,7 +119,7 @@ def create_task(
 @pytest_asyncio.fixture(params=DB_CONFIGS)
 async def versioned_store(
     request,
-) -> AsyncGenerator[VersionedDatabaseTaskStore, None]:
+) -> AsyncGenerator[DatabaseTaskStore, None]:
     db_url, dialect_name = request.param
     if db_url is None:
         pytest.skip(f'DSN for {dialect_name} not set in environment variables.')
@@ -127,7 +129,7 @@ async def versioned_store(
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        store = DatabaseTaskStore(engine=engine, create_table=False)
         await store.initialize()
         yield store
     finally:
@@ -139,7 +141,7 @@ async def versioned_store(
 @pytest_asyncio.fixture(params=DB_CONFIGS)
 async def uninitialized_store(
     request,
-) -> AsyncGenerator[VersionedDatabaseTaskStore, None]:
+) -> AsyncGenerator[DatabaseTaskStore, None]:
     """A store that creates its tables lazily, without `initialize()`."""
     db_url, dialect_name = request.param
     if db_url is None:
@@ -147,7 +149,7 @@ async def uninitialized_store(
     engine = create_async_engine(db_url)
     _enforce_sqlite_foreign_keys(engine)
     try:
-        yield VersionedDatabaseTaskStore(engine=engine, create_table=True)
+        yield DatabaseTaskStore(engine=engine, create_table=True)
     finally:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
@@ -155,24 +157,15 @@ async def uninitialized_store(
 
 
 @pytest.mark.asyncio
-async def test_is_a_versioned_task_store(
-    versioned_store: VersionedDatabaseTaskStore,
+async def test_is_a_task_store(
+    versioned_store: DatabaseTaskStore,
 ) -> None:
-    assert isinstance(versioned_store, VersionedTaskStore)
-
-
-@pytest.mark.asyncio
-async def test_as_task_store_exposes_underlying_store(
-    versioned_store: VersionedDatabaseTaskStore,
-) -> None:
-    from a2a.server.tasks.task_store import TaskStore
-
-    assert isinstance(versioned_store.as_task_store, TaskStore)
+    assert isinstance(versioned_store, TaskStore)
 
 
 @pytest.mark.asyncio
 async def test_non_integer_version_on_update_raises_type_error(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     await versioned_store.save(
         create_task(),
@@ -194,14 +187,14 @@ async def test_non_integer_version_on_update_raises_type_error(
 
 @pytest.mark.asyncio
 async def test_get_missing_returns_none(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     assert await versioned_store.get('nope', TEST_CONTEXT) is None
 
 
 @pytest.mark.asyncio
 async def test_first_save_then_get(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     task = create_task()
     v1 = await versioned_store.save(
@@ -214,14 +207,14 @@ async def test_first_save_then_get(
     assert not v1.is_missing
 
     stored = await versioned_store.get('task-abc', TEST_CONTEXT)
-    assert stored is not None
+    assert isinstance(stored, StoredTask)
     assert stored.task.id == 'task-abc'
     assert stored.version == v1
 
 
 @pytest.mark.asyncio
 async def test_update_with_matching_version_succeeds(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(),
@@ -246,7 +239,7 @@ async def test_update_with_matching_version_succeeds(
 
 @pytest.mark.asyncio
 async def test_stale_update_raises_conflict(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(),
@@ -280,7 +273,7 @@ async def test_stale_update_raises_conflict(
 
 @pytest.mark.asyncio
 async def test_concurrent_first_insert_one_wins(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     # First insert succeeds.
     await versioned_store.save(
@@ -304,7 +297,7 @@ async def test_concurrent_first_insert_one_wins(
 
 @pytest.mark.asyncio
 async def test_delete_removes_task(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(),
@@ -320,7 +313,7 @@ async def test_delete_removes_task(
 
 @pytest.mark.asyncio
 async def test_list_returns_saved_tasks(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     for i in range(3):
         await versioned_store.save(
@@ -336,7 +329,7 @@ async def test_list_returns_saved_tasks(
 
 @pytest.mark.asyncio
 async def test_save_retries_transient_operational_error(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     """A transient OperationalError on write is retried, not surfaced."""
     from unittest import mock
@@ -381,7 +374,7 @@ class _DriverError(Exception):
     ids=['deadlock', 'serialization', 'other'],
 )
 async def test_save_retries_only_transient_postgres_errors(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
     sqlstate: str,
     expected_calls: int,
 ) -> None:
@@ -422,7 +415,7 @@ async def test_save_retries_only_transient_postgres_errors(
 
 @pytest.mark.asyncio
 async def test_save_raises_after_exhausting_retries(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     """Persistent OperationalError surfaces after exactly `max_attempts` tries."""
     from unittest import mock
@@ -431,8 +424,8 @@ async def test_save_raises_after_exhausting_retries(
 
     # A store tuned to two attempts with no backoff, so the loop is bounded by
     # max_attempts (not retries after the first) and the test does not sleep.
-    store = VersionedDatabaseTaskStore(
-        engine=versioned_store._db.engine,  # noqa: SLF001
+    store = DatabaseTaskStore(
+        engine=versioned_store.engine,  # noqa: SLF001
         create_table=False,
         max_attempts=2,
         retry_delay_s=0.0,
@@ -460,7 +453,7 @@ async def test_save_raises_after_exhausting_retries(
 
 @pytest.mark.asyncio
 async def test_get_retries_transient_operational_error(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     """A transient OperationalError on read is retried, not surfaced."""
     from unittest import mock
@@ -495,7 +488,7 @@ async def test_get_retries_transient_operational_error(
 
 @pytest.mark.asyncio
 async def test_get_raises_after_exhausting_retries(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     """Read surfaces the error after exactly `max_attempts` tries."""
     from unittest import mock
@@ -504,8 +497,8 @@ async def test_get_raises_after_exhausting_retries(
 
     # As with the write path, bound the read loop to two attempts with no
     # backoff so the count is asserted and no real sleep occurs.
-    store = VersionedDatabaseTaskStore(
-        engine=versioned_store._db.engine,  # noqa: SLF001
+    store = DatabaseTaskStore(
+        engine=versioned_store.engine,  # noqa: SLF001
         create_table=False,
         max_attempts=2,
         retry_delay_s=0.0,
@@ -527,7 +520,7 @@ async def test_get_raises_after_exhausting_retries(
 
 @pytest.mark.asyncio
 async def test_retry_defaults(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     """The shipped retry budget defaults are 5 attempts / 0.02s backoff."""
     assert versioned_store._max_attempts == 5  # noqa: SLF001
@@ -536,7 +529,7 @@ async def test_retry_defaults(
 
 @pytest.mark.asyncio
 async def test_cancel_overwrites_without_version_match(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_SUBMITTED),
@@ -566,7 +559,7 @@ async def test_cancel_overwrites_without_version_match(
 
 @pytest.mark.asyncio
 async def test_cancel_on_terminal_task_raises(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_COMPLETED),
@@ -587,7 +580,7 @@ async def test_cancel_on_terminal_task_raises(
 
 @pytest.mark.asyncio
 async def test_cancel_absent_task_raises(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     with pytest.raises(ConcurrentTaskModificationError):
         await versioned_store.save(
@@ -601,13 +594,17 @@ async def test_cancel_absent_task_raises(
 
 @pytest.mark.asyncio
 async def test_adopts_task_written_by_plain_store(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
-    # A task row with no version side-table row (e.g. written by the plain
-    # store) reads back as MISSING and is adopted on the next versioned save.
-    await versioned_store.as_task_store.save(
-        create_task(state=TaskState.TASK_STATE_SUBMITTED), TEST_CONTEXT
-    )
+    # A task row with no version side-table row (e.g. written by a legacy
+    # unversioned store) reads back as MISSING and is adopted on the next save.
+    owner = versioned_store.owner_resolver(TEST_CONTEXT)
+    async with versioned_store.async_session_maker.begin() as session:
+        await session.merge(
+            versioned_store._to_orm(  # noqa: SLF001
+                create_task(state=TaskState.TASK_STATE_SUBMITTED), owner
+            )
+        )
     stored = await versioned_store.get('task-abc', TEST_CONTEXT)
     assert stored is not None
     assert stored.version.is_missing
@@ -627,7 +624,7 @@ async def test_adopts_task_written_by_plain_store(
 
 @pytest.mark.asyncio
 async def test_concurrent_first_writer_conflicts(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_SUBMITTED),
@@ -648,7 +645,7 @@ async def test_concurrent_first_writer_conflicts(
 
 @pytest.mark.asyncio
 async def test_delete_removes_version_row(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_SUBMITTED),
@@ -674,14 +671,14 @@ async def test_delete_removes_version_row(
 
 @pytest.mark.asyncio
 async def test_get_without_initialize_creates_tables(
-    uninitialized_store: VersionedDatabaseTaskStore,
+    uninitialized_store: DatabaseTaskStore,
 ) -> None:
     assert await uninitialized_store.get('task-abc', TEST_CONTEXT) is None
 
 
 @pytest.mark.asyncio
 async def test_delete_without_initialize_creates_tables(
-    uninitialized_store: VersionedDatabaseTaskStore,
+    uninitialized_store: DatabaseTaskStore,
 ) -> None:
     await uninitialized_store.delete('task-abc', TEST_CONTEXT)
     assert await uninitialized_store.get('task-abc', TEST_CONTEXT) is None
@@ -689,7 +686,7 @@ async def test_delete_without_initialize_creates_tables(
 
 @pytest.mark.asyncio
 async def test_versions_count_writes(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
     v1 = await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_SUBMITTED),
@@ -721,11 +718,15 @@ async def test_versions_count_writes(
 
 @pytest.mark.asyncio
 async def test_cancel_of_adopted_task_starts_at_version_one(
-    versioned_store: VersionedDatabaseTaskStore,
+    versioned_store: DatabaseTaskStore,
 ) -> None:
-    await versioned_store.as_task_store.save(
-        create_task(state=TaskState.TASK_STATE_WORKING), TEST_CONTEXT
-    )
+    owner = versioned_store.owner_resolver(TEST_CONTEXT)
+    async with versioned_store.async_session_maker.begin() as session:
+        await session.merge(
+            versioned_store._to_orm(  # noqa: SLF001
+                create_task(state=TaskState.TASK_STATE_WORKING), owner
+            )
+        )
     version = await versioned_store.save(
         create_task(state=TaskState.TASK_STATE_CANCELED),
         event=None,
@@ -755,12 +756,8 @@ async def test_cancel_racing_save_does_not_deadlock(
     try:
         async with engine_a.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
-        store_a = VersionedDatabaseTaskStore(
-            engine=engine_a, create_table=False
-        )
-        store_b = VersionedDatabaseTaskStore(
-            engine=engine_b, create_table=False
-        )
+        store_a = DatabaseTaskStore(engine=engine_a, create_table=False)
+        store_b = DatabaseTaskStore(engine=engine_b, create_table=False)
         v1 = await store_a.save(
             create_task(state=TaskState.TASK_STATE_WORKING),
             event=None,
@@ -820,3 +817,128 @@ async def test_cancel_racing_save_does_not_deadlock(
             await conn.run_sync(Base.metadata.drop_all)
         await engine_a.dispose()
         await engine_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_record_events_false_does_not_write_task_events(
+    versioned_store: DatabaseTaskStore,
+) -> None:
+    """When record_events=False, saving with an event skips `task_events`."""
+    store = DatabaseTaskStore(
+        engine=versioned_store.engine,
+        create_table=False,
+        record_events=False,
+    )
+    event = TaskStatusUpdateEvent(
+        task_id='task-abc',
+        context_id='session-xyz',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    v1 = await store.save(
+        create_task(state=TaskState.TASK_STATE_WORKING),
+        event=event,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    assert v1 == TaskVersion(1)
+
+    async with store.async_session_maker() as session:
+        events = (
+            (await session.execute(select(store._event_model)))  # noqa: SLF001
+            .scalars()
+            .all()
+        )
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_task_versions_events_and_tasks_atomically(
+    versioned_store: DatabaseTaskStore,
+) -> None:
+    """delete() removes rows from `task_versions`, `task_events`, and `tasks`."""
+    event1 = TaskStatusUpdateEvent(
+        task_id='task-abc',
+        context_id='session-xyz',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+    )
+    v1 = await versioned_store.save(
+        create_task(state=TaskState.TASK_STATE_SUBMITTED),
+        event=event1,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    event2 = TaskStatusUpdateEvent(
+        task_id='task-abc',
+        context_id='session-xyz',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    await versioned_store.save(
+        create_task(state=TaskState.TASK_STATE_WORKING),
+        event=event2,
+        prev=None,
+        prev_version=v1,
+        context=TEST_CONTEXT,
+    )
+
+    async with versioned_store.async_session_maker() as session:
+        assert (
+            len(
+                (await session.execute(select(versioned_store.task_model)))
+                .scalars()
+                .all()
+            )
+            == 1
+        )
+        assert (
+            len(
+                (
+                    await session.execute(
+                        select(versioned_store._version_model)  # noqa: SLF001
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            == 1
+        )
+        assert (
+            len(
+                (
+                    await session.execute(
+                        select(versioned_store._event_model)  # noqa: SLF001
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            == 2
+        )
+
+    await versioned_store.delete('task-abc', TEST_CONTEXT)
+
+    async with versioned_store.async_session_maker() as session:
+        assert (
+            (await session.execute(select(versioned_store.task_model)))
+            .scalars()
+            .all()
+        ) == []
+        assert (
+            (
+                await session.execute(
+                    select(versioned_store._version_model)  # noqa: SLF001
+                )
+            )
+            .scalars()
+            .all()
+        ) == []
+        assert (
+            (
+                await session.execute(
+                    select(versioned_store._event_model)  # noqa: SLF001
+                )
+            )
+            .scalars()
+            .all()
+        ) == []

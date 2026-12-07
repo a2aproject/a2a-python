@@ -24,10 +24,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
-from a2a.server.cluster import VersionedDatabaseTaskStore
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.events.event_queue import EventQueue
 from a2a.server.models import Base
+from a2a.server.tasks import DatabaseTaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types import (
     AgentCapabilities,
@@ -71,7 +71,7 @@ async def init_schema(dsn: str) -> None:
 
 def build_cluster_backends(
     dsn: str,
-) -> tuple[VersionedDatabaseTaskStore, DatabaseTaskEventStream]:
+) -> tuple[DatabaseTaskStore, DatabaseTaskEventStream]:
     """Builds a versioned store + event stream over the shared database.
 
     Each replica calls this with the same DSN. `create_table=False` because
@@ -79,7 +79,7 @@ def build_cluster_backends(
     """
     store_engine = create_async_engine(dsn)
     stream_engine = create_async_engine(dsn)
-    store = VersionedDatabaseTaskStore(engine=store_engine, create_table=False)
+    store = DatabaseTaskStore(engine=store_engine, create_table=False)
     stream = DatabaseTaskEventStream(
         engine=stream_engine, create_table=False, poll_interval_s=0.2
     )

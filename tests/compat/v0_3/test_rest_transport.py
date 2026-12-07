@@ -15,6 +15,7 @@ from a2a.server.routes import create_rest_routes
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
+    TaskVersion,
 )
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -1011,7 +1012,8 @@ class TestCompatRestTransportPathEncoding:
                 context_id='c1',
                 status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
             ),
-            ServerCallContext(),
+            prev_version=TaskVersion.MISSING,
+            context=ServerCallContext(),
         )
         agent_card = AgentCard(
             capabilities=AgentCapabilities(push_notifications=True)

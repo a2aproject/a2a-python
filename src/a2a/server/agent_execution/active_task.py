@@ -61,7 +61,6 @@ from a2a.server.cluster.event_stream import (
     VersionedEvent,
     _stream_accepts_context,
 )
-from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.events.event_queue import (
     AsyncQueue,
     Event,
@@ -70,6 +69,7 @@ from a2a.server.events.event_queue import (
     create_async_queue,
 )
 from a2a.server.tasks import PushNotificationEvent
+from a2a.server.tasks.task_store import ConcurrentTaskModificationError
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,

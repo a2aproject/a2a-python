@@ -4,9 +4,13 @@ import pytest
 
 from a2a import plugins
 from a2a.plugins import TaskEventInfo, TaskObserverPlugin
-from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.context import ServerCallContext
-from a2a.server.tasks import InMemoryTaskStore, TaskManager
+from a2a.server.tasks import (
+    ConcurrentTaskModificationError,
+    InMemoryTaskStore,
+    TaskManager,
+    TaskVersion,
+)
 from a2a.types.a2a_pb2 import (
     Artifact,
     Part,
@@ -84,7 +88,8 @@ async def test_from_state_comes_from_existing_task_in_store():
             context_id='c-1',
             status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
         ),
-        context,
+        prev_version=TaskVersion.MISSING,
+        context=context,
     )
     collect = Collect()
     tm = manager(store, collect)
@@ -118,7 +123,8 @@ async def test_get_task_and_invalidate_refresh_persisted_state():
             context_id='c-1',
             status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
         ),
-        context,
+        prev_version=TaskVersion(1),
+        context=context,
     )
     tm.invalidate()
     assert (await tm.get_task()).status.state == TaskState.TASK_STATE_WORKING
@@ -135,7 +141,7 @@ async def test_failed_write_reports_nothing():
     collect = Collect()
     store = InMemoryTaskStore()
     tm = manager(store, collect)
-    tm._versioned_store.save = AsyncMock(
+    tm.task_store.save = AsyncMock(
         side_effect=ConcurrentTaskModificationError('stale')
     )
 

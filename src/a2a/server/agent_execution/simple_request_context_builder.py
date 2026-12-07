@@ -66,13 +66,13 @@ class SimpleRequestContextBuilder(RequestContextBuilder):
             and params
             and params.message.reference_task_ids
         ):
-            tasks = await asyncio.gather(
+            stored_tasks = await asyncio.gather(
                 *[
                     self._task_store.get(task_id, context)
                     for task_id in params.message.reference_task_ids
                 ]
             )
-            related_tasks = [x for x in tasks if x is not None]
+            related_tasks = [x.task for x in stored_tasks if x is not None]
 
         return RequestContext(
             call_context=context,

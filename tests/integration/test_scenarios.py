@@ -26,6 +26,7 @@ from a2a.server.request_handlers import (
 )
 from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.rest_routes import create_rest_routes
+from a2a.server.tasks import TaskVersion
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.types import a2a_pb2_grpc
 from a2a.types.a2a_pb2 import (
@@ -323,7 +324,8 @@ async def test_scenario_1_cancel_terminal_task(
         Task(
             id=task_id, status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED)
         ),
-        ServerCallContext(user=MockUser()),
+        prev_version=TaskVersion.MISSING,
+        context=ServerCallContext(user=MockUser()),
     )
     with pytest.raises(TaskNotCancelableError):
         await client.cancel_task(CancelTaskRequest(id=task_id))
