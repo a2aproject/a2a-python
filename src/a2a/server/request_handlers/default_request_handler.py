@@ -72,7 +72,6 @@ from a2a.utils.task import (
     validate_history_length,
     validate_page_size,
 )
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 if TYPE_CHECKING:
@@ -94,7 +93,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@trace_class(kind=SpanKind.SERVER)
 class DefaultRequestHandler(RequestHandler):
     """Default request handler for all incoming requests.
 

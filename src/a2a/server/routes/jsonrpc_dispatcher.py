@@ -48,7 +48,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.telemetry import SpanKind, trace_class
 from a2a.utils.versions import resolve_requested_version
 
 
@@ -99,7 +98,6 @@ else:
         HTTP_413_CONTENT_TOO_LARGE = Any
 
 
-@trace_class(kind=SpanKind.SERVER)
 class JsonRpcDispatcher:
     """Base class for A2A JSONRPC applications.
 

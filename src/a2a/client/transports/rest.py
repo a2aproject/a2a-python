@@ -40,7 +40,6 @@ from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError, Request
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 from a2a.utils.errors import A2A_REASON_TO_ERROR, MethodNotFoundError
 from a2a.utils.proto_utils import parse_lenient
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -98,7 +97,6 @@ def _quote_id(value: str) -> str:
     return quote(value, safe='')
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class RestTransport(ClientTransport):
     """A REST transport for the A2A client."""
 

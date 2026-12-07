@@ -8,8 +8,8 @@ import sys
 
 # Modules under each list MUST be importable with only that profile's
 # extras installed -- no leakage from other extras (grpc, http-server,
-# sql, signing, telemetry, vertex, etc.). Modules that require
-# optional extras must use try/except ImportError guards internally.
+# sql, signing, telemetry, etc.). Modules that require optional extras
+# must use try/except ImportError guards internally.
 CORE_MODULES = [
     'a2a',
     'a2a.client',
@@ -71,8 +71,9 @@ GRPC_MODULES = [
     'a2a.compat.v0_3.grpc_transport',
 ]
 
+# Add 'a2a.plugins.otel' once #1536 (OpenTelemetryPlugin) merges from main.
 TELEMETRY_MODULES = [
-    'a2a.utils.telemetry',
+    'opentelemetry.trace',
 ]
 
 SQL_MODULES = [
@@ -123,6 +124,12 @@ def main(argv: list[str]) -> int:
         print('\nFAILED imports:')
         for failure in import_failures:
             print(f'  - {failure}')
+        return 1
+
+    if profile == 'base' and 'opentelemetry' in sys.modules:
+        print(
+            '\nFAILED leakage check: opentelemetry was imported by base profile.'
+        )
         return 1
 
     print('\nAll modules imported successfully.')

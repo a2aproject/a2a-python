@@ -39,7 +39,6 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
-from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
@@ -49,7 +48,6 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
 }
 
 
-@trace_class(kind=SpanKind.CLIENT)
 class CompatJsonRpcTransport(ClientTransport):
     """A backward compatible JSON-RPC transport for A2A v0.3."""
 
