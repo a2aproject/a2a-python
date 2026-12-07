@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import json
 import threading
 import unittest
 
@@ -23,10 +24,20 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
 )
 from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.constants import A2A_JSON_MEDIA_TYPE
 from google.protobuf.json_format import MessageToDict
 
 
 pytestmark = pytest.mark.httpx2
+
+
+def _expected_push_bytes(response: StreamResponse) -> bytes:
+    return json.dumps(
+        MessageToDict(response),
+        separators=(',', ':'),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode('utf-8')
 
 
 # Suppress logging for cleaner test output, can be enabled for debugging
@@ -262,8 +273,12 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         called_args, called_kwargs = self.mock_httpx_client.post.call_args
         self.assertEqual(called_args[0], config.url)
         self.assertEqual(
-            called_kwargs['json'],
+            json.loads(called_kwargs['content']),
             MessageToDict(StreamResponse(task=task_data)),
+        )
+        self.assertEqual(
+            called_kwargs['headers'],
+            {'Content-Type': A2A_JSON_MEDIA_TYPE},
         )
         self.assertNotIn(
             'auth', called_kwargs
@@ -289,12 +304,15 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         called_args, called_kwargs = self.mock_httpx_client.post.call_args
         self.assertEqual(called_args[0], config.url)
         self.assertEqual(
-            called_kwargs['json'],
+            json.loads(called_kwargs['content']),
             MessageToDict(StreamResponse(task=task_data)),
         )
         self.assertEqual(
             called_kwargs['headers'],
-            {'X-A2A-Notification-Token': 'unique_token'},
+            {
+                'Content-Type': A2A_JSON_MEDIA_TYPE,
+                'X-A2A-Notification-Token': 'unique_token',
+            },
         )
         self.assertNotIn(
             'auth', called_kwargs
@@ -389,7 +407,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         called_args, called_kwargs = self.mock_httpx_client.post.call_args
         self.assertEqual(called_args[0], config.url)
         self.assertEqual(
-            called_kwargs['json'],
+            json.loads(called_kwargs['content']),
             MessageToDict(StreamResponse(task=task_data)),
         )
         self.assertNotIn(
@@ -651,10 +669,13 @@ class TestPushNotificationDispatchAcrossOwners(
         )
         self.mock_httpx_client.post.assert_awaited_once_with(
             'http://alice.example.com/cb',
-            json=MessageToDict(
+            content=_expected_push_bytes(
                 StreamResponse(task=_create_sample_task(task_id='shared-task'))
             ),
-            headers={'X-A2A-Notification-Token': 'alice-token'},
+            headers={
+                'Content-Type': A2A_JSON_MEDIA_TYPE,
+                'X-A2A-Notification-Token': 'alice-token',
+            },
         )
 
     async def test_cross_user_dispatch_alice_registers_bob_triggers(
@@ -683,10 +704,13 @@ class TestPushNotificationDispatchAcrossOwners(
 
         self.mock_httpx_client.post.assert_awaited_once_with(
             'http://alice.example.com/cb',
-            json=MessageToDict(
+            content=_expected_push_bytes(
                 StreamResponse(task=_create_sample_task(task_id='collab-task'))
             ),
-            headers={'X-A2A-Notification-Token': 'alice-token'},
+            headers={
+                'Content-Type': A2A_JSON_MEDIA_TYPE,
+                'X-A2A-Notification-Token': 'alice-token',
+            },
         )
 
 
