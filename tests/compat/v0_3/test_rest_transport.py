@@ -876,6 +876,88 @@ async def test_compat_rest_transport_get_task_with_history(transport):
     assert response == expected_response
 
 
+# v0.3 reads history_length=0 as unlimited, so the agent sends the whole
+# history back. A v1.0 caller asking for 0 still has to get none.
+_HISTORY_CASES = [
+    (None, ['m0', 'm1', 'm2']),
+    (0, []),
+    (1, ['m2']),
+    (3, ['m0', 'm1', 'm2']),
+    (5, ['m0', 'm1', 'm2']),
+]
+
+_V03_TASK_WITH_HISTORY = {
+    'id': 'task-123',
+    'contextId': 'ctx-456',
+    'status': {'state': 'TASK_STATE_WORKING'},
+    'history': [{'messageId': f'm{i}', 'role': 'ROLE_USER'} for i in range(3)],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_get_task_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_execute_request(method, path, context=None, params=None):
+        assert params.get('historyLength') == history_length
+        return _V03_TASK_WITH_HISTORY
+
+    transport._execute_request = mock_execute_request
+
+    req = GetTaskRequest(id='task-123', history_length=history_length)
+    response = await transport.get_task(req)
+
+    assert [m.message_id for m in response.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_send_message_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_execute_request(method, path, context=None, json=None):
+        return {'task': _V03_TASK_WITH_HISTORY}
+
+    transport._execute_request = mock_execute_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    response = await transport.send_message(req)
+
+    assert [m.message_id for m in response.task.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_send_message_streaming_history_length(
+    transport, history_length, expected_ids
+):
+    reply = StreamResponse(
+        message=Message(message_id='reply', role=Role.ROLE_AGENT)
+    )
+
+    async def mock_send_stream_request(*args, **kwargs):
+        task = Task(id='task-123')
+        for i in range(3):
+            task.history.add(message_id=f'm{i}', role=Role.ROLE_USER)
+        yield StreamResponse(task=task)
+        yield reply
+
+    transport._send_stream_request = mock_send_stream_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    events = [event async for event in transport.send_message_streaming(req)]
+
+    assert [m.message_id for m in events[0].task.history] == expected_ids
+    assert events[1] == reply
+
+
 def test_compat_rest_transport_handle_http_error_invalid_error_type(transport):
     mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
