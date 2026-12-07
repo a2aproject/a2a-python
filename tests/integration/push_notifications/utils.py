@@ -16,9 +16,9 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def run_server(app, host, port) -> None:
-    """Runs a uvicorn server."""
-    uvicorn.run(app, host=host, port=port, log_level='warning')
+def run_server(app_factory, host, port) -> None:
+    """Builds the application and runs it in a uvicorn server."""
+    uvicorn.run(app_factory(), host=host, port=port, log_level='warning')
 
 
 def wait_for_server_ready(
@@ -39,13 +39,13 @@ def wait_for_server_ready(
         time.sleep(0.1)
 
 
-def create_app_process(app, host, port) -> 'Any':  # type: ignore[name-defined]
-    """Creates a separate process for a given application.
+def create_app_process(app_factory, host, port) -> 'Any':  # type: ignore[name-defined]
+    """Creates a separate process that builds and serves an application.
 
-    Uses 'fork' context on non-Windows platforms to avoid pickle issues
-    with FastAPI apps (which have closures that can't be pickled).
+    The child receives a factory rather than an app: FastAPI apps have closures
+    that can't be pickled, which 'spawn' (the only start method on Windows)
+    requires. The factory must be picklable.
     """
-    # Use fork on Unix-like systems to avoid pickle issues with FastAPI
     if sys.platform != 'win32':
         ctx = multiprocessing.get_context('fork')
     else:
@@ -53,6 +53,6 @@ def create_app_process(app, host, port) -> 'Any':  # type: ignore[name-defined]
 
     return ctx.Process(
         target=run_server,
-        args=(app, host, port),
+        args=(app_factory, host, port),
         daemon=True,
     )
