@@ -603,7 +603,9 @@ class LegacyRequestHandler(RequestHandler):
         if stored is not None:
             return stored
         # Custom stores written before set_info returned the stored config.
-        return normalize_push_notification_config(task_id, params)
+        return normalize_push_notification_config(
+            task_id, params, context.protocol_version
+        )
 
     @validate_request_params
     @validate(

@@ -616,7 +616,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         if stored is not None:
             return stored
         # Custom stores written before set_info returned the stored config.
-        return normalize_push_notification_config(task_id, params)
+        return normalize_push_notification_config(
+            task_id, params, context.protocol_version
+        )
 
     @server_plugin_hooks('get_task_push_notification_config')
     @validate_request_params

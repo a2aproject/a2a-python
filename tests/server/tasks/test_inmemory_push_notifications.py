@@ -49,9 +49,14 @@ def _create_sample_push_config(
     config_id: str = 'cfg1',
     token: str | None = None,
     task_id: str = '',
+    protocol_version: str = '1.1',
 ) -> TaskPushNotificationConfig:
     return TaskPushNotificationConfig(
-        id=config_id, url=url, token=token, task_id=task_id
+        id=config_id,
+        url=url,
+        token=token,
+        task_id=task_id,
+        protocol_version=protocol_version,
     )
 
 
@@ -111,7 +116,9 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
     async def test_set_info_adds_new_config(self) -> None:
         task_id = 'task_new'
         config = _create_sample_push_config(
-            task_id=task_id, url='http://new.url/callback'
+            task_id=task_id,
+            url='http://new.url/callback',
+            protocol_version='1.0',
         )
 
         await self.config_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
@@ -119,6 +126,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         retrieved = await self.config_store.get_info(
             task_id, MINIMAL_CALL_CONTEXT
         )
+        # A version set by the client is kept as-is.
         self.assertEqual(retrieved, [config])
 
     async def test_set_info_returns_the_stored_config_without_mutating_input(
@@ -132,6 +140,7 @@ class TestInMemoryPushNotifier(unittest.IsolatedAsyncioTestCase):
         )
 
         assert (stored.task_id, stored.id) == (task_id, task_id)
+        assert stored.protocol_version == '1.1'
         assert (config.task_id, config.id) == ('', '')
         retrieved = await self.config_store.get_info(
             task_id, MINIMAL_CALL_CONTEXT

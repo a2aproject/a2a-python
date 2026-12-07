@@ -45,7 +45,7 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
         """Sets or updates the push notification configuration for a task in memory."""
         owner = self.owner_resolver(context)
         stored = normalize_push_notification_config(
-            task_id, notification_config
+            task_id, notification_config, context.protocol_version
         )
 
         with self.lock:

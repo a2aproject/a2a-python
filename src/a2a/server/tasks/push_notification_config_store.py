@@ -10,14 +10,18 @@ logger = logging.getLogger(__name__)
 
 
 def normalize_push_notification_config(
-    task_id: str, notification_config: TaskPushNotificationConfig
+    task_id: str,
+    notification_config: TaskPushNotificationConfig,
+    protocol_version: str,
 ) -> TaskPushNotificationConfig:
-    """Returns a copy with task_id set and an empty id defaulted to the task id."""
+    """Returns a copy with task_id, id and protocol_version defaulted."""
     normalized = TaskPushNotificationConfig()
     normalized.CopyFrom(notification_config)
     normalized.task_id = task_id
     if not normalized.id:
         normalized.id = task_id
+    if not normalized.protocol_version:
+        normalized.protocol_version = protocol_version
     return normalized
 
 

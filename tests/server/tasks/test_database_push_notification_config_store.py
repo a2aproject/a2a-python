@@ -205,7 +205,10 @@ async def test_set_and_get_info_single_config(
     """Test setting and retrieving a single configuration."""
     task_id = 'task-1'
     config = TaskPushNotificationConfig(
-        task_id=task_id, id='config-1', url='http://example.com'
+        task_id=task_id,
+        id='config-1',
+        url='http://example.com',
+        protocol_version='1.1',
     )
 
     await db_store_parameterized.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
@@ -230,6 +233,7 @@ async def test_set_info_returns_the_stored_config_without_mutating_input(
     )
 
     assert (stored.task_id, stored.id) == (task_id, task_id)
+    assert stored.protocol_version == '1.1'
     assert (config.task_id, config.id) == ('', '')
     retrieved_configs = await db_store_parameterized.get_info(
         task_id, MINIMAL_CALL_CONTEXT
@@ -245,10 +249,16 @@ async def test_set_and_get_info_multiple_configs(
 
     task_id = 'task-1'
     config1 = TaskPushNotificationConfig(
-        id='config-1', task_id=task_id, url='http://example.com/1'
+        id='config-1',
+        task_id=task_id,
+        url='http://example.com/1',
+        protocol_version='1.1',
     )
     config2 = TaskPushNotificationConfig(
-        id='config-2', task_id=task_id, url='http://example.com/2'
+        id='config-2',
+        task_id=task_id,
+        url='http://example.com/2',
+        protocol_version='1.1',
     )
 
     await db_store_parameterized.set_info(
@@ -332,7 +342,10 @@ async def test_delete_info_specific_config(
         task_id=task_id, id='config-1', url='http://a.com'
     )
     config2 = TaskPushNotificationConfig(
-        task_id=task_id, id='config-2', url='http://b.com'
+        task_id=task_id,
+        id='config-2',
+        url='http://b.com',
+        protocol_version='1.1',
     )
 
     await db_store_parameterized.set_info(
@@ -402,6 +415,7 @@ async def test_data_is_encrypted_in_db(
         id='config-1',
         url='http://secret.url',
         token='secret-token',
+        protocol_version='1.1',
     )
     plain_json = MessageToJson(config)
 
@@ -510,7 +524,10 @@ async def test_custom_table_name(
 
         task_id = 'custom-table-task'
         config = TaskPushNotificationConfig(
-            task_id=task_id, id='config-1', url='http://custom.url'
+            task_id=task_id,
+            id='config-1',
+            url='http://custom.url',
+            protocol_version='1.1',
         )
 
         # This will create the table on first use
@@ -559,10 +576,16 @@ async def test_set_and_get_info_multiple_configs_no_key(
 
     task_id = 'task-1'
     config1 = TaskPushNotificationConfig(
-        task_id=task_id, id='config-1', url='http://example.com/1'
+        task_id=task_id,
+        id='config-1',
+        url='http://example.com/1',
+        protocol_version='1.1',
     )
     config2 = TaskPushNotificationConfig(
-        task_id=task_id, id='config-2', url='http://example.com/2'
+        task_id=task_id,
+        id='config-2',
+        url='http://example.com/2',
+        protocol_version='1.1',
     )
 
     await store.set_info(task_id, config1, MINIMAL_CALL_CONTEXT)
@@ -589,7 +612,10 @@ async def test_data_is_not_encrypted_in_db_if_no_key_is_set(
 
     task_id = 'task-1'
     config = TaskPushNotificationConfig(
-        task_id=task_id, id='config-1', url='http://example.com/1'
+        task_id=task_id,
+        id='config-1',
+        url='http://example.com/1',
+        protocol_version='1.1',
     )
     plain_json = MessageToJson(config)
 
@@ -624,7 +650,10 @@ async def test_decryption_fallback_for_unencrypted_data(
 
     task_id = 'mixed-encryption-task'
     config = TaskPushNotificationConfig(
-        task_id=task_id, id='config-1', url='http://plain.url'
+        task_id=task_id,
+        id='config-1',
+        url='http://plain.url',
+        protocol_version='1.1',
     )
     await unencrypted_store.set_info(task_id, config, MINIMAL_CALL_CONTEXT)
 
