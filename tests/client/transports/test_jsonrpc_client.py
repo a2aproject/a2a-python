@@ -983,6 +983,53 @@ class TestMalformedJsonRpcResponses:
             ):
                 pass
 
+    # No fixed depth reaches the recursion limit on every Python version, so
+    # these make the JSON parse raise RecursionError directly.
+
+    def test_deeply_nested_error_body_raises_http_error(self, transport):
+        response = MagicMock(spec=httpx_lib.Response)
+        response.status_code = 500
+        response.json.side_effect = RecursionError('maximum recursion depth')
+        error = httpx_lib.HTTPStatusError(
+            'Error',
+            request=httpx_lib.Request('POST', 'http://example.com'),
+            response=response,
+        )
+
+        with pytest.raises(A2AClientError, match='HTTP Error 500'):
+            transport._handle_http_error(error)
+
+    @pytest.mark.asyncio
+    async def test_deeply_nested_stream_event_raises_client_error(
+        self, transport
+    ):
+        async def events(*args, **kwargs):
+            yield '[[[]]]'
+
+        with (
+            patch(
+                'a2a.client.transports.jsonrpc.send_http_stream_request',
+                events,
+            ),
+            patch(
+                'a2a.client.transports.jsonrpc.json.loads',
+                side_effect=RecursionError('maximum recursion depth'),
+            ),
+            pytest.raises(A2AClientError, match='Invalid JSON-RPC response'),
+        ):
+            async for _ in transport._send_stream_request({}):
+                pass
+
+    def test_deeply_nested_sse_error_event_raises_client_error(self, transport):
+        with (
+            patch(
+                'a2a.client.transports.jsonrpc.json.loads',
+                side_effect=RecursionError('maximum recursion depth'),
+            ),
+            pytest.raises(A2AClientError, match='SSE stream error'),
+        ):
+            transport._handle_sse_error('[[[]]]')
+
 
 class TestJsonRpcErrorWithNonSuccessStatus:
     """A JSON-RPC error body maps to its A2A error whatever the HTTP status.
