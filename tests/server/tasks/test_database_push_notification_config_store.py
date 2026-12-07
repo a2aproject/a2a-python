@@ -35,6 +35,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils.errors import VersionNotSupportedError
 
 # Now safe to import SQLAlchemy-dependent modules
 from cryptography.fernet import Fernet
@@ -221,24 +222,54 @@ async def test_set_and_get_info_single_config(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('header_version', 'config_version', 'expected'),
+    [
+        pytest.param('1.0', '', '1.0', id='header-1.0'),
+        pytest.param('1.1', '', '1.1', id='header-1.1'),
+        pytest.param('1.1', '1.0', '1.0', id='config-wins'),
+        pytest.param('1.0', '1.1', '1.1', id='config-newer-than-header'),
+        pytest.param('1.1', '1.0.5', '1.0', id='config-patch-dropped'),
+    ],
+)
 async def test_set_info_returns_the_stored_config_without_mutating_input(
     db_store_parameterized: DatabasePushNotificationConfigStore,
+    header_version: str,
+    config_version: str,
+    expected: str,
 ):
     """set_info returns what it stored and leaves the caller's config alone."""
     task_id = 'task-normalize'
-    config = TaskPushNotificationConfig(url='http://example.com')
-
-    stored = await db_store_parameterized.set_info(
-        task_id, config, MINIMAL_CALL_CONTEXT
+    config = TaskPushNotificationConfig(
+        url='http://example.com', protocol_version=config_version
     )
+    context = ServerCallContext(
+        user=SampleUser(user_name='user'), protocol_version=header_version
+    )
+
+    stored = await db_store_parameterized.set_info(task_id, config, context)
 
     assert (stored.task_id, stored.id) == (task_id, task_id)
-    assert stored.protocol_version == '1.1'
+    assert stored.protocol_version == expected
     assert (config.task_id, config.id) == ('', '')
-    retrieved_configs = await db_store_parameterized.get_info(
-        task_id, MINIMAL_CALL_CONTEXT
-    )
+    retrieved_configs = await db_store_parameterized.get_info(task_id, context)
     assert retrieved_configs == [stored]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('config_version', ['1.2', '2.0', '0.3', 'abc'])
+async def test_set_info_rejects_unsupported_protocol_version(
+    db_store_parameterized: DatabasePushNotificationConfigStore,
+    config_version: str,
+):
+    config = TaskPushNotificationConfig(
+        url='http://example.com', protocol_version=config_version
+    )
+
+    with pytest.raises(VersionNotSupportedError):
+        await db_store_parameterized.set_info(
+            'task-reject', config, MINIMAL_CALL_CONTEXT
+        )
 
 
 @pytest.mark.asyncio
