@@ -63,6 +63,8 @@ def create_rest_routes(
         shutdown_grace_period=shutdown_grace_period,
     )
 
+    stripped = path_prefix.strip('/')
+    prefix = f'/{stripped}' if stripped else ''
     routes: list[BaseRoute] = []
     if enable_v0_3_compat:
         v03_adapter = REST03Adapter(
@@ -74,7 +76,7 @@ def create_rest_routes(
         for (path, method), endpoint in v03_routes.items():
             routes.append(
                 Route(
-                    path=f'{path_prefix}{path}',
+                    path=f'{prefix}{path}',
                     endpoint=endpoint,
                     methods=[method],
                 )
@@ -110,16 +112,25 @@ def create_rest_routes(
         ): dispatcher.handle_authenticated_agent_card,
     }
 
-    base_route_objects = []
-    for (path, method), endpoint in base_routes.items():
-        base_route_objects.append(
-            Route(
-                path=f'{path_prefix}{path}',
-                endpoint=endpoint,
-                methods=[method],
-            )
+    base_route_objects = [
+        Route(
+            path=f'{prefix}{path}',
+            endpoint=endpoint,
+            methods=[method],
         )
+        for (path, method), endpoint in base_routes.items()
+    ]
+    tenant_child_routes = [
+        Route(
+            path=path,
+            endpoint=endpoint,
+            methods=[method],
+        )
+        for (path, method), endpoint in base_routes.items()
+    ]
     routes.extend(base_route_objects)
-    routes.append(Mount(path='/{tenant}', routes=base_route_objects))
+    routes.append(
+        Mount(path=f'{prefix}/{{tenant}}', routes=tenant_child_routes)
+    )
 
     return routes

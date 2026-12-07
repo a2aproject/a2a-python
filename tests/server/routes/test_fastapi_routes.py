@@ -197,3 +197,22 @@ def test_a2a_version_header_advertises_supported_versions(
     param = next(p for p in op['parameters'] if p['name'] == VERSION_HEADER)
     assert param['schema']['enum'] == ['1.0', '1.1']
     assert param['example'] == '1.1'
+
+
+def test_tenant_routes_with_path_prefix(mock_handler: AsyncMock) -> None:
+    """`path_prefix` precedes `/{tenant}` under FastAPI too."""
+    mock_handler.on_message_send.return_value = Task(id='t-prefixed')
+    app = FastAPI()
+    add_a2a_routes_to_fastapi(
+        app,
+        rest_routes=create_rest_routes(mock_handler, path_prefix='/api'),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        '/api/acme/message:send',
+        json={},
+        headers={VERSION_HEADER: '1.0'},
+    )
+    assert response.status_code == 200
+    assert mock_handler.on_message_send.call_args[0][1].tenant == 'acme'
