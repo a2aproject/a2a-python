@@ -1,12 +1,11 @@
 version = 1
 revision = 5
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14'",
     "python_full_version == '3.13.*'",
     "python_full_version == '3.12.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.11.*' or (python_full_version == '3.12.*' and sys_platform != 'emscripten')",
-    "python_full_version < '3.11'",
 ]
 
 [manifest]
@@ -22,7 +21,7 @@ dependencies = [
     { name = "culsans", marker = "python_full_version < '3.13'" },
     { name = "google-api-core" },
     { name = "googleapis-common-protos" },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "json-rpc" },
     { name = "packaging" },
     { name = "protobuf" },
@@ -88,6 +87,7 @@ telemetry = [
 dev = [
     { name = "a2a-sdk", extra = ["all"] },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "pre-commit" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
@@ -105,9 +105,6 @@ dev = [
     { name = "types-requests" },
     { name = "uv-dynamic-versioning" },
     { name = "uvicorn" },
-]
-httpx2 = [
-    { name = "httpx2", marker = "python_full_version >= '3.11'" },
 ]
 
 [package.metadata]
@@ -127,7 +124,7 @@ requires-dist = [
     { name = "grpcio-reflection", marker = "extra == 'grpc'", specifier = ">=1.7.0" },
     { name = "grpcio-tools", marker = "extra == 'all'", specifier = ">=1.60" },
     { name = "grpcio-tools", marker = "extra == 'grpc'", specifier = ">=1.60" },
-    { name = "httpx", specifier = ">=0.28.1" },
+    { name = "httpx2", specifier = ">=2.0.0,<3" },
     { name = "json-rpc", specifier = ">=1.15.0" },
     { name = "opentelemetry-api", marker = "extra == 'all'", specifier = ">=1.33.0" },
     { name = "opentelemetry-api", marker = "extra == 'telemetry'", specifier = ">=1.33.0" },
@@ -160,6 +157,7 @@ provides-extras = ["all", "db-cli", "encryption", "fastapi", "grpc", "http-serve
 dev = [
     { name = "a2a-sdk", extras = ["all"], editable = "." },
     { name = "fastapi", specifier = ">=0.115.2" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "pre-commit" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.8.0" },
     { name = "pytest", specifier = ">=8.3.5" },
@@ -178,7 +176,6 @@ dev = [
     { name = "uv-dynamic-versioning", specifier = ">=0.8.2" },
     { name = "uvicorn", specifier = ">=0.35.0" },
 ]
-httpx2 = [{ name = "httpx2", marker = "python_full_version >= '3.11'", specifier = ">=2.0.0,<3" }]
 
 [[package]]
 name = "aiologic"

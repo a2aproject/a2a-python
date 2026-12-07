@@ -848,3 +848,43 @@ async def test_client_second_close_raises_a2a_client_error(
 
     with pytest.raises(A2AClientError, match='HTTP client is already closed'):
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_factory_defaults_to_httpx2_async_client(
+    base_agent_card: AgentCard,
+):
+    """When no httpx_client is supplied, ClientFactory creates an httpx2.AsyncClient."""
+    import httpx2
+
+    factory = ClientFactory()
+    client = factory.create(base_agent_card)
+    try:
+        assert isinstance(
+            client._transport.httpx_client,  # type: ignore[attr-defined]
+            httpx2.AsyncClient,
+        )
+    finally:
+        await client.close()
+
+
+def test_httpx_compat_works_without_httpx_installed(monkeypatch):
+    """_httpx_compat falls back cleanly to httpx2-only types when httpx is absent."""
+    import importlib
+    import sys
+
+    import a2a.utils._httpx_compat as compat
+    import httpx2
+
+    monkeypatch.setitem(sys.modules, 'httpx', None)
+    try:
+        importlib.reload(compat)
+        assert compat.httpx_lib is httpx2
+        assert compat.HTTP_STATUS_ERROR == (httpx2.HTTPStatusError,)
+        assert compat.REQUEST_ERROR == (httpx2.RequestError,)
+        assert compat.TIMEOUT_EXCEPTION == (httpx2.TimeoutException,)
+        assert compat.STREAM_CLOSED == (httpx2.StreamClosed,)
+        assert compat.RESPONSE_NOT_READ == (httpx2.ResponseNotRead,)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(compat)

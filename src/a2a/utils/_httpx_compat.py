@@ -1,83 +1,80 @@
-"""Compatibility layer for `httpx` and `httpx2`.
+"""Compatibility layer for `httpx2` (default) and optional `httpx`.
 
-Although both packages share the same API, their classes are distinct types, so
-`httpx2` classes are included in type unions and exception catch-tuples when
-`httpx2` is installed.
+`httpx2` is the default HTTP client in a2a-sdk 2.0+. When `httpx` is also
+installed (for example, supplied by a caller via `ClientConfig.httpx_client`),
+its classes are included in type unions and exception catch-tuples so callers
+passing an `httpx.AsyncClient` continue to work seamlessly.
 """
 
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 
+
+httpx_lib = httpx2
 
 if TYPE_CHECKING:
     from typing import TypeAlias
 
-    import httpx2  # ty: ignore[unresolved-import]
+    import httpx
 
-    httpx_lib = httpx
-
-    AsyncClient: TypeAlias = httpx.AsyncClient | httpx2.AsyncClient
-    Response: TypeAlias = httpx.Response | httpx2.Response
-    HTTPStatusError: TypeAlias = httpx.HTTPStatusError | httpx2.HTTPStatusError
-    Request: TypeAlias = Any  # For unions, Request could be httpx2 and be expected to return httpx
+    AsyncClient: TypeAlias = httpx2.AsyncClient | httpx.AsyncClient
+    Response: TypeAlias = httpx2.Response | httpx.Response
+    HTTPStatusError: TypeAlias = httpx2.HTTPStatusError | httpx.HTTPStatusError
+    Request: TypeAlias = Any  # Request may be httpx2.Request or httpx.Request
 
     HTTP_STATUS_ERROR: tuple[
-        type[httpx.HTTPStatusError], type[httpx2.HTTPStatusError]
+        type[httpx2.HTTPStatusError | httpx.HTTPStatusError], ...
     ]
-    REQUEST_ERROR: tuple[type[httpx.RequestError], type[httpx2.RequestError]]
+    REQUEST_ERROR: tuple[type[httpx2.RequestError | httpx.RequestError], ...]
     TIMEOUT_EXCEPTION: tuple[
-        type[httpx.TimeoutException], type[httpx2.TimeoutException]
+        type[httpx2.TimeoutException | httpx.TimeoutException], ...
     ]
-    STREAM_CLOSED: tuple[type[httpx.StreamClosed], type[httpx2.StreamClosed]]
+    STREAM_CLOSED: tuple[type[httpx2.StreamClosed | httpx.StreamClosed], ...]
     RESPONSE_NOT_READ: tuple[
-        type[httpx.ResponseNotRead], type[httpx2.ResponseNotRead]
+        type[httpx2.ResponseNotRead | httpx.ResponseNotRead], ...
     ]
 else:
     try:
-        import httpx2
+        import httpx
 
-        httpx_lib = httpx2
-
-        AsyncClient = httpx.AsyncClient | httpx2.AsyncClient
-        Request = httpx.Request | httpx2.Request
-        Response = httpx.Response | httpx2.Response
-        HTTPStatusError = httpx.HTTPStatusError | httpx2.HTTPStatusError
+        AsyncClient = httpx2.AsyncClient | httpx.AsyncClient
+        Request = httpx2.Request | httpx.Request
+        Response = httpx2.Response | httpx.Response
+        HTTPStatusError = httpx2.HTTPStatusError | httpx.HTTPStatusError
 
         HTTP_STATUS_ERROR = (
-            httpx.HTTPStatusError,
             httpx2.HTTPStatusError,
+            httpx.HTTPStatusError,
         )
         REQUEST_ERROR = (
-            httpx.RequestError,
             httpx2.RequestError,
+            httpx.RequestError,
         )
         TIMEOUT_EXCEPTION = (
-            httpx.TimeoutException,
             httpx2.TimeoutException,
+            httpx.TimeoutException,
         )
         STREAM_CLOSED = (
-            httpx.StreamClosed,
             httpx2.StreamClosed,
+            httpx.StreamClosed,
         )
         RESPONSE_NOT_READ = (
-            httpx.ResponseNotRead,
             httpx2.ResponseNotRead,
+            httpx.ResponseNotRead,
         )
 
-    except ImportError:
-        httpx_lib = httpx
+    except (ImportError, AttributeError):
+        AsyncClient = httpx2.AsyncClient
+        Request = httpx2.Request
+        Response = httpx2.Response
+        HTTPStatusError = httpx2.HTTPStatusError
 
-        AsyncClient = httpx.AsyncClient
-        Request = httpx.Request
-        Response = httpx.Response
-        HTTPStatusError = httpx.HTTPStatusError
-
-        HTTP_STATUS_ERROR = (httpx.HTTPStatusError,)
-        REQUEST_ERROR = (httpx.RequestError,)
-        TIMEOUT_EXCEPTION = (httpx.TimeoutException,)
-        STREAM_CLOSED = (httpx.StreamClosed,)
-        RESPONSE_NOT_READ = (httpx.ResponseNotRead,)
+        HTTP_STATUS_ERROR = (httpx2.HTTPStatusError,)
+        REQUEST_ERROR = (httpx2.RequestError,)
+        TIMEOUT_EXCEPTION = (httpx2.TimeoutException,)
+        STREAM_CLOSED = (httpx2.StreamClosed,)
+        RESPONSE_NOT_READ = (httpx2.ResponseNotRead,)
 
 
 __all__ = [

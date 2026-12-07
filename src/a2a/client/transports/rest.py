@@ -2,10 +2,9 @@ import json
 import logging
 
 from collections.abc import AsyncGenerator
+from http import HTTPStatus
 from typing import Any, NoReturn
 from urllib.parse import quote
-
-import httpx
 
 from google.protobuf.json_format import MessageToDict
 
@@ -385,7 +384,7 @@ class RestTransport(ClientTransport):
             pass
 
         status_code = e.response.status_code
-        if status_code == httpx.codes.NOT_FOUND:
+        if status_code == HTTPStatus.NOT_FOUND:
             raise MethodNotFoundError(
                 f'Resource not found: {e.request.url}'
             ) from e

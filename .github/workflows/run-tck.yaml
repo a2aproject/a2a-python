@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.10', '3.13']
+        python-version: ['3.11', '3.13']
     steps:
       - name: Checkout a2a-python
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6

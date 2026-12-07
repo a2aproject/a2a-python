@@ -5,7 +5,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-import httpx
+import httpx2
 
 from packaging.version import InvalidVersion
 
@@ -102,7 +102,7 @@ class ClientFactory:
     The client can be used consistently regardless of the transport. This
     aligns the client configuration with the server's capabilities.
 
-    Each created client gets its own `httpx.AsyncClient` and closes it on
+    Each created client gets its own `httpx2.AsyncClient` and closes it on
     `close()`, unless `ClientConfig.httpx_client` is set.
     """
 
@@ -120,7 +120,7 @@ class ClientFactory:
         """Returns an HTTP client and whether it is shared across clients."""
         if self._config.httpx_client:
             return self._config.httpx_client, True
-        return httpx.AsyncClient(), False
+        return httpx2.AsyncClient(), False
 
     def _register_defaults(self, supported: list[str]) -> None:
         # Empty support list implies JSON-RPC only.
