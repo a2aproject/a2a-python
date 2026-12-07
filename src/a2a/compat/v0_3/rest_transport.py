@@ -8,7 +8,12 @@ from urllib.parse import quote
 
 import httpx
 
-from google.protobuf.json_format import MessageToDict, Parse, ParseDict
+from google.protobuf.json_format import (
+    MessageToDict,
+    Parse,
+    ParseDict,
+    ParseError,
+)
 
 from a2a.client.card_resolver import parse_agent_card
 from a2a.client.client import ClientCallContext
@@ -452,7 +457,12 @@ class CompatRestTransport(ClientTransport):
             **http_kwargs,
         ):
             event_proto = a2a_v0_3_pb2.StreamResponse()
-            Parse(sse_data, event_proto, ignore_unknown_fields=True)
+            try:
+                Parse(sse_data, event_proto, ignore_unknown_fields=True)
+            except ParseError as e:
+                raise A2AClientError(
+                    f'Invalid response in SSE stream: {e}'
+                ) from e
             yield conversions.to_core_stream_response(
                 types_v03.SendStreamingMessageSuccessResponse(
                     result=proto_utils.FromProto.stream_response(event_proto)

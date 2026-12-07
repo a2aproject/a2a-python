@@ -1133,6 +1133,34 @@ class TestRestStreamErrors:
             client._handle_sse_error('[[[]]]')
 
     @pytest.mark.asyncio
+    async def test_unparsable_stream_event_raises_client_error(
+        self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
+    ):
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+
+        async def events(*args, **kwargs):
+            yield '{not json'
+
+        with (
+            patch(
+                'a2a.client.transports.rest.send_http_stream_request', events
+            ),
+            patch(
+                'a2a.client.transports.rest.parse_lenient',
+                side_effect=json_format.ParseError('Failed to load JSON'),
+            ),
+            pytest.raises(
+                A2AClientError, match='Invalid response in SSE stream'
+            ),
+        ):
+            async for _ in client.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+    @pytest.mark.asyncio
     @patch('a2a.client.transports.http_helpers._SSEEventSource')
     async def test_stream_event_of_unknown_type_is_still_yielded(
         self,

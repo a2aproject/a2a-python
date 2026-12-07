@@ -44,6 +44,7 @@ from a2a.utils.errors import (
     MethodNotFoundError,
     TaskNotFoundError,
 )
+from google.protobuf.json_format import ParseError
 from starlette.applications import Starlette
 
 
@@ -983,6 +984,25 @@ async def test_compat_rest_transport_send_stream_request(
         json=None,
         headers={'a2a-version': '0.3'},
     )
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_unparsable_stream_event(transport):
+    async def events(*args, **kwargs):
+        yield '{not json'
+
+    with (
+        patch(
+            'a2a.compat.v0_3.rest_transport.send_http_stream_request', events
+        ),
+        patch(
+            'a2a.compat.v0_3.rest_transport.Parse',
+            side_effect=ParseError('Failed to load JSON'),
+        ),
+        pytest.raises(A2AClientError, match='Invalid response in SSE stream'),
+    ):
+        async for _ in transport._send_stream_request('POST', '/test'):
+            pass
 
 
 @pytest.mark.asyncio

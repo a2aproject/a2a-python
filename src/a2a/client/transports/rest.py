@@ -448,7 +448,14 @@ class RestTransport(ClientTransport):
             json=json,
             **http_kwargs,
         ):
-            event: StreamResponse = parse_lenient(sse_data, StreamResponse())
+            try:
+                event: StreamResponse = parse_lenient(
+                    sse_data, StreamResponse()
+                )
+            except ParseError as e:
+                raise A2AClientError(
+                    f'Invalid response in SSE stream: {e}'
+                ) from e
             if event.WhichOneof('payload') is None:
                 self._raise_in_band_error(sse_data)
             yield event
