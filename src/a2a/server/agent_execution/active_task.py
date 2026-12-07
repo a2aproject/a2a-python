@@ -376,9 +376,12 @@ class EventConsumer:
                         updated_task,
                     )
                 )
-                await self.active_task._task_manager.save_task_event(
-                    updated_task
-                )
+                # Not save_task_event: recording the history update is not an
+                # agent event. Saved with the task as its event, it would go
+                # to the cross-replica event log as a Task still in the
+                # previous (e.g. INPUT_REQUIRED) state, which ends a remote
+                # subscriber's stream before the new turn's events arrive.
+                await self.active_task._task_manager.save_task(updated_task)
             self.message_to_save = None
 
         self.active_task._task_manager.context_id = event.context_id
