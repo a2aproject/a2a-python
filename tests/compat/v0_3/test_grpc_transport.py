@@ -23,7 +23,11 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
 )
-from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
+from a2a.utils.errors import (
+    InvalidParamsError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 from google.protobuf import any_pb2, empty_pb2
 from google.rpc import error_details_pb2, status_pb2
 
@@ -92,6 +96,93 @@ async def test_compat_grpc_error_mapped_from_class_name_message():
         await transport.get_task(GetTaskRequest(id='t1'))
 
     assert str(excinfo.value) == 'not supported'
+
+
+def _rpc_error_with_details(
+    code: grpc.StatusCode, message: str, *details: object
+) -> grpc.aio.AioRpcError:
+    status = status_pb2.Status(code=code.value[0], message=message)
+    for proto in details:
+        detail = any_pb2.Any()
+        detail.Pack(proto)
+        status.details.append(detail)
+    return grpc.aio.AioRpcError(
+        code=code,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(
+            ('grpc-status-details-bin', status.SerializeToString()),
+        ),
+        details=message,
+    )
+
+
+_BAD_ID = error_details_pb2.BadRequest(
+    field_violations=[
+        error_details_pb2.BadRequest.FieldViolation(
+            field='id', description='must not be empty'
+        )
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    'status_message, expected_message',
+    [
+        ('invalid params', 'invalid params'),
+        ('InvalidParamsError: bad id', 'bad id'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_compat_grpc_error_keeps_rich_details(
+    status_message: str, expected_message: str
+):
+    """ErrorInfo metadata and BadRequest field violations reach `data`."""
+    transport = _transport_raising(
+        _rpc_error_with_details(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            status_message,
+            error_details_pb2.ErrorInfo(
+                reason='INVALID_PARAMS',
+                domain='a2a-protocol.org',
+                metadata={'taskId': 't1'},
+            ),
+            _BAD_ID,
+        )
+    )
+
+    with pytest.raises(InvalidParamsError) as excinfo:
+        await transport.get_task(GetTaskRequest(id='t1'))
+
+    assert str(excinfo.value) == expected_message
+    assert excinfo.value.data == {
+        'taskId': 't1',
+        'errors': [{'field': 'id', 'message': 'must not be empty'}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_compat_grpc_error_ignores_foreign_error_info():
+    """Details from another domain neither pick the error nor add data."""
+    transport = _transport_raising(
+        _rpc_error_with_details(
+            grpc.StatusCode.NOT_FOUND,
+            'task not found',
+            error_details_pb2.ErrorInfo(
+                reason='TASK_NOT_FOUND',
+                domain='a2a-protocol.org',
+            ),
+            error_details_pb2.ErrorInfo(
+                reason='TASK_NOT_CANCELABLE',
+                domain='example.com',
+                metadata={'other': 'value'},
+            ),
+        )
+    )
+
+    with pytest.raises(TaskNotFoundError) as excinfo:
+        await transport.get_task(GetTaskRequest(id='t1'))
+
+    assert excinfo.value.data is None
 
 
 @pytest.mark.asyncio
