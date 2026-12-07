@@ -24,7 +24,6 @@ def test_version_header():
 
 def test_protocol_versions():
     """Test protocol version constants."""
-    assert constants.PROTOCOL_VERSION_1_0 == '1.0'
     assert constants.PROTOCOL_VERSION_CURRENT == '1.1'
 
 

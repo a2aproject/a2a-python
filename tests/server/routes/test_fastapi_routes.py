@@ -17,7 +17,6 @@ from a2a.server.routes.fastapi_routes import (
 from a2a.types.a2a_pb2 import AgentCard, Task
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
-    PROTOCOL_VERSION_1_0,
     VERSION_HEADER,
 )
 
@@ -82,7 +81,7 @@ def test_routes_dispatch_under_fastapi(
     rest_response = client.post(
         '/message:send',
         json={},
-        headers={VERSION_HEADER: PROTOCOL_VERSION_1_0},
+        headers={VERSION_HEADER: '1.0'},
     )
     assert rest_response.status_code == 200
     assert rest_response.json()['task']['id'] == 'task-123'
@@ -99,7 +98,7 @@ def test_tenant_mount_still_dispatches(mock_handler: AsyncMock) -> None:
     response = client.post(
         '/my-tenant/message:send',
         json={},
-        headers={VERSION_HEADER: PROTOCOL_VERSION_1_0},
+        headers={VERSION_HEADER: '1.0'},
     )
     assert response.status_code == 200
     context = mock_handler.on_message_send.call_args[0][1]

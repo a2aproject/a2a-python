@@ -2,7 +2,7 @@
 
 from packaging.version import InvalidVersion, Version
 
-from a2a.utils.constants import PROTOCOL_VERSION_0_3, PROTOCOL_VERSION_1_0
+from a2a.utils.constants import PROTOCOL_VERSION_0_3
 
 
 def is_legacy_version(version: str | None) -> bool:
@@ -11,8 +11,6 @@ def is_legacy_version(version: str | None) -> bool:
         return False
     try:
         v = Version(version)
-        return (
-            Version(PROTOCOL_VERSION_0_3) <= v < Version(PROTOCOL_VERSION_1_0)
-        )
+        return Version(PROTOCOL_VERSION_0_3) <= v < Version('1.0')
     except InvalidVersion:
         return False

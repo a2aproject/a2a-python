@@ -10,11 +10,8 @@ from a2a.server.routes._proto_schema import (
     REST_BODY_TYPES,
     message_schema,
 )
-from a2a.utils.constants import (
-    PROTOCOL_VERSION_1_0,
-    PROTOCOL_VERSION_CURRENT,
-    VERSION_HEADER,
-)
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
+from a2a.utils.versions import major_minor
 
 
 if TYPE_CHECKING:
@@ -49,13 +46,16 @@ _AGENT_CARD_TAG = 'A2A: Agent Card'
 _JSONRPC_TAG = 'A2A: JSON-RPC'
 _REST_TAG = 'A2A: REST'
 
+_major, _minor = major_minor(PROTOCOL_VERSION_CURRENT)
+_SUPPORTED_VERSIONS = [f'{_major}.{m}' for m in range(_minor + 1)]
+
 _A2A_VERSION_HEADER = {
     'in': 'header',
     'name': VERSION_HEADER,
     'required': True,
     'schema': {
         'type': 'string',
-        'enum': [PROTOCOL_VERSION_1_0, PROTOCOL_VERSION_CURRENT],
+        'enum': _SUPPORTED_VERSIONS,
     },
     'example': PROTOCOL_VERSION_CURRENT,
 }
