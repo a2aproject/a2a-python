@@ -14,6 +14,7 @@ from a2a.server.cluster.event_stream import (
     _stream_accepts_context,
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import next_generation, timeline_entry
 from a2a.types.a2a_pb2 import (
     Message,
     Part,
@@ -96,9 +97,12 @@ async def fail_task(  # noqa: PLR0913
         status.timestamp.FromDatetime(datetime.now(timezone.utc))
         current.status.CopyFrom(status)
         if task_store.tracks_generations:
-            current.generation += 1
+            current.generation = next_generation(current)
         else:
             current.generation = 0
+        current.timeline.append(
+            timeline_entry(current.generation, status=status)
+        )
         event = TaskStatusUpdateEvent(
             task_id=task_id,
             context_id=current.context_id,
