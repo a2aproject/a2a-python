@@ -1,7 +1,9 @@
 import argparse
 import asyncio
+import io
 import os
 import signal
+import sys
 import uuid
 
 from typing import Any
@@ -131,5 +133,9 @@ async def main() -> None:
 
 
 if __name__ == '__main__':
+    # Piped or redirected output on Windows uses a legacy code page. Replace what
+    # it cannot encode, including characters in agent replies, instead of crashing.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors='replace')
     signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
     asyncio.run(main())

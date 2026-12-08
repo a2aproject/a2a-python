@@ -277,6 +277,21 @@ async def run_client(url: str, protocol: str):
     await test_send_message_sync(url, protocol_enum)
 
 
+async def run_protocols(url: str, protocols: list[str]) -> bool:
+    # One event loop for all protocols: gRPC keeps state tied to the first loop,
+    # which stalls a later `asyncio.run` on Windows.
+    passed = True
+    for protocol in protocols:
+        print(f'\n=== Testing protocol: {protocol} ===')
+        try:
+            await run_client(url, protocol)
+        except Exception as e:
+            traceback.print_exc()
+            print(f'FAILED protocol {protocol}: {e}')
+            passed = False
+    return passed
+
+
 def main():
     print('Starting client_0_3...')
 
@@ -285,17 +300,7 @@ def main():
     parser.add_argument('--protocols', type=str, nargs='+', required=True)
     args = parser.parse_args()
 
-    failed = False
-    for protocol in args.protocols:
-        print(f'\n=== Testing protocol: {protocol} ===')
-        try:
-            asyncio.run(run_client(args.url, protocol))
-        except Exception as e:
-            traceback.print_exc()
-            print(f'FAILED protocol {protocol}: {e}')
-            failed = True
-
-    if failed:
+    if not asyncio.run(run_protocols(args.url, args.protocols)):
         sys.exit(1)
 
 

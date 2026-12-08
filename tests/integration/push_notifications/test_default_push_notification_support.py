@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import time
 import uuid
 
@@ -38,6 +39,11 @@ pytestmark = pytest.mark.httpx2
 _TEST_USER_HEADER = 'x-test-user'
 
 
+def _create_with_client(create_app, url):
+    """Builds an agent app inside the server process, with its own HTTP client."""
+    return create_app(url, httpx_lib.AsyncClient())
+
+
 @pytest.fixture(scope='module')
 def notifications_server():
     """
@@ -47,7 +53,7 @@ def notifications_server():
     port = find_free_port()
     url = f'http://{host}:{port}'
 
-    process = create_app_process(create_notifications_app(), host, port)
+    process = create_app_process(create_notifications_app, host, port)
     process.start()
     try:
         wait_for_server_ready(f'{url}/health')
@@ -61,22 +67,17 @@ def notifications_server():
     process.join()
 
 
-@pytest_asyncio.fixture(scope='module')
-async def notifications_client():
-    """An async client fixture for calling the notifications server."""
-    async with httpx_lib.AsyncClient() as client:
-        yield client
-
-
 @pytest.fixture(scope='module')
-def agent_server(notifications_client: httpx_lib.AsyncClient):
+def agent_server():
     """Starts a test agent server and yields its URL."""
     host = '127.0.0.1'
     port = find_free_port()
     url = f'http://{host}:{port}'
 
     process = create_app_process(
-        create_agent_app(url, notifications_client), host, port
+        functools.partial(_create_with_client, create_agent_app, url),
+        host,
+        port,
     )
     process.start()
     try:
@@ -94,7 +95,7 @@ def agent_server(notifications_client: httpx_lib.AsyncClient):
 
 
 @pytest.fixture(scope='module')
-def multi_user_agent_server(notifications_client: httpx_lib.AsyncClient):
+def multi_user_agent_server():
     """Starts the multi-user variant of the test agent server.
 
     This variant reads identity from an x-test-user request header
@@ -109,7 +110,11 @@ def multi_user_agent_server(notifications_client: httpx_lib.AsyncClient):
     url = f'http://{host}:{port}'
 
     process = create_app_process(
-        create_multi_user_agent_app(url, notifications_client), host, port
+        functools.partial(
+            _create_with_client, create_multi_user_agent_app, url
+        ),
+        host,
+        port,
     )
     process.start()
     try:
