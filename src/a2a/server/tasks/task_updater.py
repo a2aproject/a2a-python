@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from datetime import datetime, timezone
 from typing import Any
@@ -22,6 +23,9 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+
+
+logger = logging.getLogger(__name__)
 
 
 class TaskUpdater:
@@ -117,6 +121,12 @@ class TaskUpdater:
     ) -> None:
         """Adds an artifact chunk to the task and publishes a `TaskArtifactUpdateEvent`.
 
+        If a terminal status was already published through this updater, the
+        server drops the artifact because the task is final. The call still
+        returns normally, as before, and logs a warning so the lost artifact
+        is not silent. Add artifacts before calling `complete()`, `failed()`,
+        `reject()` or `cancel()`.
+
         Args:
             parts: A list of `Part` objects forming the artifact chunk.
             artifact_id: The ID of the artifact. A new UUID is generated if not provided.
@@ -125,42 +135,38 @@ class TaskUpdater:
             append: Optional boolean indicating if this chunk appends to a previous one.
             last_chunk: Optional boolean indicating if this is the last chunk.
             extensions: Optional list of extensions for the artifact.
-
-        Raises:
-            RuntimeError: If this updater has already published a terminal
-                status. The server drops artifact updates for a terminal
-                task, so the chunk would otherwise be lost without an error.
         """
-        async with self._lock:
-            if self._terminal_state_reached:
-                raise RuntimeError(
-                    f'Task {self.task_id} is already in a terminal state; '
-                    'add artifacts before calling complete(), failed(), '
-                    'reject() or cancel().'
-                )
+        if self._terminal_state_reached:
+            logger.warning(
+                'Task %s: add_artifact() called after a terminal status; '
+                'the server drops artifacts for a terminal task, so this '
+                'artifact will not be delivered. Add artifacts before '
+                'complete(), failed(), reject() or cancel().',
+                self.task_id,
+            )
 
-            if not artifact_id:
-                artifact_id = self._artifact_id_generator.generate(
-                    IDGeneratorContext(
-                        task_id=self.task_id, context_id=self.context_id
-                    )
-                )
-
-            await self.event_queue.enqueue_event(
-                TaskArtifactUpdateEvent(
-                    task_id=self.task_id,
-                    context_id=self.context_id,
-                    artifact=Artifact(
-                        artifact_id=artifact_id,
-                        name=name,
-                        parts=parts,
-                        metadata=metadata,
-                        extensions=extensions,
-                    ),
-                    append=append,
-                    last_chunk=last_chunk,
+        if not artifact_id:
+            artifact_id = self._artifact_id_generator.generate(
+                IDGeneratorContext(
+                    task_id=self.task_id, context_id=self.context_id
                 )
             )
+
+        await self.event_queue.enqueue_event(
+            TaskArtifactUpdateEvent(
+                task_id=self.task_id,
+                context_id=self.context_id,
+                artifact=Artifact(
+                    artifact_id=artifact_id,
+                    name=name,
+                    parts=parts,
+                    metadata=metadata,
+                    extensions=extensions,
+                ),
+                append=append,
+                last_chunk=last_chunk,
+            )
+        )
 
     async def complete(self, message: Message | None = None) -> None:
         """Marks the task as completed and publishes a final status update."""

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import uuid
 
 from unittest.mock import AsyncMock, Mock, patch
@@ -626,15 +627,34 @@ async def test_update_status_raises_error_if_terminal_state_reached(
     'finish',
     ['complete', 'failed', 'reject', 'cancel'],
 )
-async def test_add_artifact_raises_error_if_terminal_state_reached(
-    task_updater: TaskUpdater, event_queue: AsyncMock, finish: str
+async def test_add_artifact_warns_if_terminal_state_reached(
+    task_updater: TaskUpdater,
+    event_queue: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    finish: str,
 ) -> None:
-    """The server drops artifacts for a terminal task, so refuse them here."""
+    """A late artifact is dropped by the server, so say so instead of hiding it."""
     await getattr(task_updater, finish)()
     event_queue.reset_mock()
-    with pytest.raises(RuntimeError, match='already in a terminal state'):
+    with caplog.at_level(logging.WARNING, logger='a2a.server.tasks'):
         await task_updater.add_artifact([Part(text='late')])
-    event_queue.enqueue_event.assert_not_called()
+    assert [r.getMessage() for r in caplog.records] == [
+        'Task test-task-id: add_artifact() called after a terminal status; '
+        'the server drops artifacts for a terminal task, so this artifact '
+        'will not be delivered. Add artifacts before complete(), failed(), '
+        'reject() or cancel().'
+    ]
+    event_queue.enqueue_event.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_add_artifact_does_not_warn_before_terminal_state(
+    task_updater: TaskUpdater, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger='a2a.server.tasks'):
+        await task_updater.add_artifact([Part(text='on time')])
+        await task_updater.complete()
+    assert caplog.records == []
 
 
 @pytest.mark.asyncio
