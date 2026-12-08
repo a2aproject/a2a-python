@@ -1,3 +1,6 @@
+import contextlib
+import json
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -541,9 +544,152 @@ async def test_compat_jsonrpc_transport_send_stream_request(
         'POST',
         'http://example.com',
         transport._handle_http_error,
+        transport._handle_sse_error,
         json={'some': 'data'},
         headers={'a2a-version': '0.3'},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'error',
+    [
+        None,
+        json.JSONDecodeError('Expecting value', '', 0),
+        RecursionError('maximum recursion depth'),
+    ],
+    ids=['real_input', 'not_json', 'deeply_nested'],
+)
+async def test_compat_jsonrpc_transport_unparsable_stream_event(
+    transport, error
+):
+    async def events(*args, **kwargs):
+        yield '{not json'
+
+    with (
+        patch(
+            'a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request', events
+        ),
+        patch('a2a.compat.v0_3.jsonrpc_transport.json.loads', side_effect=error)
+        if error
+        else contextlib.nullcontext(),
+        pytest.raises(
+            A2AClientError, match='Invalid JSON-RPC response in SSE stream'
+        ) as exc_info,
+    ):
+        async for _ in transport._send_stream_request({}):
+            pass
+
+    assert isinstance(
+        exc_info.value.__cause__, type(error) if error else json.JSONDecodeError
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('sse_data', 'match'),
+    [
+        ('[1]', 'expected an object, got list'),
+        ('5', 'expected an object, got int'),
+        ('{"error": "boom"}', 'error is not an object'),
+    ],
+    ids=['list', 'int', 'error_not_object'],
+)
+async def test_compat_jsonrpc_transport_non_object_stream_event(
+    transport, sse_data, match
+):
+    async def events(*args, **kwargs):
+        yield sse_data
+
+    with (
+        patch(
+            'a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request', events
+        ),
+        pytest.raises(A2AClientError, match=match),
+    ):
+        async for _ in transport._send_stream_request({}):
+            pass
+
+
+_STREAM_TASK = {
+    'id': 'task-123',
+    'contextId': 'ctx-456',
+    'kind': 'task',
+    'status': {'state': 'working'},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('sse_data', 'match'),
+    [
+        # An empty error object raises, as the stream did before.
+        ({'error': {}}, 'Unknown Error'),
+        # A null error with no result is not a valid response.
+        ({'error': None}, "'result' is missing or null"),
+        # Any other non-null error that is not an object raises.
+        ({'error': False}, 'error is not an object: False'),
+        ({'error': []}, r'error is not an object: \[\]'),
+    ],
+    ids=['empty_object', 'null_without_result', 'false', 'empty_list'],
+)
+async def test_compat_jsonrpc_transport_stream_event_error_member_raises(
+    transport, sse_data, match
+):
+    async def events(*args, **kwargs):
+        yield json.dumps(sse_data)
+
+    with (
+        patch(
+            'a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request', events
+        ),
+        pytest.raises(A2AClientError, match=match),
+    ):
+        async for _ in transport._send_stream_request({}):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_compat_jsonrpc_transport_stream_event_null_error_with_result(
+    transport,
+):
+    """A null error alongside a real result is no error."""
+
+    async def events(*args, **kwargs):
+        yield json.dumps({'error': None, 'result': _STREAM_TASK})
+
+    with patch(
+        'a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request', events
+    ):
+        events_out = [
+            event async for event in transport._send_stream_request({})
+        ]
+
+    assert [event.task.id for event in events_out] == ['task-123']
+
+
+@pytest.mark.asyncio
+async def test_compat_jsonrpc_transport_stream_error_event_raises_mapped_error(
+    agent_card,
+):
+    body = '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "nf"}}'
+    sse_text = f'event: error\ndata: {body}\n\n'
+    client = httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(
+            lambda _request: httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                content=sse_text.encode(),
+            )
+        )
+    )
+    transport = CompatJsonRpcTransport(
+        httpx_client=client, agent_card=agent_card, url='http://example.com'
+    )
+
+    with pytest.raises(TaskNotFoundError, match='nf'):
+        async for _ in transport._send_stream_request({}):
+            pass
 
 
 @pytest.mark.asyncio

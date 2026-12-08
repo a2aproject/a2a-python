@@ -470,12 +470,31 @@ class CompatJsonRpcTransport(ClientTransport):
             'POST',
             self.url,
             self._handle_http_error,
+            self._handle_sse_error,
             json=json_data,
             **http_kwargs,
         ):
-            data = json.loads(sse_data)
-            if 'error' in data:
-                raise self._create_jsonrpc_error(data['error'])
+            try:
+                data = json.loads(sse_data)
+            except (json.JSONDecodeError, RecursionError) as e:
+                raise A2AClientError(
+                    f'Invalid JSON-RPC response in SSE stream: {e}'
+                ) from e
+            # _check_jsonrpc_response skips a falsy error, but the stream
+            # raises for any error that is not null.
+            has_error = isinstance(data, dict) and 'error' in data
+            if has_error and data['error'] is not None:
+                error = data['error']
+                if not isinstance(error, dict):
+                    raise A2AClientError(
+                        f'Invalid JSON-RPC response: error is not an object: '
+                        f'{error!r}'
+                    )
+                raise self._create_jsonrpc_error(error)
+            # A null error is no error only beside a real result.
+            data = self._check_jsonrpc_response(
+                data, allow_null_result=not has_error
+            )
 
             result_dict = data.get('result', {})
             if not isinstance(result_dict, dict):
@@ -509,6 +528,18 @@ class CompatJsonRpcTransport(ClientTransport):
             yield conversions.to_core_stream_response(
                 types_v03.SendStreamingMessageSuccessResponse(result=result)
             )
+
+    def _handle_sse_error(self, sse_data: str) -> NoReturn:
+        """Handles SSE error events by parsing JSON-RPC error payload and raising the appropriate domain error."""
+        try:
+            response_data = json.loads(sse_data)
+        except (json.JSONDecodeError, RecursionError):
+            response_data = None
+        if isinstance(response_data, dict) and isinstance(
+            response_data.get('error'), dict
+        ):
+            raise self._create_jsonrpc_error(response_data['error'])
+        raise A2AClientError(f'SSE stream error: {sse_data}')
 
     async def _send_request(
         self,
