@@ -81,7 +81,7 @@ from a2a.compat.v0_3.model_conversions import (
     core_to_compat_task_model,
 )
 from a2a.types import a2a_pb2 as pb2_v10
-from a2a.utils.errors import VersionNotSupportedError
+from a2a.utils.errors import InvalidParamsError, VersionNotSupportedError
 from cryptography.fernet import Fernet
 from google.protobuf.json_format import ParseDict
 
@@ -1698,6 +1698,19 @@ def test_to_core_part_file_with_bytes_minimal():
     assert not core_part.filename
 
 
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
+def test_to_core_part_file_with_invalid_bytes_raises_value_error(
+    file_bytes: str,
+):
+    # Also used for server responses and stored tasks, where the input is
+    # not request params, so the decode error is not InvalidParamsError.
+    v03_part = types_v03.Part(
+        root=types_v03.FilePart(file=types_v03.FileWithBytes(bytes=file_bytes))
+    )
+    with pytest.raises(ValueError):
+        to_core_part(v03_part)
+
+
 def test_to_core_part_file_with_uri_minimal():
     v03_part = types_v03.Part(
         root=types_v03.FilePart(
@@ -1791,6 +1804,30 @@ def test_to_core_send_message_request_no_configuration():
     # Blocking by default (return_immediately=False)
     assert core_req.configuration.return_immediately is False
     assert not core_req.HasField('message')
+
+
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
+def test_to_core_send_message_request_invalid_file_bytes_raises_invalid_params(
+    file_bytes: str,
+):
+    v03_req = types_v03.SendMessageRequest(
+        id=1,
+        params=types_v03.MessageSendParams(
+            message=types_v03.Message(
+                message_id='m',
+                role=types_v03.Role.user,
+                parts=[
+                    types_v03.Part(
+                        root=types_v03.FilePart(
+                            file=types_v03.FileWithBytes(bytes=file_bytes)
+                        )
+                    )
+                ],
+            )
+        ),
+    )
+    with pytest.raises(InvalidParamsError):
+        to_core_send_message_request(v03_req)
 
 
 def test_to_core_list_task_push_notification_config_response_error():
