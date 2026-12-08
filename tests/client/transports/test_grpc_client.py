@@ -4,6 +4,7 @@ import grpc
 import pytest
 
 from a2a.client.client import ClientCallContext
+from a2a.client.errors import A2AClientError
 from a2a.client.transports.grpc import GrpcTransport
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.helpers.proto_helpers import get_text_parts
@@ -30,7 +31,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
-from a2a.utils.errors import A2A_ERROR_REASONS
+from a2a.utils.errors import A2A_ERROR_REASONS, TaskNotFoundError
 from google.protobuf import any_pb2
 from google.rpc import error_details_pb2, status_pb2
 
@@ -283,6 +284,63 @@ async def test_grpc_mapped_errors_rich(
         await grpc_transport.send_message(sample_message_send_params)
 
     assert str(excinfo.value) == error_details
+
+
+def _task_not_found_status_bin(code: grpc.StatusCode, message: str) -> bytes:
+    error_info = error_details_pb2.ErrorInfo(
+        reason=A2A_ERROR_REASONS[TaskNotFoundError],
+        domain='a2a-protocol.org',
+    )
+    detail = any_pb2.Any()
+    detail.Pack(error_info)
+    status = status_pb2.Status(
+        code=code.value[0], message=message, details=[detail]
+    )
+    return status.SerializeToString()
+
+
+@pytest.mark.parametrize(
+    'status_bin',
+    [
+        pytest.param(
+            _task_not_found_status_bin(
+                grpc.StatusCode.NOT_FOUND, 'Task not found'
+            ),
+            id='mismatched-code',
+        ),
+        pytest.param(
+            _task_not_found_status_bin(
+                grpc.StatusCode.UNAVAILABLE, 'Original message'
+            ),
+            id='mismatched-message',
+        ),
+        pytest.param(b'\xff\xff\xff', id='malformed'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_grpc_invalid_status_details_raise_client_error(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    sample_message_send_params: SendMessageRequest,
+    status_bin: bytes,
+) -> None:
+    """An unusable grpc-status-details-bin trailer must not leak raw errors."""
+    rpc_error = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.UNAVAILABLE,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(
+            ('grpc-status-details-bin', status_bin),
+        ),
+        details='Task not found',
+    )
+    mock_grpc_stub.SendMessage.side_effect = rpc_error
+
+    with pytest.raises(A2AClientError) as excinfo:
+        await grpc_transport.send_message(sample_message_send_params)
+
+    assert type(excinfo.value) is A2AClientError
+    assert str(excinfo.value) == 'gRPC Error UNAVAILABLE: Task not found'
+    assert excinfo.value.__cause__ is rpc_error
 
 
 @pytest.mark.asyncio
