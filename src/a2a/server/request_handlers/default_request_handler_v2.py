@@ -75,6 +75,7 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    paginate_push_notification_configs,
     validate_history_length,
     validate_page_size,
 )
@@ -756,12 +757,15 @@ class DefaultRequestHandlerV2(RequestHandler):
         if await self._versioned_store.get(task_id, context) is None:
             raise TaskNotFoundError
 
-        push_notification_config_list = await self._push_config_store.get_info(
-            task_id, context
+        push_notification_config_list = (
+            await self._push_config_store.get_info(task_id, context) or []
+        )
+        page, next_page_token = paginate_push_notification_configs(
+            push_notification_config_list, params.page_size, params.page_token
         )
 
         return ListTaskPushNotificationConfigsResponse(
-            configs=push_notification_config_list
+            configs=page, next_page_token=next_page_token
         )
 
     @server_plugin_hooks('delete_task_push_notification_config')
