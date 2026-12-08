@@ -473,9 +473,13 @@ class CompatJsonRpcTransport(ClientTransport):
             json=json_data,
             **http_kwargs,
         ):
-            data = json.loads(sse_data)
-            if 'error' in data:
-                raise self._create_jsonrpc_error(data['error'])
+            try:
+                data = json.loads(sse_data)
+            except (json.JSONDecodeError, RecursionError) as e:
+                raise A2AClientError(
+                    f'Invalid JSON-RPC response in SSE stream: {e}'
+                ) from e
+            data = self._check_jsonrpc_response(data, allow_null_result=True)
 
             result_dict = data.get('result', {})
             if not isinstance(result_dict, dict):
