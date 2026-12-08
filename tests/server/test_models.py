@@ -1,10 +1,50 @@
 """Tests for a2a.server.models module."""
 
+from collections.abc import Callable
+
+import pytest
+
 from a2a.server.models import (
+    Base,
+    PushNotificationConfigModel,
+    TaskEventModel,
+    TaskModel,
+    TaskVersionModel,
     create_push_notification_config_model,
+    create_task_event_model,
     create_task_model,
+    create_task_version_model,
 )
 from sqlalchemy.orm import DeclarativeBase
+
+
+@pytest.mark.parametrize(
+    ('factory', 'default_model'),
+    [
+        (create_task_model, TaskModel),
+        (create_push_notification_config_model, PushNotificationConfigModel),
+        (create_task_event_model, TaskEventModel),
+        (create_task_version_model, TaskVersionModel),
+    ],
+)
+def test_factory_reuses_its_mapping(
+    factory: Callable[..., type], default_model: type
+) -> None:
+    class FirstBase(DeclarativeBase):
+        pass
+
+    class SecondBase(DeclarativeBase):
+        pass
+
+    assert factory() is default_model
+    assert factory(default_model.__tablename__, Base) is default_model
+
+    first = factory('custom_table', FirstBase)
+    assert factory(table_name='custom_table', base=FirstBase) is first
+    second = factory('custom_table', SecondBase)
+    assert second is not first
+    assert first.__table__.metadata is FirstBase.metadata
+    assert second.__table__.metadata is SecondBase.metadata
 
 
 def test_create_task_model():
