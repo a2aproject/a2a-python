@@ -3,7 +3,7 @@ version: v2
 inputs:
   - git_repo: https://github.com/a2aproject/A2A.git
     # A2A 1.1 draft (dev-1.1); move to the v1.1.0 tag once it is released.
-    ref: 24bbb09886f51972584c3dfb0449c9a67b26c97d
+    ref: e6835d1ce83b67949df5e71eda97553fa8903c49
     subdir: specification
 managed:
   enabled: true
