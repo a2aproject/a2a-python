@@ -6,12 +6,15 @@ import logging
 import uuid
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from a2a.server.cluster.event_stream import VersionedEvent
 from a2a.server.tasks.push_notification_sender import send_push_notification
-from a2a.server.tasks.task_manager import next_generation, timeline_entry
+from a2a.server.tasks.task_manager import (
+    _mutation_time,
+    _next_generation,
+    _timeline_entry,
+)
 from a2a.server.tasks.task_store import ConcurrentTaskModificationError
 from a2a.types.a2a_pb2 import (
     Message,
@@ -92,15 +95,20 @@ async def fail_task(  # noqa: PLR0913
                 parts=[Part(text=reason)],
             ),
         )
-        status.timestamp.FromDatetime(datetime.now(UTC))
+        ts = _mutation_time(stored.task)
+        status.timestamp.CopyFrom(ts)
         failed.status.CopyFrom(status)
-        failed.generation = next_generation(stored.task)
-        failed.timeline.append(timeline_entry(failed.generation, status=status))
+        failed.updated_at.CopyFrom(ts)
+        failed.generation = _next_generation(stored.task)
+        failed.timeline.append(
+            _timeline_entry(failed.generation, ts, status=status)
+        )
         event = TaskStatusUpdateEvent(
             task_id=task_id,
             context_id=failed.context_id,
             status=status,
             generation=failed.generation,
+            timestamp=ts,
         )
         try:
             version = await task_store.save(

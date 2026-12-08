@@ -4,6 +4,8 @@ import logging
 
 from typing import TYPE_CHECKING
 
+from google.protobuf.timestamp_pb2 import Timestamp
+
 from a2a.plugins.types import TaskEventInfo
 from a2a.server.tasks.version import TaskVersion
 from a2a.types.a2a_pb2 import (
@@ -31,7 +33,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def next_generation(task: Task) -> int:
+def _next_generation(task: Task) -> int:
     """Returns the `generation` the next save gives `task`.
 
     Same rule as `TaskManager._save_task`: a new task (generation 0) gets 1.
@@ -39,15 +41,38 @@ def next_generation(task: Task) -> int:
     return task.generation + 1
 
 
-def timeline_entry(
+def _mutation_time(
+    prev: Task | None, proposed: Timestamp | None = None
+) -> Timestamp:
+    """Returns the time to record for a write that follows `prev`."""
+    ts = Timestamp()
+    if proposed is not None and proposed.ByteSize():
+        ts.CopyFrom(proposed)
+    else:
+        ts.GetCurrentTime()
+    if prev is not None and prev.HasField('updated_at'):
+        last = prev.updated_at
+        if (ts.seconds, ts.nanos) < (last.seconds, last.nanos):
+            ts.CopyFrom(last)
+    return ts
+
+
+def _timeline_entry(
     generation: int,
+    timestamp: Timestamp,
     *,
     message: Message | None = None,
     status: TaskStatus | None = None,
 ) -> TimelineEntry:
     """Builds a timeline entry for a client `message` or an agent `status`."""
-    entry = TimelineEntry(generation=generation, message=message, status=status)
-    entry.timestamp.GetCurrentTime()
+    entry = TimelineEntry(
+        generation=generation,
+        message=message,
+        status=status,
+        timestamp=timestamp,
+    )
+    if status is not None:
+        entry.status.timestamp.CopyFrom(timestamp)
     return entry
 
 
@@ -96,7 +121,7 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
 
     # On the event first: a new or replaced artifact is copied from it below.
     _set_generation_bounds(
-        new_artifact_data, existing_artifact, next_generation(task)
+        new_artifact_data, existing_artifact, _next_generation(task)
     )
 
     if not append_parts:
@@ -128,7 +153,10 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
         existing_artifact.metadata.update(
             dict(new_artifact_data.metadata.items())
         )
+        existing_artifact.start_generation = new_artifact_data.start_generation
         existing_artifact.end_generation = new_artifact_data.end_generation
+        if new_artifact_data.HasField('updated_at'):
+            existing_artifact.updated_at.CopyFrom(new_artifact_data.updated_at)
     else:
         # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
@@ -327,13 +355,19 @@ class TaskManager:
                 task.history.append(task.status.message)
             if event.metadata:
                 task.metadata.MergeFrom(event.metadata)
+            ts = _mutation_time(task, event.status.timestamp)
+            event.timestamp.CopyFrom(ts)
+            event.status.timestamp.CopyFrom(ts)
             task.status.CopyFrom(event.status)
             task.timeline.append(
-                timeline_entry(next_generation(task), status=event.status)
+                _timeline_entry(_next_generation(task), ts, status=event.status)
             )
         else:
             logger.debug('Appending artifact to task %s', task.id)
+            ts = _mutation_time(task, event.artifact.updated_at)
+            event.artifact.updated_at.CopyFrom(ts)
             append_artifact_to_task(task, event)
+        task.updated_at.CopyFrom(ts)
 
         self._pending_event = event
         try:
@@ -371,9 +405,11 @@ class TaskManager:
             task.history.append(task.status.message)
             task.status.ClearField('message')
         task.history.append(message)
+        ts = _mutation_time(current)
         task.timeline.append(
-            timeline_entry(next_generation(current), message=message)
+            _timeline_entry(_next_generation(current), ts, message=message)
         )
+        task.updated_at.CopyFrom(ts)
         self._current_task = current
         update = (
             event
@@ -382,6 +418,7 @@ class TaskManager:
                 task_id=task.id, context_id=task.context_id, message=message
             )
         )
+        update.timestamp.CopyFrom(ts)
         self._pending_event = update
         try:
             await self._save_task(task)
@@ -453,15 +490,22 @@ class TaskManager:
 
         Only the first `Task` reaches `save_task_event` (`EventConsumer`
         ignores a later one), so the task is created at generation 1, together
-        with the request message and any initial artifacts.
+        with the request message and any initial artifacts, all recorded at
+        the creation time.
         """
+        ts = _mutation_time(None)
+        task.created_at.CopyFrom(ts)
+        task.updated_at.CopyFrom(ts)
+        if not task.status.HasField('timestamp'):
+            task.status.timestamp.CopyFrom(ts)
         del task.timeline[:]
         if self._initial_message:
             task.timeline.append(
-                timeline_entry(1, message=self._initial_message)
+                _timeline_entry(1, ts, message=self._initial_message)
             )
         for artifact in task.artifacts:
             artifact.start_generation = artifact.end_generation = 1
+            artifact.updated_at.CopyFrom(ts)
 
     def _init_task_obj(self, task_id: str, context_id: str) -> Task:
         """Initializes a new task object in memory.
@@ -479,18 +523,23 @@ class TaskManager:
             context_id,
         )
         history = [self._initial_message] if self._initial_message else []
+        ts = _mutation_time(None)
         # The task is created at generation 1, together with its request message.
         timeline = (
-            [timeline_entry(1, message=self._initial_message)]
+            [_timeline_entry(1, ts, message=self._initial_message)]
             if self._initial_message
             else []
         )
         return Task(
             id=task_id,
             context_id=context_id,
-            status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+            status=TaskStatus(
+                state=TaskState.TASK_STATE_SUBMITTED, timestamp=ts
+            ),
             history=history,
             timeline=timeline,
+            created_at=ts,
+            updated_at=ts,
         )
 
     async def _save_task(self, task: Task) -> None:
@@ -506,7 +555,7 @@ class TaskManager:
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task
-        task.generation = next_generation(prev) if prev is not None else 1
+        task.generation = _next_generation(prev) if prev is not None else 1
         if isinstance(
             self._pending_event,
             TaskStatusUpdateEvent
