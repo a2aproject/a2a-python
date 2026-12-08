@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from a2a.compat.v0_3 import jsonrpc_adapter, types as types_v03
+from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
@@ -55,8 +55,8 @@ async def test_shutdown_grace_period_is_passed_to_event_source_response(
     )
     request_obj = MagicMock(method='message/stream')
 
-    with patch.object(
-        jsonrpc_adapter, 'create_event_source_response'
+    with patch(
+        'a2a.server.routes.common.create_event_source_response'
     ) as response_class:
         await adapter._process_streaming_request(
             request_id='1',
