@@ -1104,3 +1104,76 @@ class TestCompatRestTransportPathEncoding:
             ListTaskPushNotificationConfigsRequest(task_id='t1')
         )
         assert [config.id for config in response.configs] == ['alerts']
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_interface_url_query_string_is_kept(
+    agent_card,
+):
+    """A query string on the interface URL (e.g. a gateway key) is kept.
+
+    The method path goes after the URL's path, not inside its query string,
+    and the query survives requests that add their own query parameters.
+    """
+    seen: list[tuple[str, str, list[tuple[str, str]]]] = []
+
+    def handler(request: httpx_lib.Request) -> httpx_lib.Response:
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                sorted(request.url.params.multi_items()),
+            )
+        )
+        if request.method == 'DELETE':
+            return httpx_lib.Response(200, json={})
+        if ':subscribe' in str(request.url):
+            return httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                content=(
+                    b'data: {"task": {"id": "t1", "contextId": "c1",'
+                    b' "status": {"state": "TASK_STATE_WORKING"}}}\n\n'
+                ),
+            )
+        return httpx_lib.Response(
+            200,
+            json={
+                'id': 't1',
+                'contextId': 'c1',
+                'status': {'state': 'TASK_STATE_WORKING'},
+            },
+        )
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handler)
+    ) as http_client:
+        transport = CompatRestTransport(
+            http_client, agent_card, 'https://gw.example/api/a2a/?code=KEY'
+        )
+        await transport.get_task(GetTaskRequest(id='t1', history_length=2))
+        await transport.cancel_task(CancelTaskRequest(id='t1'))
+        await transport.delete_task_push_notification_config(
+            DeleteTaskPushNotificationConfigRequest(task_id='t1', id='p1')
+        )
+        _ = [
+            event
+            async for event in transport.subscribe(
+                SubscribeToTaskRequest(id='t1')
+            )
+        ]
+
+    assert seen == [
+        (
+            'GET',
+            '/api/a2a/v1/tasks/t1',
+            [('code', 'KEY'), ('historyLength', '2')],
+        ),
+        ('POST', '/api/a2a/v1/tasks/t1:cancel', [('code', 'KEY')]),
+        (
+            'DELETE',
+            '/api/a2a/v1/tasks/t1/pushNotificationConfigs/p1',
+            [('code', 'KEY')],
+        ),
+        ('POST', '/api/a2a/v1/tasks/t1:subscribe', [('code', 'KEY')]),
+    ]
