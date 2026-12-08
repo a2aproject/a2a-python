@@ -9,6 +9,7 @@ from a2a.server.routes.agent_card_routes import create_agent_card_routes
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
     AgentInterface,
     AgentSkill,
 )
@@ -290,3 +291,52 @@ def test_route_creation_does_not_warn_for_complete_card(
     with caplog.at_level(logging.WARNING, logger='a2a.utils.proto_utils'):
         create_agent_card_routes(agent_card=_complete_agent_card())
     assert caplog.records == []
+
+
+def _sign_in_place(card: AgentCard) -> AgentCard:
+    """Mimics `create_agent_card_signer`: appends to the card it is given."""
+    card.signatures.append(AgentCardSignature(protected='p', signature='s'))
+    return card
+
+
+async def _sign_in_place_async(card: AgentCard) -> AgentCard:
+    return _sign_in_place(card)
+
+
+def test_card_modifier_gets_a_copy_so_signatures_do_not_accumulate() -> None:
+    """Each response carries one signature and the stored card stays unsigned."""
+    stored = _complete_agent_card()
+    client = card_client(agent_card=stored, card_modifier=_sign_in_place_async)
+
+    for _ in range(3):
+        response = client.get('/.well-known/agent-card.json')
+        assert len(response.json()['signatures']) == 1
+
+    assert len(stored.signatures) == 0
+
+
+def test_card_modifier_rename_in_place_leaves_the_stored_card() -> None:
+    """The served card shows the modifier's edit; the stored card does not."""
+    stored = _complete_agent_card()
+    original_name = stored.name
+
+    async def rename(card: AgentCard) -> AgentCard:
+        card.name = 'renamed'
+        return card
+
+    client = card_client(agent_card=stored, card_modifier=rename)
+
+    response = client.get('/.well-known/agent-card.json')
+
+    assert response.json()['name'] == 'renamed'
+    assert stored.name == original_name
+
+
+def test_card_modifier_sees_stored_card_changes_made_after_startup() -> None:
+    """The copy is made per request, not once when the routes are created."""
+    stored = _complete_agent_card()
+    client = card_client(agent_card=stored, card_modifier=_sign_in_place_async)
+
+    stored.name = 'late'
+
+    assert client.get('/.well-known/agent-card.json').json()['name'] == 'late'
