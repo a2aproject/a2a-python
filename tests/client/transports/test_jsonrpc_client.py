@@ -715,6 +715,78 @@ class TestCreateJsonRpcError:
         assert exc.message == 'Task not found'
         assert exc.data == {'taskId': 'abc-123'}
 
+    def test_preserves_bad_request_field_violations(self, transport) -> None:
+        """JSON-RPC now exposes field violations like REST and gRPC do."""
+        from a2a.utils.errors import InvalidParamsError
+
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32602,
+                'message': 'bad params',
+                'data': [
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.ErrorInfo'),
+                        'reason': 'INVALID_PARAMS',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {
+                            'requestId': 'req-1',
+                            'errors': 'must-not-replace-field-violations',
+                        },
+                    },
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.BadRequest'),
+                        'fieldViolations': [
+                            {
+                                'field': 'message.parts',
+                                'description': 'At least one part is required',
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+        assert isinstance(exc, InvalidParamsError)
+        assert exc.data == {
+            'requestId': 'req-1',
+            'errors': [
+                {
+                    'field': 'message.parts',
+                    'message': 'At least one part is required',
+                }
+            ],
+        }
+
+    def test_field_violations_without_error_info(self, transport) -> None:
+        """BadRequest alone is enough to populate validation errors."""
+        from a2a.utils.errors import InvalidParamsError
+
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32602,
+                'message': 'bad params',
+                'data': [
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.BadRequest'),
+                        'fieldViolations': [
+                            {
+                                'field': 'configuration.historyLength',
+                                'description': 'Must be non-negative',
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert isinstance(exc, InvalidParamsError)
+        assert exc.data == {
+            'errors': [
+                {
+                    'field': 'configuration.historyLength',
+                    'message': 'Must be non-negative',
+                }
+            ]
+        }
+
     def test_no_data_field_yields_none_data(self, transport) -> None:
         from a2a.utils.errors import InternalError
 
@@ -724,8 +796,10 @@ class TestCreateJsonRpcError:
         assert isinstance(exc, InternalError)
         assert exc.data is None
 
-    def test_array_without_error_info_yields_none_data(self, transport) -> None:
-        """A details array carrying only BadRequest (no ErrorInfo) yields None."""
+    def test_empty_bad_request_without_error_info_yields_empty_errors(
+        self, transport
+    ) -> None:
+        """An empty BadRequest is authoritative: errors is [], matching REST/gRPC."""
         from a2a.utils.errors import InvalidParamsError
 
         exc = transport._create_jsonrpc_error(
@@ -741,7 +815,36 @@ class TestCreateJsonRpcError:
             }
         )
         assert isinstance(exc, InvalidParamsError)
-        assert exc.data is None
+        assert exc.data == {'errors': []}
+
+    def test_empty_bad_request_clears_stale_error_info_errors(
+        self, transport
+    ) -> None:
+        """Empty fieldViolations overwrite stale metadata errors, not keep them."""
+        from a2a.utils.errors import InvalidParamsError
+
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32602,
+                'message': 'bad params',
+                'data': [
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.ErrorInfo'),
+                        'reason': 'INVALID_PARAMS',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {
+                            'errors': 'stale-value',
+                            'requestId': 'req-1',
+                        },
+                    },
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.BadRequest'),
+                    },
+                ],
+            }
+        )
+        assert isinstance(exc, InvalidParamsError)
+        assert exc.data == {'errors': [], 'requestId': 'req-1'}
 
     def test_unknown_code_falls_back_to_a2a_client_error(
         self, transport
