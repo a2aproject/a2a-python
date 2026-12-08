@@ -1,4 +1,7 @@
+from collections.abc import Callable, MutableMapping
 from datetime import datetime
+from threading import RLock
+from types import new_class
 from typing import TYPE_CHECKING, Any, TypeVar
 
 
@@ -65,6 +68,52 @@ class Base(DeclarativeBase):
     """Base class for declarative models in A2A SDK."""
 
 
+_model_mapping_lock = RLock()
+
+
+def _get_or_create_model(
+    table_name: str,
+    base: type[DeclarativeBase],
+    default_model: type,
+    mixin: type,
+    representation: Callable[..., str] | None = None,
+) -> type:
+    if base is Base and table_name == default_model.__dict__['__tablename__']:
+        return default_model
+
+    with _model_mapping_lock:
+        # Keep generated classes on the given base rather than its pickled
+        # metadata or a parent base's inherited attributes.
+        mappings: dict[tuple[type, str], type] | None = vars(base).get(
+            '_a2a_model_mappings'
+        )
+        if mappings is None:
+            mappings = {}
+            type.__setattr__(base, '_a2a_model_mappings', mappings)
+
+        key = (default_model, table_name)
+        model = mappings.get(key)
+        if model is not None:
+            table = model.__dict__['__table__']
+            if base.metadata.tables.get(table.key) is table:
+                return model
+
+        model_name = f'{default_model.__name__}_{table_name}'
+
+        def prepare_namespace(namespace: MutableMapping[str, Any]) -> None:
+            namespace['__module__'] = __name__
+            namespace['__qualname__'] = model_name
+            namespace['__tablename__'] = table_name
+            if representation is not None:
+                namespace['__repr__'] = representation
+
+        model = new_class(
+            model_name, (mixin, base), exec_body=prepare_namespace
+        )
+        mappings[key] = model
+        return model
+
+
 # TaskMixin that can be used with any table name
 class TaskMixin:
     """Mixin providing standard task columns with proper type handling."""
@@ -117,7 +166,7 @@ class TaskMixin:
 def create_task_model(
     table_name: str = 'tasks', base: type[DeclarativeBase] = Base
 ) -> type:
-    """Create a TaskModel class with a configurable table name.
+    """Return a TaskModel class for the given table name and base.
 
     Args:
         table_name: Name of the database table. Defaults to 'tasks'.
@@ -141,22 +190,15 @@ def create_task_model(
             TaskModel = create_task_model('tasks', MyBase)
     """
 
-    class TaskModel(TaskMixin, base):  # type: ignore
-        __tablename__ = table_name
+    def representation(task: TaskMixin) -> str:
+        return (
+            f'<TaskModel[{table_name}](id="{task.id}", '
+            f'context_id="{task.context_id}", status="{task.status}")>'
+        )
 
-        @override
-        def __repr__(self) -> str:
-            """Return a string representation of the task."""
-            return (
-                f'<TaskModel[{table_name}](id="{self.id}", '
-                f'context_id="{self.context_id}", status="{self.status}")>'
-            )
-
-    # Set a dynamic name for better debugging
-    TaskModel.__name__ = f'TaskModel_{table_name}'
-    TaskModel.__qualname__ = f'TaskModel_{table_name}'
-
-    return TaskModel
+    return _get_or_create_model(
+        table_name, base, TaskModel, TaskMixin, representation
+    )
 
 
 # Default TaskModel for backward compatibility
@@ -191,27 +233,21 @@ def create_push_notification_config_model(
     table_name: str = 'push_notification_configs',
     base: type[DeclarativeBase] = Base,
 ) -> type:
-    """Create a PushNotificationConfigModel class with a configurable table name."""
+    """Return a PushNotificationConfigModel class for the given table and base."""
 
-    class PushNotificationConfigModel(PushNotificationConfigMixin, base):  # type: ignore
-        __tablename__ = table_name
+    def representation(config: PushNotificationConfigMixin) -> str:
+        return (
+            f'<PushNotificationConfigModel[{table_name}]('
+            f'task_id="{config.task_id}", config_id="{config.config_id}")>'
+        )
 
-        @override
-        def __repr__(self) -> str:
-            """Return a string representation of the push notification config."""
-            return (
-                f'<PushNotificationConfigModel[{table_name}]('
-                f'task_id="{self.task_id}", config_id="{self.config_id}")>'
-            )
-
-    PushNotificationConfigModel.__name__ = (
-        f'PushNotificationConfigModel_{table_name}'
+    return _get_or_create_model(
+        table_name,
+        base,
+        PushNotificationConfigModel,
+        PushNotificationConfigMixin,
+        representation,
     )
-    PushNotificationConfigModel.__qualname__ = (
-        f'PushNotificationConfigModel_{table_name}'
-    )
-
-    return PushNotificationConfigModel
 
 
 # Default PushNotificationConfigModel for backward compatibility
@@ -254,14 +290,10 @@ class TaskEventMixin:
 def create_task_event_model(
     table_name: str = 'task_events', base: type[DeclarativeBase] = Base
 ) -> type:
-    """Create a TaskEventModel class with a configurable table name."""
-
-    class TaskEventModel(TaskEventMixin, base):  # type: ignore
-        __tablename__ = table_name
-
-    TaskEventModel.__name__ = f'TaskEventModel_{table_name}'
-    TaskEventModel.__qualname__ = f'TaskEventModel_{table_name}'
-    return TaskEventModel
+    """Return a TaskEventModel class for the given table name and base."""
+    return _get_or_create_model(
+        table_name, base, TaskEventModel, TaskEventMixin
+    )
 
 
 # Default TaskEventModel for backward compatibility.
@@ -283,14 +315,10 @@ def create_task_version_model(
     table_name: str = 'task_versions',
     base: type[DeclarativeBase] = Base,
 ) -> type:
-    """Create a TaskVersionModel class with a configurable table name."""
-
-    class TaskVersionModel(TaskVersionMixin, base):  # type: ignore
-        __tablename__ = table_name
-
-    TaskVersionModel.__name__ = f'TaskVersionModel_{table_name}'
-    TaskVersionModel.__qualname__ = f'TaskVersionModel_{table_name}'
-    return TaskVersionModel
+    """Return a TaskVersionModel class for the given table name and base."""
+    return _get_or_create_model(
+        table_name, base, TaskVersionModel, TaskVersionMixin
+    )
 
 
 # Default TaskVersionModel for backward compatibility.
