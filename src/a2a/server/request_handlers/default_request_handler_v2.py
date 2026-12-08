@@ -608,6 +608,9 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         await self._reject_unsafe_push_url(params.url)
 
+        normalized_config = normalize_push_notification_config(
+            task_id, params, context.protocol_version
+        )
         stored = await self._push_config_store.set_info(
             task_id,
             params,
@@ -616,9 +619,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         if stored is not None:
             return stored
         # Custom stores written before set_info returned the stored config.
-        return normalize_push_notification_config(
-            task_id, params, context.protocol_version
-        )
+        return normalized_config
 
     @server_plugin_hooks('get_task_push_notification_config')
     @validate_request_params
