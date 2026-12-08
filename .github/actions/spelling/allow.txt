@@ -135,6 +135,7 @@ pypistats
 pyproto
 pyupgrade
 pyversions
+qsl
 redef
 respx
 resub
