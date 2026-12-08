@@ -15,6 +15,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TimelineEntry,
 )
 from a2a.utils.errors import InvalidAgentResponseError, InvalidParamsError
 
@@ -30,11 +31,50 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def next_generation(task: Task) -> int:
+    """Returns the `generation` the next save gives `task`.
+
+    Same rule as `TaskManager._save_task`: a new task (generation 0) gets 1.
+    """
+    return task.generation + 1
+
+
+def timeline_entry(
+    generation: int,
+    *,
+    message: Message | None = None,
+    status: TaskStatus | None = None,
+) -> TimelineEntry:
+    """Builds a timeline entry for a client `message` or an agent `status`."""
+    entry = TimelineEntry(generation=generation, message=message, status=status)
+    entry.timestamp.GetCurrentTime()
+    return entry
+
+
+def _set_generation_bounds(
+    new_artifact: Artifact,
+    existing_artifact: Artifact | None,
+    generation: int,
+) -> None:
+    """Sets the generation bounds of an artifact update.
+
+    `start_generation` is set once, when the artifact first appears, and kept
+    on later updates. `end_generation` is the generation of the latest update.
+    """
+    if existing_artifact is not None and existing_artifact.start_generation:
+        new_artifact.start_generation = existing_artifact.start_generation
+    else:
+        new_artifact.start_generation = generation
+    new_artifact.end_generation = generation
+
+
 def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
     """Helper method for updating a Task object with new artifact data from an event.
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
+    Also sets the artifact's generation bounds, on the stored artifact and on
+    the event, so a client folding the stream sees what `GetTask` returns.
 
     Args:
         task: The `Task` object to modify.
@@ -53,6 +93,11 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
             existing_artifact = art
             existing_artifact_list_index = i
             break
+
+    # On the event first: a new or replaced artifact is copied from it below.
+    _set_generation_bounds(
+        new_artifact_data, existing_artifact, next_generation(task)
+    )
 
     if not append_parts:
         # This represents the first chunk for this artifact index.
@@ -83,6 +128,7 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
         existing_artifact.metadata.update(
             dict(new_artifact_data.metadata.items())
         )
+        existing_artifact.end_generation = new_artifact_data.end_generation
     else:
         # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
@@ -254,6 +300,7 @@ class TaskManager:
             task_id_from_event,
         )
         if isinstance(event, Task):
+            self._record_creation(event)
             self._pending_event = event
             try:
                 await self._save_task(event)
@@ -281,6 +328,9 @@ class TaskManager:
             if event.metadata:
                 task.metadata.MergeFrom(event.metadata)
             task.status.CopyFrom(event.status)
+            task.timeline.append(
+                timeline_entry(next_generation(task), status=event.status)
+            )
         else:
             logger.debug('Appending artifact to task %s', task.id)
             append_artifact_to_task(task, event)
@@ -321,6 +371,9 @@ class TaskManager:
             task.history.append(task.status.message)
             task.status.ClearField('message')
         task.history.append(message)
+        task.timeline.append(
+            timeline_entry(next_generation(current), message=message)
+        )
         self._current_task = current
         update = (
             event
@@ -395,6 +448,21 @@ class TaskManager:
 
         return event
 
+    def _record_creation(self, task: Task) -> None:
+        """Sets the server-owned fields of a `Task` the agent creates.
+
+        Only the first `Task` reaches `save_task_event` (`EventConsumer`
+        ignores a later one), so the task is created at generation 1, together
+        with the request message and any initial artifacts.
+        """
+        del task.timeline[:]
+        if self._initial_message:
+            task.timeline.append(
+                timeline_entry(1, message=self._initial_message)
+            )
+        for artifact in task.artifacts:
+            artifact.start_generation = artifact.end_generation = 1
+
     def _init_task_obj(self, task_id: str, context_id: str) -> Task:
         """Initializes a new task object in memory.
 
@@ -411,11 +479,18 @@ class TaskManager:
             context_id,
         )
         history = [self._initial_message] if self._initial_message else []
+        # The task is created at generation 1, together with its request message.
+        timeline = (
+            [timeline_entry(1, message=self._initial_message)]
+            if self._initial_message
+            else []
+        )
         return Task(
             id=task_id,
             context_id=context_id,
             status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
             history=history,
+            timeline=timeline,
         )
 
     async def _save_task(self, task: Task) -> None:
@@ -431,7 +506,7 @@ class TaskManager:
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task
-        task.generation = prev.generation + 1 if prev is not None else 1
+        task.generation = next_generation(prev) if prev is not None else 1
         if isinstance(
             self._pending_event,
             TaskStatusUpdateEvent

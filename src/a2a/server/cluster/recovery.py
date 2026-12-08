@@ -6,11 +6,12 @@ import logging
 import uuid
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from a2a.server.cluster.event_stream import VersionedEvent
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import next_generation, timeline_entry
 from a2a.server.tasks.task_store import ConcurrentTaskModificationError
 from a2a.types.a2a_pb2 import (
     Message,
@@ -91,9 +92,10 @@ async def fail_task(  # noqa: PLR0913
                 parts=[Part(text=reason)],
             ),
         )
-        status.timestamp.FromDatetime(datetime.now(timezone.utc))
+        status.timestamp.FromDatetime(datetime.now(UTC))
         failed.status.CopyFrom(status)
-        failed.generation = stored.task.generation + 1
+        failed.generation = next_generation(stored.task)
+        failed.timeline.append(timeline_entry(failed.generation, status=status))
         event = TaskStatusUpdateEvent(
             task_id=task_id,
             context_id=failed.context_id,
