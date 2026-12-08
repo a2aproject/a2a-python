@@ -326,6 +326,15 @@ class LegacyRequestHandler(RequestHandler):
                 raise UnsupportedOperationError(
                     message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
                 )
+            # Agents must reject a message whose contextId differs from that
+            # of the task it names.
+            if context_id and task.context_id != context_id:
+                raise InvalidParamsError(
+                    message=(
+                        f'Context {context_id} does not match '
+                        f'context {task.context_id} of task {task.id}'
+                    )
+                )
 
             task = task_manager.update_with_message(params.message, task)
             # Agents must infer the contextId from the task when the message
