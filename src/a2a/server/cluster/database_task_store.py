@@ -47,6 +47,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     Task,
 )
+from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.proto_utils import to_stream_response
 
 
@@ -257,12 +258,28 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             if prev_version.is_missing:
                 new_version = 1
                 await self._insert_version(session, task.id, owner, new_version)
+                # Guard legacy rows that lack a task_versions entry.
+                current = await self._current_task(session, task.id, owner)
+                if (
+                    current is not None
+                    and current.status.state in TERMINAL_TASK_STATES
+                ):
+                    raise ConcurrentTaskModificationError(task.id)
             else:
                 expected_version = _as_int(prev_version)
                 new_version = expected_version + 1
                 await self._bump_version(
                     session, task.id, owner, expected_version, new_version
                 )
+                # A terminal state is final. A writer holding the latest
+                # version can still be stale: it reloaded after losing a race
+                # to another writer while its executor kept producing events.
+                current = await self._current_task(session, task.id, owner)
+                if (
+                    current is not None
+                    and current.status.state in TERMINAL_TASK_STATES
+                ):
+                    raise ConcurrentTaskModificationError(task.id)
 
             await session.merge(model)
 
@@ -430,6 +447,22 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                 else TaskVersion.MISSING
             )
             return StoredTask(task, version)
+
+    async def _current_task(
+        self, session: AsyncSession, task_id: str, owner: str
+    ) -> Task | None:
+        task_model = self._db._query_model  # noqa: SLF001
+        row = (
+            await session.execute(
+                select(task_model).where(
+                    and_(
+                        task_model.id == task_id,
+                        task_model.owner == owner,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        return self._db._from_orm(row) if row is not None else None  # noqa: SLF001
 
     async def _insert_version(
         self, session: AsyncSession, task_id: str, owner: str, version: int
