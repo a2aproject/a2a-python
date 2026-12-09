@@ -826,6 +826,7 @@ async def test_mixed_schema_treats_generation_as_untracked(
             agent_card=_agent_card(),
             event_stream=stream,
             plugins=SequentialPluginManager(plugin),
+            long_poll_timeout=10.0,
         )
 
         with caplog.at_level(logging.WARNING):
@@ -868,6 +869,16 @@ async def test_mixed_schema_treats_generation_as_untracked(
                 assert isinstance(task, Task)
                 assert task.generation == 0
                 assert store.tracks_generations is False
+
+                # Long-poll GetTask returns immediately on mixed schemas.
+                polled = await asyncio.wait_for(
+                    handler.on_get_task(
+                        GetTaskRequest(id=task.id, current_generation=0), ctx
+                    ),
+                    timeout=2.0,
+                )
+                assert polled is not None
+                assert polled.generation == 0
 
                 streamed = [
                     ev
@@ -1728,6 +1739,29 @@ async def test_versioned_store_partial_provisioning_without_generation_column(
             assert vstore._initialized is False  # noqa: SLF001
             assert len(_migration_warnings(caplog.records)) == 1
 
+            # Long-poll GetTask returns at once instead of holding for long_poll_timeout.
+            handler = DefaultRequestHandlerV2(
+                agent_executor=_TwoTurnGatedAgent(),
+                task_store=vstore,
+                agent_card=_agent_card(),
+                event_stream=DatabaseTaskEventStream(
+                    engine=engine_a, create_table=False, poll_interval_s=0.02
+                ),
+                long_poll_timeout=10.0,
+            )
+            try:
+                polled = await asyncio.wait_for(
+                    handler.on_get_task(
+                        GetTaskRequest(id='partial-1', current_generation=0),
+                        ctx,
+                    ),
+                    timeout=1.0,
+                )
+                assert polled is not None
+                assert polled.generation == 0
+            finally:
+                await handler.aclose()
+
             # Once task_events appears (even with generation), initialization completes
             # with tracking still disabled and no second warning.
             async with engine_a.begin() as conn:
@@ -2017,4 +2051,229 @@ async def test_non_default_schema_and_case_sensitive_column_on_postgresql(
                 await conn.execute(
                     text(f'DROP SCHEMA IF EXISTS {schema_name} CASCADE')
                 )
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize('store_kind', ['plain', 'versioned'])
+async def test_long_poll_get_task_returns_immediately_without_generation_column(
+    db_dsn: str, store_kind: str
+) -> None:
+    """GetTask with current_generation returns immediately without holding."""
+    engine = create_async_engine(db_dsn)
+    try:
+        await _drop_generation_column(engine, 'tasks')
+        await _drop_generation_column(engine, 'task_events')
+
+        store: TaskStore | VersionedTaskStore
+        stream: DatabaseTaskEventStream | None = None
+        if store_kind == 'plain':
+            store = DatabaseTaskStore(engine=engine, create_table=False)
+        else:
+            store = VersionedDatabaseTaskStore(
+                engine=engine, create_table=False
+            )
+            stream = DatabaseTaskEventStream(
+                engine=engine, create_table=False, poll_interval_s=0.02
+            )
+
+        agent = _TwoTurnGatedAgent()
+        handler = DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=store,
+            agent_card=_agent_card(),
+            event_stream=stream,
+            long_poll_timeout=10.0,
+        )
+        ctx = ServerCallContext()
+        try:
+            task = await handler.on_message_send(
+                SendMessageRequest(message=_message('lp-1')), ctx
+            )
+            assert isinstance(task, Task)
+            assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            assert task.generation == 0
+
+            # Non-terminal task: both current_generation=0 and >0 return at once
+            # instead of waiting for long_poll_timeout (10s).
+            for current_gen in (0, 5):
+                fetched = await asyncio.wait_for(
+                    handler.on_get_task(
+                        GetTaskRequest(
+                            id=task.id, current_generation=current_gen
+                        ),
+                        ctx,
+                    ),
+                    timeout=2.0,
+                )
+                assert fetched is not None
+                assert fetched.id == task.id
+                assert fetched.generation == 0
+        finally:
+            await handler.aclose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_long_poll_tolerates_stream_watch_errors_and_logs_unexpected(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Long-poll ignores NotImplementedError from a proxy stream and logs unexpected errors."""
+
+    class _ProxyStream(TaskEventStream):
+        def __init__(self, wrapped: TaskEventStream) -> None:
+            self._wrapped = wrapped
+
+        @property
+        def tracks_generations(self) -> bool:
+            return self._wrapped.tracks_generations
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            await self._wrapped.publish(task_id, event)
+
+        def subscribe(
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            return self._wrapped.subscribe(task_id, after=after)
+
+        def subscribe_after_generation(
+            self,
+            task_id: str,
+            *,
+            after_generation: int,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            return self._wrapped.subscribe_after_generation(
+                task_id, after_generation=after_generation, context=context
+            )
+
+        async def destroy(
+            self, task_id: str, context: ServerCallContext | None = None
+        ) -> None:
+            await self._wrapped.destroy(task_id)
+
+    class _FailingStream(TaskEventStream):
+        @property
+        def tracks_generations(self) -> bool:
+            return True
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            del task_id, event, context
+
+        async def subscribe(  # type: ignore[override]
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del task_id, after, context
+            if False:
+                yield VersionedEvent(Task(), TaskVersion.MISSING)
+
+        async def subscribe_after_generation(  # type: ignore[override]
+            self,
+            task_id: str,
+            *,
+            after_generation: int,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del task_id, after_generation, context
+            raise RuntimeError('stream watch exploded')
+            yield  # pragma: no cover
+
+        async def destroy(
+            self, task_id: str, context: ServerCallContext | None = None
+        ) -> None:
+            del task_id, context
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "watch_err.db"}'
+    engine = create_async_engine(dsn)
+    ctx = ServerCallContext()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await _drop_generation_column(engine, 'task_events')
+
+        # 1. Proxy wrapping uninitialized DatabaseTaskEventStream on un-migrated
+        # task_events raises NotImplementedError inside _watch(); long-poll holds
+        # and times out cleanly without raising.
+        raw_stream = DatabaseTaskEventStream(
+            engine=engine, create_table=False, poll_interval_s=0.02
+        )
+        handler1 = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnGatedAgent(),
+            task_store=InMemoryTaskStore(),
+            agent_card=_agent_card(),
+            event_stream=_ProxyStream(raw_stream),
+            long_poll_timeout=0.15,
+        )
+        try:
+            task1 = await handler1.on_message_send(
+                SendMessageRequest(message=_message('we-1')), ctx
+            )
+            assert isinstance(task1, Task)
+            res1 = await handler1.on_get_task(
+                GetTaskRequest(
+                    id=task1.id, current_generation=task1.generation
+                ),
+                ctx,
+            )
+            assert res1 is not None
+            assert res1.id == task1.id
+            assert raw_stream.tracks_generations is False
+        finally:
+            await handler1.aclose()
+
+        # 2. Unexpected exception from subscribe_after_generation does not break
+        # long-poll and is logged at WARNING level with the task id.
+        handler2 = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnGatedAgent(),
+            task_store=InMemoryTaskStore(),
+            agent_card=_agent_card(),
+            event_stream=_FailingStream(),
+            long_poll_timeout=0.15,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            try:
+                task2 = await handler2.on_message_send(
+                    SendMessageRequest(message=_message('we-2')), ctx
+                )
+                assert isinstance(task2, Task)
+                res2 = await handler2.on_get_task(
+                    GetTaskRequest(
+                        id=task2.id, current_generation=task2.generation
+                    ),
+                    ctx,
+                )
+                assert res2 is not None
+                assert res2.id == task2.id
+            finally:
+                await handler2.aclose()
+
+        watch_warnings = [
+            rec
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING and task2.id in rec.getMessage()
+        ]
+        assert len(watch_warnings) == 1
+    finally:
         await engine.dispose()

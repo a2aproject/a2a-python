@@ -20,7 +20,6 @@ from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.cluster import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
-from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.models import Base
@@ -109,6 +108,7 @@ class _Cluster:
             event_stream=DatabaseTaskEventStream(
                 engine=engine, create_table=False, poll_interval_s=0.02
             ),
+            long_poll_timeout=5,
         )
 
     async def aclose(self) -> None:
@@ -167,6 +167,37 @@ def _generation(event: object) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
+    cluster: _Cluster,
+) -> None:
+    task = await _start(cluster)
+    poll = asyncio.create_task(
+        cluster.b.on_get_task(
+            GetTaskRequest(id=task.id, current_generation=task.generation),
+            ServerCallContext(),
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 5
+    while task.id not in cluster.b._change_notifier._waiters:  # noqa: SLF001
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert not poll.done()
+
+    send = asyncio.create_task(
+        cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+    )
+    result = await asyncio.wait_for(poll, timeout=5)
+    assert result.generation > task.generation
+
+    cluster.agent_a.release.set()
+    await send
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_remote_cancel_never_reuses_a_generation(
     cluster: _Cluster,
 ) -> None:
@@ -195,8 +226,8 @@ async def test_remote_cancel_never_reuses_a_generation(
     assert stored.status.state == TaskState.TASK_STATE_CANCELED
     assert stored.generation == cancelled.generation
 
-    events = cluster.b._event_stream.subscribe(  # type: ignore[union-attr]  # noqa: SLF001
-        task.id, after=TaskVersion.MISSING
+    events = cluster.b._event_stream.subscribe_after_generation(  # type: ignore[union-attr]  # noqa: SLF001
+        task.id, after_generation=0
     )
     generations: list[int] = []
     async with contextlib.aclosing(events):
