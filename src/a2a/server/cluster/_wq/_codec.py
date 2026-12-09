@@ -12,7 +12,7 @@ from sqlalchemy import update
 from a2a.server.cluster._wq._common import WorkItemState
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import Outcome
-from a2a.types.a2a_pb2 import Message, Task
+from a2a.types.a2a_pb2 import Message, StreamError, Task
 from a2a.utils.errors import (
     A2A_ERROR_REASONS,
     A2A_REASON_TO_ERROR,
@@ -62,6 +62,8 @@ def encode_outcome(outcome: Outcome) -> dict[str, Any]:
         data['start_version'] = outcome.start_version.to_json()
     if outcome.end_version is not None:
         data['end_version'] = outcome.end_version.to_json()
+    if outcome.stream_error is not None:
+        data['stream_error'] = MessageToDict(outcome.stream_error)
     return data
 
 
@@ -80,10 +82,16 @@ def decode_outcome(data: dict[str, Any]) -> Outcome:
         result = ParseDict(
             data['message'], Message(), ignore_unknown_fields=True
         )
+    stream_error = None
+    if 'stream_error' in data:
+        stream_error = ParseDict(
+            data['stream_error'], StreamError(), ignore_unknown_fields=True
+        )
     return Outcome(
         result=result,
         start_version=_version(data.get('start_version')),
         end_version=_version(data.get('end_version')),
+        stream_error=stream_error,
     )
 
 
@@ -96,4 +104,17 @@ def fail_items_stmt(item_model: Any, condition: Any, reason: str) -> Any:
             state=WorkItemState.DONE.value,
             result=encode_error(InternalError(message=reason)),
         )
+    )
+
+
+def settle_saved_live_items_stmt(item_model: Any, condition: Any) -> Any:
+    """Settles accepted live items whose message was already saved (`turn_start IS NOT NULL`).
+
+    Per A2A 1.1 §3.1.12, a `StreamError` must not follow a message that already
+    mutated task history.
+    """
+    return (
+        update(item_model)
+        .where(condition)
+        .values(state=WorkItemState.DONE.value, result={})
     )

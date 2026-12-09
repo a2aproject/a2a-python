@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import warnings
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
+
+from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
@@ -21,6 +24,11 @@ from a2a.server.agent_execution.active_task import (
     ActiveTaskReleasedError,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.agent_execution.inputs import (
+    ClientInput,
+    InputRejectedError,
+    QueuedInput,
+)
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
 )
@@ -46,6 +54,8 @@ from a2a.server.cluster.work_queue import (
     WorkQueue,
 )
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
+from a2a.server.request_handlers._task_streams import TaskStreams
+from a2a.server.request_handlers.live_session import LiveStreamHandler
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
     validate,
@@ -69,6 +79,8 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     Message,
     SendMessageRequest,
+    StreamError,
+    StreamRequest,
     SubscribeToTaskRequest,
     Task,
     TaskMessageUpdateEvent,
@@ -96,8 +108,10 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    is_final_event,
     validate_history_length,
     validate_page_size,
+    validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
 
@@ -114,7 +128,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event
+    from a2a.server.events import Event, TaskEvent
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
@@ -123,6 +137,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_StreamT = TypeVar('_StreamT')
 
 DEFAULT_LONG_POLL_TIMEOUT_S = 30.0
 # A held GetTask answers this long before the caller's gRPC deadline, so the
@@ -193,6 +208,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_required_extensions: bool = False,
         long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
         work_queue: WorkQueue | None = None,
+        live_input: bool = False,
     ) -> None:
         if (
             interrupted_task_timeout is not None
@@ -293,6 +309,12 @@ class DefaultRequestHandlerV2(RequestHandler):
             event_stream=self._event_stream,
             plugins=self._plugins,
             change_notifier=self._change_notifier,
+            live_input=live_input,
+        )
+        self._task_streams = TaskStreams(
+            self._active_task_registry,
+            self._versioned_store,
+            self._event_stream,
         )
         self._background_tasks = set()
         self._prepared_contexts: dict[int, RequestContext] = {}
@@ -309,6 +331,31 @@ class DefaultRequestHandlerV2(RequestHandler):
     def agent_card(self) -> AgentCard:
         """The agent card served by this handler."""
         return self._agent_card
+
+    @property
+    def task_streams(self) -> TaskStreams:
+        """Internal task stream helper shared with `LiveStreamHandler`."""
+        return self._task_streams
+
+    async def submit_work(self, item: WorkItem) -> Admission:
+        """Submits one work item to the configured work queue."""
+        return await self._submit_work(item)
+
+    async def _submit_work(
+        self, item: WorkItem, prepared: RequestContext | None = None
+    ) -> Admission:
+        """Submits `item`; a new task's turn runs with `prepared`, if given.
+
+        `prepared` is the `RequestContext` that `_validate_send_request`
+        returned for the same request.
+        """
+        if prepared is None:
+            return await self._work_queue.submit(item)
+        self._prepared_contexts[id(item.request)] = prepared
+        try:
+            return await self._work_queue.submit(item)
+        finally:
+            self._prepared_contexts.pop(id(item.request), None)
 
     async def _reject_unsafe_push_url(self, url: str) -> None:
         """Apply the configured push-URL policy, if any."""
@@ -578,14 +625,34 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
+        # Live input to an existing task; a new task gets an opening turn instead.
+        is_input = item.live and (
+            not item.streaming or active_task.task_created
+        )
+        if is_input:
+            return await self._admit_input(
+                item, active_task, request_context, guard
+            )
+        if item.live:
+            await self._save_push_config(
+                item.task_id,
+                item.request,
+                item.call_context,
+            )
         if item.streaming and not item.forwarded:
             started: list[TaskVersion] = []
             try:
-                subscription = await active_task.attach(
-                    request=request_context,
-                    include_initial_task=False,
-                    in_use=guard.take(),
-                    on_turn_start=started.append,
+                subscription: AsyncGenerator[Any, None] = (
+                    await active_task.attach_follow(
+                        request=request_context, in_use=guard.take()
+                    )
+                    if item.live
+                    else await active_task.attach(
+                        request=request_context,
+                        include_initial_task=False,
+                        in_use=guard.take(),
+                        on_turn_start=started.append,
+                    )
                 )
             except BaseException as e:
                 guard.release()
@@ -595,20 +662,21 @@ class DefaultRequestHandlerV2(RequestHandler):
                         message='Task ownership was lost during execution'
                     ) from e
                 raise
-            return Admission(
-                events=_GuardedStream(
+            inner: AsyncGenerator[Any, None] = (
+                self._live_events(
+                    active_task, request_context, guard, subscription
+                )
+                if item.live
+                else self._send_events(
+                    active_task,
+                    request_context,
+                    item.request,
                     guard,
-                    self._send_events(
-                        active_task,
-                        request_context,
-                        item.request,
-                        guard,
-                        subscription,
-                        started,
-                    ),
                     subscription,
+                    started,
                 )
             )
+            return Admission(events=_GuardedStream(guard, inner, subscription))
         if not item.streaming:
             return Admission(
                 outcome=await self._admit(
@@ -651,6 +719,75 @@ class DefaultRequestHandlerV2(RequestHandler):
             task.cancel()
             raise
         return task
+
+    async def _admit_input(
+        self,
+        item: WorkItem,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        guard: _UseGuard,
+    ) -> Admission:
+        """Takes live input for an existing task, on the task's owner."""
+        params = cast('SendMessageRequest', item.request)
+        metadata = (
+            MessageToDict(params.metadata)
+            if params.HasField('metadata')
+            else {}
+        )
+        config = params.configuration
+        queued = QueuedInput(
+            ClientInput(params.message, item.call_context, metadata=metadata),
+            request_context,
+            if_generation_match=(
+                config.if_generation_match
+                if config.HasField('if_generation_match')
+                else None
+            ),
+            # Saved only with the message, so a declined input changes nothing.
+            on_saved=functools.partial(
+                self._save_push_config,
+                item.task_id,
+                params,
+                item.call_context,
+            ),
+        )
+        outcome = self._as_future(_input_outcome(queued))
+        if item.streaming and not item.forwarded:
+            try:
+                subscription = await active_task.attach_follow(
+                    opening=queued, in_use=guard.take()
+                )
+            except BaseException as e:
+                queued.drop('CANCELLED', 'The input was not taken')
+                guard.release()
+                await active_task.release_if_idle()
+                if isinstance(e, ClaimLostError):
+                    raise InternalError(
+                        message='Task ownership was lost during execution'
+                    ) from e
+                raise
+            return Admission(
+                events=_GuardedStream(
+                    guard,
+                    self._live_events(
+                        active_task, request_context, guard, subscription
+                    ),
+                    subscription,
+                ),
+                outcome=outcome,
+            )
+        try:
+            await active_task.admit_input(queued)
+        except InputRejectedError as e:
+            queued.drop(e.stream_error.code, e.stream_error.message)
+            return Admission(outcome=outcome)
+        except BaseException:
+            queued.drop('CANCELLED', 'The input was not taken')
+            raise
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
+        return Admission(outcome=outcome, turn_start=_saved_version(queued))
 
     def _as_future(
         self,
@@ -802,8 +939,57 @@ class DefaultRequestHandlerV2(RequestHandler):
                 await self._event_stream.publish(task_id, versioned_event)
         await send_push_notification(self._push_sender, task_id, event)
 
+    async def validate_send_request(
+        self,
+        params: SendMessageRequest,
+        call_context: ServerCallContext,
+        *,
+        strict_push_config: bool = False,
+    ) -> str:
+        """Checks a send request and returns the ID of the task it targets.
+
+        For a new task, `params` is left as the routing request: an empty
+        `message.task_id` and the generated `message.context_id`.
+        """
+        task_id, _ = await self._validate_send_request(
+            params, call_context, strict_push_config=strict_push_config
+        )
+        return task_id
+
+    async def _validate_send_request(
+        self,
+        params: SendMessageRequest,
+        call_context: ServerCallContext,
+        *,
+        strict_push_config: bool = False,
+        live: bool = False,
+    ) -> tuple[str, RequestContext | None]:
+        """Like `validate_send_request`, also returning a new task's context.
+
+        Pass the context to `_submit_work` with the same `params` object so
+        the agent sees it; it is `None` for an existing task. With `live`,
+        also rejects live input this replica cannot deliver to the task.
+        """
+        # The context built for a new task refers to the request it was
+        # built from, which must keep the generated `message.task_id`.
+        checked = SendMessageRequest()
+        checked.CopyFrom(params)
+        task_id, prepared, wire_request, _ = await self._validate_send(
+            checked,
+            call_context,
+            strict_push_config=strict_push_config,
+            live=live,
+        )
+        params.CopyFrom(wire_request)
+        return task_id, prepared
+
     async def _validate_send(
-        self, params: SendMessageRequest, call_context: ServerCallContext
+        self,
+        params: SendMessageRequest,
+        call_context: ServerCallContext,
+        *,
+        strict_push_config: bool = False,
+        live: bool = False,
     ) -> tuple[str, RequestContext | None, SendMessageRequest, TaskVersion]:
         """Checks a send request and returns its task ID and routing payload.
 
@@ -818,6 +1004,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         carrying the generated `context_id` in case the item is forwarded.
         """
         validate_history_length(params.configuration)
+        validate_supported_send_fields(params)
+        if strict_push_config and (
+            params.configuration.HasField('task_push_notification_config')
+            and (
+                not self._agent_card.capabilities.push_notifications
+                or self._push_config_store is None
+            )
+        ):
+            raise PushNotificationNotSupportedError(
+                message='Push notifications are not supported by the agent'
+            )
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
         if self._validate_required_extensions:
@@ -861,6 +1058,16 @@ class DefaultRequestHandlerV2(RequestHandler):
                     message=f'Task {task_id} is in terminal state: '
                     f'{TaskState.Name(task.status.state)}'
                 )
+            if live and await self._runs_on_another_replica(
+                task_id, task.status.state
+            ):
+                raise UnsupportedOperationError(
+                    message=(
+                        f'Task {task_id} is running on another replica; live '
+                        'sessions across replicas need a shared work queue '
+                        'such as DatabaseWorkQueue'
+                    )
+                )
             return task_id, None, params, stored.version
 
         request_context = await self._request_context_builder.build(
@@ -885,6 +1092,27 @@ class DefaultRequestHandlerV2(RequestHandler):
         ):
             wire_request.message.context_id = request_context.context_id
         return new_task_id, request_context, wire_request, TaskVersion.MISSING
+
+    async def _runs_on_another_replica(
+        self, task_id: str, state: TaskState
+    ) -> bool:
+        """Whether another replica runs the task, with no queue shared with it.
+
+        Uses the test of `on_cancel_task`: with the default queue and a shared
+        event stream, a working task with no turn here runs elsewhere.
+        """
+        if (
+            self._event_stream is None
+            or not self._uses_default_work_queue
+            or state
+            not in (
+                TaskState.TASK_STATE_WORKING,
+                TaskState.TASK_STATE_SUBMITTED,
+            )
+        ):
+            return False
+        local = await self._active_task_registry.get(task_id)
+        return local is None or not local.has_active_turn
 
     async def _reject_unsafe_send_push_url(
         self, params: SendMessageRequest
@@ -929,11 +1157,13 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
         try:
-            if is_followup:
+            if is_followup and not item.live:
                 # A follow-up is saved before its turn starts, so the
                 # precondition and the terminal check see the task as it is now,
                 # and a rejected message changes nothing. ifGenerationMatch is
-                # ignored for a new task.
+                # ignored for a new task. Live inputs are checked and saved
+                # atomically by EventConsumer._save_client_message (so declined
+                # inputs never mutate task history or generation).
                 config = params.configuration
                 await active_task.append_client_message(
                     params.message,
@@ -944,7 +1174,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
 
             if (
-                self._push_config_store is not None
+                not item.live
+                and self._push_config_store is not None
                 and params.configuration.HasField(
                     'task_push_notification_config'
                 )
@@ -965,6 +1196,21 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise
 
         return active_task, request_context
+
+    async def _save_push_config(
+        self,
+        task_id: str,
+        params: SendMessageRequest,
+        call_context: ServerCallContext,
+    ) -> None:
+        if self._push_config_store and params.configuration.HasField(
+            'task_push_notification_config'
+        ):
+            await self._push_config_store.set_info(
+                task_id,
+                params.configuration.task_push_notification_config,
+                call_context,
+            )
 
     @server_plugin_hooks('send_message')
     @validate_request_params
@@ -1175,13 +1421,13 @@ class DefaultRequestHandlerV2(RequestHandler):
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
-                    yield event
+                    yield cast('Event', event)
             return
 
         async for event in self._forwarded_events(
             task_id, snapshot_version, admission, params, context
         ):
-            yield event
+            yield cast('Event', event)
 
     async def _send_events(  # noqa: PLR0913
         self,
@@ -1229,6 +1475,73 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Agent execution produced no events'
             )
 
+    async def _live_events(
+        self,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        guard: _UseGuard,
+        subscription: AsyncGenerator[TaskEvent, None],
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Streams a live stream on its owner, attached by `_handle`."""
+        task_id = cast('str', request_context.task_id)
+        opened = False
+        try:
+            async with aclosing(subscription) as events:
+                async for event in events:
+                    if isinstance(event, Task):
+                        self._validate_task_id_match(task_id, event.id)
+                    opened = True
+                    yield event
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
+        if not opened:
+            if not active_task.task_created:
+                raise InvalidAgentResponseError(
+                    message='Agent execution produced no events'
+                )
+            raise _ended_before_turn(task_id)
+
+    async def on_send_live_message(
+        self,
+        requests: AsyncIterator[StreamRequest],
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent | StreamError, None]:
+        """Serves a `SendLiveMessage` stream; see `LiveStreamHandler`."""
+        stream = LiveStreamHandler(self, context)
+        async with aclosing(stream.run(requests)) as events:
+            async for event in events:
+                yield event
+
+    async def forwarded_live_new_task_events(
+        self,
+        task_id: str,
+        admission: Admission,
+        params: SendMessageRequest,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Streams a forwarded live new task continuously across all turns.
+
+        Uses one `TaskEventStream` subscription from `TaskVersion.MISSING` so
+        there is never a duplicate mid-stream `Task` snapshot or a gap between
+        Turn 1 and subsequent turns.
+        """
+        subscription = self._task_streams.subscribe_raw(
+            task_id, TaskVersion.MISSING, context
+        )
+        clear_generation = not self._versioned_store.tracks_generations
+        async with aclosing(
+            _turn_events(subscription, admission, live=True)
+        ) as events:
+            async for event in events:
+                if clear_generation and not isinstance(event, Message):
+                    event.generation = 0
+                if isinstance(event, Task):
+                    self._validate_task_id_match(task_id, event.id)
+                    yield apply_history_length(event, params.configuration)
+                else:
+                    yield event
+
     async def _forwarded_events(
         self,
         task_id: str,
@@ -1236,7 +1549,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         admission: Admission,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Streams a turn that runs on another replica.
 
         The log is read from the version seen before the item was submitted,
@@ -1623,7 +1936,7 @@ def _past_end(outcome: asyncio.Future[Outcome], version: TaskVersion) -> bool:
     )
 
 
-def _is_failed(event: Event) -> bool:
+def _is_failed(event: TaskEvent) -> bool:
     return (
         isinstance(event, TaskStatusUpdateEvent | Task)
         and event.status.state == TaskState.TASK_STATE_FAILED
@@ -1633,8 +1946,10 @@ def _is_failed(event: Event) -> bool:
 async def _turn_events(  # noqa: PLR0912
     subscription: AsyncGenerator[VersionedEvent, None],
     admission: Admission,
-) -> AsyncGenerator[Event, None]:
-    """Yields the log events of a turn that runs on another replica.
+    *,
+    live: bool = False,
+) -> AsyncGenerator[TaskEvent, None]:
+    """Yields the log events of a turn (or full live task) on another replica.
 
     Nothing is yielded until the owner reports where the turn starts: until
     then the log holds turns queued before this one. Events are then passed
@@ -1647,6 +1962,11 @@ async def _turn_events(  # noqa: PLR0912
     those of the next turn until the owner reports `end_version`: an event
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
+
+    When `live=True`, keeps the same subscription open across turns until a
+    terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
+    so no mid-stream `Task` snapshot is duplicated and no events between
+    turns are dropped.
     """
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
@@ -1669,7 +1989,7 @@ async def _turn_events(  # noqa: PLR0912
         log.drop_through(start)
         last = start
         while True:
-            if _reached_end(outcome, last):
+            if not live and _reached_end(outcome, last):
                 break
             versioned = await log.next_or(outcome)
             if versioned is None:
@@ -1678,16 +1998,16 @@ async def _turn_events(  # noqa: PLR0912
                     # The agent replied with a direct Message after turn_start.
                     yield end.result
                     break
-                if _reached_end(outcome, last):
+                if not live and _reached_end(outcome, last):
                     break
                 versioned = await log.next()
             if not versioned.version.is_after(start):
                 # From an earlier turn, read after this turn's start was known.
                 continue
-            if _past_end(outcome, versioned.version):
+            if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if isinstance(versioned.event, TaskMessageUpdateEvent):
+            if not live and isinstance(versioned.event, TaskMessageUpdateEvent):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):
                     break
@@ -1698,10 +2018,10 @@ async def _turn_events(  # noqa: PLR0912
                 # exception reaches the caller even when the event log arrives
                 # before the mailbox reply.
                 await outcome
-                if _past_end(outcome, versioned.version):
+                if not live and _past_end(outcome, versioned.version):
                     break
             yield versioned.event
-            if _is_final(versioned.event):
+            if _ends_stream(versioned.event, live=live):
                 if (
                     outcome.done()
                     and not outcome.cancelled()
@@ -1709,12 +2029,44 @@ async def _turn_events(  # noqa: PLR0912
                 ):
                     outcome.result()
                 break
-            if _reached_end(outcome, last):
+            if not live and _reached_end(outcome, last):
                 break
     finally:
         outcome.cancel()
         await asyncio.gather(outcome, return_exceptions=True)
         await log.aclose()
+
+
+def _ends_stream(event: TaskEvent, *, live: bool) -> bool:
+    if live:
+        return is_final_event(event)
+    return _is_final(event)
+
+
+async def _input_outcome(queued: QueuedInput) -> Outcome:
+    return Outcome(stream_error=await asyncio.shield(queued.outcome))
+
+
+def _saved_version(queued: QueuedInput) -> asyncio.Future[TaskVersion]:
+    """Resolves once the input is saved; cancelled if it never is."""
+    saved_version: asyncio.Future[TaskVersion] = (
+        asyncio.get_running_loop().create_future()
+    )
+
+    def resolve(saved: asyncio.Future[TaskVersion | None]) -> None:
+        if saved_version.done():
+            return
+        if saved.cancelled() or saved.exception() is not None:
+            saved_version.cancel()
+            return
+        version = saved.result()
+        if version is None:
+            saved_version.cancel()
+        else:
+            saved_version.set_result(version)
+
+    queued.saved.add_done_callback(resolve)
+    return saved_version
 
 
 def _ended_before_turn(task_id: str) -> UnsupportedOperationError:
@@ -1723,7 +2075,7 @@ def _ended_before_turn(task_id: str) -> UnsupportedOperationError:
     )
 
 
-def _is_final(event: Event) -> bool:
+def _is_final(event: TaskEvent) -> bool:
     return isinstance(event, Message) or (
         isinstance(event, TaskStatusUpdateEvent | Task)
         and event.status.state
@@ -1754,7 +2106,7 @@ class _UseGuard:
         return True
 
 
-class _GuardedStream(AsyncGenerator['Event', None]):
+class _GuardedStream(AsyncGenerator[_StreamT, None]):
     """Releases `_UseGuard` and closes `subscription` on `aclose()`.
 
     Both happen even if iteration never started.
@@ -1763,14 +2115,14 @@ class _GuardedStream(AsyncGenerator['Event', None]):
     def __init__(
         self,
         guard: _UseGuard,
-        inner: AsyncGenerator[Event, None],
-        subscription: AsyncGenerator[Event, None] | None = None,
+        inner: AsyncGenerator[_StreamT, None],
+        subscription: AsyncGenerator[Any, None] | None = None,
     ) -> None:
         self._guard = guard
         self._inner = inner
         self._subscription = subscription
 
-    async def asend(self, value: None) -> Event:
+    async def asend(self, value: None) -> _StreamT:
         return await self._inner.asend(value)
 
     async def athrow(
@@ -1778,7 +2130,7 @@ class _GuardedStream(AsyncGenerator['Event', None]):
         typ: Any,
         val: Any = None,
         tb: Any = None,
-    ) -> Event:
+    ) -> _StreamT:
         if val is None and tb is None:
             return await self._inner.athrow(typ)
         return await self._inner.athrow(typ, val, tb)

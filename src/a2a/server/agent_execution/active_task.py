@@ -1797,11 +1797,47 @@ class ActiveTask:
         says why. Unlike `subscribe`, the stream includes the
         `TaskMessageUpdateEvent` of each live input.
         """
+        stream = self._follow(request=request, opening=opening, in_use=in_use)
+        async with contextlib.aclosing(stream):
+            async for event in stream:
+                if event is not _ATTACHED:
+                    yield cast('TaskEvent', event)
+
+    async def attach_follow(
+        self,
+        *,
+        request: RequestContext | None = None,
+        opening: QueuedInput | None = None,
+        in_use: bool = False,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Follows like `follow`, attaching before it returns.
+
+        When this returns, the queue tap exists and `request` is queued or
+        `opening` admitted, so a request attached later runs after it. The
+        returned stream must be closed, even if it is never iterated.
+        """
+        stream = self._follow(request=request, opening=opening, in_use=in_use)
+        try:
+            await anext(stream)
+        except BaseException:
+            await stream.aclose()
+            raise
+        return cast('AsyncGenerator[TaskEvent, None]', stream)
+
+    async def _follow(
+        self,
+        *,
+        request: RequestContext | None,
+        opening: QueuedInput | None,
+        in_use: bool,
+    ) -> AsyncGenerator[object, None]:
+        """Yields `_ATTACHED` once attached, then the events of `follow`."""
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=True
         )
         try:
             marker = None if request else await self._open_live(opening)
+            yield _ATTACHED
             if request is None and marker is None:
                 # The task closed its agent queue between _attach and _open_live.
                 task = await self._task_manager.get_task()

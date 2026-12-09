@@ -32,11 +32,12 @@ if TYPE_CHECKING:
 
     from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import Event
+    from a2a.server.events.event_queue import TaskEvent
     from a2a.types.a2a_pb2 import (
         CancelTaskRequest,
         Message,
         SendMessageRequest,
+        StreamError,
         Task,
     )
 
@@ -50,6 +51,9 @@ class WorkItem:
     call_context: ServerCallContext
     # True for SendStreamingMessage: the caller reads events, not one result.
     streaming: bool = False
+    # True for SendLiveMessage. With streaming the item opens the caller's
+    # stream; without, it is one more input on a stream that is open.
+    live: bool = False
     # Set by the queue on the owner when the item came from another replica.
     forwarded: bool = False
 
@@ -65,6 +69,8 @@ class Outcome:
     # its own, e.g. it was cancelled; the caller then reads to a final state.
     start_version: TaskVersion | None = None
     end_version: TaskVersion | None = None
+    # For live input, why the agent did not get it, if it did not.
+    stream_error: StreamError | None = None
 
 
 @dataclass(frozen=True)
@@ -79,9 +85,13 @@ class Admission:
     with the task version before the turn's first saved event, once the
     turn starts. The caller streams the shared log from there to
     `Outcome.end_version`.
+
+    For live input, `turn_start` resolves with the task version once the
+    message is saved, and is cancelled if it never is. `outcome` resolves
+    once the agent has the input.
     """
 
-    events: AsyncGenerator[Event, None] | None = None
+    events: AsyncGenerator[TaskEvent, None] | None = None
     outcome: Awaitable[Outcome] | None = None
     turn_start: Awaitable[TaskVersion] | None = None
 

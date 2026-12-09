@@ -4540,3 +4540,73 @@ async def test_watch_others_retries_contention_and_checks_every_peer(
         assert attempts['peer-2'] == 2
     finally:
         await _stop_queue(watcher)
+
+
+class _TurnStartWorker(RecordingWorker):
+    """Holds local claims; the test starts the turn of a forwarded item."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcome: asyncio.Future[Outcome] | None = None
+        self.turn_start: asyncio.Future[TaskVersion] | None = None
+        self.got_forwarded = asyncio.Event()
+
+    async def handle(self, item, claim):  # noqa: ANN001, ANN201
+        if not item.forwarded:
+            return await super().handle(item, claim)
+        loop = asyncio.get_running_loop()
+        self.outcome = loop.create_future()
+        self.turn_start = loop.create_future()
+        self.got_forwarded.set()
+        return Admission(outcome=self.outcome, turn_start=self.turn_start)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize('live', [False, True], ids=['streaming', 'live'])
+async def test_shutdown_flushes_only_a_live_turn_start_being_written(
+    dsn: str, live: bool
+) -> None:
+    worker = _TurnStartWorker()
+    a = await _owner_queue(dsn, worker)
+    b, _ = await _queue(dsn, 'replica-b')
+    writing = asyncio.Event()
+    write_gate = asyncio.Event()
+    retry = a._retry  # noqa: SLF001
+
+    async def gated_retry(operation):  # noqa: ANN001, ANN202
+        if '_report_turn_start' in getattr(operation, '__qualname__', ''):
+            writing.set()
+            await write_gate.wait()
+        return await retry(operation)
+
+    a._retry = gated_retry  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        await a.submit(_item('t1'))
+        await b.submit(
+            WorkItem(
+                task_id='t1',
+                request=_send('next'),
+                call_context=_ctx(),
+                streaming=not live,
+                live=live,
+            )
+        )
+        await asyncio.wait_for(worker.got_forwarded.wait(), 5)
+        assert worker.turn_start is not None
+        assert worker.outcome is not None
+
+        # The forwarded turn waits behind a running one: nothing to flush.
+        assert not a._mailbox._turn_start_tasks  # noqa: SLF001
+
+        worker.turn_start.set_result(TaskVersion(1))
+        await asyncio.wait_for(writing.wait(), 5)
+        tracked = len(a._mailbox._turn_start_tasks)  # noqa: SLF001
+        write_gate.set()
+        worker.outcome.set_result(Outcome())
+
+        assert tracked == (1 if live else 0)
+    finally:
+        write_gate.set()
+        await _stop_queue(b)
+        await _stop_queue(a)
