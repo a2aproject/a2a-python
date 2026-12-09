@@ -595,6 +595,9 @@ class LegacyRequestHandler(RequestHandler):
 
         await self._reject_unsafe_push_url(params.url)
 
+        normalized_config = normalize_push_notification_config(
+            task_id, params, context.protocol_version
+        )
         stored = await self._push_config_store.set_info(
             task_id,
             params,
@@ -603,7 +606,7 @@ class LegacyRequestHandler(RequestHandler):
         if stored is not None:
             return stored
         # Custom stores written before set_info returned the stored config.
-        return normalize_push_notification_config(task_id, params)
+        return normalized_config
 
     @validate_request_params
     @validate(

@@ -290,7 +290,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         owner = self.owner_resolver(context)
 
         config_to_save = normalize_push_notification_config(
-            task_id, notification_config
+            task_id, notification_config, context.protocol_version
         )
 
         db_config = self._to_orm(task_id, config_to_save, owner)

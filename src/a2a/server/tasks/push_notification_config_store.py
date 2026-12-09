@@ -4,20 +4,35 @@ from abc import ABC, abstractmethod
 
 from a2a.server.context import ServerCallContext
 from a2a.types.a2a_pb2 import TaskPushNotificationConfig
+from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
+from a2a.utils.versions import resolve_requested_version
 
 
 logger = logging.getLogger(__name__)
 
 
 def normalize_push_notification_config(
-    task_id: str, notification_config: TaskPushNotificationConfig
+    task_id: str,
+    notification_config: TaskPushNotificationConfig,
+    protocol_version: str,
 ) -> TaskPushNotificationConfig:
-    """Returns a copy with task_id set and an empty id defaulted to the task id."""
+    """Returns a copy with task_id, id and protocol_version defaulted.
+
+    Raises:
+        VersionNotSupportedError: If the config sets a protocol_version the
+            server can't serve.
+    """
     normalized = TaskPushNotificationConfig()
     normalized.CopyFrom(notification_config)
     normalized.task_id = task_id
     if not normalized.id:
         normalized.id = task_id
+    if normalized.protocol_version:
+        normalized.protocol_version = resolve_requested_version(
+            normalized.protocol_version, PROTOCOL_VERSION_CURRENT
+        )
+    else:
+        normalized.protocol_version = protocol_version
     return normalized
 
 

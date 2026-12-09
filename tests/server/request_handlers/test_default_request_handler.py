@@ -2182,6 +2182,7 @@ async def test_create_task_push_notification_config_normalizes_when_store_return
     )
 
     assert (response.task_id, response.id) == (task.id, task.id)
+    assert response.protocol_version == '1.1'
     assert params.id == '', 'the request object must not be mutated'
 
 
@@ -2505,10 +2506,16 @@ async def test_list_task_push_notification_config_info_with_config(agent_card):
     mock_task_store.get.return_value = sample_task
 
     push_config1 = TaskPushNotificationConfig(
-        task_id='task_1', id='config_1', url='http://example.com'
+        task_id='task_1',
+        id='config_1',
+        url='http://example.com',
+        protocol_version='1.1',
     )
     push_config2 = TaskPushNotificationConfig(
-        task_id='task_1', id='config_2', url='http://example.com'
+        task_id='task_1',
+        id='config_2',
+        url='http://example.com',
+        protocol_version='1.1',
     )
 
     push_store = InMemoryPushNotificationConfigStore()
@@ -2678,10 +2685,16 @@ async def test_delete_task_push_notification_config_info_with_config(
     mock_task_store.get.return_value = sample_task
 
     push_config1 = TaskPushNotificationConfig(
-        task_id='task_1', id='config_1', url='http://example.com'
+        task_id='task_1',
+        id='config_1',
+        url='http://example.com',
+        protocol_version='1.1',
     )
     push_config2 = TaskPushNotificationConfig(
-        task_id='task_1', id='config_2', url='http://example.com'
+        task_id='task_1',
+        id='config_2',
+        url='http://example.com',
+        protocol_version='1.1',
     )
 
     push_store = InMemoryPushNotificationConfigStore()
