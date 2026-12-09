@@ -20,7 +20,8 @@ class TaskEventStream(ABC):
 
     A stream backed by a durable event log sets `tracks_generations` and
     implements `subscribe_after_generation`, which lets a long-polling
-    `GetTask` wake on writes made by other replicas.
+    `GetTask` wake on writes made by other replicas and lets clients resume
+    from the last `generation` they saw.
     """
 
     tracks_generations: bool = False
