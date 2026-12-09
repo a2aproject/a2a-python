@@ -17,6 +17,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     SendMessageRequest,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
@@ -144,3 +145,39 @@ class TestTenantTransportDecorator:
                 pass
             assert request.SerializeToString() == original
         assert tenants == [tenant_id, 'other-tenant', tenant_id, 'other-tenant']
+
+    @pytest.mark.asyncio
+    async def test_every_request_of_a_live_stream_names_the_tenant(
+        self, mock_transport: AsyncMock
+    ) -> None:
+        base_stream = AsyncMock()
+        mock_transport.send_live_message.return_value = base_stream
+        decorator = TenantTransportDecorator(mock_transport, 'test-tenant')
+        first = StreamRequest(request=SendMessageRequest())
+
+        stream = await decorator.send_live_message(first)
+        await stream.send(StreamRequest(request=SendMessageRequest()))
+        await stream.send(StreamRequest(tenant='own'))
+        await stream.send(
+            StreamRequest(request=SendMessageRequest(tenant='inner-tenant'))
+        )
+        await stream.done_sending()
+        await stream.close()
+
+        opened = mock_transport.send_live_message.await_args.args[0]
+        sent = [
+            call.args[0].tenant for call in base_stream.send.await_args_list
+        ]
+        assert opened.tenant == 'test-tenant'
+        assert first.tenant == ''
+        assert sent == ['test-tenant', 'own', 'inner-tenant']
+        base_stream.done_sending.assert_awaited_once()
+        base_stream.close.assert_awaited_once()
+
+        # Opening with explicit inner tenant must not be overwritten by default.
+        explicit = StreamRequest(
+            request=SendMessageRequest(tenant='custom-tenant')
+        )
+        await decorator.send_live_message(explicit)
+        opened_explicit = mock_transport.send_live_message.await_args.args[0]
+        assert opened_explicit.tenant == 'custom-tenant'
