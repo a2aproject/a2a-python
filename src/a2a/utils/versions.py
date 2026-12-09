@@ -19,15 +19,20 @@ def major_minor(version: str) -> tuple[int, int]:
 def resolve_requested_version(requested: str | None, served: str) -> str:
     """Validates `requested` against `served` and returns it as `Major.Minor`.
 
-    A missing or empty `requested` version means 0.3. An interface serving
-    `served` accepts the same major with a minor that is not newer; 0.x
-    versions must match exactly.
+    A missing, empty, or whitespace-only `requested` version defaults to
+    `'1.0'` on 1.x interfaces and `'0.3'` on 0.x compat interfaces. An
+    interface serving `served` accepts the same major with a minor that is not
+    newer; 0.x versions must match exactly.
 
     Raises:
         VersionNotSupportedError: If the interface can't serve `requested`.
     """
-    requested = requested or PROTOCOL_VERSION_0_3
     served_major, served_minor = major_minor(served)
+    stripped = requested.strip() if requested is not None else ''
+    if not stripped:
+        requested = PROTOCOL_VERSION_0_3 if served_major == 0 else '1.0'
+    else:
+        requested = stripped
     try:
         major, minor = major_minor(requested)
     except InvalidVersion:

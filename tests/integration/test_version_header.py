@@ -107,16 +107,19 @@ def client(test_app):
 @pytest.mark.parametrize('endpoint_ver', ['0.3', '1.0'])
 @pytest.mark.parametrize('is_streaming', [False, True])
 @pytest.mark.parametrize(
-    'header_val, should_succeed',
+    'header_val, allowed_endpoints',
     [
-        (None, '0.3'),
-        ('0.3', '0.3'),
-        ('1.0', '1.0'),
-        ('1.1', '1.0'),
-        ('1.0.5', '1.0'),
-        ('1.2', 'none'),
-        ('2', 'none'),
-        ('INVALID', 'none'),
+        # Missing/blank header defaults to 1.0 on 1.x endpoints and 0.3 on v0.3 compat endpoints.
+        (None, {'0.3', '1.0'}),
+        ('', {'0.3', '1.0'}),
+        ('   ', {'0.3', '1.0'}),
+        ('0.3', {'0.3'}),
+        ('1.0', {'1.0'}),
+        ('1.1', {'1.0'}),
+        ('1.0.5', {'1.0'}),
+        ('1.2', set()),
+        ('2', set()),
+        ('INVALID', set()),
     ],
 )
 def test_version_header_integration(  # noqa: PLR0913
@@ -126,13 +129,13 @@ def test_version_header_integration(  # noqa: PLR0913
     endpoint_ver,
     is_streaming,
     header_val,
-    should_succeed,
+    allowed_endpoints,
 ):
     headers = {}
     if header_val is not None:
         headers[VERSION_HEADER] = header_val
 
-    expect_success = endpoint_ver == should_succeed
+    expect_success = endpoint_ver in allowed_endpoints
 
     if transport == 'rest':
         if endpoint_ver == '0.3':
@@ -236,9 +239,13 @@ def test_version_header_integration(  # noqa: PLR0913
                 expected_code = -32603 if endpoint_ver == '0.3' else -32009
                 assert resp_data['error']['code'] == expected_code
 
-    # The server records `Major.Minor`; a missing header means 0.3.
+    # The server records `Major.Minor`; missing/blank defaults to 1.0 on 1.x
+    # and 0.3 on v0.3 compat endpoints.
+    stripped_header = header_val.strip() if header_val is not None else ''
     expected_version = (
-        '.'.join(header_val.split('.')[:2]) if header_val else '0.3'
+        '.'.join(stripped_header.split('.')[:2])
+        if stripped_header
+        else endpoint_ver
     )
     assert test_app.state.protocol_versions == (
         [expected_version] if expect_success else []

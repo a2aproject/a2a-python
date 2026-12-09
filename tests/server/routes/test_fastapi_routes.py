@@ -203,16 +203,20 @@ def test_a2a_version_header_on_dispatcher_routes(
     app = _build_app(agent_card, mock_handler)
     paths = app.openapi()['paths']
 
-    def _has_version_header(op: dict) -> bool:
+    def _has_optional_version_header(op: dict) -> bool:
         return any(
-            p.get('name') == VERSION_HEADER for p in op.get('parameters', [])
+            p.get('name') == VERSION_HEADER and p.get('required') is False
+            for p in op.get('parameters', [])
         )
 
-    assert _has_version_header(paths['/']['post'])
-    assert _has_version_header(paths['/message:send']['post'])
-    assert _has_version_header(paths['/tasks']['get'])
-    assert _has_version_header(paths['/tasks/{id}:cancel']['post'])
-    assert not _has_version_header(paths[AGENT_CARD_WELL_KNOWN_PATH]['get'])
+    assert _has_optional_version_header(paths['/']['post'])
+    assert _has_optional_version_header(paths['/message:send']['post'])
+    assert _has_optional_version_header(paths['/tasks']['get'])
+    assert _has_optional_version_header(paths['/tasks/{id}:cancel']['post'])
+    assert not any(
+        p.get('name') == VERSION_HEADER
+        for p in paths[AGENT_CARD_WELL_KNOWN_PATH]['get'].get('parameters', [])
+    )
 
 
 def test_a2a_version_header_advertises_supported_versions(

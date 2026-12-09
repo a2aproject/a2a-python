@@ -539,16 +539,27 @@ class TestGrpcProtocolVersion:
         return handler_mock
 
     @pytest.mark.parametrize('streaming', [False, True])
-    @pytest.mark.parametrize('version', ['1.0', '1.1', '1.0.5'])
-    async def test_supported_version_sets_protocol_version(
+    @pytest.mark.parametrize(
+        'versions, expected_version',
+        [
+            ([], '1.0'),
+            ([''], '1.0'),
+            (['   '], '1.0'),
+            (['1.0'], '1.0'),
+            (['1.1'], '1.1'),
+            (['1.0.5'], '1.0'),
+        ],
+    )
+    async def test_supported_version_sets_protocol_version(  # noqa: PLR0913
         self,
         grpc_handler: GrpcHandler,
         mock_request_handler: AsyncMock,
         mock_grpc_context: AsyncMock,
         streaming: bool,
-        version: str,
+        versions: list[str],
+        expected_version: str,
     ) -> None:
-        self._set_versions(mock_grpc_context, [version])
+        self._set_versions(mock_grpc_context, versions)
 
         handler_mock = await self._call(
             grpc_handler, mock_request_handler, mock_grpc_context, streaming
@@ -556,19 +567,13 @@ class TestGrpcProtocolVersion:
 
         handler_mock.assert_called_once()
         server_context = handler_mock.call_args[0][1]
-        assert server_context.protocol_version == version[:3]
+        assert server_context.protocol_version == expected_version
         mock_grpc_context.abort.assert_not_awaited()
 
     @pytest.mark.parametrize('streaming', [False, True])
     @pytest.mark.parametrize(
         'versions, status_code, reason',
         [
-            ([], grpc.StatusCode.FAILED_PRECONDITION, 'VERSION_NOT_SUPPORTED'),
-            (
-                [''],
-                grpc.StatusCode.FAILED_PRECONDITION,
-                'VERSION_NOT_SUPPORTED',
-            ),
             (
                 ['garbage'],
                 grpc.StatusCode.FAILED_PRECONDITION,
