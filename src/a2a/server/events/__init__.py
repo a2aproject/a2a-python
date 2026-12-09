@@ -7,6 +7,7 @@ from a2a.server.events.event_queue import (
     EventQueueSink,
     EventQueueSource,
     QueueShutDown,
+    TaskEvent,
 )
 
 
@@ -17,4 +18,5 @@ __all__ = [
     'EventQueueSink',
     'EventQueueSource',
     'QueueShutDown',
+    'TaskEvent',
 ]

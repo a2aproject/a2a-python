@@ -11,10 +11,12 @@ import pytest
 
 from a2a.types.a2a_pb2 import (
     AgentSkill,
+    Artifact,
     ListTasksRequest,
     Message,
     Part,
     Role,
+    SendMessageRequest,
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
@@ -314,6 +316,30 @@ class TestValidateProtoRequiredFields:
         errors = err.data.get('errors', []) if err.data else []
 
         assert {e['field'] for e in errors} == {'message_id', 'role', 'parts'}
+
+    def test_send_message_request_requires_message_unless_artifact_updates(
+        self,
+    ):
+        with pytest.raises(InvalidParamsError) as exc_info:
+            proto_utils.validate_proto_required_fields(SendMessageRequest())
+        errors = exc_info.value.data['errors']
+        assert [e['field'] for e in errors] == ['message']
+
+        # artifact_updates-only requests pass required-field check so
+        # validate_supported_send_fields raises UnsupportedOperationError.
+        proto_utils.validate_proto_required_fields(
+            SendMessageRequest(
+                artifact_updates=[
+                    TaskArtifactUpdateEvent(
+                        task_id='t1',
+                        context_id='c1',
+                        artifact=Artifact(
+                            artifact_id='a1', parts=[Part(text='hi')]
+                        ),
+                    )
+                ]
+            )
+        )
 
     def test_repeated_nested_message_validation(self):
         """Test _recurse_validation for repeated message fields (Task.history)."""

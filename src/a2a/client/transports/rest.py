@@ -467,7 +467,11 @@ class RestTransport(ClientTransport):
         except json.JSONDecodeError as e:
             raise A2AClientError(f'Invalid stream event: {e}') from e
         if isinstance(payload, dict) and 'error' in payload:
-            self._handle_sse_error(sse_data)
+            error = payload['error']
+            if not (
+                isinstance(error, dict) and isinstance(error.get('code'), str)
+            ):
+                self._handle_sse_error(sse_data)
         return parse_lenient(payload, StreamResponse())
 
     async def _send_request(self, request: Request) -> dict[str, Any]:

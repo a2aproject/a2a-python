@@ -29,7 +29,7 @@ from a2a.utils.task import (
 
 if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import StoredEvent
+    from a2a.server.events.event_queue import TaskEvent
 
 
 logger = logging.getLogger(__name__)
@@ -107,7 +107,7 @@ class InMemoryTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None = None,
+        event: TaskEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,

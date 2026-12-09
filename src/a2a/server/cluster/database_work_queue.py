@@ -236,6 +236,9 @@ class DatabaseWorkQueue(WorkQueue):
                 self._closed = True
                 return
             self._closed = True
+        # Give in-flight `turn_start` writes a brief window to land before
+        # cancelling background tasks so saved live inputs are not failed.
+        await self._mailbox.flush_turn_starts()
         for task in (*self._loops, *self._running):
             task.cancel()
         await asyncio.gather(
@@ -307,7 +310,9 @@ class DatabaseWorkQueue(WorkQueue):
             except BaseException:
                 self._spawn(self._mailbox.forget_quietly(item_id))
                 raise
-        return self._mailbox.watch_item(item_id, streaming=item.streaming)
+        return self._mailbox.watch_item(
+            item_id, streaming=item.streaming, live=item.live
+        )
 
     async def _handle(
         self, worker: TaskWorker, item: WorkItem, claim: DatabaseClaim

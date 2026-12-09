@@ -27,8 +27,14 @@ logger = logging.getLogger(__name__)
 Event = Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
 """Type alias for events that can be enqueued."""
 
-StoredEvent = Event | TaskMessageUpdateEvent
-"""Events a task store records: what agents emit plus client messages."""
+TaskEvent = Event | TaskMessageUpdateEvent
+"""An event saved with a task and streamed to clients.
+
+The events agents enqueue, plus the client messages added to the task.
+"""
+
+StoredEvent = TaskEvent
+"""Alias for `TaskEvent`: events recorded by a task store."""
 
 DEFAULT_MAX_QUEUE_SIZE = 1024
 
@@ -136,6 +142,7 @@ class EventQueueSource(EventQueue):
                 'continues.',
                 sink,
             )
+            sink.evicted = True
             await sink.close(immediate=True)
             return
         await sink._put_internal(event)  # noqa: SLF001
@@ -413,6 +420,8 @@ class EventQueueSink(EventQueue):
         )
         self._is_closed = False
         self._lock = asyncio.Lock()
+        # Set when the dispatcher dropped this sink for falling behind.
+        self.evicted = False
 
         logger.debug('EventQueueSink initialized.')
 
