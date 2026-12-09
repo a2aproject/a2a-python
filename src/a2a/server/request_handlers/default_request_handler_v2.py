@@ -345,7 +345,10 @@ class DefaultRequestHandlerV2(RequestHandler):
                 return None
             from_state = current.status.state
             current.status.state = TaskState.TASK_STATE_CANCELED
-            current.generation += 1
+            if self._versioned_store.tracks_generations:
+                current.generation += 1
+            else:
+                current.generation = 0
             event = TaskStatusUpdateEvent(
                 task_id=task_id,
                 context_id=current.context_id,
@@ -741,6 +744,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         else:
             subscription_gen = stream.subscribe(task_id, after=snapshot_version)
 
+        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(subscription_gen) as subscription:
             async for versioned in subscription:
                 if not versioned.version.is_after(snapshot_version):
@@ -749,6 +753,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 if isinstance(event, TaskMessageUpdateEvent):
                     # Not sent to subscribers yet.
                     continue
+                if clear_generation and not isinstance(event, Message):
+                    event.generation = 0
                 yield event
                 # Stop tailing once the stream ends: a Message, or a status
                 # update / Task in a terminal or interrupted state.
