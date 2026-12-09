@@ -1293,11 +1293,13 @@ def test_legacy_task_model_matches_task_model_without_generation() -> None:
             server_default_spec,
         )
 
+    # Columns added by migration 4e8b1f6a2c9d.
+    newer_columns = {'generation', 'timeline', 'created_at', 'updated_at'}
     task_mapper = class_mapper(TaskModel)
     expected_cols = {
         col.name: _column_spec(col)
         for col in task_mapper.local_table.columns
-        if col.name != 'generation'
+        if col.name not in newer_columns
     }
     legacy_model = _get_legacy_task_model('tasks')
     legacy_mapper = class_mapper(legacy_model)
@@ -1307,7 +1309,7 @@ def test_legacy_task_model_matches_task_model_without_generation() -> None:
     assert actual_cols == expected_cols
     assert {attr.key for attr in legacy_mapper.column_attrs} == {
         attr.key for attr in task_mapper.column_attrs
-    } - {'generation'}
+    } - newer_columns
 
 
 @pytest.mark.asyncio
