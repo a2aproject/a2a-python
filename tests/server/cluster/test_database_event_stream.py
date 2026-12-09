@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 import os
 import uuid
 import warnings
@@ -650,3 +651,482 @@ async def test_subscribe_after_generation_owner_isolation(
     finally:
         await store_engine.dispose()
         await stream_engine.dispose()
+
+
+_POOL_ERROR_FRAGMENTS = (
+    'Exception terminating connection',
+    'garbage collector is trying to clean up non-checked-in connection',
+    'exception in shielded future',
+    'Task exception was never retrieved',
+)
+
+
+class _PoolLogCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.bad: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if any(frag in msg for frag in _POOL_ERROR_FRAGMENTS):
+            self.bad.append(f'{record.name}:{record.levelname}:{msg}')
+
+
+@pytest_asyncio.fixture(params=DB_CONFIGS)
+async def pooled_db_url(request, tmp_path) -> AsyncGenerator[str, None]:
+    """Yields a pooled DB URL (file-backed SQLite, PostgreSQL, or MySQL)."""
+    param, dialect = request.param
+    if param is None:
+        pytest.skip(f'DSN for {dialect} not set.')
+    url = (
+        f'sqlite+aiosqlite:///{tmp_path / f"pooled_{uuid.uuid4().hex}.db"}'
+        if param == 'sqlite'
+        else param
+    )
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+        yield url
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(45)
+async def test_cancel_scope_during_poll_leaves_pool_healthy(
+    pooled_db_url: str,
+) -> None:
+    """Cancelling subscribe/subscribe_after_generation via anyio.CancelScope keeps the pool clean."""
+    import gc
+
+    import anyio
+
+    cap = _PoolLogCapture()
+    loop_errors: list[str] = []
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+
+    def _capture_loop_exc(
+        _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+    ) -> None:
+        msg = str(context.get('message', ''))
+        if any(frag in msg for frag in _POOL_ERROR_FRAGMENTS):
+            loop_errors.append(msg)
+        if orig_handler is not None:
+            orig_handler(_loop, context)
+
+    for logger_name in ('sqlalchemy.pool', 'asyncio'):
+        logging.getLogger(logger_name).addHandler(cap)
+    loop.set_exception_handler(_capture_loop_exc)
+
+    engine = create_async_engine(pooled_db_url)
+    try:
+        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine=engine, create_table=False, poll_interval_s=0.05
+        )
+        await store.initialize()
+        await stream.initialize()
+
+        task_id = str(uuid.uuid4())
+        task1 = create_task(task_id)
+        task1.status.state = TaskState.TASK_STATE_WORKING
+        task1.generation = 1
+        ev1 = status_event(task_id, TaskState.TASK_STATE_WORKING)
+        ev1.generation = 1
+        v1 = await store.save(
+            task1,
+            event=ev1,
+            prev=None,
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
+
+        cancel_before: list[anyio.CancelScope | None] = [None]
+        cancel_after: list[anyio.CancelScope | None] = [None]
+
+        def _on_before_execute(*_args: object) -> None:
+            scope = cancel_before[0]
+            if scope is not None:
+                cancel_before[0] = None
+                loop.call_soon(scope.cancel)
+
+        def _on_after_execute(*_args: object) -> None:
+            scope = cancel_after[0]
+            if scope is not None:
+                cancel_after[0] = None
+                # Fire after the query returns and _poll enters asyncio.sleep.
+                loop.call_later(0.005, scope.cancel)
+
+        event.listen(
+            engine.sync_engine, 'before_cursor_execute', _on_before_execute
+        )
+        event.listen(
+            engine.sync_engine, 'after_cursor_execute', _on_after_execute
+        )
+        try:
+            for i in range(24):
+                use_gen = i % 2 == 1
+                in_flight = (i // 2) % 2 == 0
+
+                async with anyio.create_task_group() as tg:
+
+                    async def _consume(
+                        _use_gen: bool = use_gen,
+                        _in_flight: bool = in_flight,
+                        _scope: anyio.CancelScope = tg.cancel_scope,
+                    ) -> None:
+                        gen = (
+                            stream.subscribe_after_generation(
+                                task_id,
+                                after_generation=1,
+                                context=TEST_CONTEXT,
+                            )
+                            if _use_gen
+                            else stream.subscribe(
+                                task_id, after=v1, context=TEST_CONTEXT
+                            )
+                        )
+                        if _in_flight:
+                            cancel_before[0] = _scope
+                        else:
+                            cancel_after[0] = _scope
+                        async for _ in gen:
+                            pass
+
+                    tg.start_soon(_consume)
+                cancel_before[0] = None
+                cancel_after[0] = None
+        finally:
+            event.remove(
+                engine.sync_engine, 'before_cursor_execute', _on_before_execute
+            )
+            event.remove(
+                engine.sync_engine, 'after_cursor_execute', _on_after_execute
+            )
+
+        # Let any short in-flight read finish returning its connection to the pool.
+        deadline = loop.time() + 5.0
+        while engine.pool.checkedout() > 0 and loop.time() < deadline:  # type: ignore[attr-defined]
+            await asyncio.sleep(0.01)
+
+        assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+
+        # Closing via aclose() after yielding an event also leaves no open session.
+        task2 = create_task(task_id)
+        task2.status.state = TaskState.TASK_STATE_WORKING
+        task2.generation = 2
+        ev2 = status_event(task_id, TaskState.TASK_STATE_WORKING)
+        ev2.generation = 2
+        v2 = await store.save(
+            task2,
+            event=ev2,
+            prev=task1,
+            prev_version=v1,
+            context=TEST_CONTEXT,
+        )
+        gen_close = stream.subscribe(task_id, after=v1, context=TEST_CONTEXT)
+        yielded = await asyncio.wait_for(gen_close.__anext__(), timeout=5.0)
+        assert yielded.event.generation == 2
+        await gen_close.aclose()
+        assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+
+        # Subsequent save() and get() on the same engine succeed cleanly.
+        task3 = create_task(task_id)
+        task3.status.state = TaskState.TASK_STATE_COMPLETED
+        task3.generation = 3
+        ev3 = status_event(task_id, TaskState.TASK_STATE_COMPLETED)
+        ev3.generation = 3
+        await store.save(
+            task3,
+            event=ev3,
+            prev=task2,
+            prev_version=v2,
+            context=TEST_CONTEXT,
+        )
+        stored = await store.get(task_id, TEST_CONTEXT)
+        assert stored is not None
+        assert stored.task.status.state == TaskState.TASK_STATE_COMPLETED
+        assert stored.task.generation == 3
+
+        gc.collect()
+        assert not cap.bad, f'Unexpected pool/asyncio logs: {cap.bad}'
+        assert not loop_errors, f'Unexpected loop exceptions: {loop_errors}'
+    finally:
+        loop.set_exception_handler(orig_handler)
+        for logger_name in ('sqlalchemy.pool', 'asyncio'):
+            logging.getLogger(logger_name).removeHandler(cap)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_cancelled_poll_error_does_not_log_unretrieved_exception(
+    tmp_path,
+) -> None:
+    """An abandoned in-flight query that raises leaves no unretrieved task exception."""
+    import gc
+
+    import anyio
+
+    from sqlalchemy.exc import OperationalError
+
+    cap = _PoolLogCapture()
+    loop_errors: list[str] = []
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+
+    def _capture_loop_exc(
+        _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+    ) -> None:
+        msg = str(context.get('message', ''))
+        if any(frag in msg for frag in _POOL_ERROR_FRAGMENTS):
+            loop_errors.append(msg)
+        if orig_handler is not None:
+            orig_handler(_loop, context)
+
+    for logger_name in ('sqlalchemy.pool', 'asyncio'):
+        logging.getLogger(logger_name).addHandler(cap)
+    loop.set_exception_handler(_capture_loop_exc)
+
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / "abandoned_err.db"}'
+    )
+    try:
+        stream = DatabaseTaskEventStream(
+            engine=engine, create_table=True, poll_interval_s=0.05
+        )
+        await stream.initialize()
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _failing_fetch(*_args: object, **_kwargs: object) -> list:
+            entered.set()
+            await release.wait()
+            raise OperationalError('SELECT 1', {}, Exception('transient'))
+
+        stream._fetch_rows = _failing_fetch  # type: ignore[method-assign]  # noqa: SLF001
+
+        async with anyio.create_task_group() as tg:
+
+            async def _consume() -> None:
+                async for _ in stream.subscribe(
+                    'task-abandoned',
+                    after=TaskVersion.MISSING,
+                    context=TEST_CONTEXT,
+                ):
+                    pass
+
+            tg.start_soon(_consume)
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            tg.cancel_scope.cancel()
+
+        release.set()
+        deadline = loop.time() + 5.0
+        while stream._in_flight_queries and loop.time() < deadline:  # noqa: SLF001
+            await asyncio.sleep(0.01)
+        assert not stream._in_flight_queries  # noqa: SLF001
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not cap.bad, f'Unexpected pool/asyncio logs: {cap.bad}'
+        assert not loop_errors, f'Unexpected loop exceptions: {loop_errors}'
+    finally:
+        loop.set_exception_handler(orig_handler)
+        for logger_name in ('sqlalchemy.pool', 'asyncio'):
+            logging.getLogger(logger_name).removeHandler(cap)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(45)
+async def test_sse_subscribe_disconnect_keeps_pool_and_writer_healthy(
+    pooled_db_url: str,
+) -> None:
+    """Disconnecting HTTP SSE SubscribeToTask mid-stream 10 times does not break writes."""
+    import gc
+    import socket
+
+    httpx = pytest.importorskip('httpx')
+    sse_module = pytest.importorskip('sse_starlette.sse')
+    starlette_apps = pytest.importorskip('starlette.applications')
+    uvicorn = pytest.importorskip('uvicorn')
+
+    from a2a.server.agent_execution import AgentExecutor, RequestContext
+    from a2a.server.events import EventQueue
+    from a2a.server.request_handlers import DefaultRequestHandlerV2
+    from a2a.server.routes.rest_routes import create_rest_routes
+    from a2a.server.tasks import TaskUpdater
+    from a2a.types.a2a_pb2 import (
+        AgentCapabilities,
+        AgentCard,
+        SendMessageRequest,
+    )
+
+    class _NoSignalServer(uvicorn.Server):
+        def install_signal_handlers(self) -> None:
+            pass
+
+        @contextlib.contextmanager
+        def capture_signals(self):  # type: ignore[override]
+            yield
+
+    class _ContinuousWriterAgent(AgentExecutor):
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.allow_finish = asyncio.Event()
+
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            tid = context.task_id or 't'
+            cid = context.context_id or 'c'
+            await event_queue.enqueue_event(
+                Task(
+                    id=tid,
+                    context_id=cid,
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                )
+            )
+            updater = TaskUpdater(event_queue, tid, cid)
+            await updater.update_status(
+                TaskState.TASK_STATE_WORKING,
+                message=updater.new_agent_message([Part(text='step-0')]),
+            )
+            self.started.set()
+            step = 1
+            while not self.allow_finish.is_set() and step < 500:
+                await updater.update_status(
+                    TaskState.TASK_STATE_WORKING,
+                    message=updater.new_agent_message(
+                        [Part(text=f'step-{step}')]
+                    ),
+                )
+                step += 1
+                await asyncio.sleep(0.015)
+            await updater.complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            del context, event_queue
+
+    cap = _PoolLogCapture()
+    for logger_name in ('sqlalchemy.pool', 'asyncio'):
+        logging.getLogger(logger_name).addHandler(cap)
+
+    engine = create_async_engine(pooled_db_url)
+    try:
+        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine=engine, create_table=False, poll_interval_s=0.005
+        )
+        card = AgentCard(
+            name='sse-test', capabilities=AgentCapabilities(streaming=True)
+        )
+        agent = _ContinuousWriterAgent()
+        writer_handler = DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=store,
+            agent_card=card,
+            event_stream=stream,
+        )
+        # Separate handler on the same engine serves remote-replica subscriptions
+        # through DatabaseTaskEventStream.
+        reader_handler = DefaultRequestHandlerV2(
+            agent_executor=_ContinuousWriterAgent(),
+            task_store=store,
+            agent_card=card,
+            event_stream=stream,
+        )
+        app = starlette_apps.Starlette(
+            routes=create_rest_routes(request_handler=reader_handler)
+        )
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('127.0.0.1', 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+
+        config = uvicorn.Config(
+            app=app, host='127.0.0.1', port=port, log_level='error'
+        )
+        server = _NoSignalServer(config)
+        server_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        task_id_box: list[str] = []
+        ctx = ServerCallContext()
+
+        async def _run_writer() -> None:
+            async for ev in writer_handler.on_message_send_stream(
+                SendMessageRequest(
+                    message=Message(
+                        message_id='m-sse',
+                        role=Role.ROLE_USER,
+                        parts=[Part(text='go')],
+                    )
+                ),
+                ctx,
+            ):
+                if isinstance(ev, Task) and not task_id_box:
+                    task_id_box.append(ev.id)
+
+        writer_task = asyncio.create_task(_run_writer())
+        try:
+            await asyncio.wait_for(agent.started.wait(), timeout=10.0)
+            while not task_id_box:
+                await asyncio.sleep(0.005)
+            tid = task_id_box[0]
+
+            async with httpx.AsyncClient(
+                base_url=f'http://127.0.0.1:{port}', timeout=10.0
+            ) as client:
+                for _ in range(10):
+                    assert not writer_task.done()
+                    async with client.stream(
+                        'POST',
+                        f'/tasks/{tid}:subscribe',
+                        headers={'A2A-Version': '1.1'},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        data_lines = 0
+                        async for line in resp.aiter_lines():
+                            if line.startswith('data:'):
+                                data_lines += 1
+                                if data_lines >= 2:
+                                    break
+                    await asyncio.sleep(0.01)
+
+            agent.allow_finish.set()
+            await asyncio.wait_for(writer_task, timeout=15.0)
+
+            final = await store.get(tid, ctx)
+            assert final is not None
+            assert final.task.status.state == TaskState.TASK_STATE_COMPLETED
+
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while engine.pool.checkedout() > 0 and loop.time() < deadline:  # type: ignore[attr-defined]
+                await asyncio.sleep(0.01)
+            assert engine.pool.checkedout() == 0  # type: ignore[attr-defined]
+
+            gc.collect()
+            assert not cap.bad, f'Unexpected pool/asyncio logs: {cap.bad}'
+        finally:
+            agent.allow_finish.set()
+            server.should_exit = True
+            await asyncio.wait_for(server_task, timeout=10.0)
+            sock.close()
+            sse_module.AppStatus.should_exit = False
+            await writer_handler.aclose()
+            await reader_handler.aclose()
+    finally:
+        for logger_name in ('sqlalchemy.pool', 'asyncio'):
+            logging.getLogger(logger_name).removeHandler(cap)
+        await engine.dispose()
