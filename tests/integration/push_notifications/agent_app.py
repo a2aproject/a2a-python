@@ -153,6 +153,7 @@ def create_agent_app(
         push_sender=BasePushNotificationSender(
             httpx_client=notification_client,
             config_store=push_config_store,
+            push_url_validator=None,
         ),
         # e2e webhooks are real local test servers (loopback).
         push_url_validator=None,
@@ -226,6 +227,7 @@ def create_multi_user_agent_app(
         push_sender=BasePushNotificationSender(
             httpx_client=notification_client,
             config_store=push_config_store,
+            push_url_validator=None,
         ),
         # e2e webhooks are real local test servers (loopback).
         push_url_validator=None,

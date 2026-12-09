@@ -64,6 +64,7 @@ from a2a.utils.errors import (
 )
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils.push_url_validator import validate_push_notification_url
 from a2a.utils.task import (
     apply_history_length,
     validate_history_length,
@@ -108,6 +109,12 @@ class DefaultRequestHandler(RequestHandler):
     the public ``agent_card`` is checked (not ``extended_agent_card``). Pass
     ``validate_required_extensions=False`` to disable enforcement.
 
+    ``push_url_validator`` defaults to ``validate_push_notification_url`` to
+    screen client-supplied push URLs against SSRF (blocking non-HTTP(S),
+    loopback, private, link-local, RFC 6598, and unresolvable hosts). Pass
+    ``push_url_validator=None`` (here and on ``BasePushNotificationSender``)
+    to disable screening in local/private-network deployments.
+
     Parameters after ``agent_card`` are keyword-only.
     """
 
@@ -125,7 +132,8 @@ class DefaultRequestHandler(RequestHandler):
             [AgentCard, ServerCallContext], Awaitable[AgentCard]
         ]
         | None = None,
-        push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
+        push_url_validator: Callable[[str], Awaitable[bool]]
+        | None = validate_push_notification_url,
         validate_input_modes: bool = False,
         event_stream: TaskEventStream | None = None,
         interrupted_task_timeout: float | None = None,
@@ -190,10 +198,19 @@ class DefaultRequestHandler(RequestHandler):
         return self._agent_card
 
     async def _reject_unsafe_push_url(self, url: str) -> None:
-        """Apply the configured push-URL policy, if any."""
+        """Apply the configured push-URL policy, failing closed on errors."""
         if self._push_url_validator is None:
             return
-        if not await self._push_url_validator(url):
+        try:
+            accepted = await self._push_url_validator(url)
+        except Exception as e:
+            logger.exception(
+                'Push URL validator raised for URL %s; failing closed.', url
+            )
+            raise InvalidParamsError(
+                message='Invalid push notification URL'
+            ) from e
+        if not accepted:
             raise InvalidParamsError(message='Invalid push notification URL')
 
     async def aclose(self) -> None:

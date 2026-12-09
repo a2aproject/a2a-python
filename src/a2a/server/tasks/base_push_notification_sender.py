@@ -20,6 +20,7 @@ from a2a.types.a2a_pb2 import TaskPushNotificationConfig
 from a2a.utils._httpx_compat import AsyncClient
 from a2a.utils.constants import A2A_JSON_MEDIA_TYPE
 from a2a.utils.proto_utils import to_stream_response
+from a2a.utils.push_url_validator import validate_push_notification_url
 
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,8 @@ class BasePushNotificationSender(PushNotificationSender):
         httpx_client: AsyncClient,
         config_store: PushNotificationConfigStore,
         *,
-        push_url_validator: Callable[[str], Awaitable[bool]] | None = None,
+        push_url_validator: Callable[[str], Awaitable[bool]]
+        | None = validate_push_notification_url,
         plugins: PluginManager | None = None,
     ) -> None:
         """Initializes the BasePushNotificationSender.
@@ -61,9 +63,9 @@ class BasePushNotificationSender(PushNotificationSender):
               retrieve configurations.
             push_url_validator: Async callable that returns True to
               accept a push URL, or False to reject it. Defaults to
-              None (no library screening). The spec lists these checks
-              as SHOULD, so deployments that want the built-in policy
-              should pass ``validate_push_notification_url``.
+              ``validate_push_notification_url`` (SSRF screening enabled by
+              default). Pass ``None`` (here and on ``DefaultRequestHandler``)
+              to disable screening for localhost/private-network webhooks.
             plugins: Plugin manager whose `PushPlugin` hooks run for every
               delivery, whichever request handler uses this sender.
               Defaults to the global manager at construction time; it is
@@ -180,6 +182,7 @@ class BasePushNotificationSender(PushNotificationSender):
                 url,
                 content=payload_bytes,
                 headers=request.headers,
+                follow_redirects=False,
             )
             status_code = response.status_code
             response.raise_for_status()

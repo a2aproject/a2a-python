@@ -738,9 +738,11 @@ async def main_async(http_port: int, grpc_port: int) -> None:
     task_store = InMemoryTaskStore()
     push_config_store = InMemoryPushNotificationConfigStore()
     httpx_client = httpx2.AsyncClient()
+    # ITK test fixture delivers webhooks to local/container test endpoints.
     push_sender = BasePushNotificationSender(
         httpx_client=httpx_client,
         config_store=push_config_store,
+        push_url_validator=None,
     )
 
     # One handler for every binding. It carries `extended_agent_card` because
@@ -755,6 +757,7 @@ async def main_async(http_port: int, grpc_port: int) -> None:
         task_store=task_store,
         push_config_store=push_config_store,
         push_sender=push_sender,
+        push_url_validator=None,
         extended_agent_card=agent_card,
         # CORE-SEND-004 sends a part whose mediaType the card does not
         # declare and expects ContentTypeNotSupportedError. Off by default in
