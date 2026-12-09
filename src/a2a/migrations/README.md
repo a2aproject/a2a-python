@@ -40,6 +40,11 @@ Always run this command after installing or upgrading the SDK to ensure your dat
 
 Revision `b5e3d1c8a2f7` creates two additive tables, `task_versions` and `task_events`, used only by the clustered multi-server stores (`a2a.server.cluster`). It leaves the `tasks` table untouched, so deployments that use the default `DatabaseTaskStore` need not run it and are unaffected. Run it only when adopting a `VersionedTaskStore` for multi-server deployment.
 
+Revision `c4f2a91e7d30` creates three additive tables, `a2a_replicas`, `a2a_task_claims` and `a2a_work_items`, used only by `DatabaseWorkQueue` (`a2a.server.cluster`) to run each task on one replica of a multi-server deployment. On MySQL it also widens `task_events.event_data` (or the table set with `--task-events-table`) from `BLOB` to `LONGBLOB`, an `ALTER TABLE` on an existing table; downgrading leaves the column as `LONGBLOB`. It revises `7c2f4e91b0d3` (generation columns on `tasks` and `task_events`), so upgrading to it applies that revision first. Run it when adopting `DatabaseWorkQueue`.
+
+> [!NOTE]
+> `a2a_work_items` stores each forwarded request as sent until the request finishes and its row is deleted, including any push-notification token or authentication credentials in it. These rows are not covered by the `encryption_key` of `DatabasePushNotificationConfigStore`; protect the database, its logs and its backups accordingly.
+
 ```bash
 uv run a2a-db
 ```
@@ -62,6 +67,12 @@ Custom tasks and push notification configs tables to update. If not set, the def
 
 ```bash
 uv run a2a-db --tasks-table "my_tasks" --push-notification-configs-table "my_configs"
+```
+#### --task-events-table / --replicas-table / --task-claims-table / --work-items-table
+Custom names for the `task_events` table and the `DatabaseWorkQueue` tables. If not set, the defaults are `task_events`, `a2a_replicas`, `a2a_task_claims` and `a2a_work_items`. Pass the same names to downgrade as to upgrade, and the same work-queue names as `replica_table_name`, `claim_table_name` and `work_item_table_name` of `DatabaseWorkQueue`.
+
+```bash
+uv run a2a-db --replicas-table "my_replicas" --task-claims-table "my_claims" --work-items-table "my_items"
 ```
 #### -v / --verbose
 Enables verbose output by setting `sqlalchemy.engine` logging to `INFO`.

@@ -384,3 +384,195 @@ def test_database_store_and_stream_initialize_across_event_loops(
         assert len(migration_warnings) == 3
     finally:
         loop_a.run(engine.dispose())
+
+
+def test_database_work_queue_holds_no_construction_time_asyncio_primitives(
+    tmp_path,
+) -> None:
+    """DatabaseWorkQueue creates no loop-bound asyncio primitives in __init__."""
+    pytest.importorskip(
+        'sqlalchemy', reason='Database tests require SQLAlchemy'
+    )
+    from a2a.server.cluster import DatabaseWorkQueue
+    from a2a.server.cluster.work_queue import (
+        Admission,
+        Outcome,
+        TaskClaim,
+        WorkItem,
+    )
+    from a2a.server.context import ServerCallContext
+    from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, Task
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / "wq_init.db"}', poolclass=NullPool
+    )
+    queue = DatabaseWorkQueue(engine=engine, create_table=True)
+
+    loop_bound = (asyncio.Lock, asyncio.Event, asyncio.Queue)
+    for obj in (
+        queue,
+        queue._membership,  # noqa: SLF001
+        queue._claim_mgr,  # noqa: SLF001
+        queue._mailbox,  # noqa: SLF001
+    ):
+        found = [
+            name
+            for name, val in vars(obj).items()
+            if isinstance(val, loop_bound)
+        ]
+        assert not found, f'{type(obj).__name__} created {found} in __init__'
+
+    class _EchoWorker:
+        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+            del claim
+            fut: asyncio.Future[Outcome] = (
+                asyncio.get_running_loop().create_future()
+            )
+            fut.set_result(Outcome(result=Task(id=item.task_id)))
+            return Admission(outcome=fut)
+
+        async def recover(
+            self, task_id: str, context: ServerCallContext, reason: str
+        ) -> None:
+            del task_id, context, reason
+
+    queue.register(_EchoWorker())
+
+    async def _exercise() -> None:
+        try:
+            await queue.start()
+            adm = await queue.submit(
+                WorkItem(
+                    task_id='t-init',
+                    request=SendMessageRequest(
+                        message=Message(
+                            message_id='m-init',
+                            role=Role.ROLE_USER,
+                            task_id='t-init',
+                            parts=[Part(text='hi')],
+                        )
+                    ),
+                    call_context=ServerCallContext(),
+                )
+            )
+            assert adm.outcome is not None
+            outcome = await adm.outcome
+            assert isinstance(outcome.result, Task)
+            assert outcome.result.id == 't-init'
+        finally:
+            await queue.aclose()
+            await engine.dispose()
+
+    asyncio.run(_exercise())
+
+
+def test_database_work_queue_across_event_loops(two_loops, tmp_path) -> None:
+    """Failed start() can retry on another loop; active queue rejects cross-loop use."""
+    pytest.importorskip(
+        'sqlalchemy', reason='Database tests require SQLAlchemy'
+    )
+    from a2a.server.cluster import DatabaseWorkQueue
+    from a2a.server.cluster.work_queue import (
+        Admission,
+        Outcome,
+        TaskClaim,
+        WorkItem,
+    )
+    from a2a.server.context import ServerCallContext
+    from a2a.server.models import Base
+    from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, Task
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "wq_cross_loop.db"}'
+    engine = create_async_engine(dsn, poolclass=NullPool)
+    loop_a, loop_b = two_loops
+
+    async def _warm_dialect() -> None:
+        async with engine.connect() as conn:
+            await conn.execute(text('SELECT 1'))
+
+    loop_a.run(_warm_dialect())
+
+    class _EchoWorker:
+        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+            del claim
+            fut: asyncio.Future[Outcome] = (
+                asyncio.get_running_loop().create_future()
+            )
+            fut.set_result(Outcome(result=Task(id=item.task_id)))
+            return Admission(outcome=fut)
+
+        async def recover(
+            self, task_id: str, context: ServerCallContext, reason: str
+        ) -> None:
+            del task_id, context, reason
+
+    queue = DatabaseWorkQueue(engine=engine, create_table=False)
+    queue.register(_EchoWorker())
+    try:
+        # 1. Failing start() on loop A releases loop affinity so loop B can start.
+        with pytest.raises(RuntimeError, match='tables do not exist'):
+            loop_a.run(queue.start())
+
+        async def _create_tables() -> None:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+
+        loop_b.run(_create_tables())
+
+        # 2. Contended start() from loop A while loop B starts fails fast instead
+        #    of deadlocking on a cross-loop asyncio.Lock.
+        in_join = threading.Event()
+        release_join = threading.Event()
+        orig_join = queue._membership.join  # noqa: SLF001
+
+        async def _paused_join() -> None:
+            in_join.set()
+            await asyncio.get_running_loop().run_in_executor(
+                None, release_join.wait, 5.0
+            )
+            await orig_join()
+
+        queue._membership.join = _paused_join  # type: ignore[method-assign]  # noqa: SLF001
+        fut_b = asyncio.run_coroutine_threadsafe(queue.start(), loop_b._loop)
+        assert in_join.wait(timeout=5.0)
+        try:
+            with pytest.raises(RuntimeError, match='different event loop'):
+                loop_a.run(queue.start())
+        finally:
+            release_join.set()
+        fut_b.result(timeout=10)
+
+        # 3. Normal submit() works on owning loop B, while loop A is rejected.
+        item = WorkItem(
+            task_id='t-loop-b',
+            request=SendMessageRequest(
+                message=Message(
+                    message_id='m-loop-b',
+                    role=Role.ROLE_USER,
+                    task_id='t-loop-b',
+                    parts=[Part(text='hi')],
+                )
+            ),
+            call_context=ServerCallContext(),
+        )
+
+        async def _submit_and_get_outcome() -> Outcome:
+            adm = await queue.submit(item)
+            assert adm.outcome is not None
+            return await adm.outcome
+
+        outcome = loop_b.run(_submit_and_get_outcome())
+        assert isinstance(outcome.result, Task)
+        assert outcome.result.id == 't-loop-b'
+
+        with pytest.raises(RuntimeError, match='different event loop'):
+            loop_a.run(queue.aclose())
+
+        loop_b.run(queue.aclose())
+    finally:
+        loop_b.run(engine.dispose())

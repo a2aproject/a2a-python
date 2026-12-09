@@ -2805,3 +2805,164 @@ async def test_fail_task_recovery_stamps_generation_zero_without_column(
             await handler.aclose()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_work_queue_shutdown_recovery_stamps_generation_zero_without_column(
+    db_dsn: str,
+) -> None:
+    """DatabaseWorkQueue shutdown recovery writes FAILED with generation 0
+    when tasks and task_events lack the generation column."""
+    from a2a.server.cluster import DatabaseWorkQueue
+    from sqlalchemy import event as sa_event
+
+    def _make_engine(dsn: str) -> AsyncEngine:
+        eng = create_async_engine(dsn)
+        if dsn.startswith('sqlite'):
+
+            @sa_event.listens_for(eng.sync_engine, 'connect')
+            def _sqlite_pragmas(dbapi_conn, _record) -> None:  # noqa: ANN001
+                cursor = dbapi_conn.cursor()
+                cursor.execute('PRAGMA journal_mode=WAL')
+                cursor.execute('PRAGMA busy_timeout=5000')
+                cursor.close()
+
+        return eng
+
+    def _failed(event: object) -> bool:
+        status = getattr(event, 'status', None)
+        return status is not None and (
+            status.state == TaskState.TASK_STATE_FAILED
+        )
+
+    class _FailedPushSender(_RecordingPushSender):
+        """Records the generations of FAILED pushes only."""
+
+        async def send_notification(
+            self, task_id: str, event: PushNotificationEvent
+        ) -> None:
+            if _failed(event):
+                await super().send_notification(task_id, event)
+
+    class _FailedPlugin(_RecordingPlugin):
+        """Records the generations of transitions to FAILED only."""
+
+        async def on_task_event(self, info: TaskEventInfo) -> None:
+            if info.to_state == TaskState.TASK_STATE_FAILED:
+                await super().on_task_event(info)
+
+    engine_a = _make_engine(db_dsn)
+    engine_b = _make_engine(db_dsn)
+    try:
+        await _drop_generation_column(engine_a, 'tasks')
+        await _drop_generation_column(engine_a, 'task_events')
+
+        store_a = VersionedDatabaseTaskStore(
+            engine=engine_a, create_table=False
+        )
+        stream_a = DatabaseTaskEventStream(
+            engine=engine_a, create_table=False, poll_interval_s=0.02
+        )
+        queue_a = DatabaseWorkQueue(
+            engine_a,
+            replica_name='no-gen-a',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        store_b = VersionedDatabaseTaskStore(
+            engine=engine_b, create_table=False
+        )
+        stream_b = DatabaseTaskEventStream(
+            engine=engine_b, create_table=False, poll_interval_s=0.02
+        )
+        queue_b = DatabaseWorkQueue(
+            engine_b,
+            replica_name='no-gen-b',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        push_a = _FailedPushSender()
+        plugin_a = _FailedPlugin()
+        agent_a = _TwoTurnGatedAgent()
+        replica_a = DefaultRequestHandlerV2(
+            agent_executor=agent_a,
+            task_store=store_a,
+            agent_card=_agent_card(),
+            event_stream=stream_a,
+            push_sender=push_a,
+            plugins=SequentialPluginManager(plugin_a),
+            work_queue=queue_a,
+        )
+        replica_b = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnGatedAgent(),
+            task_store=store_b,
+            agent_card=_agent_card(),
+            event_stream=stream_b,
+            work_queue=queue_b,
+        )
+        await queue_a.start()
+        await queue_b.start()
+        ctx = ServerCallContext()
+        try:
+            task = await replica_a.on_message_send(
+                SendMessageRequest(message=_message('wq-rec-1')), ctx
+            )
+            assert isinstance(task, Task)
+            assert task.generation == 0
+
+            # Start turn 2 on replica A, gated in WORKING.
+            follow_up = asyncio.create_task(
+                replica_a.on_message_send(
+                    SendMessageRequest(message=_message('wq-rec-2', task)), ctx
+                )
+            )
+            await asyncio.wait_for(agent_a.working.wait(), timeout=5)
+            await _wait_for_state(
+                store_a, task.id, TaskState.TASK_STATE_WORKING, ctx
+            )
+
+            # Subscribe on replica B to observe the recovered FAILED event.
+            sub_b = replica_b.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task.id), ctx
+            )
+            # The snapshot arrives once B's subscription is open, so B
+            # cannot miss the FAILED event written on shutdown.
+            received: list = [await asyncio.wait_for(anext(sub_b), timeout=5)]
+            assert isinstance(received[0], Task)
+            assert received[0].status.state == TaskState.TASK_STATE_WORKING
+
+            async def _drain_b() -> None:
+                async with contextlib.aclosing(sub_b):
+                    async for ev in sub_b:
+                        received.append(ev)
+
+            sub_task = asyncio.create_task(_drain_b())
+
+            # Graceful shutdown of A recovers its in-flight turn to FAILED.
+            await replica_a.aclose()
+            await asyncio.wait_for(sub_task, timeout=10)
+
+            failed = await replica_b.on_get_task(
+                GetTaskRequest(id=task.id), ctx
+            )
+            assert failed is not None
+            assert failed.status.state == TaskState.TASK_STATE_FAILED
+            assert failed.generation == 0
+            assert push_a.generations == [0]
+            assert plugin_a.task_generations == [0]
+            assert plugin_a.event_generations == [0]
+            assert received
+            assert all(_event_generation(ev) == 0 for ev in received)
+            assert isinstance(received[-1], TaskStatusUpdateEvent)
+            assert received[-1].status.state == TaskState.TASK_STATE_FAILED
+
+            agent_a.release.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(follow_up, timeout=5)
+        finally:
+            await replica_a.aclose()
+            await replica_b.aclose()
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()

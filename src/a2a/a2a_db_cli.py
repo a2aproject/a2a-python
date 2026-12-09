@@ -48,6 +48,26 @@ def _add_shared_args(
         help='Run migrations in sql mode (generate SQL instead of executing)',
         action='store_true',
     )
+    parser.add_argument(
+        '--task-events-table',
+        dest=f'{prefix}task_events_table',
+        help='Custom task events table to update. If not set, the default is "task_events".',
+    )
+    parser.add_argument(
+        '--replicas-table',
+        dest=f'{prefix}replicas_table',
+        help='Custom DatabaseWorkQueue replicas table to update. If not set, the default is "a2a_replicas".',
+    )
+    parser.add_argument(
+        '--task-claims-table',
+        dest=f'{prefix}task_claims_table',
+        help='Custom DatabaseWorkQueue task claims table to update. If not set, the default is "a2a_task_claims".',
+    )
+    parser.add_argument(
+        '--work-items-table',
+        dest=f'{prefix}work_items_table',
+        help='Custom DatabaseWorkQueue work items table to update. If not set, the default is "a2a_work_items".',
+    )
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -132,6 +152,16 @@ def run_migrations() -> None:
         or getattr(args, 'sub_push_notification_configs_table', None)
     )
 
+    extra_tables = {
+        option: getattr(args, option) or getattr(args, f'sub_{option}', None)
+        for option in (
+            'task_events_table',
+            'replicas_table',
+            'task_claims_table',
+            'work_items_table',
+        )
+    }
+
     verbose = args.verbose or getattr(args, 'sub_verbose', False)
     sql = args.sql or getattr(args, 'sub_sql', False)
 
@@ -148,6 +178,9 @@ def run_migrations() -> None:
         cfg.set_main_option(
             'push_notification_configs_table', push_notification_configs_table
         )
+    for option, table_name in extra_tables.items():
+        if table_name:
+            cfg.set_main_option(option, table_name)
     if verbose:
         cfg.set_main_option('verbose', 'true')
 

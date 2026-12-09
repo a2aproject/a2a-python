@@ -7,9 +7,9 @@ from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
 
 from .conftest import (
     ControlledAgent,
+    ReplicaBuilder,
     build_send_request,
     make_context,
-    make_replica,
     wait_for_state,
 )
 
@@ -17,15 +17,15 @@ from .conftest import (
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
 async def test_resubscribe_on_non_owning_replica_streams_events(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
     """Replica A runs the agent; a resubscribe on replica B streams its events.
 
     Pre-fix, B would build a local ActiveTask, emit the snapshot, then hang.
     """
     agent = ControlledAgent()
-    replica_a = make_replica(shared_store, shared_stream, agent)
-    replica_b = make_replica(shared_store, shared_stream, agent)
+    replica_a = await replica_builder(shared_store, shared_stream, agent)
+    replica_b = await replica_builder(shared_store, shared_stream, agent)
     try:
         a_events: list = []
 
@@ -76,13 +76,13 @@ async def test_resubscribe_on_non_owning_replica_streams_events(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_resubscribe_to_terminal_task_rejected(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
     """A resubscribe to an already-finished task is rejected (no hang)."""
     agent = ControlledAgent()
     agent.release.set()  # completes immediately
-    handler = make_replica(shared_store, shared_stream, agent)
-    other = make_replica(shared_store, shared_stream, agent)
+    handler = await replica_builder(shared_store, shared_stream, agent)
+    other = await replica_builder(shared_store, shared_stream, agent)
     try:
         result = await handler.on_message_send(
             build_send_request('go', message_id='m1'), context
@@ -104,9 +104,11 @@ async def test_resubscribe_to_terminal_task_rejected(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_resubscribe_absent_task_raises_not_found(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
-    handler = make_replica(shared_store, shared_stream, ControlledAgent())
+    handler = await replica_builder(
+        shared_store, shared_stream, ControlledAgent()
+    )
     try:
         with pytest.raises(TaskNotFoundError):
             async for _ in handler.on_subscribe_to_task(
@@ -120,12 +122,12 @@ async def test_resubscribe_absent_task_raises_not_found(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_resubscribe_non_owner_rejected(
-    shared_store, shared_stream
+    shared_store, shared_stream, replica_builder: ReplicaBuilder
 ) -> None:
     """Issue #1159: a non-owner cannot resubscribe to another user's task."""
     agent = ControlledAgent()
     agent.release.set()
-    handler = make_replica(shared_store, shared_stream, agent)
+    handler = await replica_builder(shared_store, shared_stream, agent)
     try:
         result = await handler.on_message_send(
             build_send_request('go', message_id='m1'), make_context('alice')
