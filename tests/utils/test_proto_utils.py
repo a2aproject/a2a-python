@@ -11,13 +11,17 @@ import pytest
 
 from a2a.types.a2a_pb2 import (
     AgentSkill,
+    Artifact,
     ListTasksRequest,
     Message,
     Part,
     Role,
+    SendMessageRequest,
+    StreamError,
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -88,6 +92,37 @@ class TestToStreamResponse:
         assert isinstance(result, StreamResponse)
         assert result.HasField('artifact_update')
         assert result.artifact_update.task_id == 'task-1'
+
+    def test_stream_response_with_unknown_event_is_empty(self):
+        """An unknown event type gives an empty StreamResponse."""
+        result = proto_utils.to_stream_response(
+            cast('Any', AgentSkill(id='skill-1'))
+        )
+
+        assert result == StreamResponse()
+        assert result.WhichOneof('payload') is None
+
+    def test_strict_stream_response_rejects_unknown_event(self):
+        """The strict conversion raises TypeError for an unknown type."""
+        with pytest.raises(TypeError, match='Unsupported stream response'):
+            proto_utils._to_stream_response_strict(
+                cast('Any', AgentSkill(id='skill-1'))
+            )
+
+    def test_strict_stream_response_converts_known_events(self):
+        """The strict conversion matches to_stream_response for known types."""
+        events = [
+            Task(id='task-1'),
+            Message(message_id='msg-1'),
+            TaskStatusUpdateEvent(task_id='task-1'),
+            TaskArtifactUpdateEvent(task_id='task-1'),
+            TaskMessageUpdateEvent(task_id='task-1'),
+            StreamError(message='failed'),
+        ]
+        for event in events:
+            assert proto_utils._to_stream_response_strict(
+                event
+            ) == proto_utils.to_stream_response(event)
 
 
 class TestDictSerialization:
@@ -347,6 +382,30 @@ class TestValidateProtoRequiredFields:
         errors = err.data.get('errors', []) if err.data else []
 
         assert {e['field'] for e in errors} == {'message_id', 'role', 'parts'}
+
+    def test_send_message_request_requires_message_unless_artifact_updates(
+        self,
+    ):
+        with pytest.raises(InvalidParamsError) as exc_info:
+            proto_utils.validate_proto_required_fields(SendMessageRequest())
+        errors = exc_info.value.data['errors']
+        assert [e['field'] for e in errors] == ['message']
+
+        # artifact_updates-only requests pass required-field check so
+        # validate_supported_send_fields raises UnsupportedOperationError.
+        proto_utils.validate_proto_required_fields(
+            SendMessageRequest(
+                artifact_updates=[
+                    TaskArtifactUpdateEvent(
+                        task_id='t1',
+                        context_id='c1',
+                        artifact=Artifact(
+                            artifact_id='a1', parts=[Part(text='hi')]
+                        ),
+                    )
+                ]
+            )
+        )
 
     def test_repeated_nested_message_validation(self):
         """Test _recurse_validation for repeated message fields (Task.history)."""
