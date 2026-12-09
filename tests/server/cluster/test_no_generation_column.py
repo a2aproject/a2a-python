@@ -2725,3 +2725,83 @@ async def test_subscribe_after_generation_propagates_not_implemented_after_first
         assert isinstance(received[0], TaskStatusUpdateEvent)
     finally:
         await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_fail_task_recovery_stamps_generation_zero_without_column(
+    db_dsn: str,
+) -> None:
+    """Recovery fail_task stamps generation 0 when the column is absent."""
+    from a2a.server.cluster.recovery import fail_task
+
+    engine = create_async_engine(db_dsn)
+    try:
+        await _drop_generation_column(engine, 'tasks')
+        await _drop_generation_column(engine, 'task_events')
+
+        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine=engine, create_table=False, poll_interval_s=0.02
+        )
+        push_sender = _RecordingPushSender()
+        plugin = _RecordingPlugin()
+        agent = _TwoTurnGatedAgent()
+        handler = DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=store,
+            agent_card=_agent_card(),
+            event_stream=stream,
+            push_sender=push_sender,
+            plugins=SequentialPluginManager(plugin),
+        )
+        ctx = ServerCallContext()
+        try:
+            task = await handler.on_message_send(
+                SendMessageRequest(message=_message('rec-1')), ctx
+            )
+            assert isinstance(task, Task)
+            assert task.generation == 0
+            push_sender.generations.clear()
+            plugin.task_generations.clear()
+            plugin.event_generations.clear()
+
+            failed = await fail_task(
+                store,
+                task.id,
+                ctx,
+                push_sender=push_sender,
+                event_stream=stream,
+            )
+            assert failed is not None
+            assert failed.task.status.state == TaskState.TASK_STATE_FAILED
+            assert failed.task.generation == 0
+            assert failed.event.generation == 0
+            assert push_sender.generations == [0]
+
+            stored = await store.get(task.id, ctx)
+            assert stored is not None
+            assert stored.task.status.state == TaskState.TASK_STATE_FAILED
+            assert stored.task.generation == 0
+
+            # Handler._recover also honors generation 0 across plugins/push.
+            task2 = await handler.on_message_send(
+                SendMessageRequest(message=_message('rec-2')), ctx
+            )
+            assert isinstance(task2, Task)
+            push_sender.generations.clear()
+            plugin.task_generations.clear()
+            plugin.event_generations.clear()
+
+            await handler._recover(task2.id, ctx, 'test crash')  # noqa: SLF001
+            stored2 = await store.get(task2.id, ctx)
+            assert stored2 is not None
+            assert stored2.task.status.state == TaskState.TASK_STATE_FAILED
+            assert stored2.task.generation == 0
+            assert push_sender.generations == [0]
+            assert plugin.task_generations == [0]
+            assert plugin.event_generations == [0]
+        finally:
+            await handler.aclose()
+    finally:
+        await engine.dispose()
