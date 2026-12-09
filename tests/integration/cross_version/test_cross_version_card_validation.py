@@ -131,9 +131,22 @@ def test_cross_version_agent_card_deserialization() -> None:
         ],
     )
 
-    # 2. Minimal card
+    # 2. Minimal card (all REQUIRED fields populated)
     minimal_card = AgentCard(
         name='Minimal Agent',
+        description='Minimal agent description',
+        version='1.0.0',
+        capabilities=AgentCapabilities(),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='minimal-skill',
+                name='Minimal Skill',
+                description='Minimal skill description',
+                tags=['minimal'],
+            )
+        ],
         supported_interfaces=[
             AgentInterface(
                 url='http://minimal.example.com',
@@ -177,14 +190,7 @@ def test_cross_version_agent_card_deserialization() -> None:
     }
 
     # 6. Validate the parsed cards from 0.3
-    def _remove_empty_capabilities(card):
-        if card['capabilities'] == {}:
-            card.pop('capabilities')
-        return card
-
-    assert _remove_empty_capabilities(
-        MessageToDict(cards_v030['minimal'])
-    ) == MessageToDict(minimal_card)
+    assert MessageToDict(cards_v030['minimal']) == MessageToDict(minimal_card)
     assert MessageToDict(cards_v030['complex']) == MessageToDict(complex_card)
 
     # 7. Validate parsing of 1.0 cards with ParseDict
@@ -194,7 +200,5 @@ def test_cross_version_agent_card_deserialization() -> None:
         )
         for key, card_json in payload.items()
     }
-    assert _remove_empty_capabilities(
-        MessageToDict(cards_v100['minimal'])
-    ) == MessageToDict(minimal_card)
+    assert MessageToDict(cards_v100['minimal']) == MessageToDict(minimal_card)
     assert MessageToDict(cards_v100['complex']) == MessageToDict(complex_card)

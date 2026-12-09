@@ -63,7 +63,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.input_mode_validator import validate_input_modes
-from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils.proto_utils import validate_agent_card
 from a2a.utils.push_url_validator import validate_push_notification_url
 from a2a.utils.task import (
     apply_history_length,
@@ -159,11 +159,11 @@ class DefaultRequestHandler(RequestHandler):
         self.extended_agent_card = extended_agent_card
         self.extended_card_modifier = extended_card_modifier
         self._event_stream = event_stream
-        warn_on_missing_required_fields(
+        validate_agent_card(
             agent_card, 'agent_card passed to DefaultRequestHandler:'
         )
         if extended_agent_card is not None:
-            warn_on_missing_required_fields(
+            validate_agent_card(
                 extended_agent_card,
                 'extended_agent_card passed to DefaultRequestHandler:',
             )
@@ -782,6 +782,10 @@ class DefaultRequestHandler(RequestHandler):
         if self.extended_card_modifier:
             extended_card = await self.extended_card_modifier(
                 extended_card, context
+            )
+            validate_agent_card(
+                extended_card,
+                'extended_agent_card returned by extended_card_modifier:',
             )
 
         return extended_card

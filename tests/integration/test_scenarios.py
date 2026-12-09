@@ -33,6 +33,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     Artifact,
     CancelTaskRequest,
     GetTaskRequest,
@@ -145,12 +146,24 @@ class InputRequiredAgent(AgentExecutor):
 def agent_card():
     return AgentCard(
         name='Test Agent',
+        description='Scenario test agent.',
         version='1.0.0',
         capabilities=AgentCapabilities(streaming=True),
+        default_input_modes=['text/plain'],
+        default_output_modes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='scenario',
+                name='Scenario',
+                description='Scenario skill.',
+                tags=['scenario'],
+            )
+        ],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.GRPC,
                 url='http://testserver',
+                protocol_version='1.0',
             )
         ],
     )

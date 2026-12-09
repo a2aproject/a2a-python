@@ -15,6 +15,7 @@ from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     Artifact,
     GetTaskRequest,
     Message,
@@ -80,13 +81,21 @@ def agent_card() -> AgentCard:
         capabilities=AgentCapabilities(
             streaming=True, push_notifications=False
         ),
-        skills=[],
+        skills=[
+            AgentSkill(
+                id='mut',
+                name='Mut',
+                description='Mutating skill.',
+                tags=['mut'],
+            )
+        ],
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
         ],
     )

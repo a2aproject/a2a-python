@@ -115,15 +115,22 @@ def validate_complex_card(card: AgentCard) -> None:
 def validate_minimal_card(card: AgentCard) -> None:
     expected_card = AgentCard(
         name='Minimal Agent',
-        description='',
-        version='',
+        description='Minimal agent description',
+        version='1.0.0',
         protocolVersion='0.3.0',
         capabilities=AgentCapabilities(),
         url='http://minimal.example.com',
         preferredTransport='JSONRPC',
-        defaultInputModes=[],
-        defaultOutputModes=[],
-        skills=[],
+        defaultInputModes=['text/plain'],
+        defaultOutputModes=['text/plain'],
+        skills=[
+            AgentSkill(
+                id='minimal-skill',
+                name='Minimal Skill',
+                description='Minimal skill description',
+                tags=['minimal'],
+            )
+        ],
     )
 
     assert card == expected_card

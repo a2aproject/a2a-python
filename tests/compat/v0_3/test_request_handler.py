@@ -19,6 +19,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     ListTaskPushNotificationConfigsResponse as V10ListPushConfigsResp,
     Message as V10Message,
     Part as V10Part,
@@ -261,7 +262,24 @@ def v03_handler_with_push_store():
         task_store=task_store,
         push_config_store=InMemoryPushNotificationConfigStore(),
         agent_card=AgentCard(
-            capabilities=AgentCapabilities(push_notifications=True)
+            name='Compat Agent',
+            description='Test agent.',
+            version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://localhost:8000',
+                    protocol_binding='JSONRPC',
+                    protocol_version='0.3',
+                )
+            ],
+            capabilities=AgentCapabilities(push_notifications=True),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='s1', name='S1', description='Skill 1', tags=['t']
+                )
+            ],
         ),
         push_url_validator=None,
     )

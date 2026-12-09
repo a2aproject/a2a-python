@@ -23,6 +23,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
     GetExtendedAgentCardRequest,
@@ -878,7 +879,24 @@ class TestRestTransportPathEncoding:
             context=ServerCallContext(),
         )
         agent_card = AgentCard(
-            capabilities=AgentCapabilities(push_notifications=True)
+            name='Rest Test Agent',
+            description='Test agent.',
+            version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://agent',
+                    protocol_binding='HTTP+JSON',
+                    protocol_version='1.0',
+                )
+            ],
+            capabilities=AgentCapabilities(push_notifications=True),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='s1', name='S1', description='Skill 1', tags=['t']
+                )
+            ],
         )
         request_handler = DefaultRequestHandler(
             None,

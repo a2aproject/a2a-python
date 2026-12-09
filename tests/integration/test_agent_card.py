@@ -13,6 +13,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import VERSION_HEADER, TransportProtocol
@@ -47,17 +48,26 @@ async def test_agent_card_integration(header_val: str | None) -> None:
         description='An agent for testing agent card serving.',
         version='1.0.0',
         capabilities=AgentCapabilities(streaming=True, push_notifications=True),
-        skills=[],
+        skills=[
+            AgentSkill(
+                id='skill-1',
+                name='Skill 1',
+                description='Test skill.',
+                tags=['test'],
+            )
+        ],
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://localhost/jsonrpc/',
+                protocol_version='0.3',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.HTTP_JSON,
                 url='http://localhost/rest/',
+                protocol_version='0.3',
             ),
         ],
     )
@@ -98,12 +108,12 @@ async def test_agent_card_integration(header_val: str | None) -> None:
             {
                 'url': 'http://localhost/jsonrpc/',
                 'protocolBinding': 'JSONRPC',
-                'protocolVersion': '',
+                'protocolVersion': '0.3',
             },
             {
                 'url': 'http://localhost/rest/',
                 'protocolBinding': 'HTTP+JSON',
-                'protocolVersion': '',
+                'protocolVersion': '0.3',
             },
         ],
         'version': '1.0.0',
@@ -115,7 +125,14 @@ async def test_agent_card_integration(header_val: str | None) -> None:
         ],
         'preferredTransport': 'JSONRPC',
         'protocolVersion': '0.3',
-        'skills': [],
+        'skills': [
+            {
+                'id': 'skill-1',
+                'name': 'Skill 1',
+                'description': 'Test skill.',
+                'tags': ['test'],
+            }
+        ],
         'url': 'http://localhost/jsonrpc/',
     }
 

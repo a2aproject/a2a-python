@@ -6,13 +6,19 @@ from a2a.utils.constants import (
     DEFAULT_RPC_URL,
     TransportProtocol,
 )
-from a2a.utils.proto_utils import to_stream_response
+from a2a.utils.proto_utils import (
+    AgentCardValidationError,
+    to_stream_response,
+    validate_agent_card,
+)
 
 
 __all__ = [
     'AGENT_CARD_WELL_KNOWN_PATH',
     'DEFAULT_RPC_URL',
+    'AgentCardValidationError',
     'TransportProtocol',
     'proto_utils',
     'to_stream_response',
+    'validate_agent_card',
 ]

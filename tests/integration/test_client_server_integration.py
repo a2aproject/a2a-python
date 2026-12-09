@@ -37,6 +37,7 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    AgentSkill,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
     GetExtendedAgentCardRequest,
@@ -200,20 +201,31 @@ def agent_card() -> AgentCard:
         capabilities=AgentCapabilities(
             streaming=True, push_notifications=True, extended_agent_card=True
         ),
-        skills=[],
+        skills=[
+            AgentSkill(
+                id='test-skill',
+                name='Test Skill',
+                description='Integration test skill.',
+                tags=['test'],
+            )
+        ],
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
             AgentInterface(
                 protocol_binding=TransportProtocol.HTTP_JSON,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
                 protocol_binding=TransportProtocol.JSONRPC,
                 url='http://testserver',
+                protocol_version='1.0',
             ),
             AgentInterface(
-                protocol_binding=TransportProtocol.GRPC, url='localhost:50051'
+                protocol_binding=TransportProtocol.GRPC,
+                url='localhost:50051',
+                protocol_version='1.0',
             ),
         ],
     )

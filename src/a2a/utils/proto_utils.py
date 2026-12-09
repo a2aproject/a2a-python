@@ -257,6 +257,15 @@ def _check_required_field_violation(
 ) -> ValidationDetail | None:
     """Check if a required field is missing or invalid."""
     val = getattr(msg, field.name)
+    if (
+        field.type == FieldDescriptor.TYPE_MESSAGE
+        and field.message_type is not None
+        and field.message_type.GetOptions().map_entry
+    ):
+        # Proto3 does not distinguish an absent map from an empty map, and
+        # map fields such as OAuthFlow.scopes may legitimately be empty even
+        # when marked REQUIRED; exempt all map_entry fields globally.
+        return None
     if field.is_repeated:
         if not val:
             return ValidationDetail(
@@ -364,6 +373,51 @@ _SPEC_FIELD_PRESENCE_URL = (
     'https://a2a-protocol.org/latest/specification/'
     '#57-field-presence-and-optionality'
 )
+
+
+class AgentCardValidationError(ValueError):
+    """Raised when an AgentCard is missing one or more REQUIRED fields."""
+
+    def __init__(
+        self, message: str, errors: list[ValidationDetail] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.errors: list[ValidationDetail] = list(errors or [])
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        type['AgentCardValidationError'], tuple[str, list[ValidationDetail]]
+    ]:
+        """Support pickling and copying with structured error details."""
+        return (type(self), (str(self), self.errors))
+
+
+def validate_agent_card(
+    msg: ProtobufMessage, source: str = 'agent_card:'
+) -> None:
+    """Validate that all REQUIRED fields on an AgentCard are present and non-empty.
+
+    Args:
+        msg: The AgentCard protobuf message to validate. Objects that are not
+            Protobuf messages (for example test doubles) are not checked.
+        source: Context prefix included in the error message.
+
+    Raises:
+        AgentCardValidationError: If any REQUIRED field is missing or empty.
+    """
+    if not isinstance(msg, ProtobufMessage):
+        return
+    errors = _validate_proto_required_fields_internal(msg)
+    if not errors:
+        return
+    missing = ', '.join(err['field'] for err in errors)
+    raise AgentCardValidationError(
+        f'{source} {msg.DESCRIPTOR.name} is not spec-compliant - '
+        f'REQUIRED fields missing or empty: {missing}. '
+        f'See {_SPEC_FIELD_PRESENCE_URL}',
+        errors=errors,
+    )
 
 
 def warn_on_missing_required_fields(msg: ProtobufMessage, source: str) -> bool:

@@ -21,6 +21,8 @@ from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentInterface,
+    AgentSkill,
     Message,
     Part,
     Role,
@@ -65,10 +67,28 @@ async def _run() -> None:
         task_store=InMemoryTaskStore(),
         agent_card=AgentCard(
             name='smoke',
+            description='Install smoke test agent',
             version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://localhost:8000',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                )
+            ],
             capabilities=AgentCapabilities(
                 streaming=True, push_notifications=False
             ),
+            default_input_modes=['text/plain'],
+            default_output_modes=['text/plain'],
+            skills=[
+                AgentSkill(
+                    id='smoke',
+                    name='Smoke',
+                    description='Install smoke skill',
+                    tags=['smoke'],
+                )
+            ],
         ),
     )
     params = SendMessageRequest(
