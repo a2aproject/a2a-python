@@ -123,6 +123,7 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
+from a2a.utils.versions import supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -1731,7 +1732,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             await subscription.aclose()
             raise
         async with aclosing(
-            _turn_events(subscription, admission, live=live)
+            _turn_events(subscription, admission, live=live, context=context)
         ) as events:
             async for raw_event in events:
                 event = cleaned_for(raw_event, self._versioned_store)
@@ -1813,7 +1814,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = params.id
         # A terminal task cannot be resubscribed to (nothing further to stream),
         # including when `last_seen_generation` is set; a resuming client reads
@@ -1840,6 +1841,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 async for event in self._tail_events(
                     resume_subscription,
                     replay_through_generation=task.generation,
+                    context=context,
                 ):
                     yielded = True
                     yield event
@@ -1854,7 +1856,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, in_use=True
             )
-            async for event in self._subscribe_with_guard(active):
+            async for event in self._subscribe_with_guard(active, context):
                 yield event
             return
 
@@ -1863,7 +1865,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         if local is not None and local.try_use():
             yielded_any = False
             try:
-                async for event in self._subscribe_with_guard(local):
+                async for event in self._subscribe_with_guard(local, context):
                     yielded_any = True
                     yield event
             except (ActiveTaskReleasedError, UnsupportedOperationError):
@@ -1883,12 +1885,14 @@ class DefaultRequestHandlerV2(RequestHandler):
             yield event
 
     async def _subscribe_with_guard(
-        self, active_task: ActiveTask
-    ) -> AsyncGenerator[Event, None]:
+        self, active_task: ActiveTask, context: ServerCallContext
+    ) -> AsyncGenerator[TaskEvent, None]:
         guard = _UseGuard(active_task)
         try:
             async for event in active_task.subscribe(
-                include_initial_task=True, in_use=guard.take()
+                include_initial_task=True,
+                in_use=guard.take(),
+                context=context,
             ):
                 yield event
         finally:
@@ -1901,7 +1905,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         task: Task,
         snapshot_version: TaskVersion,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Serves a resubscription for a task running on another replica."""
         yield task
         subscription_gen = self._task_streams.subscribe_raw(
@@ -1910,6 +1914,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         async for event in self._tail_events(
             subscription_gen,
             after=snapshot_version,
+            context=context,
         ):
             yield event
 
@@ -1919,20 +1924,29 @@ class DefaultRequestHandlerV2(RequestHandler):
         *,
         after: TaskVersion | None = None,
         replay_through_generation: int | None = None,
-    ) -> AsyncGenerator[Event, None]:
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
+
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`.
 
         The stream ends on a Message, or on a status in a terminal or
         interrupted state. When `replay_through_generation` is set, an
         interrupted state with a positive generation strictly below that
         bound is part of the replay and does not end the stream.
         """
+        message_updates = context is not None and supports_message_updates(
+            context.protocol_version
+        )
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                if isinstance(versioned.event, TaskMessageUpdateEvent):
-                    # Not sent to subscribers yet.
+                if (
+                    isinstance(versioned.event, TaskMessageUpdateEvent)
+                    and not message_updates
+                ):
                     continue
                 event = cast(
                     'Event',
@@ -2078,6 +2092,7 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
+    context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
@@ -2096,7 +2111,8 @@ async def _turn_events(  # noqa: PLR0912
     When `live=True`, keeps the same subscription open across turns until a
     terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
     so no mid-stream `Task` snapshot is duplicated and no events between
-    turns are dropped.
+    turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
+    on only to clients on A2A 1.1 or later, read from `context`.
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed
@@ -2106,6 +2122,9 @@ async def _turn_events(  # noqa: PLR0912
     on the owning replica waits until the turn that took the input reaches an
     interrupted or terminal state or finishes.
     """
+    message_updates = context is not None and supports_message_updates(
+        context.protocol_version
+    )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2149,7 +2168,11 @@ async def _turn_events(  # noqa: PLR0912
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if not live and isinstance(versioned.event, TaskMessageUpdateEvent):
+            if (
+                not live
+                and not message_updates
+                and isinstance(versioned.event, TaskMessageUpdateEvent)
+            ):
                 # Client message updates are not sent on 1.0 streams.
                 continue
             if _is_failed(versioned.event):
