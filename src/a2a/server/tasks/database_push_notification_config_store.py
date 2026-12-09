@@ -31,10 +31,10 @@ from a2a.compat.v0_3.model_conversions import (
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.models import (
-    Base,
     PushNotificationConfigModel,
     as_model,
     create_push_notification_config_model,
+    create_tables,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.push_notification_config_store import (
@@ -153,14 +153,11 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             'Initializing database schema for push notification configs...'
         )
         if self.create_table:
-            async with self.engine.begin() as conn:
-                mapper = class_mapper(self.config_model)
-                tables_to_create = [
-                    table for table in mapper.tables if isinstance(table, Table)
-                ]
-                await conn.run_sync(
-                    Base.metadata.create_all, tables=tables_to_create
-                )
+            mapper = class_mapper(self.config_model)
+            tables_to_create = [
+                table for table in mapper.tables if isinstance(table, Table)
+            ]
+            await create_tables(self.engine, tables_to_create)
         self._initialized = True
         logger.debug(
             'Database schema for push notification configs initialized.'

@@ -28,10 +28,10 @@ from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
 from a2a.server.models import (
-    Base,
     TaskEventModel,
     TaskModel,
     TaskVersionModel,
+    create_tables,
     create_task_event_model,
     create_task_version_model,
 )
@@ -124,14 +124,13 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         if self._cluster_tables_ready:
             return
         if self._create_table:
-            async with self._db.engine.begin() as conn:
-                tables = [
-                    t
-                    for model in (self._version_model, self._event_model)
-                    for t in class_mapper(model).tables
-                    if isinstance(t, Table)
-                ]
-                await conn.run_sync(Base.metadata.create_all, tables=tables)
+            tables = [
+                t
+                for model in (self._version_model, self._event_model)
+                for t in class_mapper(model).tables
+                if isinstance(t, Table)
+            ]
+            await create_tables(self._db.engine, tables)
         self._cluster_tables_ready = True
 
     async def save(
