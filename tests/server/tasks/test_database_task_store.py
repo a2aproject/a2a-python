@@ -33,6 +33,7 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskState,
     TaskStatus,
+    TimelineEntry,
 )
 from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
@@ -660,6 +661,9 @@ async def test_save_and_get_detailed_task(
             Artifact(
                 artifact_id='artifact-1',
                 parts=[Part(text='hello')],
+                start_generation=1,
+                end_generation=2,
+                updated_at=test_timestamp,
             )
         ],
         history=[
@@ -669,6 +673,24 @@ async def test_save_and_get_detailed_task(
                 parts=[Part(text='user input')],
             )
         ],
+        timeline=[
+            TimelineEntry(
+                generation=1,
+                timestamp=test_timestamp,
+                message=Message(
+                    message_id='msg-1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='user input')],
+                ),
+            ),
+            TimelineEntry(
+                generation=2,
+                timestamp=test_timestamp,
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            ),
+        ],
+        created_at=test_timestamp,
+        updated_at=test_timestamp,
     )
 
     await db_store_parameterized.save(
@@ -697,6 +719,9 @@ async def test_save_and_get_detailed_task(
         MessageToDict(retrieved_task)['history']
         == MessageToDict(test_task)['history']
     )
+    assert list(retrieved_task.timeline) == list(test_task.timeline)
+    assert retrieved_task.created_at == test_task.created_at
+    assert retrieved_task.updated_at == test_task.updated_at
 
     await db_store_parameterized.delete(test_task.id, TEST_CONTEXT)
     assert await db_store_parameterized.get(test_task.id, TEST_CONTEXT) is None

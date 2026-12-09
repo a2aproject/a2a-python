@@ -11,7 +11,7 @@ else:
         return func
 
 
-from a2a.types.a2a_pb2 import Artifact, Message, TaskStatus
+from a2a.types.a2a_pb2 import Artifact, Message, TaskStatus, TimelineEntry
 
 
 try:
@@ -70,6 +70,11 @@ class TaskMixin:
         String(16), nullable=True
     )
     generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    timeline: Mapped[list[TimelineEntry] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Using declared_attr to avoid conflict with Pydantic's metadata
     @declared_attr
