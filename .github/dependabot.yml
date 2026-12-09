@@ -16,6 +16,16 @@ updates:
       # protobuf version requirement is bumped.
       - dependency-name: 'types-protobuf'
         versions: ['>=7']
+  # a2a-sdk-langchain has its own uv.lock and takes a2a-sdk from PyPI, so
+  # this is what moves it to new a2a-sdk and LangChain releases.
+  - package-ecosystem: 'uv'
+    directory: '/integrations/langchain'
+    schedule:
+      interval: 'monthly'
+    groups:
+      all:
+        patterns:
+          - '*'
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
