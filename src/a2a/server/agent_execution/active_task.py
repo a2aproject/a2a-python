@@ -109,7 +109,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.task import is_final_event
-from a2a.utils.versions import supports_message_updates
+from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -1866,8 +1866,9 @@ class ActiveTask:
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         if context is None and request is not None:
             context = request.call_context
-        message_updates = context is not None and supports_message_updates(
-            context.protocol_version
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
         )
 
         # Passive observers (request is None) can be evicted if they fall
@@ -1959,7 +1960,7 @@ class ActiveTask:
                         )
                         or (
                             isinstance(event, TaskMessageUpdateEvent)
-                            and not message_updates
+                            and not supports_message_updates
                         )
                     ):
                         tapped_queue.task_done()
