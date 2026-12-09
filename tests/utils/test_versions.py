@@ -6,7 +6,7 @@ from a2a.utils.errors import VersionNotSupportedError
 from a2a.utils.versions import (
     major_minor,
     resolve_requested_version,
-    supports_message_updates,
+    version_supports_message_updates,
 )
 from packaging.version import InvalidVersion
 
@@ -37,9 +37,9 @@ def test_major_minor_invalid(version: str) -> None:
     ('version', 'expected'),
     [('0.3', False), ('1.0', False), ('1.1', True), ('1.2', True)],
 )
-def test_supports_message_updates(version: str, expected: bool) -> None:
+def test_version_supports_message_updates(version: str, expected: bool) -> None:
     """Test that only 1.1+ clients are sent TaskMessageUpdateEvent."""
-    assert supports_message_updates(version) is expected
+    assert version_supports_message_updates(version) is expected
 
 
 REJECT = None

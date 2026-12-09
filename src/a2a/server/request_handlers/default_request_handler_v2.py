@@ -114,7 +114,7 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.versions import supports_message_updates
+from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -1801,8 +1801,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         replay and does not end it.
         """
         clear_generation = not self._versioned_store.tracks_generations
-        message_updates = context is not None and supports_message_updates(
-            context.protocol_version
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
         )
         async with aclosing(subscription):
             async for versioned in subscription:
@@ -1811,7 +1812,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 event = versioned.event
                 if (
                     isinstance(event, TaskMessageUpdateEvent)
-                    and not message_updates
+                    and not supports_message_updates
                 ):
                     continue
                 if clear_generation and not isinstance(event, Message):
@@ -1994,8 +1995,9 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
     turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
     on only to clients on A2A 1.1 or later, read from `context`.
     """
-    message_updates = context is not None and supports_message_updates(
-        context.protocol_version
+    supports_message_updates = (
+        context is not None
+        and version_supports_message_updates(context.protocol_version)
     )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
@@ -2038,7 +2040,7 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
             last = versioned.version
             if (
                 not live
-                and not message_updates
+                and not supports_message_updates
                 and isinstance(versioned.event, TaskMessageUpdateEvent)
             ):
                 # Client message updates are not sent on 1.0 streams.
