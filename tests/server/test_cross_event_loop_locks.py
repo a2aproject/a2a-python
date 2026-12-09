@@ -258,3 +258,129 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
     task_b = fut_b.result(timeout=15)
     assert task_a.status.state == TaskState.TASK_STATE_COMPLETED
     assert task_b.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+def test_database_stores_and_stream_hold_no_asyncio_lock(tmp_path) -> None:
+    """Database stores and event stream must not hold an asyncio.Lock attribute."""
+    pytest.importorskip(
+        'sqlalchemy', reason='Database tests require SQLAlchemy'
+    )
+    from a2a.server.cluster.database_event_stream import (
+        DatabaseTaskEventStream,
+    )
+    from a2a.server.cluster.database_task_store import (
+        VersionedDatabaseTaskStore,
+    )
+    from a2a.server.tasks.database_task_store import DatabaseTaskStore
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    async def _check() -> None:
+        engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "l.db"}')
+        try:
+            store = DatabaseTaskStore(engine=engine, create_table=True)
+            vstore = VersionedDatabaseTaskStore(
+                engine=engine, create_table=True
+            )
+            stream = DatabaseTaskEventStream(engine=engine, create_table=True)
+            for obj in (store, vstore, stream):
+                assert not any(
+                    isinstance(v, asyncio.Lock) for v in vars(obj).values()
+                )
+            await store.initialize()
+            await vstore.initialize()
+            await stream.initialize()
+            for obj in (store, vstore, stream):
+                assert not any(
+                    isinstance(v, asyncio.Lock) for v in vars(obj).values()
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_check())
+
+
+def test_database_store_and_stream_initialize_across_event_loops(
+    two_loops, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Concurrent initialize() from two event loops completes with one warning each."""
+    pytest.importorskip(
+        'sqlalchemy', reason='Database tests require SQLAlchemy'
+    )
+    import logging
+
+    from a2a.server.cluster.database_event_stream import (
+        DatabaseTaskEventStream,
+    )
+    from a2a.server.cluster.database_task_store import (
+        VersionedDatabaseTaskStore,
+    )
+    from a2a.server.models import Base
+    from a2a.server.tasks.database_task_store import DatabaseTaskStore
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "cross_loop.db"}'
+
+    async def _setup() -> None:
+        setup_engine = create_async_engine(dsn, poolclass=NullPool)
+        try:
+            async with setup_engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                await conn.execute(
+                    text('ALTER TABLE tasks DROP COLUMN generation')
+                )
+                await conn.execute(
+                    text('ALTER TABLE task_events DROP COLUMN generation')
+                )
+        finally:
+            await setup_engine.dispose()
+
+    asyncio.run(_setup())
+
+    engine = create_async_engine(dsn, poolclass=NullPool)
+
+    async def _warm_dialect() -> None:
+        # Run SQLAlchemy's one-time dialect check before racing across loops.
+        async with engine.connect() as conn:
+            await conn.execute(text('SELECT 1'))
+
+    asyncio.run(_warm_dialect())
+
+    store = DatabaseTaskStore(engine=engine, create_table=False)
+    vstore = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+    stream = DatabaseTaskEventStream(engine=engine, create_table=False)
+
+    loop_a, loop_b = two_loops
+    barrier = threading.Barrier(2)
+
+    async def _init_all() -> None:
+        await asyncio.get_running_loop().run_in_executor(
+            None, barrier.wait, 5.0
+        )
+        await asyncio.gather(
+            store.initialize(),
+            vstore.initialize(),
+            stream.initialize(),
+        )
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            fut_a = asyncio.run_coroutine_threadsafe(_init_all(), loop_a._loop)
+            fut_b = asyncio.run_coroutine_threadsafe(_init_all(), loop_b._loop)
+            fut_a.result(timeout=10)
+            fut_b.result(timeout=10)
+
+        assert store.tracks_generations is False
+        assert vstore.tracks_generations is False
+        assert stream.tracks_generations is False
+
+        migration_warnings = [
+            rec
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING
+            and '7c2f4e91b0d3' in rec.getMessage()
+        ]
+        assert len(migration_warnings) == 3
+    finally:
+        loop_a.run(engine.dispose())

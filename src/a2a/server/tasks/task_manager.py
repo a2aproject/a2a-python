@@ -433,7 +433,10 @@ class TaskManager:
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task
-        task.generation = prev.generation + 1 if prev is not None else 1
+        if self._versioned_store.tracks_generations:
+            task.generation = prev.generation + 1 if prev is not None else 1
+        else:
+            task.generation = 0
         if isinstance(
             self._pending_event,
             TaskStatusUpdateEvent
@@ -448,6 +451,17 @@ class TaskManager:
             prev_version=self._current_version,
             context=self._call_context,
         )
+        # Stores that initialize lazily (e.g. database stores on a first write
+        # with no prior read) finalize tracks_generations during save().
+        if not self._versioned_store.tracks_generations:
+            task.generation = 0
+            if isinstance(
+                self._pending_event,
+                TaskStatusUpdateEvent
+                | TaskArtifactUpdateEvent
+                | TaskMessageUpdateEvent,
+            ):
+                self._pending_event.generation = 0
         self._current_task = task
         self._cache_epoch += 1
         if not self.task_id:
