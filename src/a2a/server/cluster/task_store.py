@@ -30,6 +30,19 @@ class ConcurrentTaskModificationError(Exception):
 class VersionedTaskStore(ABC):
     """A `TaskStore` variant with snapshot versioning to prevent concurrent re-writes."""
 
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether this store persists and tracks task generations.
+
+        Stores that initialize lazily (such as the built-in database stores)
+        report a reliable value once any store operation (`get`, `save`,
+        `update`, `list`, `delete`) has completed. A store that learns only
+        during its first `save()` that it cannot track generations must itself
+        store generation 0 for that write. A store that wraps another store
+        should forward this property to the wrapped store.
+        """
+        return True
+
     @abstractmethod
     async def save(
         self,
@@ -129,6 +142,11 @@ class LegacyTaskStoreAdapter(VersionedTaskStore):
     def store(self) -> TaskStore:
         """The wrapped task store."""
         return self._store
+
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether the wrapped store persists and tracks task generations."""
+        return bool(getattr(self._store, 'tracks_generations', True))
 
     async def save(
         self,

@@ -1,3 +1,7 @@
+import logging
+import threading
+
+from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -23,7 +27,9 @@ try:
         Integer,
         LargeBinary,
         String,
+        inspect,
     )
+    from sqlalchemy.engine import Connection
     from sqlalchemy.orm import (
         DeclarativeBase,
         Mapped,
@@ -282,3 +288,107 @@ class TaskVersionModel(TaskVersionMixin, Base):
     """Default task-version model with standard table name."""
 
     __tablename__ = 'task_versions'
+
+
+class _LegacyBase(DeclarativeBase):
+    """Private declarative base for pre-migration table mappings."""
+
+
+class _LegacyTaskMixin:
+    """`TaskMixin` without the `generation` column for un-migrated tables."""
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, index=True)
+    context_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default='task'
+    )
+    owner: Mapped[str] = mapped_column(String(255), nullable=True)
+    last_updated: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
+    status: Mapped[TaskStatus] = mapped_column(JSON, nullable=False)
+    artifacts: Mapped[list[Artifact] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    history: Mapped[list[Message] | None] = mapped_column(JSON, nullable=True)
+    protocol_version: Mapped[str | None] = mapped_column(
+        String(16), nullable=True
+    )
+
+    @declared_attr
+    @classmethod
+    def task_metadata(cls) -> Mapped[dict[str, Any] | None]:
+        """Define the 'metadata' column, avoiding name conflicts with Pydantic."""
+        return mapped_column(JSON, nullable=True, name='metadata')
+
+    @property
+    def generation(self) -> int | None:
+        """Un-migrated task tables have no `generation` column."""
+        return None
+
+
+_LEGACY_MODEL_LOCK = threading.Lock()
+_LEGACY_TASK_MODELS: dict[tuple[str, str | None], type[Any]] = {}
+
+
+def _get_legacy_task_model(
+    table_name: str, schema: str | None = None
+) -> type[Any]:
+    """Returns a cached ORM model for `(table_name, schema)` omitting `generation`."""
+    key = (table_name, schema)
+    with _LEGACY_MODEL_LOCK:
+        cached = _LEGACY_TASK_MODELS.get(key)
+        if cached is not None:
+            return cached
+        class_name = f'_LegacyTaskModel_{len(_LEGACY_TASK_MODELS)}_{table_name}'
+        attrs: dict[str, Any] = {
+            '__tablename__': table_name,
+            '__module__': __name__,
+            '__qualname__': class_name,
+        }
+        if schema is not None:
+            attrs['__table_args__'] = {'schema': schema}
+        cls = type(class_name, (_LegacyTaskMixin, _LegacyBase), attrs)
+        _LEGACY_TASK_MODELS[key] = cls
+        return cls
+
+
+_CASE_INSENSITIVE_DIALECTS = frozenset({'sqlite', 'mysql'})
+
+
+def _table_has_column(
+    sync_conn: Connection,
+    table_name: str,
+    column_name: str,
+    schema: str | None = None,
+) -> bool | None:
+    """Returns whether `table_name` has `column_name`, or `None` if the table is absent."""
+    inspector = inspect(sync_conn)
+    if not inspector.has_table(table_name, schema=schema):
+        return None
+    columns = inspector.get_columns(table_name, schema=schema)
+    if sync_conn.dialect.name in _CASE_INSENSITIVE_DIALECTS:
+        target = column_name.lower()
+        return any(col['name'].lower() == target for col in columns)
+    return any(col['name'] == column_name for col in columns)
+
+
+def _log_missing_generation_warning(
+    table_names: Sequence[str], log: logging.Logger
+) -> None:
+    """Logs one warning naming the table(s) lacking the `generation` column."""
+    if len(table_names) == 1:
+        log.warning(
+            "Table '%s' has no 'generation' column; task generation tracking "
+            'is disabled until the database migration is applied '
+            "(run 'a2a-db upgrade', revision 7c2f4e91b0d3).",
+            table_names[0],
+        )
+    else:
+        tables = ', '.join(f"'{name}'" for name in table_names)
+        log.warning(
+            "Tables %s have no 'generation' column; task generation tracking "
+            'is disabled until the database migration is applied '
+            "(run 'a2a-db upgrade', revision 7c2f4e91b0d3).",
+            tables,
+        )

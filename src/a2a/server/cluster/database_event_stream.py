@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 
 from collections.abc import AsyncGenerator
 
@@ -30,6 +31,8 @@ from a2a.server.events.event_queue import StoredEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
+    _log_missing_generation_warning,
+    _table_has_column,
     create_task_event_model,
 )
 from a2a.server.owner_resolver import OwnerResolver
@@ -68,16 +71,26 @@ def stream_response_to_event(response: StreamResponse) -> StoredEvent:
     raise ValueError(f'StreamResponse has no known payload set: {which!r}')
 
 
-def _logged_event(event_data: bytes, generation: int | None) -> StoredEvent:
+def _logged_event(
+    event_data: bytes,
+    generation: int | None,
+    *,
+    clear_generation: bool = False,
+) -> StoredEvent:
     """Parses a logged event, taking the generation from its column.
 
     Events logged before `generation` existed carry 0 in their payload; the
-    migration backfilled only the column.
+    migration backfilled only the column. When `clear_generation` is set, any
+    generation carried in the payload is cleared to 0.
     """
     response = StreamResponse()
     response.ParseFromString(event_data)
     event = stream_response_to_event(response)
-    if generation and not isinstance(event, Message) and not event.generation:
+    if isinstance(event, Message):
+        return event
+    if clear_generation:
+        event.generation = 0
+    elif generation and not event.generation:
         event.generation = generation
     return event
 
@@ -102,6 +115,9 @@ class DatabaseTaskEventStream(TaskEventStream):
         self._create_table = create_table
         self._poll_interval_s = poll_interval_s
         self._initialized = False
+        self._has_generation_column = True
+        self._missing_generation_warned = False
+        self._warn_lock = threading.Lock()
         self.owner_resolver = owner_resolver
         self._event_model = (  # ty:ignore[invalid-assignment]
             TaskEventModel
@@ -109,15 +125,44 @@ class DatabaseTaskEventStream(TaskEventStream):
             else create_task_event_model(table_name)
         )
 
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether the backing event table has the `generation` column.
+
+        Reliable once `initialize()` or a subscription has run.
+        """
+        return self._has_generation_column
+
     async def initialize(self) -> None:
         """Creates the ``task_events`` table if requested."""
         if self._initialized:
             return
+        mapper = class_mapper(self._event_model)
+        table_name = self._event_model.__tablename__
+        schema = mapper.local_table.schema
         if self._create_table:
             async with self._engine.begin() as conn:
-                mapper = class_mapper(self._event_model)
                 tables = [t for t in mapper.tables if isinstance(t, Table)]
                 await conn.run_sync(Base.metadata.create_all, tables=tables)
+                has_generation = await conn.run_sync(
+                    _table_has_column, table_name, 'generation', schema
+                )
+        else:
+            async with self._engine.connect() as conn:
+                has_generation = await conn.run_sync(
+                    _table_has_column, table_name, 'generation', schema
+                )
+        if has_generation is None:
+            return
+        self._has_generation_column = has_generation
+        if not has_generation:
+            should_warn = False
+            with self._warn_lock:
+                if not self._missing_generation_warned:
+                    self._missing_generation_warned = True
+                    should_warn = True
+            if should_warn:
+                _log_missing_generation_warning([table_name], logger)
         self._initialized = True
 
     async def _ensure_initialized(self) -> None:
@@ -186,16 +231,27 @@ class DatabaseTaskEventStream(TaskEventStream):
                     ]
                     if owner is not None:
                         conditions.append(self._event_model.owner == owner)
-                    stmt = (
-                        select(
-                            self._event_model.seq,
-                            self._event_model.task_version,
-                            self._event_model.generation,
-                            self._event_model.event_data,
+                    if self._has_generation_column:
+                        stmt = (
+                            select(
+                                self._event_model.seq,
+                                self._event_model.task_version,
+                                self._event_model.generation,
+                                self._event_model.event_data,
+                            )
+                            .where(and_(*conditions))
+                            .order_by(self._event_model.seq.asc())
                         )
-                        .where(and_(*conditions))
-                        .order_by(self._event_model.seq.asc())
-                    )
+                    else:
+                        stmt = (
+                            select(
+                                self._event_model.seq,
+                                self._event_model.task_version,
+                                self._event_model.event_data,
+                            )
+                            .where(and_(*conditions))
+                            .order_by(self._event_model.seq.asc())
+                        )
                     rows = (await session.execute(stmt)).all()
             except OperationalError:
                 logger.debug(
@@ -206,13 +262,22 @@ class DatabaseTaskEventStream(TaskEventStream):
                 await asyncio.sleep(self._poll_interval_s)
                 continue
 
-            for seq, task_version, generation, event_data in rows:
+            for row in rows:
+                if self._has_generation_column:
+                    seq, task_version, generation, event_data = row
+                else:
+                    seq, task_version, event_data = row
+                    generation = None
                 cursor = seq
                 version = TaskVersion(task_version)
                 if not version.is_after(after):
                     continue
                 yield VersionedEvent(
-                    event=_logged_event(event_data, generation),
+                    event=_logged_event(
+                        event_data,
+                        generation,
+                        clear_generation=not self._has_generation_column,
+                    ),
                     version=version,
                 )
 

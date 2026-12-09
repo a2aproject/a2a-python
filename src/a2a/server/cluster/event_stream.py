@@ -24,6 +24,16 @@ class VersionedEvent:
 class TaskEventStream(ABC):
     """Delivers task events across replicas."""
 
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether this stream tracks task generations.
+
+        Streams that initialize lazily report a reliable value once
+        initialized. A stream that wraps another stream should forward this
+        property.
+        """
+        return False
+
     @abstractmethod
     async def publish(self, task_id: str, event: VersionedEvent) -> None:
         """Publishes one event for `task_id` to all replicas."""
