@@ -880,6 +880,21 @@ async def test_mixed_schema_treats_generation_as_untracked(
                 assert polled is not None
                 assert polled.generation == 0
 
+                # ifGenerationMatch is rejected on mixed schemas.
+                from a2a.types.a2a_pb2 import SendMessageConfiguration
+                from a2a.utils.errors import UnsupportedOperationError
+
+                with pytest.raises(UnsupportedOperationError):
+                    await handler.on_message_send(
+                        SendMessageRequest(
+                            message=_message('mm-cond', task),
+                            configuration=SendMessageConfiguration(
+                                if_generation_match=0
+                            ),
+                        ),
+                        ctx,
+                    )
+
                 streamed = [
                     ev
                     async for ev in handler.on_message_send_stream(
@@ -1759,6 +1774,21 @@ async def test_versioned_store_partial_provisioning_without_generation_column(
                 )
                 assert polled is not None
                 assert polled.generation == 0
+
+                # ifGenerationMatch is rejected with UnsupportedOperationError.
+                from a2a.types.a2a_pb2 import SendMessageConfiguration
+                from a2a.utils.errors import UnsupportedOperationError
+
+                with pytest.raises(UnsupportedOperationError):
+                    await handler.on_message_send(
+                        SendMessageRequest(
+                            message=_message('partial-igm', got.task),
+                            configuration=SendMessageConfiguration(
+                                if_generation_match=1
+                            ),
+                        ),
+                        ctx,
+                    )
             finally:
                 await handler.aclose()
 
@@ -2275,5 +2305,109 @@ async def test_long_poll_tolerates_stream_watch_errors_and_logs_unexpected(
             if rec.levelno == logging.WARNING and task2.id in rec.getMessage()
         ]
         assert len(watch_warnings) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize('store_kind', ['plain', 'versioned'])
+async def test_if_generation_match_without_generation_column(
+    db_dsn: str, store_kind: str
+) -> None:
+    """ifGenerationMatch is ignored on new tasks and rejected on follow-ups."""
+    from a2a.types.a2a_pb2 import SendMessageConfiguration
+    from a2a.utils.errors import UnsupportedOperationError
+
+    engine = create_async_engine(db_dsn)
+    try:
+        await _drop_generation_column(engine, 'tasks')
+        await _drop_generation_column(engine, 'task_events')
+
+        store: TaskStore | VersionedTaskStore
+        stream: DatabaseTaskEventStream | None = None
+        if store_kind == 'plain':
+            store = DatabaseTaskStore(engine=engine, create_table=False)
+        else:
+            store = VersionedDatabaseTaskStore(
+                engine=engine, create_table=False
+            )
+            stream = DatabaseTaskEventStream(
+                engine=engine, create_table=False, poll_interval_s=0.02
+            )
+
+        agent = _TwoTurnGatedAgent()
+        handler = DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=store,
+            agent_card=_agent_card(),
+            event_stream=stream,
+        )
+        ctx = ServerCallContext()
+        try:
+            # New task: if_generation_match is ignored per spec.
+            task = await handler.on_message_send(
+                SendMessageRequest(
+                    message=_message('igm-new'),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=99
+                    ),
+                ),
+                ctx,
+            )
+            assert isinstance(task, Task)
+            assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            assert task.generation == 0
+            history_before = [m.message_id for m in task.history]
+
+            # Follow-up (unary and streaming) with if_generation_match is
+            # rejected with UnsupportedOperationError; nothing is saved and the
+            # task is not failed.
+            for expected_gen in (0, 1):
+                with pytest.raises(
+                    UnsupportedOperationError,
+                    match='generation is not tracked.*migration',
+                ):
+                    await handler.on_message_send(
+                        SendMessageRequest(
+                            message=_message(f'igm-rej-{expected_gen}', task),
+                            configuration=SendMessageConfiguration(
+                                if_generation_match=expected_gen
+                            ),
+                        ),
+                        ctx,
+                    )
+
+            with pytest.raises(
+                UnsupportedOperationError,
+                match='generation is not tracked.*migration',
+            ):
+                async for _ in handler.on_message_send_stream(
+                    SendMessageRequest(
+                        message=_message('igm-stream-rej', task),
+                        configuration=SendMessageConfiguration(
+                            if_generation_match=0
+                        ),
+                    ),
+                    ctx,
+                ):
+                    pass
+
+            still = await handler.on_get_task(GetTaskRequest(id=task.id), ctx)
+            assert still is not None
+            assert still.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            assert still.generation == 0
+            assert [m.message_id for m in still.history] == history_before
+
+            # A follow-up without if_generation_match still succeeds cleanly.
+            agent.release.set()
+            done = await handler.on_message_send(
+                SendMessageRequest(message=_message('igm-ok', task)), ctx
+            )
+            assert isinstance(done, Task)
+            assert done.status.state == TaskState.TASK_STATE_COMPLETED
+            assert done.generation == 0
+        finally:
+            await handler.aclose()
     finally:
         await engine.dispose()
