@@ -169,6 +169,65 @@ def _generation(event: object) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_resume_on_other_replica_replays_without_snapshot(
+    cluster: _Cluster,
+) -> None:
+    task = await _start(cluster)
+    follow_up = asyncio.create_task(
+        cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+    )
+    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+
+    # The client saw everything up to the first status of turn 1.
+    events = cluster.b.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
+        ServerCallContext(),
+    )
+    received: list = []
+    replayed = asyncio.Event()
+
+    async def consume() -> None:
+        async for event in events:
+            received.append(event)
+            if len(received) >= 2:
+                replayed.set()
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.wait_for(replayed.wait(), timeout=5)
+    cluster.agent_a.release.set()
+    await asyncio.wait_for(consumer, timeout=10)
+    await follow_up
+
+    # No snapshot first; the client message (generation 3) is not sent to
+    # this 1.0 subscriber, which sees a one-step gap.
+    assert not isinstance(received[0], Task)
+    assert [_generation(e) for e in received] == [2, 4, 5, 6]
+    assert received[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_resume_from_unknown_generation_falls_back_to_snapshot(
+    cluster: _Cluster,
+) -> None:
+    task = await _start(cluster)
+    events = cluster.b.on_subscribe_to_task(
+        SubscribeToTaskRequest(
+            id=task.id, last_seen_generation=task.generation + 5
+        ),
+        ServerCallContext(),
+    )
+    first = await asyncio.wait_for(anext(events), timeout=5)
+    await events.aclose()
+    assert isinstance(first, Task)
+    assert first.generation == task.generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
     cluster: _Cluster,
 ) -> None:
