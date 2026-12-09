@@ -16,7 +16,14 @@ class VersionedEvent:
 
 
 class TaskEventStream(ABC):
-    """Delivers task events across replicas."""
+    """Delivers task events across replicas.
+
+    A stream backed by a durable event log sets `tracks_generations` and
+    implements `subscribe_after_generation`, which lets a long-polling
+    `GetTask` wake on writes made by other replicas.
+    """
+
+    tracks_generations: bool = False
 
     @abstractmethod
     async def publish(
@@ -53,3 +60,17 @@ class TaskEventStream(ABC):
         context: ServerCallContext,
     ) -> None:
         """Releases resources for a task that has reached a terminal state."""
+
+    def subscribe_after_generation(
+        self,
+        task_id: str,
+        *,
+        after_generation: int,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        """Yields events for `task_id` whose generation is above the given one.
+
+        Replays logged events first, then follows new ones. Only available
+        when `tracks_generations` is true.
+        """
+        raise NotImplementedError

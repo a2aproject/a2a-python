@@ -209,6 +209,102 @@ async def test_follow_up_to_terminal_task_saves_nothing() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+async def test_long_poll_returns_immediately_when_task_is_ahead() -> None:
+    handler = _handler(_TurnAgent(), long_poll_timeout=5)
+    try:
+        task = await _start_task(handler)
+        result = await asyncio.wait_for(
+            handler.on_get_task(
+                GetTaskRequest(
+                    id=task.id, current_generation=task.generation - 1
+                ),
+                ServerCallContext(),
+            ),
+            timeout=1,
+        )
+        assert result.generation == task.generation
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_long_poll_waits_for_the_next_change() -> None:
+    agent = _TurnAgent()
+    agent.gate = asyncio.Event()
+    handler = _handler(agent, long_poll_timeout=5)
+    try:
+        task = await _start_task(handler)
+        poll = asyncio.create_task(
+            handler.on_get_task(
+                GetTaskRequest(id=task.id, current_generation=task.generation),
+                ServerCallContext(),
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not poll.done()
+
+        send = asyncio.create_task(
+            handler.on_message_send(
+                SendMessageRequest(message=_message('m-2', task)),
+                ServerCallContext(),
+            )
+        )
+        result = await asyncio.wait_for(poll, timeout=2)
+        assert result.generation == task.generation + 1
+
+        agent.gate.set()
+        await send
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_long_poll_returns_current_state_on_timeout() -> None:
+    handler = _handler(_TurnAgent(), long_poll_timeout=0.1)
+    try:
+        task = await _start_task(handler)
+        result = await handler.on_get_task(
+            GetTaskRequest(id=task.id, current_generation=task.generation),
+            ServerCallContext(),
+        )
+        assert result.generation == task.generation
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_long_poll_does_not_hold_terminal_tasks() -> None:
+    handler = _handler(_TurnAgent(), long_poll_timeout=5)
+    try:
+        task = await _start_task(handler)
+        done = await handler.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+        result = await asyncio.wait_for(
+            handler.on_get_task(
+                GetTaskRequest(
+                    id=task.id, current_generation=done.generation + 10
+                ),
+                ServerCallContext(),
+            ),
+            timeout=1,
+        )
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    finally:
+        await handler.aclose()
+
+
+def test_long_poll_timeout_must_be_positive() -> None:
+    with pytest.raises(ValueError, match='long_poll_timeout'):
+        _handler(_TurnAgent(), long_poll_timeout=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_cancel_of_waiting_task_is_one_event() -> None:
     handler = _handler(_TurnAgent())
     try:
@@ -310,6 +406,26 @@ async def test_task_created_by_failure_starts_at_generation_one() -> None:
         assert stored.generation == 1
     finally:
         await handler.aclose()
+
+
+class _GrpcContext:
+    def __init__(self, remaining: float | None) -> None:
+        self._remaining = remaining
+
+    def time_remaining(self) -> float | None:
+        return self._remaining
+
+
+@pytest.mark.parametrize(
+    ('remaining', 'expected'),
+    [(None, 30.0), (100.0, 30.0), (10.0, 9.5), (0.2, 0.0)],
+)
+def test_long_poll_hold_ends_before_grpc_deadline(
+    remaining: float | None, expected: float
+) -> None:
+    handler = _handler(_TurnAgent(), long_poll_timeout=30)
+    context = ServerCallContext(state={'grpc_context': _GrpcContext(remaining)})
+    assert handler._hold_timeout(context) == expected
 
 
 class _FailsOnSecondTurnAgent(AgentExecutor):

@@ -13,6 +13,7 @@ from a2a.server.tasks import (
     TaskStore,
     TaskVersion,
 )
+from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
@@ -27,13 +28,14 @@ from a2a.types.a2a_pb2 import (
 )
 
 
-def _manager(store=None) -> TaskManager:
+def _manager(store=None, **kwargs) -> TaskManager:
     return TaskManager(
         task_store=store or InMemoryTaskStore(),
         context=ServerCallContext(),
         task_id='t-1',
         context_id='c-1',
         initial_message=None,
+        **kwargs,
     )
 
 
@@ -227,6 +229,15 @@ async def test_message_update_event_carries_the_generation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_change_notifier_fires_after_each_write() -> None:
+    notifier = TaskChangeNotifier()
+    tm = _manager(change_notifier=notifier)
+    with notifier.watch('t-1') as changed:
+        await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+        await asyncio.wait_for(changed.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_default_update_retries_until_its_change_applies() -> None:
     store = _RecordingVersionedStore()
     store.task = Task(
@@ -303,3 +314,15 @@ async def test_read_overlapping_invalidate_still_returns_the_task() -> None:
     assert task is not None
     assert task.generation == 4
     assert calls == 2
+
+
+def test_notify_ignores_a_waiter_whose_loop_closed() -> None:
+    notifier = TaskChangeNotifier()
+    loop = asyncio.new_event_loop()
+
+    async def register() -> None:
+        notifier.watch('t-1').__enter__()
+
+    loop.run_until_complete(register())
+    loop.close()
+    notifier.notify('t-1')
