@@ -1,6 +1,7 @@
 import logging
 
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from functools import wraps
 from typing import Any, NoReturn, cast
 
@@ -90,8 +91,9 @@ def _handle_grpc_stream_exception(
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
-            async for item in func(*args, **kwargs):
-                yield item
+            async with aclosing(func(*args, **kwargs)) as items:
+                async for item in items:
+                    yield item
         except grpc.aio.AioRpcError as e:
             _map_grpc_error(e)
 
@@ -184,15 +186,23 @@ class CompatGrpcTransport(ClientTransport):
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        completed = False
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    completed = True
+                    break
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+        finally:
+            if not completed:
+                cancel = getattr(stream, 'cancel', None)
+                if cancel is not None:
+                    cancel()
 
     @_handle_grpc_stream_exception
     async def subscribe(
@@ -211,15 +221,23 @@ class CompatGrpcTransport(ClientTransport):
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        completed = False
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    completed = True
+                    break
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+        finally:
+            if not completed:
+                cancel = getattr(stream, 'cancel', None)
+                if cancel is not None:
+                    cancel()
 
     @_handle_grpc_exception
     async def get_task(
