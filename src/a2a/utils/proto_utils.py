@@ -40,6 +40,8 @@ else:
 
 from a2a.types.a2a_pb2 import (
     Message,
+    SendMessageRequest,
+    StreamError,
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
@@ -91,12 +93,14 @@ def parse_lenient(
     return ParseDict(data, message, ignore_unknown_fields=True)
 
 
-def to_stream_response(event: Event | TaskMessageUpdateEvent) -> StreamResponse:
+def to_stream_response(
+    event: Event | TaskMessageUpdateEvent | StreamError,
+) -> StreamResponse:
     """Convert internal Event to StreamResponse proto.
 
     Args:
         event: The event (Task, Message, TaskStatusUpdateEvent,
-            TaskArtifactUpdateEvent, TaskMessageUpdateEvent)
+            TaskArtifactUpdateEvent, TaskMessageUpdateEvent or StreamError)
 
     Returns:
         A StreamResponse proto with the appropriate field set.
@@ -112,7 +116,28 @@ def to_stream_response(event: Event | TaskMessageUpdateEvent) -> StreamResponse:
         response.artifact_update.CopyFrom(event)
     elif isinstance(event, TaskMessageUpdateEvent):
         response.message_update.CopyFrom(event)
+    elif isinstance(event, StreamError):
+        response.error.CopyFrom(event)
     return response
+
+
+def _to_stream_response_strict(
+    event: Event | TaskMessageUpdateEvent | StreamError,
+) -> StreamResponse:
+    """Like `to_stream_response`, but raises `TypeError` for other types."""
+    if not isinstance(
+        event,
+        (
+            Task,
+            Message,
+            TaskStatusUpdateEvent,
+            TaskArtifactUpdateEvent,
+            TaskMessageUpdateEvent,
+            StreamError,
+        ),
+    ):
+        raise TypeError(f'Unsupported stream response event: {type(event)!r}')
+    return to_stream_response(event)
 
 
 def make_dict_serializable(value: Any) -> Any:
@@ -345,6 +370,18 @@ def _validate_proto_required_fields_internal(
             if violation:
                 errors.append(violation)
         errors.extend(_recurse_validation(msg, field))
+    # A2A 1.1 lets a request carry only `artifact_updates`, so `message` is
+    # no longer marked REQUIRED in the proto. Reject empty SendMessageRequests
+    # here (including nested inside StreamRequest) while letting
+    # artifact_updates-only requests reach validate_supported_send_fields().
+    if (
+        isinstance(msg, SendMessageRequest)
+        and not msg.HasField('message')
+        and not msg.artifact_updates
+    ):
+        errors.insert(
+            0, ValidationDetail(field='message', message='Field is required.')
+        )
     return errors
 
 

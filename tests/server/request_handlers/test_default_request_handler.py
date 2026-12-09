@@ -76,6 +76,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -3667,3 +3668,86 @@ async def test_task_only_message_infers_context_id_from_task(agent_card):
     assert agent.seen_context_ids == [task.context_id]
     assert result.context_id == task.context_id
     assert params.message.context_id == task.context_id
+
+
+class _RecordingAgent(AgentExecutor):
+    """Records each `execute` call and completes the task."""
+
+    def __init__(self) -> None:
+        self.executions = 0
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.executions += 1
+        updater = TaskUpdater(
+            event_queue,
+            context.task_id,  # type: ignore[arg-type]
+            context.context_id,  # type: ignore[arg-type]
+        )
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+def _artifact_update_requests() -> list[SendMessageRequest]:
+    update = TaskArtifactUpdateEvent(
+        task_id='task-artifacts',
+        context_id='ctx-artifacts',
+        artifact=Artifact(artifact_id='a1', parts=[Part(text='draft')]),
+    )
+    return [
+        SendMessageRequest(artifact_updates=[update]),
+        SendMessageRequest(
+            message=Message(
+                message_id='msg-with-artifacts',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hello')],
+            ),
+            artifact_updates=[update],
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_index', [0, 1])
+async def test_on_message_send_rejects_artifact_updates(
+    agent_card, request_index
+):
+    agent = _RecordingAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    params = _artifact_update_requests()[request_index]
+
+    with pytest.raises(UnsupportedOperationError):
+        await handler.on_message_send(params, create_server_call_context())
+
+    assert agent.executions == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_index', [0, 1])
+async def test_on_message_send_stream_rejects_artifact_updates(
+    agent_card, request_index
+):
+    agent = _RecordingAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    params = _artifact_update_requests()[request_index]
+
+    with pytest.raises(UnsupportedOperationError):
+        async for _ in handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+
+    assert agent.executions == 0
