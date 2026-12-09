@@ -133,7 +133,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event, TaskEvent
+    from a2a.server.events import TaskEvent
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
@@ -1450,7 +1450,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         (
             task_id,
             prepared,
@@ -1474,13 +1474,13 @@ class DefaultRequestHandlerV2(RequestHandler):
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
-                    yield cast('Event', event)
+                    yield event
             return
 
         async for event in self._forwarded_events(
             task_id, snapshot_version, admission, params, context
         ):
-            yield cast('Event', event)
+            yield event
 
     async def _send_events(  # noqa: PLR0913
         self,
@@ -1488,9 +1488,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         request_context: RequestContext,
         params: SendMessageRequest,
         guard: _UseGuard,
-        subscription: AsyncGenerator[Event, None],
+        subscription: AsyncGenerator[TaskEvent, None],
         started: list[TaskVersion],
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Streams the turn of `subscription`, attached by `_handle`."""
         task_id = cast('str', request_context.task_id)
 
@@ -1744,7 +1744,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = params.id
         # A terminal task cannot be resubscribed to (nothing further to stream),
         # including when `last_seen_generation` is set; a resuming client reads
@@ -1817,7 +1817,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     async def _subscribe_with_guard(
         self, active_task: ActiveTask
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         guard = _UseGuard(active_task)
         try:
             async for event in active_task.subscribe(
@@ -1848,7 +1848,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         snapshot_version: TaskVersion,
         stream: TaskEventStream,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Serves a resubscription for a task running on another replica."""
         yield task
         subscription_gen = self._stream_subscribe(
@@ -1867,7 +1867,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         *,
         current_generation: int,
         after: TaskVersion | None = None,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
         The stream ends on a Message, or on a status in a terminal or
@@ -1884,7 +1884,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     # Not sent to subscribers yet.
                     continue
                 event = cast(
-                    'Event',
+                    'TaskEvent',
                     _cleaned_for(versioned.event, self._versioned_store),
                 )
                 yield event
