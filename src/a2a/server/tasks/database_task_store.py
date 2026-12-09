@@ -267,6 +267,17 @@ class DatabaseTaskStore(TaskStore):
             ),
             protocol_version='1.0',
             generation=task.generation,
+            timeline=[MessageToDict(entry) for entry in task.timeline],
+            created_at=(
+                task.created_at.ToDatetime()
+                if task.HasField('created_at')
+                else None
+            ),
+            updated_at=(
+                task.updated_at.ToDatetime()
+                if task.HasField('updated_at')
+                else None
+            ),
         )
 
     def _from_orm(self, task_model: TaskModel) -> Task:
@@ -296,6 +307,15 @@ class DatabaseTaskStore(TaskStore):
                     ParseDict(cast('dict[str, Any]', msg_dict), msg)
             if task_model.task_metadata:
                 task.metadata.update(task_model.task_metadata)
+            if task_model.timeline:
+                for entry_dict in task_model.timeline:
+                    ParseDict(
+                        cast('dict[str, Any]', entry_dict), task.timeline.add()
+                    )
+            if task_model.created_at:
+                task.created_at.FromDatetime(task_model.created_at)
+            if task_model.updated_at:
+                task.updated_at.FromDatetime(task_model.updated_at)
             return task
 
         # Legacy conversion
