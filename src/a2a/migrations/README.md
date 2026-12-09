@@ -40,6 +40,8 @@ Always run this command after installing or upgrading the SDK to ensure your dat
 
 Revision `b5e3d1c8a2f7` creates two tables, `task_versions` and `task_events`, used by `DatabaseTaskStore` for optimistic concurrency control and event-stream replay. Run it when upgrading to `a2a-sdk` 2.0.0 with `create_table=False`.
 
+Revision `c4f2a91e7d30` creates three additive tables, `a2a_replicas`, `a2a_task_claims` and `a2a_work_items`, used only by `DatabaseWorkQueue` (`a2a.server.cluster`) to run each task on one replica of a multi-server deployment. Run it when adopting `DatabaseWorkQueue`.
+
 ```bash
 uv run a2a-db
 ```

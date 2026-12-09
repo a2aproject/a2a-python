@@ -1,0 +1,172 @@
+"""Shared enums, SQLAlchemy helpers, and protocols for `DatabaseWorkQueue`."""
+
+from __future__ import annotations
+
+import math
+import secrets
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+from sqlalchemy import and_, select
+from sqlalchemy.exc import (
+    DBAPIError,
+    DataError,
+    IntegrityError,
+    ProgrammingError,
+)
+
+from a2a.server.models import (
+    create_replica_model,
+    create_task_claim_model,
+    create_work_item_model,
+)
+from a2a.server.tasks.database_task_store import _is_transient
+
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine
+    from contextlib import AbstractAsyncContextManager
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from a2a.server.cluster.call_context_codec import CallContextCodec
+    from a2a.server.cluster.work_queue import TaskWorker
+
+
+T = TypeVar('T')
+
+
+class WorkItemState(str, Enum):
+    """Lifecycle states of a row in `a2a_work_items`."""
+
+    PENDING = 'pending'
+    ACCEPTED = 'accepted'
+    DONE = 'done'
+    EXPIRED = 'expired'
+
+
+class WorkItemKind(str, Enum):
+    """Supported request kinds stored in `a2a_work_items`."""
+
+    SEND = 'send'
+    CANCEL = 'cancel'
+
+
+UNAVAILABLE_MESSAGE = 'The replica that owns the task did not answer in time.'
+REJOINING_MESSAGE = 'This replica is rejoining the cluster; try again.'
+DEFAULT_ATTEMPTS = 5
+# PostgreSQL's SQLSTATE for a lock wait cut short by lock_timeout.
+LOCK_TIMEOUT_SQLSTATE = '55P03'
+# Seconds a recovery may take at least: a few slow saves, not a hang.
+MIN_RECOVERY_TIMEOUT = 30.0
+# replica_id column is String(255) and join appends a 9-char '-xxxxxxxx' suffix.
+MAX_REPLICA_NAME_LEN = 246
+
+
+@dataclass(frozen=True)
+class WorkQueueModels:
+    """ORM model classes bound to the configured work-queue table names."""
+
+    replica: Any
+    claim: Any
+    item: Any
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        replica_table_name: str = 'a2a_replicas',
+        claim_table_name: str = 'a2a_task_claims',
+        work_item_table_name: str = 'a2a_work_items',
+    ) -> WorkQueueModels:
+        return cls(
+            replica=create_replica_model(replica_table_name),
+            claim=create_task_claim_model(claim_table_name),
+            item=create_work_item_model(work_item_table_name),
+        )
+
+
+class QueueRuntime(Protocol):
+    """Internal runtime hooks exposed by `DatabaseWorkQueue` to `_wq`."""
+
+    _models: WorkQueueModels
+    _poll_interval: float
+    _heartbeat_interval: float
+    _liveness_timeout: float
+    _admission_timeout: float
+    _codec: CallContextCodec
+
+    def _now(self) -> float: ...
+
+    def _is_closed(self) -> bool: ...
+
+    def _has_worker(self) -> bool: ...
+
+    def _session(self) -> AbstractAsyncContextManager[AsyncSession]: ...
+
+    def _transaction(self) -> AbstractAsyncContextManager[AsyncSession]: ...
+
+    async def _retry(self, operation: Callable[[], Awaitable[T]]) -> T: ...
+
+    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> Any: ...
+
+    def _require_worker(self) -> TaskWorker: ...
+
+
+def is_contention(error: DBAPIError) -> bool:
+    """Whether a transaction failed on contention and can run again.
+
+    Includes a lock wait cut short by PostgreSQL `lock_timeout`.
+    """
+    return (
+        _is_transient(error)
+        or getattr(error.orig, 'sqlstate', None) == LOCK_TIMEOUT_SQLSTATE
+    )
+
+
+def is_permanent_db_error(error: BaseException) -> bool:
+    """Whether a DB error cannot succeed on retry (e.g. invalid JSON/schema)."""
+    return isinstance(error, (DataError, IntegrityError, ProgrammingError))
+
+
+def new_epoch() -> int:
+    """A claim token no earlier claim of the task can have had."""
+    return secrets.randbits(62)
+
+
+def lock_timeout_ms(heartbeat_interval: float) -> int:
+    """Bounded lock wait in milliseconds (PostgreSQL treats 0ms as infinite)."""
+    return max(1, int(heartbeat_interval * 2000))
+
+
+def lock_timeout_seconds(heartbeat_interval: float) -> int:
+    """Bounded lock wait in whole seconds for MySQL `innodb_lock_wait_timeout`."""
+    return max(1, math.ceil(heartbeat_interval * 2))
+
+
+def alive_replicas_subquery(replica_model: Any) -> Any:
+    """Subquery of replica IDs currently marked alive."""
+    return select(replica_model.replica_id).where(replica_model.dead.is_(False))
+
+
+def waiting_tasks_subquery(item_model: Any) -> Any:
+    """Subquery of task IDs with pending or accepted work items."""
+    return select(item_model.task_id).where(
+        item_model.state.in_(
+            (WorkItemState.PENDING.value, WorkItemState.ACCEPTED.value)
+        )
+    )
+
+
+def task_waiting_subquery(item_model: Any, task_id: str) -> Any:
+    """Subquery of pending or accepted work item IDs for one task."""
+    return select(item_model.id).where(
+        and_(
+            item_model.task_id == task_id,
+            item_model.state.in_(
+                (WorkItemState.PENDING.value, WorkItemState.ACCEPTED.value)
+            ),
+        )
+    )

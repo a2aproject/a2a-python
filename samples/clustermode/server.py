@@ -39,15 +39,17 @@ async def serve(host: str, port: int, replica_id: str, ticks: int) -> None:
 
     base_url = f'http://{host}:{port}'
     agent_card = build_agent_card(base_url)
-    store, stream = build_cluster_backends(dsn)
+    engine, store, stream, queue = build_cluster_backends(dsn, replica_id)
     await store.initialize()
     await stream.initialize()
+    await queue.start()
 
     handler = DefaultRequestHandler(
         agent_executor=SlowEchoAgent(replica_id, ticks=ticks),
         task_store=store,
         agent_card=agent_card,
         event_stream=stream,
+        work_queue=queue,
     )
 
     jsonrpc_routes = create_jsonrpc_routes(
@@ -67,7 +69,14 @@ async def serve(host: str, port: int, replica_id: str, ticks: int) -> None:
         'Replica %s listening on %s (dsn=%s)', replica_id, base_url, dsn
     )
     config = uvicorn.Config(app, host=host, port=port, log_level='warning')
-    await uvicorn.Server(config).serve()
+    try:
+        await uvicorn.Server(config).serve()
+    finally:
+        # Fails the turns still running here and hands the tasks over.
+        try:
+            await handler.aclose()
+        finally:
+            await engine.dispose()
 
 
 def main() -> None:

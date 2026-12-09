@@ -18,7 +18,7 @@ pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.cluster import DatabaseTaskEventStream
+from a2a.server.cluster import DatabaseTaskEventStream, DatabaseWorkQueue
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.models import Base
@@ -92,12 +92,24 @@ class _Cluster:
         self.agent_a = _GatedAgent()
         self.agent_b = _GatedAgent()
         self._engines = []
-        self.a = self._replica(dsn, self.agent_a)
-        self.b = self._replica(dsn, self.agent_b)
+        self._queues: list[DatabaseWorkQueue] = []
+        self.a = self._replica(dsn, self.agent_a, 'a')
+        self.b = self._replica(dsn, self.agent_b, 'b')
 
-    def _replica(self, dsn: str, agent: AgentExecutor) -> DefaultRequestHandler:
+    def _replica(
+        self, dsn: str, agent: AgentExecutor, name: str
+    ) -> DefaultRequestHandler:
         engine = create_async_engine(dsn)
         self._engines.append(engine)
+        queue = DatabaseWorkQueue(
+            engine=engine,
+            replica_name=name,
+            create_table=False,
+            poll_interval=0.02,
+            heartbeat_interval=0.2,
+            liveness_timeout=1.0,
+        )
+        self._queues.append(queue)
         return DefaultRequestHandler(
             agent_executor=agent,
             task_store=DatabaseTaskStore(engine=engine, create_table=False),
@@ -127,8 +139,13 @@ class _Cluster:
             event_stream=DatabaseTaskEventStream(
                 engine=engine, create_table=False, poll_interval_s=0.02
             ),
+            work_queue=queue,
             long_poll_timeout=5,
         )
+
+    async def start(self) -> None:
+        for queue in self._queues:
+            await queue.start()
 
     async def aclose(self) -> None:
         for replica in (self.a, self.b):
@@ -149,6 +166,7 @@ async def cluster(request, tmp_path) -> AsyncGenerator[_Cluster, None]:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     c = _Cluster(dsn)
+    await c.start()
     try:
         yield c
     finally:
@@ -418,8 +436,21 @@ async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
     )
     await asyncio.wait_for(anext(slow), timeout=5)
 
-    await cluster.b.on_cancel_task(
-        CancelTaskRequest(id=task.id), ServerCallContext()
+    # Simulate an out-of-band terminal write directly in the shared store so
+    # A's consumer hits ConcurrentTaskModificationError while a slow subscriber
+    # holds its queue.
+    def mark_canceled(current: Task) -> TaskStatusUpdateEvent | None:
+        current.status.state = TaskState.TASK_STATE_CANCELED
+        current.generation += 1
+        return TaskStatusUpdateEvent(
+            task_id=task.id,
+            context_id=current.context_id,
+            status=current.status,
+            generation=current.generation,
+        )
+
+    await cluster.b.task_store.update(
+        task.id, mark_canceled, context=ServerCallContext()
     )
     cluster.agent_a.release.set()  # A's next save conflicts with the cancel
     await asyncio.sleep(0.5)
@@ -432,3 +463,118 @@ async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
     await slow.aclose()
     with contextlib.suppress(Exception):
         await asyncio.wait_for(follow_up, timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_forwarded_if_generation_match_mismatch_does_not_pin_claim(
+    cluster: _Cluster,
+) -> None:
+    """Forwarded ifGenerationMatch fails with TaskGenerationMismatchError and releases the claim."""
+    task = await _start(cluster)
+    # Keep ownership on A via a subscribe stream so B forwards the send to A.
+    sub = cluster.a.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), ServerCallContext()
+    )
+    await asyncio.wait_for(anext(sub), timeout=5)
+    try:
+        with pytest.raises(TaskGenerationMismatchError) as exc_info:
+            await cluster.b.on_message_send(
+                SendMessageRequest(
+                    message=_message('m-stale', task),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=task.generation + 10
+                    ),
+                ),
+                ServerCallContext(),
+            )
+        assert exc_info.value.data is not None
+        assert exc_info.value.data['currentGeneration'] == str(task.generation)
+    finally:
+        await sub.aclose()
+
+    # Once the subscriber detaches, the task is idle and a matching follow-up
+    # succeeds (proving try_use() was not leaked on mismatch).
+    cluster.agent_a.release.set()
+    cluster.agent_b.release.set()
+    done = await cluster.b.on_message_send(
+        SendMessageRequest(
+            message=_message('m-match', task),
+            configuration=SendMessageConfiguration(
+                if_generation_match=task.generation
+            ),
+        ),
+        ServerCallContext(),
+    )
+    assert isinstance(done, Task)
+    assert done.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume(
+    cluster: _Cluster,
+) -> None:
+    """Recovering a running turn bumps generation so remote GetTask long-poll and SubscribeToTask resume wake."""
+    task = await _start(cluster)
+    follow_up = asyncio.create_task(
+        cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+    )
+    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    # Wait until the consumer persists WORKING (agent sets working.set() right
+    # after enqueueing WORKING, before the DB save finishes).
+    working = None
+    for _ in range(100):
+        working = await cluster.b.on_get_task(
+            GetTaskRequest(id=task.id), ServerCallContext()
+        )
+        if (
+            working is not None
+            and working.status.state == TaskState.TASK_STATE_WORKING
+        ):
+            break
+        await asyncio.sleep(0.02)
+    assert working is not None
+    assert working.status.state == TaskState.TASK_STATE_WORKING
+    working_gen = working.generation
+
+    long_poll = asyncio.create_task(
+        cluster.b.on_get_task(
+            GetTaskRequest(id=task.id, current_generation=working_gen),
+            ServerCallContext(),
+        )
+    )
+    resumed_events: list = []
+
+    async def resume() -> None:
+        async for ev in cluster.b.on_subscribe_to_task(
+            SubscribeToTaskRequest(
+                id=task.id, last_seen_generation=working_gen
+            ),
+            ServerCallContext(),
+        ):
+            resumed_events.append(ev)
+
+    resume_task = asyncio.create_task(resume())
+    await asyncio.sleep(0.15)
+
+    # Graceful shutdown of A recovers the running turn to FAILED.
+    await cluster.a.aclose()
+
+    failed = await asyncio.wait_for(long_poll, timeout=10)
+    assert failed is not None
+    assert failed.status.state == TaskState.TASK_STATE_FAILED
+    assert failed.generation == working_gen + 1
+
+    await asyncio.wait_for(resume_task, timeout=10)
+    assert resumed_events
+    assert isinstance(resumed_events[-1], TaskStatusUpdateEvent)
+    assert resumed_events[-1].status.state == TaskState.TASK_STATE_FAILED
+    assert resumed_events[-1].generation == working_gen + 1
+
+    cluster.agent_a.release.set()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(follow_up, timeout=5)

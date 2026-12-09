@@ -1,9 +1,10 @@
 """Shared wiring for the multi-replica (cluster mode) sample.
 
-Every replica in this sample builds its handler from the SAME durable task store
-and the SAME event stream (pointed at one shared database). That is what lets any
-replica serve any request for any task - send, resubscribe, and cancel all work
-regardless of which replica the load balancer picks.
+Every replica in this sample builds its handler from the SAME durable task store,
+event stream and work queue (pointed at one shared database). That is what lets
+any replica serve any request for any task - send, resubscribe, and cancel all
+work regardless of which replica the load balancer picks, while each task still
+runs on one replica at a time.
 
 By default this uses a file-backed SQLite database so the sample runs with no
 external services. Set A2A_CLUSTER_DSN to a Postgres/MySQL async DSN for a more
@@ -19,11 +20,13 @@ import tempfile
 
 from pathlib import Path
 
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
+from a2a.server.cluster import DatabaseWorkQueue
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.events.event_queue import EventQueue
 from a2a.server.models import Base
@@ -59,9 +62,23 @@ def default_dsn() -> str:
     return f'sqlite+aiosqlite:///{default_sqlite_path()}'
 
 
-async def init_schema(dsn: str) -> None:
-    """Creates the shared tables (task + task_events) once, up front."""
+def _create_engine(dsn: str) -> AsyncEngine:
     engine = create_async_engine(dsn)
+    if dsn.startswith('sqlite'):
+
+        @event.listens_for(engine.sync_engine, 'connect')
+        def _set_sqlite_pragmas(dbapi_conn, _record) -> None:  # noqa: ANN001
+            cursor = dbapi_conn.cursor()
+            cursor.execute('PRAGMA journal_mode=WAL')
+            cursor.execute('PRAGMA busy_timeout=5000')
+            cursor.close()
+
+    return engine
+
+
+async def init_schema(dsn: str) -> None:
+    """Creates the shared tables once, up front."""
+    engine = _create_engine(dsn)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -70,20 +87,32 @@ async def init_schema(dsn: str) -> None:
 
 
 def build_cluster_backends(
-    dsn: str,
-) -> tuple[DatabaseTaskStore, DatabaseTaskEventStream]:
-    """Builds a versioned store + event stream over the shared database.
+    dsn: str, replica_id: str
+) -> tuple[
+    AsyncEngine,
+    DatabaseTaskStore,
+    DatabaseTaskEventStream,
+    DatabaseWorkQueue,
+]:
+    """Builds a versioned store, event stream and work queue over one engine.
 
     Each replica calls this with the same DSN. `create_table=False` because
-    `init_schema` owns table creation.
+    `init_schema` owns table creation. The short liveness timeout makes the
+    crash demo in the README quick; production deployments keep the default.
     """
-    store_engine = create_async_engine(dsn)
-    stream_engine = create_async_engine(dsn)
-    store = DatabaseTaskStore(engine=store_engine, create_table=False)
+    engine = _create_engine(dsn)
+    store = DatabaseTaskStore(engine=engine, create_table=False)
     stream = DatabaseTaskEventStream(
-        engine=stream_engine, create_table=False, poll_interval_s=0.2
+        engine=engine, create_table=False, poll_interval_s=0.2
     )
-    return store, stream
+    queue = DatabaseWorkQueue(
+        engine,
+        replica_name=replica_id,
+        heartbeat_interval=1.0,
+        liveness_timeout=4.0,
+        create_table=False,
+    )
+    return engine, store, stream, queue
 
 
 def build_agent_card(base_url: str) -> AgentCard:
@@ -167,5 +196,5 @@ class SlowEchoAgent(AgentExecutor):
     async def cancel(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
-        """No-op: the stop happens via the store CAS when CANCELED is recorded."""
+        """No-op: the SDK cancels the running turn on the replica that owns it."""
         return

@@ -15,6 +15,7 @@ pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
+from a2a.server.cluster import DatabaseWorkQueue
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
@@ -287,6 +288,7 @@ class Cluster:
     ) -> None:
         self._dsn = dsn
         self._engines = []
+        self._queues: list[DatabaseWorkQueue] = []
         self.replica_a = self._make_replica(agent_a)
         self.replica_b = self._make_replica(agent_b)
 
@@ -297,12 +299,22 @@ class Cluster:
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.05
         )
+        queue = DatabaseWorkQueue(
+            engine, poll_interval=0.02, create_table=False
+        )
+        self._queues.append(queue)
         return DefaultRequestHandler(
             agent_executor=agent,
             task_store=store,
             agent_card=streaming_agent_card(),
             event_stream=stream,
+            work_queue=queue,
         )
+
+    async def start(self) -> 'Cluster':
+        for queue in self._queues:
+            await queue.start()
+        return self
 
     async def aclose(self) -> None:
         with contextlib.suppress(Exception):
@@ -349,6 +361,7 @@ async def test_concurrent_followups_no_lost_update(dsn: str) -> None:
         InputRequiredThenCompleteAgent(),
         InputRequiredThenCompleteAgent(),
     )
+    await cluster.start()
     ctx = make_context()
     try:
         r1 = await cluster.replica_a.on_message_send(
@@ -408,6 +421,7 @@ async def test_multiturn_input_required_across_replicas(dsn: str) -> None:
         InputRequiredThenCompleteAgent(),
         InputRequiredThenCompleteAgent(),
     )
+    await cluster.start()
     ctx = make_context()
     try:
         r1 = await cluster.replica_a.on_message_send(
@@ -449,6 +463,7 @@ async def test_resubscribe_on_non_owning_replica_streams_events(
     """Replica A runs the agent; replica B resubscribes and streams via the DB."""
     agent = ControlledAgent()
     cluster = Cluster(dsn, agent, ControlledAgent())
+    await cluster.start()
     ctx = make_context()
     try:
         # Task id comes from the first streamed event; the rest is consumed in
@@ -503,6 +518,7 @@ async def test_resubscribe_terminal_task_rejected(dsn: str) -> None:
     agent = ControlledAgent()
     agent.release.set()  # completes immediately
     cluster = Cluster(dsn, agent, ControlledAgent())
+    await cluster.start()
     ctx = make_context()
     try:
         result = await cluster.replica_a.on_message_send(
@@ -525,9 +541,10 @@ async def test_resubscribe_terminal_task_rejected(dsn: str) -> None:
 async def test_cancel_from_non_owning_replica_stops_remote_agent(
     dsn: str,
 ) -> None:
-    """Cancel on replica B stops the agent running on replica A (via CAS)."""
+    """Cancel on replica B is forwarded to replica A, which runs the agent."""
     agent = LongRunningAgent()
     cluster = Cluster(dsn, agent, LongRunningAgent())
+    await cluster.start()
     ctx = make_context()
     try:
         # Task id from the first streamed event; the rest is consumed in the
@@ -571,6 +588,7 @@ async def test_cancel_from_non_owning_replica_stops_remote_agent(
 async def test_cancel_of_completed_task_is_not_cancelable(dsn: str) -> None:
     """Cancelling a completed task from another replica is not cancelable."""
     cluster = Cluster(dsn, CompletingAgent(), CompletingAgent())
+    await cluster.start()
     ctx = make_context()
     try:
         result = await cluster.replica_a.on_message_send(
@@ -591,6 +609,7 @@ async def test_cancel_of_completed_task_is_not_cancelable(dsn: str) -> None:
 async def test_absent_and_non_owner_rejected(dsn: str) -> None:
     """Absent task -> NotFound; a non-owner cannot see another user's task."""
     cluster = Cluster(dsn, CompletingAgent(), CompletingAgent())
+    await cluster.start()
     try:
         # Absent task on either replica.
         with pytest.raises(TaskNotFoundError):
