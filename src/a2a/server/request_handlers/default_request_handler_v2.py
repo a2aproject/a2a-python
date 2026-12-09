@@ -15,6 +15,7 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
+from a2a.server.agent_execution.active_task import send_push_notification
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
@@ -539,6 +540,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             else:
                 await self._event_stream.publish(task_id, versioned_event)
+        await send_push_notification(self._push_sender, task_id, event)
 
     def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
         if task_id != event_task_id:
