@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from types import TracebackType
 
 from typing_extensions import Self
@@ -18,11 +18,32 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
 )
+
+
+class LiveStream(ABC):
+    """The transport side of an open `SendLiveMessage` call."""
+
+    @abstractmethod
+    async def send(self, request: StreamRequest) -> None:
+        """Sends a request to the agent."""
+
+    @abstractmethod
+    async def done_sending(self) -> None:
+        """Tells the agent no more requests follow; responses keep coming."""
+
+    @abstractmethod
+    def responses(self) -> AsyncIterator[StreamResponse]:
+        """Yields what the agent sends until the stream ends."""
+
+    @abstractmethod
+    async def close(self) -> None:
+        """Ends the call."""
 
 
 class ClientTransport(ABC):
@@ -60,6 +81,18 @@ class ClientTransport(ABC):
         """Sends a streaming message request to the agent and yields responses as they arrive."""
         return
         yield
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request."""
+        raise NotImplementedError(
+            f'{type(self).__name__} does not support SendLiveMessage; '
+            'use the gRPC transport'
+        )
 
     @abstractmethod
     async def get_task(

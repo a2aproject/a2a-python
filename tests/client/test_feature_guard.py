@@ -10,6 +10,7 @@ from a2a.client._feature_guard import (
     IF_GENERATION_MATCH,
     LAST_SEEN_GENERATION,
     PUSH_PROTOCOL_VERSION,
+    SEND_LIVE_MESSAGE,
     SEND_PUSH_PROTOCOL_VERSION,
     FeatureGuard,
     FeatureRule,
@@ -170,6 +171,8 @@ def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
         ('send_message', _with_if_generation_match),
         ('send_message_streaming', _with_if_generation_match),
         ('send_message', _with_send_push_protocol_version),
+        ('send_live_message', SendMessageRequest),
+        ('send_live_message', lambda: SubscribeToTaskRequest(id='t')),
         ('get_task', _with_current_generation),
         ('subscribe', _with_last_seen_generation),
         ('create_task_push_notification_config', _with_push_protocol_version),
@@ -181,6 +184,23 @@ def test_feature_guard_enforces_default_rules(
     """Verify every guarded method rejects its 1.1-only field by default."""
     with pytest.raises(A2AClientError, match='requires A2A 1.1'):
         FeatureGuard('1.0').check(method, make_request())
+
+
+@pytest.mark.parametrize(
+    ('version', 'should_raise'),
+    [('0.3', True), ('1.0', True), ('1.1', False), ('1.2', False)],
+)
+def test_send_live_message_rule_requires_1_1(
+    version: str, should_raise: bool
+) -> None:
+    """Verify SendLiveMessage is rejected below A2A 1.1 and allowed on 1.1+."""
+    if should_raise:
+        with pytest.raises(
+            A2AClientError, match=f'SendLiveMessage requires A2A 1.1.*{version}'
+        ):
+            SEND_LIVE_MESSAGE.check(SendMessageRequest(), version)
+    else:
+        SEND_LIVE_MESSAGE.check(SendMessageRequest(), version)
 
 
 def test_feature_guard_unknown_method_is_noop() -> None:
