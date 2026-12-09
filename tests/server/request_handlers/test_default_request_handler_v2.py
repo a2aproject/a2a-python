@@ -3728,7 +3728,7 @@ async def test_interrupted_task_released_immediately_and_follow_up_resumes_and_c
 
 def test_constructor_accepts_all_arguments_positionally() -> None:
     """DefaultRequestHandlerV2.__init__ keeps its 1.x positional argument order
-    with work_queue appended at the end."""
+    with work_queue and live_input appended at the end."""
     import warnings
 
     from a2a.plugins.manager import SequentialPluginManager
@@ -3760,6 +3760,7 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
     validate_required_extensions = True
     long_poll_timeout = 42.0
     work_queue = InMemoryWorkQueue()
+    live_input = True
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
@@ -3781,6 +3782,7 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
             validate_required_extensions,
             long_poll_timeout,
             work_queue,
+            live_input,
         )
 
     assert handler.agent_executor is agent_executor
@@ -3798,6 +3800,7 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
     assert handler._validate_required_extensions is True
     assert handler._long_poll_timeout == 42.0
     assert handler._work_queue is work_queue
+    assert handler._active_task_registry._live_input is True
 
     messages = [str(w.message) for w in caught]
     assert any('queue_manager' in m for m in messages)
