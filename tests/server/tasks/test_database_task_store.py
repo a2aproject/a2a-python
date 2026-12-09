@@ -254,21 +254,33 @@ async def test_get_task(db_store_parameterized: DatabaseTaskStore) -> None:
             5,
             (datetime(2025, 1, 1, tzinfo=timezone.utc), 'task-1'),
         ),
-        # Pagination (same timestamp)
+        # Pagination (same timestamp — cursor after task-2 returns task-1, task-0)
         (
             ListTasksRequest(
                 page_size=2,
-                page_token='dGFzay0x',  # base64 for 'task-1'
+                page_token=encode_list_tasks_cursor(
+                    ListTasksCursor(
+                        timestamp_ns=int(
+                            datetime(
+                                2025, 1, 2, tzinfo=timezone.utc
+                            ).timestamp()
+                            * 1_000_000_000
+                        ),
+                        task_id='task-2',
+                    )
+                ),
             ),
             ['task-1', 'task-0'],
             5,
             (datetime(2025, 1, 1, tzinfo=timezone.utc), 'task-0'),
         ),
-        # Pagination (final page)
+        # Pagination (final page — cursor after task-4 returns task-3)
         (
             ListTasksRequest(
                 page_size=2,
-                page_token='dGFzay0z',  # base64 for 'task-3'
+                page_token=encode_list_tasks_cursor(
+                    ListTasksCursor(timestamp_ns=None, task_id='task-4')
+                ),
             ),
             ['task-3'],
             5,
@@ -522,14 +534,21 @@ async def test_list_tasks_filters_mixed_protocol_states(
                 page_size=2,
                 page_token='invalid',
             ),
-            'Token is not a valid base64-encoded cursor.',
+            'Invalid page token',
+        ),
+        (
+            ListTasksRequest(
+                page_size=2,
+                page_token='dGFzay0x',  # legacy base64('task-1') token rejected in 2.0
+            ),
+            'Invalid page token',
         ),
         (
             ListTasksRequest(
                 page_size=2,
                 page_token='dGFzay0xMDA=',  # base64 for 'task-100'
             ),
-            'Invalid page token: dGFzay0xMDA=',
+            'Invalid page token',
         ),
     ],
 )

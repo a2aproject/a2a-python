@@ -23,14 +23,11 @@ from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
     decode_list_tasks_cursor,
-    decode_page_token,
     encode_list_tasks_cursor,
 )
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from a2a.server.context import ServerCallContext
     from a2a.server.events.event_queue import Event
 
@@ -181,6 +178,12 @@ class InMemoryTaskStore(TaskStore):
         context: ServerCallContext,
     ) -> a2a_pb2.ListTasksResponse:
         """Retrieves a list of copied tasks from the store for the given owner."""
+        cursor: ListTasksCursor | None = None
+        if params.page_token:
+            cursor = decode_list_tasks_cursor(params.page_token)
+            if cursor is None:
+                raise InvalidParamsError(message='Invalid page token')
+
         owner = self.owner_resolver(context)
         logger.debug('Listing tasks for owner %s with params %s', owner, params)
 
@@ -217,20 +220,16 @@ class InMemoryTaskStore(TaskStore):
 
         total_size = len(tasks)
         start_idx = 0
-        if params.page_token:
-            cursor = decode_list_tasks_cursor(params.page_token)
-            if cursor is None:
-                start_idx = self._legacy_start_index(tasks, params.page_token)
-            else:
-                after = cursor.sort_key()
-                start_idx = next(
-                    (
-                        i
-                        for i, task in enumerate(tasks)
-                        if _list_sort_key(task) < after
-                    ),
-                    total_size,
-                )
+        if cursor is not None:
+            after = cursor.sort_key()
+            start_idx = next(
+                (
+                    i
+                    for i, task in enumerate(tasks)
+                    if _list_sort_key(task) < after
+                ),
+                total_size,
+            )
         page_size = params.page_size or DEFAULT_LIST_TASKS_PAGE_SIZE
         end_idx = start_idx + page_size
         next_page_token = (
@@ -246,15 +245,6 @@ class InMemoryTaskStore(TaskStore):
             total_size=total_size,
             page_size=page_size,
         )
-
-    @staticmethod
-    def _legacy_start_index(tasks: Sequence[Task], page_token: str) -> int:
-        """Resolves a legacy page token, which names the first task of the page."""
-        start_task_id = decode_page_token(page_token)
-        for i, task in enumerate(tasks):
-            if task.id == start_task_id:
-                return i
-        raise InvalidParamsError(f'Invalid page token: {page_token}')
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         """Deletes a task and its version from the in-memory store."""

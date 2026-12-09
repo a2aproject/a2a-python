@@ -17,6 +17,7 @@ aiomysql
 AIP
 AJSON
 alg
+altchars
 amannn
 aproject
 ARequest
