@@ -34,10 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def _next_generation(task: Task) -> int:
-    """Returns the `generation` the next save gives `task`.
-
-    Same rule as `TaskManager._save_task`: a new task (generation 0) gets 1.
-    """
+    """Returns the `generation` the next save gives `task`."""
     return task.generation + 1
 
 
@@ -83,8 +80,8 @@ def _set_generation_bounds(
 ) -> None:
     """Sets the generation bounds of an artifact update.
 
-    `start_generation` is set once, when the artifact first appears, and kept
-    on later updates. `end_generation` is the generation of the latest update.
+    `start_generation` is set  only once: when the artifact first appears.
+    `end_generation` is the generation of the latest update.
     """
     if existing_artifact is not None and existing_artifact.start_generation:
         new_artifact.start_generation = existing_artifact.start_generation
@@ -98,8 +95,7 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
-    Also sets the artifact's generation bounds, on the stored artifact and on
-    the event, so a client folding the stream sees what `GetTask` returns.
+    Also sets the artifact's generation bounds.
 
     Args:
         task: The `Task` object to modify.
@@ -328,7 +324,7 @@ class TaskManager:
             task_id_from_event,
         )
         if isinstance(event, Task):
-            self._record_creation(event)
+            self._stamp_gen_initial_task(event)
             self._pending_event = event
             try:
                 await self._save_task(event)
@@ -485,13 +481,11 @@ class TaskManager:
 
         return event
 
-    def _record_creation(self, task: Task) -> None:
+    def _stamp_gen_initial_task(self, task: Task) -> None:
         """Sets the server-owned fields of a `Task` the agent creates.
 
-        Only the first `Task` reaches `save_task_event` (`EventConsumer`
-        ignores a later one), so the task is created at generation 1, together
-        with the request message and any initial artifacts, all recorded at
-        the creation time.
+        The task is created at generation 1, together with the request message
+        and any initial artifacts, all recorded at the creation time.
         """
         ts = _mutation_time(None)
         task.created_at.CopyFrom(ts)
