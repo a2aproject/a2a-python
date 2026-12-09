@@ -138,6 +138,7 @@ def test_cluster_all_hides_internal_handshake_types() -> None:
     assert {
         'WorkQueue',
         'InMemoryWorkQueue',
+        'DatabaseWorkQueue',
         'CallContextCodec',
         'DefaultCallContextCodec',
         'ForwardedUser',

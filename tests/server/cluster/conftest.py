@@ -3,8 +3,10 @@ import contextlib
 import threading
 
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
@@ -16,6 +18,7 @@ from a2a.server.cluster import (
     TaskVersion,
     VersionedEvent,
     VersionedTaskStore,
+    WorkQueue,
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
@@ -396,6 +399,7 @@ def make_replica(
     stream: TaskEventStream,
     agent: AgentExecutor,
     push_sender: PushNotificationSender | None = None,
+    work_queue: WorkQueue | None = None,
 ) -> DefaultRequestHandlerV2:
     """Builds a handler ('replica') wired to a shared store and stream."""
     return DefaultRequestHandlerV2(
@@ -404,10 +408,92 @@ def make_replica(
         agent_card=streaming_agent_card(),
         event_stream=stream,
         push_sender=push_sender,
+        work_queue=work_queue,
     )
 
 
+class ReplicaBuilder:
+    """Creates replicas either without a work queue or sharing a DatabaseWorkQueue."""
+
+    def __init__(self, *, use_work_queue: bool, db_path: Path) -> None:
+        self.use_work_queue = use_work_queue
+        self._db_path = db_path
+        self._engines: list = []
+        self._schema_ready = False
+        self._count = 0
+
+    async def __call__(
+        self,
+        store: VersionedTaskStore,
+        stream: TaskEventStream,
+        agent: AgentExecutor,
+        push_sender: PushNotificationSender | None = None,
+    ) -> DefaultRequestHandlerV2:
+        if not self.use_work_queue:
+            return make_replica(store, stream, agent, push_sender=push_sender)
+
+        pytest.importorskip('sqlalchemy')
+        pytest.importorskip('aiosqlite')
+        from a2a.server.cluster import DatabaseWorkQueue
+        from a2a.server.models import Base
+        from sqlalchemy import event as sa_event
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        dsn = f'sqlite+aiosqlite:///{self._db_path}'
+        engine = create_async_engine(dsn)
+
+        @sa_event.listens_for(engine.sync_engine, 'connect')
+        def _sqlite_pragmas(dbapi_conn, _record) -> None:  # noqa: ANN001
+            cursor = dbapi_conn.cursor()
+            cursor.execute('PRAGMA journal_mode=WAL')
+            cursor.execute('PRAGMA busy_timeout=5000')
+            cursor.close()
+
+        self._engines.append(engine)
+        if not self._schema_ready:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            self._schema_ready = True
+
+        self._count += 1
+        queue = DatabaseWorkQueue(
+            engine,
+            replica_name=f'replica-{self._count}',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        handler = make_replica(
+            store, stream, agent, push_sender=push_sender, work_queue=queue
+        )
+        await queue.start()
+        return handler
+
+    async def aclose(self) -> None:
+        for engine in self._engines:
+            await engine.dispose()
+        self._engines.clear()
+
+
 # --- Fixtures ----------------------------------------------------------------
+
+
+@pytest_asyncio.fixture(
+    params=[
+        pytest.param(False, id='no_work_queue'),
+        pytest.param(True, id='database_work_queue'),
+    ]
+)
+async def replica_builder(
+    request, tmp_path: Path
+) -> AsyncGenerator[ReplicaBuilder, None]:
+    """Yields a replica factory parametrized over no work queue and DatabaseWorkQueue."""
+    builder = ReplicaBuilder(
+        use_work_queue=bool(request.param), db_path=tmp_path / 'wq.db'
+    )
+    try:
+        yield builder
+    finally:
+        await builder.aclose()
 
 
 @pytest.fixture
