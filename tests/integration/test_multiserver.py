@@ -829,10 +829,14 @@ async def test_live_input_on_another_replica_reaches_the_running_turn(
         )
         assert (await remote.until(lambda e: True)).HasField('task')
         await remote.until(_status(TaskState.TASK_STATE_WORKING))
+        # A 1.0 client: TaskMessageUpdateEvent is not sent to it.
         plain = asyncio.create_task(
             _events(
                 cluster.replica_b.on_subscribe_to_task(
-                    SubscribeToTaskRequest(id=task_id), ctx
+                    SubscribeToTaskRequest(id=task_id),
+                    ServerCallContext(
+                        user=SampleUser('test_user'), protocol_version='1.0'
+                    ),
                 )
             )
         )

@@ -39,6 +39,7 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
 )
@@ -238,6 +239,44 @@ async def test_resume_on_other_replica_replays_without_snapshot(
     assert not isinstance(received[0], Task)
     assert [_generation(e) for e in received] == [2, 4, 5, 6]
     assert received[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_resume_on_other_replica_sends_message_update_to_1_1(
+    cluster: _Cluster,
+) -> None:
+    task = await _start(cluster)
+    follow_up = asyncio.create_task(
+        cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+    )
+    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+
+    events = cluster.b.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
+        ServerCallContext(protocol_version='1.1'),
+    )
+    received: list = []
+
+    async def consume() -> None:
+        async for event in events:
+            received.append(event)
+
+    consumer = asyncio.create_task(consume())
+    await asyncio.sleep(0.3)
+    cluster.agent_a.release.set()
+    await asyncio.wait_for(consumer, timeout=10)
+    await follow_up
+
+    # The client message is generation 3, so a 1.1 subscriber sees no gap.
+    assert [e.generation for e in received] == [2, 3, 4, 5, 6]
+    update = received[1]
+    assert isinstance(update, TaskMessageUpdateEvent)
+    assert update.message.message_id == 'm-2'
+    assert update.HasField('timestamp')
 
 
 @pytest.mark.asyncio

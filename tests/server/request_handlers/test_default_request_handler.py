@@ -76,6 +76,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -3808,6 +3809,48 @@ async def test_subscriber_keeps_interrupted_task_active() -> None:
 
     await subscription.aclose()
     assert await _wait_for_release(handler, task.id)
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+)
+async def test_subscriber_gets_message_update_only_on_1_1(
+    version: str, sees_update: bool
+) -> None:
+    """A follow-up message reaches a local subscriber only on A2A 1.1+."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=1.0))
+    task = await _send(handler, 'book a flight')
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id),
+        ServerCallContext(user=UnauthenticatedUser(), protocol_version=version),
+    )
+    assert isinstance(await anext(subscription), Task)
+
+    async def collect() -> list:
+        events = []
+        async for event in subscription:
+            events.append(event)
+            if (
+                isinstance(event, TaskStatusUpdateEvent)
+                and event.status.state == TaskState.TASK_STATE_COMPLETED
+            ):
+                break
+        return events
+
+    collector = asyncio.create_task(collect())
+    await asyncio.sleep(0.05)
+    await _send(handler, 'Friday', task)
+    events = await asyncio.wait_for(collector, timeout=5)
+    await subscription.aclose()
+
+    updates = [e for e in events if isinstance(e, TaskMessageUpdateEvent)]
+    assert len(updates) == int(sees_update)
+    if sees_update:
+        assert updates[0].message.parts[0].text == 'Friday'
+        assert updates[0].generation > task.generation
+        assert updates[0].HasField('timestamp')
     await handler.aclose()
 
 
