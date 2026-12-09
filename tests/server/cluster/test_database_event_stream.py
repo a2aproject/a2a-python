@@ -443,6 +443,87 @@ def test_stream_response_to_event_roundtrips_message_update() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+async def test_subscribe_after_generation_replays_then_follows(
+    db_url: str,
+) -> None:
+    store_engine = create_async_engine(db_url)
+    stream_engine = create_async_engine(db_url)
+    _enforce_sqlite_foreign_keys(store_engine)
+    _enforce_sqlite_foreign_keys(stream_engine)
+    try:
+        store = VersionedDatabaseTaskStore(
+            engine=store_engine, create_table=False
+        )
+        stream = DatabaseTaskEventStream(
+            engine=stream_engine, create_table=False, poll_interval_s=0.05
+        )
+        assert stream.tracks_generations
+        await store.initialize()
+        await stream.initialize()
+
+        task_id = str(uuid.uuid4())
+        version = TaskVersion.MISSING
+        states = [
+            TaskState.TASK_STATE_SUBMITTED,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+        ]
+        for generation, state in enumerate(states, start=1):
+            task = create_task(task_id)
+            task.status.state = state
+            task.generation = generation
+            update = status_event(task_id, state)
+            update.generation = generation
+            version = await store.save(
+                task,
+                event=update,
+                prev=None,
+                prev_version=version,
+                context=TEST_CONTEXT,
+            )
+
+        received: list[int] = []
+        replayed = asyncio.Event()
+
+        async def consume() -> None:
+            async for ve in stream.subscribe_after_generation(
+                task_id, after_generation=1, context=TEST_CONTEXT
+            ):
+                received.append(ve.event.generation)
+                if len(received) == 2:
+                    replayed.set()
+                if ve.event.generation == 4:
+                    return
+
+        consumer = asyncio.create_task(consume())
+        await asyncio.wait_for(replayed.wait(), timeout=5)
+        assert received == [2, 3]
+
+        task = create_task(task_id)
+        task.status.state = TaskState.TASK_STATE_COMPLETED
+        task.generation = 4
+        update = status_event(task_id, TaskState.TASK_STATE_COMPLETED)
+        update.generation = 4
+        await store.save(
+            task,
+            event=update,
+            prev=None,
+            prev_version=version,
+            context=TEST_CONTEXT,
+        )
+        await asyncio.wait_for(consumer, timeout=8)
+        assert received == [2, 3, 4]
+
+        stored = await store.get(task_id, TEST_CONTEXT)
+        assert stored is not None
+        assert stored.task.generation == 4
+    finally:
+        await store_engine.dispose()
+        await stream_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_events_logged_before_generation_take_it_from_the_column(
     db_url: str,
 ) -> None:
@@ -484,8 +565,88 @@ async def test_events_logged_before_generation_take_it_from_the_column(
             received.append(ve.event.generation)
             if len(received) == len(logged):
                 break
+        resumed: list[int] = []
+        async for ve in stream.subscribe_after_generation(
+            task_id, after_generation=1, context=TEST_CONTEXT
+        ):
+            resumed.append(ve.event.generation)
+            if len(resumed) == len(logged) - 1:
+                break
 
         # A payload that already has a generation keeps it.
         assert received == [1, 2, 4]
+        assert resumed == [2, 4]
     finally:
+        await stream_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_subscribe_after_generation_owner_isolation(
+    db_url: str,
+) -> None:
+    """subscribe_after_generation only yields events belonging to the caller's owner."""
+    store_engine = create_async_engine(db_url)
+    stream_engine = create_async_engine(db_url)
+    try:
+        async with store_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+
+        store = VersionedDatabaseTaskStore(
+            engine=store_engine, create_table=False
+        )
+        stream = DatabaseTaskEventStream(
+            engine=stream_engine,
+            create_table=False,
+            poll_interval_s=0.02,
+            owner_resolver=resolve_user_scope,
+        )
+        alice_ctx = ServerCallContext(user=SampleUser('alice'))
+        bob_ctx = ServerCallContext(user=SampleUser('bob'))
+        task_id = 'owner-iso-gen'
+
+        t = Task(
+            id=task_id,
+            context_id='ctx-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=2,
+        )
+        ev = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id='ctx-1',
+            status=t.status,
+            generation=2,
+        )
+        await store.save(
+            t,
+            event=ev,
+            prev=None,
+            prev_version=TaskVersion.MISSING,
+            context=alice_ctx,
+        )
+
+        # Alice sees her generation-2 event.
+        alice_events: list[int] = []
+        async for ve in stream.subscribe_after_generation(
+            task_id, after_generation=0, context=alice_ctx
+        ):
+            alice_events.append(ve.event.generation)
+            break
+        assert alice_events == [2]
+
+        # Bob must NOT see Alice's event.
+        bob_events: list[int] = []
+
+        async def consume_bob() -> None:
+            async for ve in stream.subscribe_after_generation(
+                task_id, after_generation=0, context=bob_ctx
+            ):
+                bob_events.append(ve.event.generation)
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(consume_bob(), timeout=0.2)
+        assert bob_events == []
+    finally:
+        await store_engine.dispose()
         await stream_engine.dispose()
