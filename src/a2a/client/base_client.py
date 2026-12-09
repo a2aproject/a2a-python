@@ -157,17 +157,22 @@ class BaseClient(Client):
         stream: AsyncIterator[StreamResponse],
         before_args: BeforeArgs,
     ) -> AsyncGenerator[StreamResponse, None]:
-        async for stream_response in stream:
-            after_args = AfterArgs(
-                result=stream_response,
-                method=before_args.method,
-                agent_card=self._card,
-                context=before_args.context,
-            )
-            await self._intercept_after(after_args)
-            yield after_args.result
-            if after_args.result.HasField('message'):
-                return
+        try:
+            async for stream_response in stream:
+                after_args = AfterArgs(
+                    result=stream_response,
+                    method=before_args.method,
+                    agent_card=self._card,
+                    context=before_args.context,
+                )
+                await self._intercept_after(after_args)
+                yield after_args.result
+                if after_args.result.HasField('message'):
+                    return
+        finally:
+            aclose = getattr(stream, 'aclose', None)
+            if aclose is not None:
+                await aclose()
 
     async def get_task(
         self,
@@ -598,8 +603,11 @@ class BaseClient(Client):
 
         stream = transport_call(before_args.input, before_args.context)
 
-        async for client_event in self._process_stream(stream, before_args):
-            yield client_event
+        async with aclosing(
+            self._process_stream(stream, before_args)
+        ) as events:
+            async for client_event in events:
+                yield client_event
 
     async def _intercept_before(
         self,
