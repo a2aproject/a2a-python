@@ -43,6 +43,7 @@ class ActiveTaskRegistry:
         interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
+        live_input: bool = False,
     ):
         """Initializes the registry.
 
@@ -57,6 +58,7 @@ class ActiveTaskRegistry:
                 and are resumed from the store by the next request.
             plugins: Optional plugin manager whose hooks run for the tasks.
             change_notifier: Optional notifier signaled after every task save.
+            live_input: Whether tasks accept client input while a turn runs.
         """
         del interrupted_task_timeout
         self._agent_executor = agent_executor
@@ -65,6 +67,7 @@ class ActiveTaskRegistry:
         self._task_store = task_store
         self._push_sender = push_sender
         self._event_stream = event_stream
+        self._live_input = live_input
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -153,6 +156,7 @@ class ActiveTaskRegistry:
                         on_cleanup=self._on_active_task_cleanup,
                         event_stream=self._event_stream,
                         claim=claim,
+                        live_input=self._live_input,
                     )
                     # Held before it is visible to others, so it is never idle.
                     # If `claim` was already inactive, hold() fired _on_claim_lost().
