@@ -1950,7 +1950,7 @@ class ActiveTask:
                         tapped_queue.task_done()
                         continue
                     try:
-                        yield cast('Event', event)
+                        yield cast('TaskEvent', event)
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
