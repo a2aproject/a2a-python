@@ -12,6 +12,7 @@ AException
 AFast
 agentic
 AGrpc
+ainvoke
 aio
 aiomysql
 AIP
@@ -32,6 +33,7 @@ backticks
 base64url
 buf
 bufbuild
+caplog
 cla
 cls
 clustermode
@@ -81,6 +83,7 @@ jit
 jku
 JOSE
 JPY
+jsonable
 JSONRPC
 JSONRPCt
 jwk
@@ -90,9 +93,12 @@ JWS
 kid
 kwarg
 langgraph
+lcel
 lifecycles
 linting
 Llm
+llm
+LLMs
 lstrips
 mcp
 middleware
@@ -122,6 +128,7 @@ poolclass
 postgres
 POSTGRES
 postgresql
+pregel
 procs
 proot
 proto

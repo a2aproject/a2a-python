@@ -1,0 +1,347 @@
+"""Serve a compiled LangGraph graph as an A2A agent.
+
+| A2A                                | LangGraph                             |
+|------------------------------------|---------------------------------------|
+| contextId (+ authenticated caller) | thread_id                             |
+| new message                        | `{"messages": [HumanMessage]}`        |
+| message on an INPUT_REQUIRED task  | `Command(resume=...)`                 |
+| WORKING status messages            | `custom` stream events                |
+| streamed artifact chunks (opt-in)  | `messages` stream tokens              |
+| INPUT_REQUIRED + Interrupt artifact| pending `interrupt()`                 |
+| FAILED (details logged, not sent)  | exception                             |
+| CANCELED                           | the running graph is stopped          |
+| REJECTED                           | another request runs on the thread    |
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from langchain_core.messages import AIMessageChunk
+from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command, Interrupt, StreamPart
+
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
+from a2a.server.tasks import TaskUpdater
+from a2a.types import Message, Part, Task, TaskState, TaskStatus
+from a2a_sdk_langchain._converters import (
+    interrupts_to_artifact,
+    last_ai_message,
+    resume_value,
+    to_human_message,
+    to_parts,
+)
+
+
+if TYPE_CHECKING:
+    from langgraph.pregel import Pregel
+
+    from a2a.server.events import EventQueue
+
+
+logger = logging.getLogger(__name__)
+
+RESPONSE_ARTIFACT_NAME = 'Assistant Response'
+"""Name of the reply artifact; the same as LangGraph Server's."""
+
+_THREAD_NAMESPACE = uuid.UUID('6f1c3a52-6d1e-4c4b-9c0a-a2a1a6c4e0d1')
+"""Namespace for thread ids derived with uuid5; fixed so ids stay stable."""
+
+
+@dataclass
+class A2AServerConfig:
+    """Options for how `to_a2a` serves a graph."""
+
+    owner_resolver: OwnerResolver = resolve_user_scope
+    """Resolves the task owner. Use the same one as the task store, so each
+    caller's LangGraph conversations are kept apart like their tasks."""
+
+    stream_tokens: bool = False
+    """Stream LLM tokens as chunks of the reply artifact. Off by default,
+    because every LLM call in the graph streams, including internal ones."""
+
+    token_nodes: frozenset[str] | None = None
+    """When streaming tokens, only stream those from these graph nodes."""
+
+
+def thread_id(
+    context: RequestContext,
+    owner_resolver: OwnerResolver = resolve_user_scope,
+) -> str:
+    """Scopes the LangGraph thread to the task owner, as a2a-sdk scopes tasks.
+
+    Owner and contextId are hashed together (uuid5 over a length-prefixed
+    pair) so no two pairs can collide, whatever characters they contain.
+    """
+    owner = owner_resolver(context.call_context)
+    context_id = context.context_id or ''
+    key = f'{len(owner)}:{owner}{context_id}'
+    return str(uuid.uuid5(_THREAD_NAMESPACE, key))
+
+
+@dataclass
+class _ActiveRun:
+    task: asyncio.Task[None]
+    thread_id: str
+
+
+class LangGraphAgentExecutor(AgentExecutor):
+    """An `AgentExecutor` that runs a compiled LangGraph graph per request."""
+
+    def __init__(
+        self, graph: Pregel, config: A2AServerConfig | None = None
+    ) -> None:
+        """Initializes the executor.
+
+        Args:
+            graph: A compiled graph whose state has a `messages` key and that
+                has a checkpointer, as `as_graph` returns.
+            config: Serving options.
+        """
+        self._graph = graph
+        self._config = config or A2AServerConfig()
+        self._runs_by_task: dict[str, _ActiveRun] = {}
+        self._busy_threads: set[str] = set()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        """Runs one A2A request against the graph."""
+        message = context.message
+        task_id, context_id = context.task_id, context.context_id
+        if message is None or not task_id or not context_id:
+            raise ValueError('Request must have a message, task and context')
+
+        updater = TaskUpdater(event_queue, task_id, context_id)
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                    history=[message],
+                )
+            )
+
+        thread = thread_id(context, self._config.owner_resolver)
+        if thread in self._busy_threads:
+            await updater.reject(
+                _agent_message(
+                    updater,
+                    'Another request in this conversation is still running.',
+                )
+            )
+            return
+
+        # Marked busy before any await, so a second request on the same
+        # thread can't pass the check above in the meantime.
+        self._busy_threads.add(thread)
+        try:
+            run_config = RunnableConfig(configurable={'thread_id': thread})
+            graph_input = await self._build_input(context, run_config)
+            if graph_input is None:
+                await updater.requires_input(
+                    _agent_message(
+                        updater,
+                        'This task is waiting for input. Reply with an answer '
+                        'to the pending question.',
+                    )
+                )
+                return
+
+            run = asyncio.create_task(
+                self._run(graph_input, run_config, updater),
+                name=f'langgraph:{task_id}',
+            )
+            self._runs_by_task[task_id] = _ActiveRun(run, thread)
+            try:
+                await run
+            except asyncio.CancelledError:
+                if not run.cancelled():
+                    raise
+            finally:
+                self._runs_by_task.pop(task_id, None)
+        finally:
+            self._busy_threads.discard(thread)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        """Stops the run for the task and marks it CANCELED.
+
+        LangGraph keeps the checkpoints of steps that finished before the
+        cancel; the next turn in the conversation sees them.
+        """
+        task_id, context_id = context.task_id, context.context_id
+        if not task_id or not context_id:
+            raise ValueError('Cancel request must have a task and context')
+        active = self._runs_by_task.get(task_id)
+        if active is not None:
+            active.task.cancel()
+            await asyncio.gather(active.task, return_exceptions=True)
+        await TaskUpdater(event_queue, task_id, context_id).cancel()
+
+    async def _build_input(
+        self, context: RequestContext, run_config: RunnableConfig
+    ) -> dict[str, Any] | Command | None:
+        """Decides between resuming an interrupt and starting a new turn.
+
+        Returns None when the task is waiting for input but the message
+        carries no usable answer.
+        """
+        message = context.message
+        if message is None:
+            return None
+        task = context.current_task
+        if (
+            task is not None
+            and task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        ):
+            snapshot = await self._graph.aget_state(run_config)
+            if snapshot.interrupts:
+                value = resume_value(message)
+                if value is None:
+                    return None
+                return Command(
+                    resume=_resume_payload(value, snapshot.interrupts)
+                )
+        return {'messages': [to_human_message(message)]}
+
+    async def _run(
+        self,
+        graph_input: dict[str, Any] | Command,
+        run_config: RunnableConfig,
+        updater: TaskUpdater,
+    ) -> None:
+        await updater.start_work()
+        token_artifact_id: str | None = None
+        try:
+            before = await self._graph.aget_state(run_config)
+            seen = {m.id for m in before.values.get('messages', [])}
+            async for part in self._graph.astream(
+                graph_input,
+                run_config,
+                stream_mode=['custom', 'messages'],
+                version='v2',
+            ):
+                token_artifact_id = await self._handle_stream_part(
+                    part, updater, token_artifact_id
+                )
+
+            snapshot = await self._graph.aget_state(run_config)
+            if snapshot.interrupts:
+                await self._publish_interrupts(updater, snapshot.interrupts)
+                return
+
+            # Only messages this turn added: a turn that writes no reply
+            # completes without one, rather than resending an earlier answer.
+            added = [
+                m
+                for m in snapshot.values.get('messages', [])
+                if m.id not in seen
+            ]
+            reply = last_ai_message(added)
+            parts = to_parts(reply) if reply is not None else []
+            if parts:
+                # Replaces any streamed token chunks with the final reply.
+                await updater.add_artifact(
+                    parts,
+                    artifact_id=token_artifact_id,
+                    name=RESPONSE_ARTIFACT_NAME,
+                    append=False,
+                    last_chunk=True,
+                )
+            await updater.complete()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            error_id = uuid.uuid4().hex[:8]
+            logger.exception('Graph run failed (error id %s)', error_id)
+            await updater.failed(
+                _agent_message(
+                    updater, f'Agent execution failed (error id {error_id}).'
+                )
+            )
+
+    async def _handle_stream_part(
+        self,
+        part: StreamPart[Any, Any],
+        updater: TaskUpdater,
+        token_artifact_id: str | None,
+    ) -> str | None:
+        if part['type'] == 'custom':
+            text = _progress_text(part['data'])
+            if text:
+                await updater.start_work(_agent_message(updater, text))
+        elif part['type'] == 'messages' and self._config.stream_tokens:
+            chunk, metadata = part['data']
+            nodes = self._config.token_nodes
+            if (
+                nodes is not None
+                and metadata.get('langgraph_node') not in nodes
+            ):
+                return token_artifact_id
+            # `.text` covers both string content and a list of content
+            # blocks (e.g. Anthropic), and skips reasoning/tool-call blocks.
+            text = chunk.text if isinstance(chunk, AIMessageChunk) else ''
+            if text:
+                first = token_artifact_id is None
+                token_artifact_id = token_artifact_id or uuid.uuid4().hex
+                await updater.add_artifact(
+                    [Part(text=text)],
+                    artifact_id=token_artifact_id,
+                    name=RESPONSE_ARTIFACT_NAME,
+                    append=not first,
+                    last_chunk=False,
+                )
+        return token_artifact_id
+
+    async def _publish_interrupts(
+        self, updater: TaskUpdater, interrupts: tuple[Interrupt, ...]
+    ) -> None:
+        artifact = interrupts_to_artifact(interrupts)
+        await updater.add_artifact(
+            list(artifact.parts),
+            artifact_id=artifact.artifact_id,
+            name=artifact.name,
+            last_chunk=True,
+        )
+        question = _progress_text(interrupts[0].value) or 'Input required.'
+        await updater.requires_input(_agent_message(updater, question))
+
+
+def _agent_message(updater: TaskUpdater, text: str) -> Message:
+    return updater.new_agent_message(parts=[Part(text=text)])
+
+
+def _resume_payload(value: Any, interrupts: tuple[Interrupt, ...]) -> Any:
+    """Builds the `Command(resume=...)` value.
+
+    One pending interrupt takes the value as is. Several pending interrupts
+    need `{interrupt_id: value}`, as in LangGraph Server: a map keyed by
+    pending ids is passed through, and any other value answers every pending
+    interrupt.
+    """
+    if len(interrupts) == 1:
+        return value
+    pending = {i.id for i in interrupts}
+    if isinstance(value, dict) and value and set(value) <= pending:
+        return value
+    return dict.fromkeys(pending, value)
+
+
+def _progress_text(value: Any) -> str:
+    """Best-effort human-readable text for a progress or interrupt value."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ('question', 'message', 'progress', 'text'):
+            if isinstance(value.get(key), str):
+                return value[key]
+    return ''
