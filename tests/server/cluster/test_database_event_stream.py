@@ -943,8 +943,10 @@ async def test_cancelled_poll_error_does_not_log_unretrieved_exception(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(45)
+@pytest.mark.parametrize('mode', ['remote_subscribe', 'same_replica_resume'])
 async def test_sse_subscribe_disconnect_keeps_pool_and_writer_healthy(
     pooled_db_url: str,
+    mode: str,
 ) -> None:
     """Disconnecting HTTP SSE SubscribeToTask mid-stream 10 times does not break writes."""
     import gc
@@ -1034,13 +1036,18 @@ async def test_sse_subscribe_disconnect_keeps_pool_and_writer_healthy(
             agent_card=card,
             event_stream=stream,
         )
-        # Separate handler on the same engine serves remote-replica subscriptions
-        # through DatabaseTaskEventStream.
-        reader_handler = DefaultRequestHandlerV2(
-            agent_executor=_ContinuousWriterAgent(),
-            task_store=store,
-            agent_card=card,
-            event_stream=stream,
+        # Remote subscriptions use a second handler on the same engine;
+        # same-replica resume with lastSeenGeneration goes through the event
+        # stream on the owning handler itself.
+        reader_handler = (
+            DefaultRequestHandlerV2(
+                agent_executor=_ContinuousWriterAgent(),
+                task_store=store,
+                agent_card=card,
+                event_stream=stream,
+            )
+            if mode == 'remote_subscribe'
+            else writer_handler
         )
         app = starlette_apps.Starlette(
             routes=create_rest_routes(request_handler=reader_handler)
@@ -1084,14 +1091,20 @@ async def test_sse_subscribe_disconnect_keeps_pool_and_writer_healthy(
                 await asyncio.sleep(0.005)
             tid = task_id_box[0]
 
+            method = 'POST' if mode == 'remote_subscribe' else 'GET'
+            path = (
+                f'/tasks/{tid}:subscribe'
+                if mode == 'remote_subscribe'
+                else f'/tasks/{tid}:subscribe?lastSeenGeneration=1'
+            )
             async with httpx.AsyncClient(
                 base_url=f'http://127.0.0.1:{port}', timeout=10.0
             ) as client:
                 for _ in range(10):
                     assert not writer_task.done()
                     async with client.stream(
-                        'POST',
-                        f'/tasks/{tid}:subscribe',
+                        method,
+                        path,
                         headers={'A2A-Version': '1.1'},
                     ) as resp:
                         assert resp.status_code == 200
@@ -1125,7 +1138,8 @@ async def test_sse_subscribe_disconnect_keeps_pool_and_writer_healthy(
             sock.close()
             sse_module.AppStatus.should_exit = False
             await writer_handler.aclose()
-            await reader_handler.aclose()
+            if reader_handler is not writer_handler:
+                await reader_handler.aclose()
     finally:
         for logger_name in ('sqlalchemy.pool', 'asyncio'):
             logging.getLogger(logger_name).removeHandler(cap)
