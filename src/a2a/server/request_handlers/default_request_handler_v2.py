@@ -584,6 +584,17 @@ class DefaultRequestHandlerV2(RequestHandler):
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
             original_context_id = original_context_id or task.context_id
+            if (
+                params.configuration.HasField('if_generation_match')
+                and not self._versioned_store.tracks_generations
+            ):
+                raise UnsupportedOperationError(
+                    message=(
+                        'ifGenerationMatch is not supported because task '
+                        'generation is not tracked until the database '
+                        'migration is run'
+                    )
+                )
 
         # Build context to resolve or generate missing IDs
         request_context = await self._request_context_builder.build(
@@ -598,17 +609,20 @@ class DefaultRequestHandlerV2(RequestHandler):
         task_id = cast('str', request_context.task_id)
         context_id = cast('str', request_context.context_id)
 
-        if self._push_config_store and params.configuration.HasField(
-            'task_push_notification_config'
-        ):
-            await self._reject_unsafe_push_url(
-                params.configuration.task_push_notification_config.url
-            )
-            await self._push_config_store.set_info(
-                task_id,
-                params.configuration.task_push_notification_config,
-                call_context,
-            )
+        push_config = (
+            params.configuration.task_push_notification_config
+            if self._push_config_store is not None
+            and params.configuration.HasField('task_push_notification_config')
+            else None
+        )
+        if self._push_config_store is not None and push_config is not None:
+            await self._reject_unsafe_push_url(push_config.url)
+            if not original_task_id:
+                await self._push_config_store.set_info(
+                    task_id,
+                    push_config,
+                    call_context,
+                )
 
         active_task = await self._active_task_registry.get_or_create(
             task_id,
@@ -619,13 +633,33 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
         if original_task_id:
-            # A follow-up is saved before its turn starts, so the terminal
-            # check sees the task as it is now and a rejected message changes
-            # nothing.
+            # A follow-up is saved before its turn starts, so the
+            # precondition and the terminal check see the task as it is now,
+            # and a rejected message changes nothing. ifGenerationMatch is
+            # ignored for a new task.
+            config = params.configuration
             try:
                 await active_task.append_client_message(
-                    params.message, call_context
+                    params.message,
+                    config.if_generation_match
+                    if config.HasField('if_generation_match')
+                    else None,
+                    call_context,
                 )
+                if (
+                    self._push_config_store is not None
+                    and push_config is not None
+                ):
+                    # Saved after append so a rejected follow-up leaves push
+                    # configs untouched. The two stores are not atomic: if
+                    # saving the push config fails, the follow-up is already
+                    # part of the task, no turn starts, and the caller gets
+                    # the error.
+                    await self._push_config_store.set_info(
+                        task_id,
+                        push_config,
+                        call_context,
+                    )
             except BaseException:
                 # get_or_create stopped the idle timer and no turn follows.
                 active_task.schedule_idle_release()

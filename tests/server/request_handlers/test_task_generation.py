@@ -10,6 +10,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandlerV2
 from a2a.server.tasks import (
+    InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
     PushNotificationEvent,
     PushNotificationSender,
@@ -23,14 +24,18 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig,
     TaskState,
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import (
+    InvalidParamsError,
+    TaskGenerationMismatchError,
     UnsupportedOperationError,
 )
 
@@ -157,6 +162,114 @@ async def test_follow_up_is_saved_before_its_turn_runs() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+async def test_if_generation_match_accepts_current_generation() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        result = await handler.on_message_send(
+            SendMessageRequest(
+                message=_message('m-2', task),
+                configuration=SendMessageConfiguration(
+                    if_generation_match=task.generation
+                ),
+            ),
+            ServerCallContext(),
+        )
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_rejects_stale_generation() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        with pytest.raises(TaskGenerationMismatchError) as exc_info:
+            await handler.on_message_send(
+                SendMessageRequest(
+                    message=_message('m-2', task),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=task.generation - 1
+                    ),
+                ),
+                ServerCallContext(),
+            )
+        assert exc_info.value.data == {
+            'taskId': task.id,
+            'expectedGeneration': str(task.generation - 1),
+            'currentGeneration': str(task.generation),
+        }
+
+        stored = await handler.on_get_task(
+            GetTaskRequest(id=task.id), ServerCallContext()
+        )
+        assert stored.generation == task.generation
+        assert [m.message_id for m in stored.history] == ['m-1']
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_is_ignored_for_a_new_task() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        result = await handler.on_message_send(
+            SendMessageRequest(
+                message=_message('m-1'),
+                configuration=SendMessageConfiguration(if_generation_match=42),
+            ),
+            ServerCallContext(),
+        )
+        assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_concurrent_conditional_sends_admit_exactly_one() -> None:
+    agent = _TurnAgent()
+    agent.gate = asyncio.Event()
+    handler = _handler(agent)
+    try:
+        task = await _start_task(handler)
+
+        async def send(message_id: str) -> object:
+            try:
+                return await handler.on_message_send(
+                    SendMessageRequest(
+                        message=_message(message_id, task),
+                        configuration=SendMessageConfiguration(
+                            if_generation_match=task.generation
+                        ),
+                    ),
+                    ServerCallContext(),
+                )
+            except TaskGenerationMismatchError as e:
+                return e
+
+        sends = [asyncio.create_task(send(f'm-{i}')) for i in (2, 3)]
+        await agent.working.wait()
+        agent.gate.set()
+        results = await asyncio.gather(*sends)
+
+        mismatches = [
+            r for r in results if isinstance(r, TaskGenerationMismatchError)
+        ]
+        assert len(mismatches) == 1
+        stored = await handler.on_get_task(
+            GetTaskRequest(id=task.id), ServerCallContext()
+        )
+        assert sum(m.role == Role.ROLE_USER for m in stored.history) == 2
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_follow_up_to_terminal_task_saves_nothing() -> None:
     handler = _handler(_TurnAgent())
     try:
@@ -175,6 +288,262 @@ async def test_follow_up_to_terminal_task_saves_nothing() -> None:
             GetTaskRequest(id=task.id), ServerCallContext()
         )
         assert stored.generation == done.generation
+    finally:
+        await handler.aclose()
+
+
+class _ConfigCheckingPushSender(PushNotificationSender):
+    """Records the push config URLs present when each event is pushed."""
+
+    def __init__(self, push_store: InMemoryPushNotificationConfigStore) -> None:
+        self._push_store = push_store
+        self.pushed_urls: list[list[str]] = []
+
+    async def send_notification(
+        self, task_id: str, event: PushNotificationEvent
+    ) -> None:
+        del event
+        configs = await self._push_store.get_info_for_dispatch(task_id)
+        self.pushed_urls.append([c.url for c in configs])
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('use_db', [False, True])
+async def test_conditional_send_push_config_saved_only_when_accepted(
+    tmp_path, streaming: bool, use_db: bool
+) -> None:
+    """Stale ifGenerationMatch saves no push config; accepted sends save it before the turn."""
+    engine = None
+    if use_db:
+        pytest.importorskip(
+            'sqlalchemy', reason='Database tests require SQLAlchemy'
+        )
+        from a2a.server.tasks import DatabaseTaskStore
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        engine = create_async_engine(
+            f'sqlite+aiosqlite:///{tmp_path / "conditional_push.db"}'
+        )
+        task_store = DatabaseTaskStore(engine=engine, create_table=True)
+    else:
+        task_store = InMemoryTaskStore()
+
+    push_store = InMemoryPushNotificationConfigStore()
+    push_sender = _ConfigCheckingPushSender(push_store)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TurnAgent(),
+        task_store=task_store,
+        agent_card=AgentCard(
+            capabilities=AgentCapabilities(
+                streaming=True, push_notifications=True
+            )
+        ),
+        push_config_store=push_store,
+        push_sender=push_sender,
+    )
+    ctx = ServerCallContext()
+    try:
+        task = await _start_task(handler)
+        stale_req = SendMessageRequest(
+            message=_message('m-stale', task),
+            configuration=SendMessageConfiguration(
+                if_generation_match=task.generation - 1,
+                task_push_notification_config=TaskPushNotificationConfig(
+                    id='cfg-stale', url='https://example.com/stale-hook'
+                ),
+            ),
+        )
+        with pytest.raises(TaskGenerationMismatchError):
+            if streaming:
+                async for _ in handler.on_message_send_stream(stale_req, ctx):
+                    pass
+            else:
+                await handler.on_message_send(stale_req, ctx)
+        assert await push_store.get_info(task.id, ctx) == []
+
+        push_sender.pushed_urls.clear()
+        ok_req = SendMessageRequest(
+            message=_message('m-ok', task),
+            configuration=SendMessageConfiguration(
+                if_generation_match=task.generation,
+                task_push_notification_config=TaskPushNotificationConfig(
+                    id='cfg-ok', url='https://example.com/ok-hook'
+                ),
+            ),
+        )
+        if streaming:
+            events = [
+                ev async for ev in handler.on_message_send_stream(ok_req, ctx)
+            ]
+            assert events
+        else:
+            done = await handler.on_message_send(ok_req, ctx)
+            assert isinstance(done, Task)
+            assert done.status.state == TaskState.TASK_STATE_COMPLETED
+
+        saved_configs = await push_store.get_info(task.id, ctx)
+        assert [c.url for c in saved_configs] == ['https://example.com/ok-hook']
+        assert push_sender.pushed_urls
+        assert all(
+            urls == ['https://example.com/ok-hook']
+            for urls in push_sender.pushed_urls
+        )
+    finally:
+        await handler.aclose()
+        if engine is not None:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_follow_up_to_terminal_task_does_not_save_push_config(
+    streaming: bool,
+) -> None:
+    """A follow-up to a terminal task with a push config leaves the store empty."""
+    push_store = InMemoryPushNotificationConfigStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TurnAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            capabilities=AgentCapabilities(
+                streaming=True, push_notifications=True
+            )
+        ),
+        push_config_store=push_store,
+    )
+    ctx = ServerCallContext()
+    try:
+        task = await _start_task(handler)
+        done = await handler.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)), ctx
+        )
+        assert isinstance(done, Task)
+        assert done.status.state == TaskState.TASK_STATE_COMPLETED
+
+        req = SendMessageRequest(
+            message=_message('m-3', task),
+            configuration=SendMessageConfiguration(
+                task_push_notification_config=TaskPushNotificationConfig(
+                    id='cfg-term', url='https://example.com/terminal-hook'
+                )
+            ),
+        )
+        with pytest.raises(UnsupportedOperationError, match='terminal'):
+            if streaming:
+                async for _ in handler.on_message_send_stream(req, ctx):
+                    pass
+            else:
+                await handler.on_message_send(req, ctx)
+        assert await push_store.get_info(task.id, ctx) == []
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_unsafe_push_url_rejects_follow_up_before_saving_message() -> (
+    None
+):
+    """Push URL validation still runs before append_client_message mutates the task."""
+    push_store = InMemoryPushNotificationConfigStore()
+
+    async def _reject_all(url: str) -> bool:
+        del url
+        return False
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TurnAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            capabilities=AgentCapabilities(
+                streaming=True, push_notifications=True
+            )
+        ),
+        push_config_store=push_store,
+        push_url_validator=_reject_all,
+    )
+    ctx = ServerCallContext()
+    try:
+        task = await _start_task(handler)
+        with pytest.raises(InvalidParamsError):
+            await handler.on_message_send(
+                SendMessageRequest(
+                    message=_message('m-unsafe', task),
+                    configuration=SendMessageConfiguration(
+                        if_generation_match=task.generation,
+                        task_push_notification_config=TaskPushNotificationConfig(
+                            id='cfg-bad', url='http://169.254.169.254/'
+                        ),
+                    ),
+                ),
+                ctx,
+            )
+        stored = await handler.on_get_task(GetTaskRequest(id=task.id), ctx)
+        assert stored is not None
+        assert stored.generation == task.generation
+        assert [m.message_id for m in stored.history] == ['m-1']
+        assert await push_store.get_info(task.id, ctx) == []
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_push_config_failure_on_follow_up_keeps_message_without_starting_turn(
+    streaming: bool,
+) -> None:
+    """If saving push config raises on a follow-up, the message stays saved and no turn starts."""
+
+    class _FailingPushConfigStore(InMemoryPushNotificationConfigStore):
+        async def set_info(
+            self,
+            task_id: str,
+            notification_config: TaskPushNotificationConfig,
+            context: ServerCallContext,
+        ) -> TaskPushNotificationConfig:
+            del task_id, notification_config, context
+            raise RuntimeError('push store unavailable')
+
+    agent = _TurnAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            capabilities=AgentCapabilities(
+                streaming=True, push_notifications=True
+            )
+        ),
+        push_config_store=_FailingPushConfigStore(),
+    )
+    ctx = ServerCallContext()
+    try:
+        task = await _start_task(handler)
+        req = SendMessageRequest(
+            message=_message('m-follow', task),
+            configuration=SendMessageConfiguration(
+                if_generation_match=task.generation,
+                task_push_notification_config=TaskPushNotificationConfig(
+                    id='cfg-fail', url='https://example.com/hook'
+                ),
+            ),
+        )
+        with pytest.raises(RuntimeError, match='push store unavailable'):
+            if streaming:
+                async for _ in handler.on_message_send_stream(req, ctx):
+                    pass
+            else:
+                await handler.on_message_send(req, ctx)
+
+        stored = await handler.on_get_task(GetTaskRequest(id=task.id), ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.history] == ['m-1', 'm-follow']
+        assert stored.generation == task.generation + 1
+        assert agent.seen_history == []
+        assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     finally:
         await handler.aclose()
 
