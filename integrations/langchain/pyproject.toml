@@ -45,9 +45,6 @@ python-version = "3.11"
 [tool.ty.src]
 include = ["src", "tests"]
 
-[[tool.ty.overrides]]
-include = ["tests/**"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

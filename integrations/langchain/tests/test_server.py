@@ -112,7 +112,7 @@ async def test_two_pending_interrupts_resume_by_id(make_client: Any) -> None:
         return {'messages': [AIMessage(', '.join(answers))]}
 
     graph = (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('dates', ask_dates)
         .add_node('seat', ask_seat)
         .add_node('summary', summary)
@@ -227,7 +227,7 @@ async def test_next_message_after_cancel_sees_finished_steps(
         return 'recall' if state['messages'][-1].text == 'again' else 'fast'
 
     graph = (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('fast', fast)
         .add_node('slow', slow)
         .add_node('recall', recall)
@@ -320,7 +320,7 @@ async def test_turn_without_a_reply_does_not_resend_an_earlier_one(
         return {}
 
     graph = (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('n', answer_first_turn_only)
         .add_edge(START, 'n')
         .add_edge('n', END)
@@ -341,7 +341,7 @@ async def test_interrupt_value_is_sent_as_json(make_client: Any) -> None:
         return {}
 
     graph = (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('ask', ask)
         .add_edge(START, 'ask')
         .add_edge('ask', END)
@@ -367,7 +367,7 @@ async def test_interrupt_value_that_cannot_be_json_fails_the_task(
         return {}
 
     graph = (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('ask', ask)
         .add_edge(START, 'ask')
         .add_edge('ask', END)

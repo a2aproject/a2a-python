@@ -247,7 +247,7 @@ def test_graph_without_messages_key_is_rejected() -> None:
         answer: str
 
     graph = (
-        StateGraph(State)
+        StateGraph(State)  # ty: ignore[invalid-argument-type]
         .add_node('solve', lambda state: {'answer': state['question']})
         .add_edge(START, 'solve')
         .add_edge('solve', END)

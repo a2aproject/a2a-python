@@ -66,7 +66,7 @@ def build_echo_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
         }
 
     return (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('reply', reply)
         .add_edge(START, 'reply')
         .add_edge('reply', END)
@@ -87,7 +87,7 @@ def build_booking_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
         }
 
     return (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('book', book)
         .add_edge(START, 'book')
         .add_edge('book', END)
@@ -103,7 +103,7 @@ def build_slow_graph(seconds: float) -> CompiledStateGraph[Any, Any, Any, Any]:
         return {'messages': [{'role': 'assistant', 'content': 'done'}]}
 
     return (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('slow', slow)
         .add_edge(START, 'slow')
         .add_edge('slow', END)
@@ -118,7 +118,7 @@ def build_failing_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
         raise RuntimeError('secret internal detail')
 
     return (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('boom', boom)
         .add_edge(START, 'boom')
         .add_edge('boom', END)
@@ -166,7 +166,7 @@ def build_model_graph(
     async def call_model(state: MessagesState) -> dict[str, Any]:
         return {'messages': [await model.ainvoke(state['messages'])]}
 
-    builder = StateGraph(MessagesState)
+    builder = StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
     previous = START
     for node in nodes:
         builder.add_node(node, call_model)

@@ -33,7 +33,7 @@ def served_card(app: Any) -> dict[str, Any]:
 
 def unnamed_graph() -> Any:
     return (
-        StateGraph(MessagesState)
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
         .add_node('n', lambda state: {})
         .add_edge(START, 'n')
         .add_edge('n', END)
