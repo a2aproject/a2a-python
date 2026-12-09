@@ -1269,11 +1269,11 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        message_updates: bool = False,
+        supports_message_updates: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only when `message_updates` is set,
+        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set,
         for clients on A2A 1.1 or later.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
@@ -1357,7 +1357,7 @@ class ActiveTask:
                         or isinstance(event, _Snapshot | _RejectedMarker)
                         or (
                             isinstance(event, TaskMessageUpdateEvent)
-                            and not message_updates
+                            and not supports_message_updates
                         )
                     ):
                         tapped_queue.task_done()
