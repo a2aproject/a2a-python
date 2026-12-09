@@ -48,9 +48,6 @@ include = ["src", "tests"]
 [[tool.ty.overrides]]
 include = ["tests/**"]
 
-[tool.ty.overrides.rules]
-invalid-argument-type = "warn"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
