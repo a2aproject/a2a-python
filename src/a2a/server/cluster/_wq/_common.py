@@ -52,6 +52,7 @@ class WorkItemKind(str, Enum):
 
     SEND = 'send'
     CANCEL = 'cancel'
+    LIVE = 'live'
 
 
 UNAVAILABLE_MESSAGE = 'The replica that owns the task did not answer in time.'
