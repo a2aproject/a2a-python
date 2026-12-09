@@ -1653,11 +1653,11 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        message_updates: bool = False,
+        supports_message_updates: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only when `message_updates` is set,
+        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set,
         for clients on A2A 1.1 or later.
 
         With `in_use`, the caller's `try_use` ends once the subscription is
@@ -1677,7 +1677,7 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
-            message_updates=message_updates,
+            supports_message_updates=supports_message_updates,
         )
         async with contextlib.aclosing(subscription):
             async for event in subscription:
@@ -1693,7 +1693,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        message_updates: bool = False,
+        supports_message_updates: bool = False,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
@@ -1714,7 +1714,7 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
-            message_updates: Whether to yield `TaskMessageUpdateEvent`.
+            supports_message_updates: Whether to yield `TaskMessageUpdateEvent`.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1735,7 +1735,7 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
-            message_updates=message_updates,
+            supports_message_updates=supports_message_updates,
             queue_behind_turn=queue_behind_turn,
         )
         try:
@@ -1754,7 +1754,7 @@ class ActiveTask:
         in_use: bool,
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
-        message_updates: bool,
+        supports_message_updates: bool,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
@@ -1847,7 +1847,7 @@ class ActiveTask:
                         or isinstance(event, _Snapshot | _RejectedMarker)
                         or (
                             isinstance(event, TaskMessageUpdateEvent)
-                            and not message_updates
+                            and not supports_message_updates
                         )
                     ):
                         tapped_queue.task_done()

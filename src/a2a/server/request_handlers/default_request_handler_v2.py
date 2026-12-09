@@ -119,7 +119,7 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.versions import supports_message_updates
+from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -663,7 +663,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         include_initial_task=False,
                         in_use=guard.take(),
                         on_turn_start=started.append,
-                        message_updates=supports_message_updates(
+                        supports_message_updates=version_supports_message_updates(
                             request_context.call_context.protocol_version
                         ),
                     )
@@ -1669,7 +1669,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             _turn_events(
                 subscription,
                 admission,
-                message_updates=supports_message_updates(
+                supports_message_updates=version_supports_message_updates(
                     context.protocol_version
                 ),
             )
@@ -1764,7 +1764,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         task, snapshot_version = await self._reload_non_terminal_task(
             task_id, context
         )
-        message_updates = supports_message_updates(context.protocol_version)
+        supports_message_updates = version_supports_message_updates(
+            context.protocol_version
+        )
 
         stream = self._event_stream
         if (
@@ -1787,7 +1789,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 async for event in self._tail_events(
                     resume_subscription,
                     current_generation=task.generation,
-                    message_updates=message_updates,
+                    supports_message_updates=supports_message_updates,
                 ):
                     yielded = True
                     yield event
@@ -1803,7 +1805,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 task_id, call_context=context, in_use=True
             )
             async for event in self._subscribe_with_guard(
-                active, message_updates=message_updates
+                active, supports_message_updates=supports_message_updates
             ):
                 yield event
             return
@@ -1814,7 +1816,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             yielded_any = False
             try:
                 async for event in self._subscribe_with_guard(
-                    local, message_updates=message_updates
+                    local, supports_message_updates=supports_message_updates
                 ):
                     yielded_any = True
                     yield event
@@ -1834,14 +1836,14 @@ class DefaultRequestHandlerV2(RequestHandler):
             yield event
 
     async def _subscribe_with_guard(
-        self, active_task: ActiveTask, *, message_updates: bool = False
+        self, active_task: ActiveTask, *, supports_message_updates: bool = False
     ) -> AsyncGenerator[TaskEvent, None]:
         guard = _UseGuard(active_task)
         try:
             async for event in active_task.subscribe(
                 include_initial_task=True,
                 in_use=guard.take(),
-                message_updates=message_updates,
+                supports_message_updates=supports_message_updates,
             ):
                 yield event
         finally:
@@ -1878,7 +1880,9 @@ class DefaultRequestHandlerV2(RequestHandler):
             subscription_gen,
             after=snapshot_version,
             current_generation=task.generation,
-            message_updates=supports_message_updates(context.protocol_version),
+            supports_message_updates=version_supports_message_updates(
+                context.protocol_version
+            ),
         ):
             yield event
 
@@ -1888,7 +1892,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         *,
         current_generation: int,
         after: TaskVersion | None = None,
-        message_updates: bool = False,
+        supports_message_updates: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
@@ -1898,7 +1902,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         already moved past when the subscription started is part of the
         replay and does not end it.
 
-        `TaskMessageUpdateEvent` is yielded only when `message_updates` is set.
+        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set.
         """
         async with aclosing(subscription):
             async for versioned in subscription:
@@ -1906,7 +1910,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     continue
                 if (
                     isinstance(versioned.event, TaskMessageUpdateEvent)
-                    and not message_updates
+                    and not supports_message_updates
                 ):
                     continue
                 event = cast(
@@ -2069,7 +2073,7 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
-    message_updates: bool = False,
+    supports_message_updates: bool = False,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
@@ -2086,7 +2090,7 @@ async def _turn_events(  # noqa: PLR0912
     known, nothing past it is yielded.
 
     When `live=False`, hides `TaskMessageUpdateEvent` unless
-    `message_updates` is set (clients on A2A 1.1+). When `live=True`, keeps
+    `supports_message_updates` is set (clients on A2A 1.1+). When `live=True`, keeps
     the same subscription open across turns until a terminal event or direct
     `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream `Task`
     snapshot is duplicated and no events between turns are dropped.
@@ -2132,7 +2136,7 @@ async def _turn_events(  # noqa: PLR0912
             last = versioned.version
             if (
                 not live
-                and not message_updates
+                and not supports_message_updates
                 and isinstance(versioned.event, TaskMessageUpdateEvent)
             ):
                 # Client message updates are not sent on 1.0 streams.
