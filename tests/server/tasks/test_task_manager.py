@@ -156,7 +156,7 @@ async def test_save_task_event_status_update(
     saved_task = call_args[0][0]
     assert saved_task.status.state == TaskState.TASK_STATE_WORKING
     assert call_args.kwargs['event'] is event
-    assert call_args.kwargs['prev'] is None
+    assert call_args.kwargs['prev'] is initial_task
     assert call_args.kwargs['prev_version'] == TaskVersion(1)
     assert call_args.kwargs['context'] is TEST_CONTEXT
 
@@ -186,7 +186,7 @@ async def test_save_task_event_artifact_update(
     assert len(saved_task.artifacts) == 1
     assert saved_task.artifacts[0].artifact_id == 'artifact-id'
     assert call_args.kwargs['event'] is event
-    assert call_args.kwargs['prev'] is None
+    assert call_args.kwargs['prev'] is initial_task
     assert call_args.kwargs['prev_version'] == TaskVersion(1)
     assert call_args.kwargs['context'] is TEST_CONTEXT
 

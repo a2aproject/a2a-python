@@ -1086,6 +1086,39 @@ async def test_get_0_3_task_detailed(
 
 
 @pytest.mark.asyncio
+async def test_get_0_3_task_keeps_generation(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """A legacy row keeps the generation the migration backfilled."""
+    task_id = 'legacy-generation-1'
+    context_user = ServerCallContext(user=SampleUser(user_name='legacy_user'))
+    legacy_task = types_v03.Task(
+        id=task_id,
+        context_id='legacy-ctx-1',
+        status=types_v03.TaskStatus(state=types_v03.TaskState.input_required),
+    )
+    async with db_store_parameterized.async_session_maker.begin() as session:
+        await session.execute(
+            insert(db_store_parameterized.task_model).values(
+                id=task_id,
+                context_id=legacy_task.context_id,
+                owner='legacy_user',
+                status=legacy_task.model_dump(mode='json')['status'],
+                kind='task',
+                generation=7,
+            )
+        )
+
+    retrieved = await db_store_parameterized.get(task_id, context_user)
+
+    assert retrieved is not None
+    assert retrieved.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert retrieved.task.generation == 7
+
+    await db_store_parameterized.delete(task_id, context_user)
+
+
+@pytest.mark.asyncio
 async def test_custom_conversion():
     engine = MagicMock()
     # Custom callables

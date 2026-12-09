@@ -25,7 +25,7 @@ except ImportError as e:
 
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
@@ -33,7 +33,7 @@ from a2a.server.models import (
 )
 from a2a.server.owner_resolver import OwnerResolver
 from a2a.server.tasks.version import TaskVersion
-from a2a.types.a2a_pb2 import StreamResponse
+from a2a.types.a2a_pb2 import Message, StreamResponse
 
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ def _as_int(version: TaskVersion) -> int:
     return value
 
 
-def stream_response_to_event(response: StreamResponse) -> Event:
+def stream_response_to_event(response: StreamResponse) -> StoredEvent:
     """Converts a `StreamResponse` proto back to an internal `Event`."""
     which = response.WhichOneof('payload')
     if which == 'task':
@@ -63,7 +63,23 @@ def stream_response_to_event(response: StreamResponse) -> Event:
         return response.status_update
     if which == 'artifact_update':
         return response.artifact_update
+    if which == 'message_update':
+        return response.message_update
     raise ValueError(f'StreamResponse has no known payload set: {which!r}')
+
+
+def _logged_event(event_data: bytes, generation: int | None) -> StoredEvent:
+    """Parses a logged event, taking the generation from its column.
+
+    Events logged before `generation` existed carry 0 in their payload; the
+    migration backfilled only the column.
+    """
+    response = StreamResponse()
+    response.ParseFromString(event_data)
+    event = stream_response_to_event(response)
+    if generation and not isinstance(event, Message) and not event.generation:
+        event.generation = generation
+    return event
 
 
 class DatabaseTaskEventStream(TaskEventStream):
@@ -175,6 +191,7 @@ class DatabaseTaskEventStream(TaskEventStream):
                         select(
                             self._event_model.seq,
                             self._event_model.task_version,
+                            self._event_model.generation,
                             self._event_model.event_data,
                         )
                         .where(and_(*conditions))
@@ -190,16 +207,13 @@ class DatabaseTaskEventStream(TaskEventStream):
                 await asyncio.sleep(self._poll_interval_s)
                 continue
 
-            for row in rows:
-                seq, task_version, event_data = row[0], row[1], row[2]
+            for seq, task_version, generation, event_data in rows:
                 cursor = seq
                 version = TaskVersion(task_version)
                 if not version.is_after(after):
                     continue
-                response = StreamResponse()
-                response.ParseFromString(event_data)
                 yield VersionedEvent(
-                    event=stream_response_to_event(response),
+                    event=_logged_event(event_data, generation),
                     version=version,
                 )
 

@@ -14,11 +14,8 @@ from a2a.server.tasks.task_store import (
 )
 from a2a.server.tasks.version import TaskVersion
 from a2a.types import a2a_pb2
-from a2a.types.a2a_pb2 import Task, TaskState
-from a2a.utils.constants import (
-    DEFAULT_LIST_TASKS_PAGE_SIZE,
-    TERMINAL_TASK_STATES,
-)
+from a2a.types.a2a_pb2 import Task
+from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
@@ -29,7 +26,7 @@ from a2a.utils.task import (
 
 if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import Event
+    from a2a.server.events.event_queue import StoredEvent
 
 
 logger = logging.getLogger(__name__)
@@ -107,7 +104,7 @@ class InMemoryTaskStore(TaskStore):
         self,
         task: Task,
         *,
-        event: Event | None = None,
+        event: StoredEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,
@@ -121,32 +118,17 @@ class InMemoryTaskStore(TaskStore):
         with self.lock:
             owner_entries = self._entries.get(owner)
             existing = owner_entries.get(task.id) if owner_entries else None
-            if task.status.state == TaskState.TASK_STATE_CANCELED:
-                if existing is None:
-                    if not prev_version.is_missing:
-                        raise ConcurrentTaskModificationError(task.id)
-                    new_version = 1
-                    stored_task = task_copy
-                else:
-                    if existing.task.status.state in TERMINAL_TASK_STATES:
-                        raise ConcurrentTaskModificationError(task.id)
-                    # Preserve concurrent history/artifact writes on the stored task.
-                    stored_task = _copy_task(existing.task)
-                    stored_task.status.CopyFrom(task_copy.status)
-                    new_version = existing.version + 1
-            elif prev_version.is_missing:
+            if prev_version.is_missing:
                 if existing is not None:
                     raise ConcurrentTaskModificationError(task.id)
                 new_version = 1
-                stored_task = task_copy
             else:
                 if existing is None or existing.version != expected:
                     raise ConcurrentTaskModificationError(task.id)
                 new_version = expected + 1
-                stored_task = task_copy
 
             self._entries.setdefault(owner, {})[task.id] = _Entry(
-                task=stored_task, version=new_version
+                task=task_copy, version=new_version
             )
             logger.debug(
                 'Task %s for owner %s saved at version %d.',
