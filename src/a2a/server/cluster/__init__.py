@@ -27,6 +27,7 @@ try:
     from a2a.server.cluster.database_task_store import (
         VersionedDatabaseTaskStore,
     )
+    from a2a.server.cluster.database_work_queue import DatabaseWorkQueue
 except ImportError as e:
     _original_error = e
     logger.debug(
@@ -53,12 +54,22 @@ except ImportError as e:
                 "installed. Install with 'pip install a2a-sdk[sql]'."
             ) from _original_error
 
+    class DatabaseWorkQueue:  # type: ignore[no-redef]
+        """Placeholder when database dependencies are not installed."""
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            raise ImportError(
+                'To use DatabaseWorkQueue, its dependencies must be '
+                "installed. Install with 'pip install a2a-sdk[sql]'."
+            ) from _original_error
+
 
 __all__ = [
     'CallContextCodec',
     'ClaimLostError',
     'ConcurrentTaskModificationError',
     'DatabaseTaskEventStream',
+    'DatabaseWorkQueue',
     'DefaultCallContextCodec',
     'ForwardedUser',
     'InMemoryWorkQueue',
