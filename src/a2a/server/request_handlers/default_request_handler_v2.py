@@ -862,14 +862,46 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise TaskNotFoundError
         task, snapshot_version = stored.task, stored.version
 
-        # A terminal task cannot be resubscribed to (nothing further to stream).
+        # A terminal task cannot be resubscribed to (nothing further to stream),
+        # including when `last_seen_generation` is set; a resuming client reads
+        # the final state with `GetTask`.
         if task.status.state in TERMINAL_TASK_STATES:
             raise UnsupportedOperationError(
                 message=f'Task {task_id} is in terminal state: '
                 f'{TaskState.Name(task.status.state)}'
             )
 
-        if self._event_stream is None:
+        stream = self._event_stream
+        if (
+            params.HasField('last_seen_generation')
+            and self._versioned_store.tracks_generations
+            and stream is not None
+            and stream.tracks_generations
+            and 0 < params.last_seen_generation <= task.generation
+        ):
+            # Resume: replay what followed the client's generation, with no
+            # snapshot first. Otherwise the stream opens with a snapshot,
+            # which the spec allows whenever the server cannot replay.
+            yielded = False
+            try:
+                resume_subscription = stream.subscribe_after_generation(
+                    task_id,
+                    after_generation=params.last_seen_generation,
+                    context=context,
+                )
+                async for event in self._tail_events(
+                    resume_subscription,
+                    current_generation=task.generation,
+                ):
+                    yielded = True
+                    yield event
+            except NotImplementedError:
+                if yielded:
+                    raise
+            else:
+                return
+
+        if stream is None:
             # Single-process mode
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, create_task_if_missing=False
@@ -879,7 +911,6 @@ class DefaultRequestHandlerV2(RequestHandler):
             return
 
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
-        stream = self._event_stream
         local = await self._active_task_registry.get(task_id)
         if local is not None:
             async for event in local.subscribe(include_initial_task=True):
@@ -902,21 +933,41 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> AsyncGenerator[Event, None]:
         """Serves a resubscription for a task running on another replica."""
         yield task
-
         if _stream_accepts_context(stream, 'subscribe'):
             # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            subscription_gen = stream.subscribe(
+            subscription = stream.subscribe(
                 task_id,
                 after=snapshot_version,
                 context=context,  # ty:ignore[unknown-argument]
             )
         else:
-            subscription_gen = stream.subscribe(task_id, after=snapshot_version)
+            subscription = stream.subscribe(task_id, after=snapshot_version)
+        async for event in self._tail_events(
+            subscription,
+            after=snapshot_version,
+            current_generation=task.generation,
+        ):
+            yield event
 
+    async def _tail_events(
+        self,
+        subscription: AsyncGenerator[VersionedEvent, None],
+        *,
+        current_generation: int,
+        after: TaskVersion | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Yields events from the shared stream until the task stops.
+
+        The stream ends on a Message, or on a status in a terminal or
+        interrupted state. When replaying by generation (`after` is `None`),
+        an interrupted state with a positive generation that the task had
+        already moved past when the subscription started is part of the
+        replay and does not end it.
+        """
         clear_generation = not self._versioned_store.tracks_generations
-        async with aclosing(subscription_gen) as subscription:
+        async with aclosing(subscription):
             async for versioned in subscription:
-                if not versioned.version.is_after(snapshot_version):
+                if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
                 if isinstance(event, TaskMessageUpdateEvent):
@@ -925,14 +976,19 @@ class DefaultRequestHandlerV2(RequestHandler):
                 if clear_generation and not isinstance(event, Message):
                     event.generation = 0
                 yield event
-                # Stop tailing once the stream ends: a Message, or a status
-                # update / Task in a terminal or interrupted state.
-                if isinstance(event, Message) or (
-                    isinstance(event, TaskStatusUpdateEvent | Task)
-                    and event.status.state
-                    in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
-                ):
+                if isinstance(event, Message):
                     return
+                if isinstance(event, TaskStatusUpdateEvent | Task):
+                    state = event.status.state
+                    if state in TERMINAL_TASK_STATES or (
+                        state in INTERRUPTED_TASK_STATES
+                        and (
+                            after is not None
+                            or event.generation == 0
+                            or event.generation >= current_generation
+                        )
+                    ):
+                        return
 
     @server_plugin_hooks('list_task_push_notification_configs')
     @validate_request_params
