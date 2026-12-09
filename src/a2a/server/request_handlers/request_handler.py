@@ -9,7 +9,7 @@ from typing import Any
 from google.protobuf.message import Message as ProtoMessage
 
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event, TaskEvent
+from a2a.server.events.event_queue import TaskEvent
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -118,7 +118,7 @@ class RequestHandler(ABC):
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event]:
+    ) -> AsyncGenerator[TaskEvent]:
         """Handles the 'message/stream' method (streaming).
 
         Sends a message to the agent and yields stream events as they are
@@ -196,7 +196,7 @@ class RequestHandler(ABC):
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event]:
+    ) -> AsyncGenerator[TaskEvent]:
         """Handles the 'SubscribeToTask' method.
 
         Allows a client to subscribe to a running streaming task's event stream.

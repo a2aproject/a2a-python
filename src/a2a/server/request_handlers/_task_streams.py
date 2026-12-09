@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     )
     from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event, TaskEvent
+    from a2a.server.events import TaskEvent
     from a2a.server.tasks.task_store import TaskStore
     from a2a.server.tasks.version import TaskVersion
 
@@ -96,7 +96,7 @@ class TaskStreams:
         context: ServerCallContext,
         *,
         last_seen_generation: int | None = None,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Serves `SubscribeToTask`: resume by generation, local fast path, or remote tail."""
         task, snapshot_version = await self.get_non_terminal(task_id, context)
 
@@ -154,7 +154,7 @@ class TaskStreams:
         task: Task,
         snapshot_version: TaskVersion,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Tails a task on another replica for 1.0 `SubscribeToTask` clients."""
         yield task
         async for event in self._tail_plain_events(
@@ -170,7 +170,7 @@ class TaskStreams:
         *,
         current_generation: int,
         after: TaskVersion | None = None,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Yields 1.0 events until a terminal or current interrupted state."""
         async with aclosing(subscription):
             async for versioned in subscription:
@@ -304,7 +304,7 @@ class TaskStreams:
 
 async def _subscribe_local_guarded(
     active_task: ActiveTask,
-) -> AsyncGenerator[Event, None]:
+) -> AsyncGenerator[TaskEvent, None]:
     in_use = True
     try:
         in_use = False

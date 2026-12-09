@@ -113,7 +113,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event, TaskEvent
+    from a2a.server.events import TaskEvent
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
@@ -985,7 +985,7 @@ class DefaultRequestHandler(RequestHandler):
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = await self._validate_send(params, context)
         # Read before the owner can write, so a forwarded turn is not missed.
         stored = await self.task_store.get(task_id, context)
@@ -1001,13 +1001,13 @@ class DefaultRequestHandler(RequestHandler):
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
-                    yield cast('Event', event)
+                    yield event
             return
 
         async for event in self._forwarded_events(
             task_id, snapshot_version, admission, params, context
         ):
-            yield cast('Event', event)
+            yield event
 
     async def _send_events(
         self,
@@ -1015,7 +1015,7 @@ class DefaultRequestHandler(RequestHandler):
         request_context: RequestContext,
         params: SendMessageRequest,
         guard: _UseGuard,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = cast('str', request_context.task_id)
 
         produced_event = False
@@ -1223,7 +1223,7 @@ class DefaultRequestHandler(RequestHandler):
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         last_seen = (
             params.last_seen_generation
             if params.HasField('last_seen_generation')

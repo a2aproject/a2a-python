@@ -41,7 +41,7 @@ import contextvars
 import logging
 import uuid
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.server.agent_execution._live_inbox import (
@@ -204,7 +204,7 @@ class ActiveTaskReleasedError(UnsupportedOperationError):
 
 def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
     status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-    status.timestamp.FromDatetime(datetime.now(timezone.utc))
+    status.timestamp.FromDatetime(datetime.now(UTC))
     return TaskStatusUpdateEvent(
         task_id=task.id, context_id=task.context_id, status=status
     )
@@ -306,7 +306,7 @@ class EventConsumer:
                 self.active_task._task_id, task_manager.context_id or ''
             )
             task.status.state = TaskState.TASK_STATE_FAILED
-            task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            task.status.timestamp.FromDatetime(datetime.now(UTC))
             await task_manager.save_task_event(task)
             await self.active_task._publish(task)
             await send_push_notification(
@@ -320,7 +320,7 @@ class EventConsumer:
         # last_updated.
         for _ in range(_MAX_APPEND_ATTEMPTS):
             status = TaskStatus(state=TaskState.TASK_STATE_FAILED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            status.timestamp.FromDatetime(datetime.now(UTC))
             handled_event = TaskStatusUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,
@@ -1265,7 +1265,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         tapped_queue, request_id = await self._attach(
@@ -1353,7 +1353,7 @@ class ActiveTask:
                         tapped_queue.task_done()
                         continue
                     try:
-                        yield cast('Event', event)
+                        yield cast('TaskEvent', event)
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
@@ -1628,7 +1628,7 @@ class ActiveTask:
                 return task
             await self._claim.ensure_active()
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            status.timestamp.FromDatetime(datetime.now(UTC))
             event = TaskStatusUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,
