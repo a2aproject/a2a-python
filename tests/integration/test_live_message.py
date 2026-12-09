@@ -608,10 +608,10 @@ async def test_errors_and_message_updates_reach_only_live_streams(
     assert not reader_b.errors()
     assert any(_update_for('finish')(e) for e in reader_a.events)
     assert any(_update_for('finish')(e) for e in reader_b.events)
-    assert not any(
-        e.HasField('error') or e.HasField('message_update')
-        for e in plain_events
-    )
+    # The client speaks A2A 1.1, so it gets message updates; live errors
+    # stay on the live stream.
+    assert not any(e.HasField('error') for e in plain_events)
+    assert any(_update_for('finish')(e) for e in plain_events)
     assert plain_events[-1].status_update.status.state == (
         TaskState.TASK_STATE_COMPLETED
     )
@@ -1765,7 +1765,7 @@ async def test_minimal_custom_request_handler_subclass_still_works() -> None:
 async def test_send_streaming_message_never_delivers_message_update_or_error(
     live: Server,
 ) -> None:
-    """SendStreamingMessage on the running replica never delivers messageUpdate or error payloads."""
+    """SendStreamingMessage on the running replica never delivers live error payloads."""
     streaming_events: list[StreamResponse] = []
     working = asyncio.Event()
 
@@ -1797,10 +1797,9 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
 
     await asyncio.wait_for(stream_task, TIMEOUT)
     assert streaming_events
-    assert not any(
-        e.HasField('message_update') or e.HasField('error')
-        for e in streaming_events
-    )
+    # The client speaks A2A 1.1, so it gets message updates; live errors
+    # stay on the live stream.
+    assert not any(e.HasField('error') for e in streaming_events)
     assert (
         streaming_events[-1].status_update.status.state
         == TaskState.TASK_STATE_INPUT_REQUIRED
