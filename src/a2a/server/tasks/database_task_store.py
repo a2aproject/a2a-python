@@ -241,6 +241,19 @@ class DatabaseTaskStore(TaskStore):
         }
         if self._has_generation_column:
             kwargs['generation'] = task.generation
+            kwargs['timeline'] = [
+                MessageToDict(entry) for entry in task.timeline
+            ]
+            kwargs['created_at'] = (
+                task.created_at.ToDatetime()
+                if task.HasField('created_at')
+                else None
+            )
+            kwargs['updated_at'] = (
+                task.updated_at.ToDatetime()
+                if task.HasField('updated_at')
+                else None
+            )
         return self._query_model(**kwargs)
 
     def _from_orm(self, task_model: TaskModel) -> Task:
@@ -276,6 +289,15 @@ class DatabaseTaskStore(TaskStore):
                     ParseDict(cast('dict[str, Any]', msg_dict), msg)
             if task_model.task_metadata:
                 task.metadata.update(task_model.task_metadata)
+            # Un-migrated tables have no timeline or timestamp columns.
+            for entry_dict in getattr(task_model, 'timeline', None) or []:
+                ParseDict(
+                    cast('dict[str, Any]', entry_dict), task.timeline.add()
+                )
+            if created_at := getattr(task_model, 'created_at', None):
+                task.created_at.FromDatetime(created_at)
+            if updated_at := getattr(task_model, 'updated_at', None):
+                task.updated_at.FromDatetime(updated_at)
             return task
 
         # Legacy conversion
