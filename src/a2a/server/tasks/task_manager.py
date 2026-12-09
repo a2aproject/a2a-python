@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from a2a.server.cluster.task_store import VersionedTaskStore
     from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import Event, StoredEvent
+    from a2a.server.events.event_queue import Event, TaskEvent
     from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
     from a2a.server.tasks.task_store import TaskStore
 
@@ -157,7 +157,7 @@ class TaskManager:
         # versioned store reports a real version.
         self._current_version: TaskVersion = TaskVersion.MISSING
         # Transient: the event currently being persisted, read by _save_task.
-        self._pending_event: StoredEvent | None = None
+        self._pending_event: TaskEvent | None = None
         self._plugins = (
             plugins if plugins is not None and plugins.has_task_hooks else None
         )
@@ -314,11 +314,20 @@ class TaskManager:
             self._pending_event = None
         return task
 
-    async def append_client_message(self, message: Message) -> Task:
+    async def append_client_message(
+        self,
+        message: Message,
+        *,
+        event: TaskMessageUpdateEvent | None = None,
+        deduplicate: bool = False,
+    ) -> Task:
         """Adds a client message to an existing task as one change.
 
-        The message is saved with a `TaskMessageUpdateEvent`, so it takes its
-        own generation, and the saved task is returned.
+        The message is saved with a `TaskMessageUpdateEvent` carrying the new
+        `generation` (stamping `event` in-place when passed), and the saved
+        task is returned. With `deduplicate`, a message whose non-empty
+        `message_id` is already in the history with the same role is not
+        saved again, and the current task is returned unchanged.
 
         Raises:
             ConcurrentTaskModificationError: If the task changed since it was
@@ -329,13 +338,27 @@ class TaskManager:
             raise InvalidParamsError(
                 message=f'Task {self.task_id} does not exist'
             )
+        if (
+            deduplicate
+            and message.message_id
+            and any(
+                m.message_id == message.message_id and m.role == message.role
+                for m in current.history
+            )
+        ):
+            return current
         task = Task()
         task.CopyFrom(current)
         self.update_with_message(message, task)
         self._current_task = current
-        self._pending_event = TaskMessageUpdateEvent(
-            task_id=task.id, context_id=task.context_id, message=message
+        update = (
+            event
+            if event is not None
+            else TaskMessageUpdateEvent(
+                task_id=task.id, context_id=task.context_id, message=message
+            )
         )
+        self._pending_event = update
         try:
             await self._save_task(task)
         finally:

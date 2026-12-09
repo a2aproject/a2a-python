@@ -311,3 +311,95 @@ def test_notify_ignores_a_waiter_whose_loop_closed() -> None:
     loop.run_until_complete(register())
     loop.close()
     notifier.notify('t-1')
+
+
+@pytest.mark.asyncio
+async def test_client_message_with_a_seen_id_is_saved_by_default() -> None:
+    tm = _manager()
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            history=[
+                _user_message('m-1'),
+                Message(
+                    message_id='agent-1',
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text='ask')],
+                ),
+                Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
+            ],
+        )
+    )
+    reused = _user_message('m-1')
+    agent_id = _user_message('agent-1')
+    no_id = Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])
+
+    for message in (reused, agent_id, no_id):
+        await tm.append_client_message(message)
+
+    task = await tm.get_task()
+    assert task is not None
+    assert list(task.history[-3:]) == [reused, agent_id, no_id]
+    assert task.generation == 4
+
+
+@pytest.mark.asyncio
+async def test_deduplicate_skips_only_a_seen_id_of_the_same_role() -> None:
+    tm = _manager()
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            history=[
+                _user_message('m-1'),
+                Message(
+                    message_id='agent-1',
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text='ask')],
+                ),
+                Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
+            ],
+        )
+    )
+
+    skipped = await tm.append_client_message(
+        _user_message('m-1'), deduplicate=True
+    )
+    assert skipped.generation == 1
+    assert len(skipped.history) == 3
+
+    agent_id = _user_message('agent-1')
+    no_id = Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])
+    await tm.append_client_message(agent_id, deduplicate=True)
+    task = await tm.append_client_message(no_id, deduplicate=True)
+
+    assert list(task.history[-2:]) == [agent_id, no_id]
+    assert task.generation == 3
+
+
+@pytest.mark.asyncio
+async def test_client_message_goes_through_update_with_message() -> None:
+    seen: list[str] = []
+
+    class TracingTaskManager(TaskManager):
+        def update_with_message(self, message: Message, task: Task) -> Task:
+            seen.append(message.message_id)
+            return super().update_with_message(message, task)
+
+    tm = TracingTaskManager(
+        task_store=InMemoryTaskStore(),
+        context=ServerCallContext(),
+        task_id='t-1',
+        context_id='c-1',
+        initial_message=None,
+    )
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+    task = await tm.append_client_message(_user_message('m-2'))
+
+    assert seen == ['m-2']
+    assert task.history[-1].message_id == 'm-2'
+    assert task.generation == 2

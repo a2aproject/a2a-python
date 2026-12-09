@@ -164,8 +164,11 @@ def test_stream_response_to_event_roundtrips_all_kinds() -> None:
     )
     status = status_event()
     artifact = TaskArtifactUpdateEvent(task_id='task-abc', context_id='ctx')
+    message_update = TaskMessageUpdateEvent(
+        task_id='task-abc', context_id='ctx', message=msg
+    )
 
-    for event in (task, msg, status, artifact):
+    for event in (task, msg, status, artifact, message_update):
         response = StreamResponse()
         # Round-trip through serialize to mimic DB storage.
         from a2a.utils.proto_utils import to_stream_response
