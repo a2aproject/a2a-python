@@ -1028,7 +1028,7 @@ async def test_new_instance_tracks_generations_after_column_added(
 def test_tracks_generations_after_alembic_upgrade(
     tmp_path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Running the real 7c2f4e91b0d3 Alembic migration enables generation tracking."""
+    """Running the real Alembic migrations (7c2f4e91b0d3 on) enables generation tracking."""
     pytest.importorskip('alembic', reason='Alembic required for migration test')
     import sqlite3
 
@@ -1112,7 +1112,7 @@ def test_tracks_generations_after_alembic_upgrade(
         patch('logging.config.fileConfig'),
         patch(
             'sys.argv',
-            ['a2a-db', '--database-url', async_url, 'upgrade', '7c2f4e91b0d3'],
+            ['a2a-db', '--database-url', async_url, 'upgrade', 'head'],
         ),
     ):
         run_migrations()
@@ -1437,11 +1437,13 @@ def test_legacy_task_model_matches_task_model_without_generation() -> None:
             server_default_spec,
         )
 
+    # Columns added by 7c2f4e91b0d3 and later migrations.
+    newer_columns = {'generation', 'timeline', 'created_at', 'updated_at'}
     task_mapper = class_mapper(TaskModel)
     expected_cols = {
         col.name: _column_spec(col)
         for col in task_mapper.local_table.columns
-        if col.name != 'generation'
+        if col.name not in newer_columns
     }
     legacy_model = _get_legacy_task_model('tasks')
     legacy_mapper = class_mapper(legacy_model)
@@ -1451,7 +1453,7 @@ def test_legacy_task_model_matches_task_model_without_generation() -> None:
     assert actual_cols == expected_cols
     assert {attr.key for attr in legacy_mapper.column_attrs} == {
         attr.key for attr in task_mapper.column_attrs
-    } - {'generation'}
+    } - newer_columns
 
 
 @pytest.mark.asyncio
