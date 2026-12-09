@@ -21,6 +21,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils.constants import INTERRUPTED_TASK_STATES, TERMINAL_TASK_STATES
 from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
 from a2a.utils.task import is_final_event
+from a2a.utils.versions import supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -99,6 +100,7 @@ class TaskStreams:
     ) -> AsyncGenerator[TaskEvent, None]:
         """Serves `SubscribeToTask`: resume by generation, local fast path, or remote tail."""
         task, snapshot_version = await self.get_non_terminal(task_id, context)
+        message_updates = supports_message_updates(context.protocol_version)
 
         stream = self._event_stream
         if (
@@ -115,6 +117,7 @@ class TaskStreams:
                     stream, task_id, last_seen_generation, context
                 ),
                 current_generation=task.generation,
+                message_updates=message_updates,
             ):
                 yield event
             return
@@ -123,7 +126,9 @@ class TaskStreams:
             active = await self._registry.get_or_create(
                 task_id, call_context=context
             )
-            async for event in _subscribe_local_guarded(active):
+            async for event in _subscribe_local_guarded(
+                active, message_updates=message_updates
+            ):
                 yield event
             return
 
@@ -131,7 +136,9 @@ class TaskStreams:
         if local is not None and local.try_use():
             yielded_any = False
             try:
-                async for event in _subscribe_local_guarded(local):
+                async for event in _subscribe_local_guarded(
+                    local, message_updates=message_updates
+                ):
                     yielded_any = True
                     yield event
             except (ActiveTaskReleasedError, UnsupportedOperationError):
@@ -155,12 +162,13 @@ class TaskStreams:
         snapshot_version: TaskVersion,
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Tails a task on another replica for 1.0 `SubscribeToTask` clients."""
+        """Tails a task on another replica for `SubscribeToTask` clients."""
         yield task
         async for event in self._tail_plain_events(
             self.subscribe_raw(task_id, snapshot_version, context),
             current_generation=task.generation,
             after=snapshot_version,
+            message_updates=supports_message_updates(context.protocol_version),
         ):
             yield event
 
@@ -170,14 +178,21 @@ class TaskStreams:
         *,
         current_generation: int,
         after: TaskVersion | None = None,
+        message_updates: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Yields 1.0 events until a terminal or current interrupted state."""
+        """Yields events until a terminal or current interrupted state.
+
+        `TaskMessageUpdateEvent` is yielded only when `message_updates` is set.
+        """
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
-                if isinstance(event, TaskMessageUpdateEvent):
+                if (
+                    isinstance(event, TaskMessageUpdateEvent)
+                    and not message_updates
+                ):
                     continue
                 yield event
                 if isinstance(event, Message):
@@ -304,12 +319,16 @@ class TaskStreams:
 
 async def _subscribe_local_guarded(
     active_task: ActiveTask,
+    *,
+    message_updates: bool = False,
 ) -> AsyncGenerator[TaskEvent, None]:
     in_use = True
     try:
         in_use = False
         async for event in active_task.subscribe(
-            include_initial_task=True, in_use=True
+            include_initial_task=True,
+            in_use=True,
+            message_updates=message_updates,
         ):
             yield event
     finally:

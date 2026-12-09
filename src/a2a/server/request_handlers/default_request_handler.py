@@ -99,6 +99,7 @@ from a2a.utils.task import (
     validate_page_size,
     validate_supported_send_fields,
 )
+from a2a.utils.versions import supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -1026,6 +1027,9 @@ class DefaultRequestHandler(RequestHandler):
                 include_initial_task=False,
                 in_use=guard.take(),
                 on_turn_start=started.append,
+                message_updates=supports_message_updates(
+                    request_context.call_context.protocol_version
+                ),
             ):
                 produced_event = True
                 # Do NOT break here as we rely on AgentExecutor to yield control.
@@ -1140,7 +1144,14 @@ class DefaultRequestHandler(RequestHandler):
             task_id, snapshot_version, context
         )
         async with aclosing(
-            _turn_events(subscription, admission, live=False)
+            _turn_events(
+                subscription,
+                admission,
+                live=False,
+                message_updates=supports_message_updates(
+                    context.protocol_version
+                ),
+            )
         ) as events:
             async for event in events:
                 if isinstance(event, Task):
@@ -1344,11 +1355,13 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
+    message_updates: bool = False,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
     When `live=False`, stops at the turn's `end_version` or an interrupted /
-    terminal state and hides `TaskMessageUpdateEvent`. When `live=True`, keeps
+    terminal state, and hides `TaskMessageUpdateEvent` unless
+    `message_updates` is set (clients on A2A 1.1+). When `live=True`, keeps
     the same subscription open across turns until a terminal event or direct
     `Message`, so no mid-stream `Task` snapshot is duplicated and no events
     between turns are dropped.
@@ -1388,7 +1401,11 @@ async def _turn_events(  # noqa: PLR0912
             if not versioned.version.is_after(start):
                 continue
             last = versioned.version
-            if not live and isinstance(versioned.event, TaskMessageUpdateEvent):
+            if (
+                not live
+                and not message_updates
+                and isinstance(versioned.event, TaskMessageUpdateEvent)
+            ):
                 continue
             yield versioned.event
             if _ends_stream(versioned.event, live=live):

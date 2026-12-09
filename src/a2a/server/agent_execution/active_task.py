@@ -127,7 +127,11 @@ def _included_in_snapshot(event: object, snapshot_generation: int) -> bool:
     return (
         snapshot_generation > 0
         and isinstance(
-            event, Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+            event,
+            Task
+            | TaskStatusUpdateEvent
+            | TaskArtifactUpdateEvent
+            | TaskMessageUpdateEvent,
         )
         and 0 < event.generation <= snapshot_generation
     )
@@ -1265,8 +1269,13 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
+        message_updates: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Creates a queue tap and yields events as they are produced."""
+        """Creates a queue tap and yields events as they are produced.
+
+        `TaskMessageUpdateEvent` is yielded only when `message_updates` is set,
+        for clients on A2A 1.1 or later.
+        """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=(request is None)
@@ -1343,9 +1352,13 @@ class ActiveTask:
                                 on_turn_start(event.version)
                         continue
                     # Live-stream payloads, which 1.0 clients do not know.
-                    if not own_turn_started or isinstance(
-                        event,
-                        _Snapshot | _RejectedMarker | TaskMessageUpdateEvent,
+                    if (
+                        not own_turn_started
+                        or isinstance(event, _Snapshot | _RejectedMarker)
+                        or (
+                            isinstance(event, TaskMessageUpdateEvent)
+                            and not message_updates
+                        )
                     ):
                         tapped_queue.task_done()
                         continue

@@ -219,7 +219,7 @@ async def test_resume_on_other_replica_replays_without_snapshot(
     # The client saw everything up to the first status of turn 1.
     events = cluster.b.on_subscribe_to_task(
         SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
-        ServerCallContext(),
+        ServerCallContext(protocol_version='1.0'),
     )
     received: list = []
 
