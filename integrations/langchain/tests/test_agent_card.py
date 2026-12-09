@@ -103,6 +103,7 @@ def test_full_agent_card_needs_neither() -> None:
     app = to_a2a(RunnableLambda(lambda _: 'x'), url=AGENT_URL, agent_card=card)
 
     assert served_card(app)['name'] == 'custom'
+    assert served_card(app)['description'] == 'A hand-written card'
 
 
 def test_agent_card_with_name_or_description_is_rejected() -> None:
