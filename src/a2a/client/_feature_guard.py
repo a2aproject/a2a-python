@@ -83,6 +83,11 @@ PUSH_PROTOCOL_VERSION = FeatureRule(
     ),
     min_version='1.1',
 )
+SEND_LIVE_MESSAGE = FeatureRule(
+    name='SendLiveMessage',
+    is_used=lambda _request: True,
+    min_version='1.1',
+)
 
 _SEND_MESSAGE_RULES = (
     IF_GENERATION_MATCH,
@@ -93,6 +98,7 @@ _SEND_MESSAGE_RULES = (
 DEFAULT_RULES: Mapping[str, Sequence[FeatureRule]] = {
     'send_message': _SEND_MESSAGE_RULES,
     'send_message_streaming': _SEND_MESSAGE_RULES,
+    'send_live_message': (SEND_LIVE_MESSAGE,),
     'get_task': (CURRENT_GENERATION,),
     'subscribe': (LAST_SEEN_GENERATION,),
     'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),

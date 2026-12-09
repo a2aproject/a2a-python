@@ -4,7 +4,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, MutableMapping
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 from typing_extensions import Self
@@ -31,6 +31,9 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import AsyncClient
 
+
+if TYPE_CHECKING:
+    from a2a.client.live_session import LiveSession
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +210,22 @@ class Client(ABC):
         """Resubscribes to a task's event stream."""
         return
         yield
+
+    async def send_live_message(
+        self,
+        request: SendMessageRequest | SubscribeToTaskRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> 'LiveSession':
+        """Opens a `SendLiveMessage` stream, bound to one task.
+
+        `request` is the first request: a message that starts or continues
+        a task, or a subscription to an existing task. More messages can be
+        sent on the returned session at any time.
+        """
+        raise NotImplementedError(
+            f'{type(self).__name__} does not support SendLiveMessage'
+        )
 
     @abstractmethod
     async def get_extended_agent_card(

@@ -9,6 +9,7 @@ This directory contains runnable examples demonstrating how to build and interac
 | `hello_world_agent.py` | **Server** | A2A agent server |
 | `cli.py` | **Client** | Interactive terminal client |
 | `agent_card_signing.py` | **Server + Client** | Signing and verifying an Agent Card |
+| `live_chat.py` | **Server + Client** | A chat you can interrupt, over `SendLiveMessage` |
 
 The samples are designed to work together out of the box: the agent listens on `http://127.0.0.1:41241`, which is the default URL used by the client.
 ---
@@ -84,3 +85,25 @@ uv run python samples/agent_card_signing.py verify --url http://127.0.0.1:41242
 ```
 
 Requires the `signing`, `encryption` and `fastapi` extras (`pip install 'a2a-sdk[signing,encryption,fastapi]'`); they are already present when working from a `uv sync` of this repo.
+
+---
+
+## `live_chat.py` — Live Chat
+
+A chat agent served over gRPC with `SendLiveMessage`, the bidirectional stream from A2A 1.1. The agent streams each reply word by word. Type while it talks and it stops mid-sentence to answer what you typed. Type `bye` to end the chat.
+
+Demonstrates:
+- Creating `DefaultRequestHandlerV2` with `live_input=True`, so input sent while a turn runs reaches the agent
+- Cutting a reply short with `context.inputs.interrupt_on_input()` and reading the new input with `context.inputs.pending()`
+- Closing the cut-off reply artifact so clients do not wait for more chunks
+- Keeping one stream open across turns: the task asks for input after each reply, and the next message starts a turn on the same stream
+- Sending messages with `client.send_live_message(...)` and `LiveSession.send()` while reading responses
+
+**Run:**
+
+```bash
+uv run python samples/live_chat.py serve
+# In another terminal:
+uv run python samples/live_chat.py chat
+```
+
