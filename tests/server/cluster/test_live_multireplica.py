@@ -1,0 +1,679 @@
+"""SendLiveMessage across two replicas sharing a database."""
+
+import asyncio
+import contextlib
+import warnings
+
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from pathlib import Path
+from typing import Literal, cast
+
+import pytest
+
+from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
+from a2a.server.cluster import (
+    DatabaseTaskEventStream,
+    DatabaseWorkQueue,
+    TaskVersion,
+    VersionedDatabaseTaskStore,
+    VersionedEvent,
+)
+from a2a.server.cluster.work_queue import InMemoryWorkQueue, WorkQueue
+from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
+from a2a.server.id_generator import IDGenerator, IDGeneratorContext
+from a2a.server.models import Base
+from a2a.server.request_handlers import DefaultRequestHandlerV2
+from a2a.server.tasks import TaskUpdater
+from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    StreamError,
+    StreamRequest,
+    SubscribeToTaskRequest,
+    Task,
+    TaskState,
+    TaskStatusUpdateEvent,
+)
+from a2a.utils.errors import UnsupportedOperationError
+from sqlalchemy import event as sa_event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+
+TIMEOUT = 15
+
+
+def _agent_card() -> AgentCard:
+    return AgentCard(
+        name='live-multireplica',
+        capabilities=AgentCapabilities(streaming=True),
+    )
+
+
+def _make_engine(dsn: str) -> AsyncEngine:
+    engine = create_async_engine(dsn)
+
+    @sa_event.listens_for(engine.sync_engine, 'connect')
+    def _sqlite_pragmas(dbapi_conn, _record) -> None:  # noqa: ANN001
+        cursor = dbapi_conn.cursor()
+        cursor.execute('PRAGMA journal_mode=WAL')
+        cursor.execute('PRAGMA busy_timeout=5000')
+        cursor.close()
+
+    return engine
+
+
+def _send(text_: str, task_id: str = '') -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id=f'm-{text_}',
+            task_id=task_id,
+            parts=[Part(text=text_)],
+        )
+    )
+
+
+class _FixedTaskId(IDGenerator):
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+
+    def generate(self, context: IDGeneratorContext) -> str:
+        return self.task_id
+
+
+class _GenerationStampingStream(DatabaseTaskEventStream):
+    """Reads events with a non-zero generation, as a tracking log would."""
+
+    async def subscribe(  # type: ignore[override]
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        async for versioned in super().subscribe(
+            task_id, after=after, context=context
+        ):
+            if not isinstance(versioned.event, Message):
+                versioned.event.generation = 7
+            yield versioned
+
+
+class _AskThenFinishAgent(AgentExecutor):
+    """Asks for input, and completes the task on 'finish'."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        text_ = context.get_user_input()
+        self.seen.append(text_)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        if text_ == 'finish':
+            await updater.complete()
+        else:
+            await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+async def _queued(
+    queue: 'asyncio.Queue[StreamRequest | None]',
+) -> AsyncIterator[StreamRequest]:
+    while (request := await queue.get()) is not None:
+        yield request
+
+
+async def _queued_list(
+    *requests: StreamRequest,
+) -> AsyncIterator[StreamRequest]:
+    for request in requests:
+        yield request
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_live_new_task_clears_generation_when_untracked(
+    tmp_path: Path,
+) -> None:
+    """A forwarded live new task reports generation 0 without the column."""
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "live.db"}'
+    task_id = 'forwarded-live-untracked'
+    engine_a = _make_engine(dsn)
+    engine_b = _make_engine(dsn)
+    try:
+        async with engine_a.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text('ALTER TABLE tasks DROP COLUMN generation'))
+        store_a = VersionedDatabaseTaskStore(
+            engine=engine_a, create_table=False
+        )
+        store_b = VersionedDatabaseTaskStore(
+            engine=engine_b, create_table=False
+        )
+        queue_a = DatabaseWorkQueue(
+            engine_a,
+            replica_name='live-untracked-a',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        queue_b = DatabaseWorkQueue(
+            engine_b,
+            replica_name='live-untracked-b',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        agent_a, agent_b = _AskThenFinishAgent(), _AskThenFinishAgent()
+        replica_a = DefaultRequestHandlerV2(
+            agent_executor=agent_a,
+            task_store=store_a,
+            agent_card=_agent_card(),
+            event_stream=DatabaseTaskEventStream(
+                engine=engine_a, create_table=False, poll_interval_s=0.02
+            ),
+            work_queue=queue_a,
+            live_input=True,
+        )
+        replica_b = DefaultRequestHandlerV2(
+            agent_executor=agent_b,
+            task_store=store_b,
+            agent_card=_agent_card(),
+            event_stream=_GenerationStampingStream(
+                engine=engine_b, create_table=False, poll_interval_s=0.02
+            ),
+            work_queue=queue_b,
+            request_context_builder=SimpleRequestContextBuilder(
+                task_id_generator=_FixedTaskId(task_id)
+            ),
+            live_input=True,
+        )
+        # Detects the missing column, as a server does at startup.
+        await store_b.initialize()
+        assert not store_b.tracks_generations
+        await queue_a.start()
+        await queue_b.start()
+        context = ServerCallContext()
+        # Replica A owns the new task, so replica B forwards the opening.
+        claim = await queue_a._claim_mgr.claim(  # noqa: SLF001
+            task_id,
+            queue_a._codec.encode(context),  # noqa: SLF001
+        )
+        assert claim is not None
+        requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        requests.put_nowait(StreamRequest(request=_send('start')))
+        events: list[object] = []
+
+        async def run() -> None:
+            async for event in replica_b.on_send_live_message(
+                _queued(requests), context
+            ):
+                events.append(event)
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state
+                    == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    requests.put_nowait(StreamRequest(request=_send('finish')))
+            requests.put_nowait(None)
+
+        try:
+            await asyncio.wait_for(run(), TIMEOUT)
+        finally:
+            with contextlib.suppress(Exception):
+                await claim.unreserve()
+            await replica_b.aclose()
+            await replica_a.aclose()
+
+        assert agent_a.seen == ['start', 'finish']
+        assert agent_b.seen == []
+        assert isinstance(events[0], Task)
+        assert events[0].id == task_id
+        assert (
+            events[-1].status.state  # type: ignore[attr-defined]
+            == TaskState.TASK_STATE_COMPLETED
+        )
+        assert [e.generation for e in events] == [0] * len(events)  # type: ignore[attr-defined]
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+
+class _HoldingAgent(AgentExecutor):
+    """Works until `gate` opens, then completes the task."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.holding = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        self.seen.append(context.get_user_input())
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        self.holding.set()
+        await self.gate.wait()
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+@contextlib.asynccontextmanager
+async def _replicas(
+    tmp_path: Path,
+    agent_a: AgentExecutor,
+    agent_b: AgentExecutor,
+    *,
+    work_queue: Literal['database', 'memory'] | None,
+    event_stream: bool = True,
+) -> AsyncIterator[tuple[DefaultRequestHandlerV2, DefaultRequestHandlerV2]]:
+    """Two live replicas sharing a SQLite database.
+
+    `work_queue` is a shared `DatabaseWorkQueue`, an `InMemoryWorkQueue`
+    passed by the caller, or None for the handler's own default queue.
+    """
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "replicas.db"}'
+    engines = [_make_engine(dsn), _make_engine(dsn)]
+    replicas: list[DefaultRequestHandlerV2] = []
+    try:
+        async with engines[0].begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        for name, engine, agent in zip(
+            'ab', engines, (agent_a, agent_b), strict=True
+        ):
+            queue: WorkQueue | None = None
+            if work_queue == 'database':
+                queue = DatabaseWorkQueue(
+                    engine,
+                    replica_name=f'live-{name}',
+                    create_table=False,
+                    poll_interval=0.02,
+                )
+            elif work_queue == 'memory':
+                queue = InMemoryWorkQueue()
+            with warnings.catch_warnings():
+                # Warns about a missing shared work queue or event stream.
+                warnings.simplefilter('ignore', UserWarning)
+                replica = DefaultRequestHandlerV2(
+                    agent_executor=agent,
+                    task_store=VersionedDatabaseTaskStore(
+                        engine=engine, create_table=False
+                    ),
+                    agent_card=_agent_card(),
+                    event_stream=(
+                        DatabaseTaskEventStream(
+                            engine=engine,
+                            create_table=False,
+                            poll_interval_s=0.02,
+                        )
+                        if event_stream
+                        else None
+                    ),
+                    work_queue=queue,
+                    live_input=True,
+                )
+            replicas.append(replica)
+            if isinstance(queue, DatabaseWorkQueue):
+                await queue.start()
+        yield replicas[0], replicas[1]
+    finally:
+        for replica in reversed(replicas):
+            await replica.aclose()
+        for engine in engines:
+            await engine.dispose()
+
+
+class _LiveCall:
+    """One live stream, read in the background."""
+
+    def __init__(
+        self,
+        handler: DefaultRequestHandlerV2,
+        first: StreamRequest,
+        context: ServerCallContext,
+    ) -> None:
+        self.events: list[object] = []
+        self.requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        self.requests.put_nowait(first)
+        self._changed = asyncio.Event()
+        self.task = asyncio.create_task(self._read(handler, context))
+
+    async def _read(
+        self, handler: DefaultRequestHandlerV2, context: ServerCallContext
+    ) -> None:
+        try:
+            async for event in handler.on_send_live_message(
+                _queued(self.requests), context
+            ):
+                self.events.append(event)
+                self._changed.set()
+        finally:
+            self._changed.set()
+
+    async def until(self, check: Callable[[object], bool]) -> object:
+        async def wait() -> object:
+            seen = 0
+            while True:
+                for event in self.events[seen:]:
+                    if check(event):
+                        return event
+                seen = len(self.events)
+                if self.task.done():
+                    await self.task
+                    raise AssertionError(f'stream ended: {self.events}')
+                self._changed.clear()
+                await self._changed.wait()
+
+        return await asyncio.wait_for(wait(), TIMEOUT)
+
+    async def close(self) -> None:
+        self.requests.put_nowait(None)
+        if not self.task.done():
+            self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+def _is_task(event: object) -> bool:
+    return isinstance(event, Task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_live_opening_declined_by_a_task_ending_fails_the_call(
+    tmp_path: Path,
+) -> None:
+    """A forwarded opening message the task ended before taking fails the call."""
+    agent_a, agent_b = _HoldingAgent(), _HoldingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner = _LiveCall(
+            replica_a, StreamRequest(request=_send('start')), context
+        )
+        late: asyncio.Task[None] | None = None
+        try:
+            task_id = cast('Task', await owner.until(_is_task)).id
+            await asyncio.wait_for(agent_a.holding.wait(), TIMEOUT)
+            active = await replica_a._active_task_registry.get(task_id)  # noqa: SLF001
+            assert active is not None
+            admit_input = active.admit_input
+            admitting = asyncio.Event()
+            admit_gate = asyncio.Event()
+
+            async def gated_admit_input(queued):  # noqa: ANN001, ANN202
+                if queued.input.message.message_id == 'm-late':
+                    admitting.set()
+                    await admit_gate.wait()
+                return await admit_input(queued)
+
+            active.admit_input = gated_admit_input  # type: ignore[method-assign]
+
+            async def open_late() -> None:
+                async for _ in replica_b.on_send_live_message(
+                    _queued_list(StreamRequest(request=_send('late', task_id))),
+                    context,
+                ):
+                    pass
+
+            late = asyncio.create_task(open_late())
+            await asyncio.wait_for(admitting.wait(), TIMEOUT)
+            # The task completes after replica B validated the opening.
+            agent_a.gate.set()
+            await asyncio.wait_for(owner.task, TIMEOUT)
+            await asyncio.wait_for(active._is_finished.wait(), TIMEOUT)  # noqa: SLF001
+            admit_gate.set()
+
+            with pytest.raises(UnsupportedOperationError):
+                await asyncio.wait_for(late, TIMEOUT)
+            assert agent_a.seen == ['start']
+            assert agent_b.seen == []
+        finally:
+            agent_a.gate.set()
+            await owner.close()
+            if late is not None:
+                late.cancel()
+                await asyncio.gather(late, return_exceptions=True)
+
+
+class _ReadingAgent(AgentExecutor):
+    """'ask' asks for input, 'finish' completes, 'read' reads until 'done'."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.reading = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        text_ = context.get_user_input()
+        self.seen.append(text_)
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        if text_ == 'ask':
+            await updater.requires_input()
+            return
+        await updater.start_work()
+        if text_ == 'read':
+            self.reading.set()
+            async for item in context.inputs:
+                got = item.message.parts[0].text
+                self.seen.append(got)
+                if got == 'done':
+                    break
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+def _has_state(state: TaskState.ValueType) -> Callable[[object], bool]:
+    def check(event: object) -> bool:
+        return (
+            isinstance(event, TaskStatusUpdateEvent)
+            and event.status.state == state
+        ) or (isinstance(event, Task) and event.status.state == state)
+
+    return check
+
+
+async def _working_on_a(
+    replica_a: DefaultRequestHandlerV2,
+    agent_a: _ReadingAgent,
+    context: ServerCallContext,
+) -> tuple[_LiveCall, str]:
+    """Starts a task that keeps working on replica A until it reads 'done'."""
+    owner = _LiveCall(replica_a, StreamRequest(request=_send('read')), context)
+    task_id = cast('Task', await owner.until(_is_task)).id
+    await asyncio.wait_for(agent_a.reading.wait(), TIMEOUT)
+    return owner, task_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_opening_for_a_task_working_on_another_replica_fails(
+    tmp_path: Path,
+) -> None:
+    """Without a shared work queue, a live opening cannot reach the owner."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue=None) as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        try:
+            with pytest.raises(
+                UnsupportedOperationError, match='DatabaseWorkQueue'
+            ):
+                async for _ in replica_b.on_send_live_message(
+                    _queued_list(StreamRequest(request=_send('done', task_id))),
+                    context,
+                ):
+                    pass
+            assert agent_b.seen == []
+            assert await replica_b._active_task_registry.get(task_id) is None  # noqa: SLF001
+
+            owner.requests.put_nowait(StreamRequest(request=_send('done')))
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', 'done']
+            assert agent_b.seen == []
+        finally:
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_followup_for_a_task_working_on_another_replica_fails(
+    tmp_path: Path,
+) -> None:
+    """The follow-up gets a StreamError and the stream keeps the task's events."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue=None) as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        watcher = _LiveCall(
+            replica_b,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+            context,
+        )
+        plain: list[object] = []
+
+        async def subscribe_plainly() -> None:
+            async for event in replica_b.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task_id), context
+            ):
+                plain.append(event)
+
+        plain_task: asyncio.Task[None] | None = None
+        try:
+            await watcher.until(_is_task)
+            plain_task = asyncio.create_task(subscribe_plainly())
+            watcher.requests.put_nowait(
+                StreamRequest(request=_send('done', task_id))
+            )
+            error = cast(
+                'StreamError',
+                await watcher.until(lambda e: isinstance(e, StreamError)),
+            )
+            assert error.code == 'FAILED_PRECONDITION'
+            assert error.reference_id == 'm-done'
+            assert 'DatabaseWorkQueue' in error.message
+            assert agent_b.seen == []
+
+            owner.requests.put_nowait(StreamRequest(request=_send('done')))
+            await watcher.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            await asyncio.wait_for(watcher.task, TIMEOUT)
+            await asyncio.wait_for(plain_task, TIMEOUT)
+            assert _has_state(TaskState.TASK_STATE_COMPLETED)(plain[-1])
+            assert agent_a.seen == ['read', 'done']
+            assert agent_b.seen == []
+        finally:
+            await watcher.close()
+            await owner.close()
+            if plain_task is not None and not plain_task.done():
+                plain_task.cancel()
+                await asyncio.gather(plain_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_opening_resumes_a_parked_task_without_a_shared_queue(
+    tmp_path: Path,
+) -> None:
+    """A task waiting for input runs its next turn on the replica asked."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue=None) as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        task = await replica_a.on_message_send(_send('ask'), context)
+        assert isinstance(task, Task)
+        assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        call = _LiveCall(
+            replica_b, StreamRequest(request=_send('finish', task.id)), context
+        )
+        try:
+            await call.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            await asyncio.wait_for(call.task, TIMEOUT)
+            assert agent_a.seen == ['ask']
+            assert agent_b.seen == ['finish']
+        finally:
+            await call.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ('work_queue', 'event_stream'),
+    [
+        pytest.param('memory', True, id='caller_work_queue'),
+        pytest.param(None, False, id='no_event_stream'),
+    ],
+)
+async def test_live_opening_for_a_working_task_is_taken_locally(
+    tmp_path: Path,
+    work_queue: Literal['memory'] | None,
+    event_stream: bool,
+) -> None:
+    """With a caller's work queue or no event stream, nothing is rejected."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(
+        tmp_path,
+        agent_a,
+        agent_b,
+        work_queue=work_queue,
+        event_stream=event_stream,
+    ) as (replica_a, replica_b):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        call = _LiveCall(
+            replica_b, StreamRequest(request=_send('finish', task_id)), context
+        )
+        try:
+            await call.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_b.seen == ['finish']
+        finally:
+            await call.close()
+            owner.requests.put_nowait(StreamRequest(request=_send('done')))
+            await owner.close()
