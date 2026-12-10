@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
 
-from a2a.client._feature_guard import FeatureGuard
+from a2a.client._feature_guard import ClientFeatureGuard
 from a2a.client.client import (
     Client,
     ClientCallContext,
@@ -74,7 +74,7 @@ class BaseClient(Client):
         self._transport = transport
         self._interface = interface
         self._plugins = plugins if plugins is not None else get_global()
-        self._feature_guard = FeatureGuard(protocol_version)
+        self._feature_guard = ClientFeatureGuard(protocol_version)
 
     async def send_message(
         self,

@@ -10,18 +10,18 @@ from __future__ import annotations
 from contextlib import aclosing
 from typing import TYPE_CHECKING
 
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution.active_task import ActiveTaskReleasedError
 from a2a.types.a2a_pb2 import (
     Message,
     Task,
-    TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import INTERRUPTED_TASK_STATES, TERMINAL_TASK_STATES
 from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
-from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -172,27 +172,21 @@ class TaskStreams:
         subscription: AsyncGenerator[VersionedEvent, None],
         *,
         current_generation: int,
+        context: ServerCallContext,
         after: TaskVersion | None = None,
-        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events until a terminal or current interrupted state.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`.
+        Payloads newer than the client's protocol version in `context` are
+        withheld.
         """
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
-        )
+        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
-                if (
-                    isinstance(event, TaskMessageUpdateEvent)
-                    and not supports_message_updates
-                ):
+                if not guard.allows(MESSAGE_UPDATE, event):
                     continue
                 yield event
                 if isinstance(event, Message):
