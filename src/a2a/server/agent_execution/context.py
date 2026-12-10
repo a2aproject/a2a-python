@@ -3,6 +3,7 @@ from typing import Any
 from google.protobuf import json_format
 
 from a2a.helpers.proto_helpers import get_message_text
+from a2a.server.agent_execution.inputs import TaskInputs
 from a2a.server.context import ServerCallContext
 from a2a.server.id_generator import (
     IDGenerator,
@@ -67,6 +68,7 @@ class RequestContext:
         self._context_id_generator = (
             context_id_generator if context_id_generator else UUIDGenerator()
         )
+        self._inputs = TaskInputs(closed=True)
         # If the task id and context id were provided, make sure they
         # match the request. Otherwise, create them
         if self._params:
@@ -114,6 +116,14 @@ class RequestContext:
     def message(self) -> Message | None:
         """The incoming `Message` object from the request, if available."""
         return self._params.message if self._params else None
+
+    @property
+    def inputs(self) -> TaskInputs:
+        """Client input sent on a live stream while this turn runs."""
+        return self._inputs
+
+    def _set_inputs(self, inputs: TaskInputs) -> None:
+        self._inputs = inputs
 
     @property
     def related_tasks(self) -> list[Task]:
