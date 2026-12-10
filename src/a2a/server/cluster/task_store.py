@@ -63,7 +63,9 @@ class VersionedTaskStore(ABC):
             prev_version: The version `task` was derived from. Implementations
                 MUST raise `ConcurrentTaskModificationError` if the currently
                 stored version differs. `TaskVersion.MISSING` marks a first
-                write.
+                write. Any write on top of a terminal stored task MUST raise
+                `ConcurrentTaskModificationError`, even when `prev_version`
+                matches: a terminal state is final.
             context: The server call context (used to resolve the owner).
 
         Returns:

@@ -142,3 +142,49 @@ def test_cli_owner_with_downgrade_error(
             # argparse calls sys.exit on error
             with pytest.raises(SystemExit):
                 run_migrations()
+
+
+_NEW_TABLE_OPTIONS = {
+    'task_events_table': ('--task-events-table', 'my_events'),
+    'replicas_table': ('--replicas-table', 'my_replicas'),
+    'task_claims_table': ('--task-claims-table', 'my_claims'),
+    'work_items_table': ('--work-items-table', 'my_items'),
+}
+
+
+@pytest.mark.parametrize('position', ['global', 'upgrade', 'downgrade'])
+def test_cli_cluster_table_flags(
+    mock_alembic_command, mock_alembic_config, position
+):
+    flags = [
+        part
+        for flag, value in _NEW_TABLE_OPTIONS.values()
+        for part in (flag, value)
+    ]
+    if position == 'global':
+        test_args = ['a2a-db', *flags, 'upgrade', 'head']
+    else:
+        test_args = ['a2a-db', position, 'head', *flags]
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    set_main_option = mock_alembic_config.return_value.set_main_option
+    for option, (_, value) in _NEW_TABLE_OPTIONS.items():
+        set_main_option.assert_any_call(option, value)
+
+
+def test_cli_cluster_table_flags_are_optional(
+    mock_alembic_command, mock_alembic_config
+):
+    test_args = ['a2a-db', 'upgrade', 'head', '--tasks-table', 'my_tasks']
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    set_options = {
+        call.args[0]
+        for call in mock_alembic_config.return_value.set_main_option.mock_calls
+    }
+    assert 'tasks_table' in set_options
+    assert not set_options & set(_NEW_TABLE_OPTIONS)

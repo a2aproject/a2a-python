@@ -12,8 +12,9 @@ work regardless of which replica a request lands on — no sticky routing needed
   updates.
 - **Shared event stream** (`DatabaseTaskEventStream`) — a subscription on one replica
   streams events produced by an agent running on another.
-- **Cancel via CAS** — a cancel on replica C stops an agent running on replica A
-  (A's next save fails the compare-and-swap and aborts).
+- **Single-owner work queue** (`DatabaseWorkQueue`) — routes follow-up messages and
+  cancellations to the replica owning the task, and fails abandoned turns if an
+  owning replica crashes.
 
 ## Requirements
 
@@ -43,7 +44,7 @@ python -m samples.clustermode.exercise --host 127.0.0.1 --ports 41241,41242,4124
 Expected output ends with:
 
 ```
-OK: one task was started, observed, and cancelled across three different replicas.
+OK: one task was started on replica 0, observed on replica 1, and cancelled from another replica -- consistently.
 ```
 
 ## Files
@@ -57,18 +58,23 @@ OK: one task was started, observed, and cancelled across three different replica
 
 ## How it maps to the API
 
-Every replica builds its handler the same way — the only multi-server-specific
-part is passing a shared `event_stream` and a shared `VersionedTaskStore`:
+Every replica builds its handler the same way — passing a shared
+`VersionedTaskStore`, `event_stream`, and `work_queue` — and then starts the
+queue during server startup:
 
 ```python
+queue = DatabaseWorkQueue(engine, replica_name='replica-0', create_table=False)
 handler = DefaultRequestHandler(
     agent_executor=SlowEchoAgent(...),
-    task_store=VersionedDatabaseTaskStore(engine=..., create_table=False),
+    task_store=VersionedDatabaseTaskStore(engine=engine, create_table=False),
     agent_card=agent_card,
-    event_stream=DatabaseTaskEventStream(engine=..., create_table=False),
+    event_stream=DatabaseTaskEventStream(engine=engine, create_table=False),
+    work_queue=queue,
 )
+await queue.start()  # after the handler has registered as the queue's worker
 ```
 
-Omit `event_stream` (and use a plain `InMemoryTaskStore`) and you get the ordinary
-single-process behaviour — the multi-server path is fully opt-in.
-```
+Note: SQLite WAL mode is enabled by default for the local demo, while
+PostgreSQL or MySQL is recommended for production deployments. Omit
+`event_stream` and `work_queue` (and use a plain `InMemoryTaskStore`) for
+ordinary single-process behaviour.

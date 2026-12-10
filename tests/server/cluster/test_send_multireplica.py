@@ -9,18 +9,20 @@ from a2a.utils.errors import InternalError
 from .conftest import (
     CompletingAgent,
     InputRequiredThenCompleteAgent,
+    ReplicaBuilder,
     VersionedInMemoryTaskStore,
     build_send_request,
-    make_replica,
 )
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_single_send_completes_on_shared_store(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
-    handler = make_replica(shared_store, shared_stream, CompletingAgent())
+    handler = await replica_builder(
+        shared_store, shared_stream, CompletingAgent()
+    )
     try:
         result = await handler.on_message_send(
             build_send_request('hi'), context
@@ -38,7 +40,7 @@ async def test_single_send_completes_on_shared_store(
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
 async def test_multiturn_input_required_across_replicas(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
     """turn 1 -> replica A, turn 2 -> replica B, turn 3 -> replica A.
 
@@ -47,8 +49,8 @@ async def test_multiturn_input_required_across_replicas(
     CAS, A re-reads and the task advances correctly.
     """
     agent = InputRequiredThenCompleteAgent()
-    replica_a = make_replica(shared_store, shared_stream, agent)
-    replica_b = make_replica(shared_store, shared_stream, agent)
+    replica_a = await replica_builder(shared_store, shared_stream, agent)
+    replica_b = await replica_builder(shared_store, shared_stream, agent)
     try:
         # Turn 1 on A: creates task, asks for input.
         r1 = await replica_a.on_message_send(
@@ -90,10 +92,13 @@ async def test_multiturn_input_required_across_replicas(
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_stale_version_save_raises_conflict_directly(
-    shared_store, shared_stream, context
+    shared_store, shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
     """The store-level CAS that underpins the handler fix."""
-    handler = make_replica(shared_store, shared_stream, CompletingAgent())
+    # A non-terminal task, so only the version check can reject the save.
+    handler = await replica_builder(
+        shared_store, shared_stream, InputRequiredThenCompleteAgent()
+    )
     try:
         result = await handler.on_message_send(
             build_send_request('hi'), context
@@ -131,12 +136,12 @@ class _ContendedStore(VersionedInMemoryTaskStore):
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_follow_up_that_keeps_conflicting_fails_with_a2a_error(
-    shared_stream, context
+    shared_stream, context, replica_builder: ReplicaBuilder
 ) -> None:
     """When the retry after a conflict conflicts again, the request fails
     with an A2A error instead of hanging, and the stored task is kept."""
     store = _ContendedStore()
-    handler = make_replica(
+    handler = await replica_builder(
         store, shared_stream, InputRequiredThenCompleteAgent()
     )
     try:
