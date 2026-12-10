@@ -36,7 +36,6 @@ from a2a.server.routes import (
     create_jsonrpc_routes,
     create_rest_routes,
 )
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers import DefaultRequestHandler, GrpcHandler
 from a2a.server.tasks import (
     TaskUpdater,
@@ -754,7 +753,6 @@ async def main_async(http_port: int, grpc_port: int) -> None:
         agent_executor=V10AgentExecutor(),
         agent_card=agent_card,
         task_store=task_store,
-        queue_manager=InMemoryQueueManager(),
         push_config_store=push_config_store,
         push_sender=push_sender,
         extended_agent_card=agent_card,

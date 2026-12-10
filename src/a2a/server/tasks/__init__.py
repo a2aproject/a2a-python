@@ -16,7 +16,6 @@ from a2a.server.tasks.push_notification_sender import (
     PushNotificationEvent,
     PushNotificationSender,
 )
-from a2a.server.tasks.result_aggregator import ResultAggregator
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.server.tasks.task_store import TaskStore
 from a2a.server.tasks.task_updater import TaskUpdater
@@ -77,7 +76,6 @@ __all__ = [
     'PushNotificationConfigStore',
     'PushNotificationEvent',
     'PushNotificationSender',
-    'ResultAggregator',
     'TaskManager',
     'TaskStore',
     'TaskUpdater',

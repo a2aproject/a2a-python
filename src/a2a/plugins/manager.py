@@ -312,7 +312,7 @@ _global_manager: PluginManager = SequentialPluginManager()
 def set_global(manager: PluginManager) -> None:
     """Sets the manager used by handlers, clients and push senders created afterwards.
 
-    `DefaultRequestHandlerV2`, clients and `BasePushNotificationSender`
+    `DefaultRequestHandler`, clients and `BasePushNotificationSender`
     capture the manager when they are constructed, so call this once at
     startup, before creating them.
     """

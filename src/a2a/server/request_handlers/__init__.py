@@ -3,10 +3,7 @@
 import logging
 
 from a2a.server.request_handlers.default_request_handler import (
-    LegacyRequestHandler,
-)
-from a2a.server.request_handlers.default_request_handler_v2 import (
-    DefaultRequestHandlerV2,
+    DefaultRequestHandler,
 )
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
@@ -42,16 +39,30 @@ except ImportError as e:
                 'You can install them with \'pip install "a2a-sdk[grpc]"\''
             ) from _original_error
 
+    class GrpcServerCallContextBuilder:
+        """Placeholder for GrpcServerCallContextBuilder when gRPC dependencies are not installed."""
 
-DefaultRequestHandler = DefaultRequestHandlerV2
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                'To use GrpcServerCallContextBuilder, gRPC dependencies must be installed. '
+                'You can install them with \'pip install "a2a-sdk[grpc]"\''
+            ) from _original_error
+
+    class DefaultGrpcServerCallContextBuilder:
+        """Placeholder for DefaultGrpcServerCallContextBuilder when gRPC dependencies are not installed."""
+
+        def __init__(self, *args, **kwargs):
+            raise ImportError(
+                'To use DefaultGrpcServerCallContextBuilder, gRPC dependencies must be installed. '
+                'You can install them with \'pip install "a2a-sdk[grpc]"\''
+            ) from _original_error
+
 
 __all__ = [
     'DefaultGrpcServerCallContextBuilder',
     'DefaultRequestHandler',
-    'DefaultRequestHandlerV2',
     'GrpcHandler',
     'GrpcServerCallContextBuilder',
-    'LegacyRequestHandler',
     'RequestHandler',
     'build_error_response',
     'prepare_response_object',

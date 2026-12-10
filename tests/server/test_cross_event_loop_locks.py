@@ -8,10 +8,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
-from a2a.server.request_handlers.default_request_handler import (
-    LegacyRequestHandler,
-)
 from a2a.server.tasks.inmemory_push_notification_config_store import (
     InMemoryPushNotificationConfigStore,
 )
@@ -58,12 +54,6 @@ def two_loops():
 # --- deterministic invariant: the guard is a threading lock, not asyncio ---
 
 
-def test_queue_manager_lock_is_threading_lock() -> None:
-    manager = InMemoryQueueManager()
-    assert not isinstance(manager._lock, asyncio.Lock)
-    assert isinstance(manager._lock, _RLOCK_TYPE)
-
-
 def test_active_task_registry_lock_is_threading_lock() -> None:
     registry = ActiveTaskRegistry(
         agent_executor=MagicMock(), task_store=MagicMock()
@@ -84,29 +74,7 @@ def test_push_config_store_lock_is_threading_lock() -> None:
     assert isinstance(store.lock, _RLOCK_TYPE)
 
 
-def test_request_handler_running_agents_lock_is_threading_lock() -> None:
-    handler = LegacyRequestHandler(MagicMock(), MagicMock(), MagicMock())
-    assert not isinstance(handler._running_agents_lock, asyncio.Lock)
-    assert isinstance(handler._running_agents_lock, _RLOCK_TYPE)
-
-
 # --- functional: the real objects work when driven from two event loops ---
-
-
-def test_queue_manager_across_event_loops(two_loops) -> None:
-    loop_a, loop_b = two_loops
-    manager = InMemoryQueueManager()
-
-    # Task 1 is created on loop A (the first loop to touch the manager's guard).
-    loop_a.run(manager.create_or_tap('task-1'))
-
-    # Task 2 is created on loop B, and task 1 is tapped/closed from loop B --
-    # exercising the shared guard from a different loop than created it.
-    assert loop_b.run(manager.create_or_tap('task-2')) is not None
-    assert loop_b.run(manager.tap('task-1')) is not None
-    assert loop_a.run(manager.get('task-2')) is not None
-    loop_b.run(manager.close('task-1'))
-    assert loop_a.run(manager.get('task-1')) is None
 
 
 def test_push_config_store_across_event_loops(two_loops) -> None:
@@ -117,18 +85,6 @@ def test_push_config_store_across_event_loops(two_loops) -> None:
     # guard directly from each loop.
     assert loop_a.run(store.get_info_for_dispatch('task-1')) == []
     assert loop_b.run(store.get_info_for_dispatch('task-1')) == []
-
-
-def test_queue_manager_interleaved_across_loops(two_loops) -> None:
-    loop_a, loop_b = two_loops
-    manager = InMemoryQueueManager()
-    for i in range(10):
-        loop = loop_a if i % 2 == 0 else loop_b
-        loop.run(manager.create_or_tap(f'task-{i}'))
-    for i in range(10):
-        # Read each task from the opposite loop that created it.
-        loop = loop_b if i % 2 == 0 else loop_a
-        assert loop.run(manager.get(f'task-{i}')) is not None
 
 
 # --- contended acquisition across loops (deterministic; the discriminator) ---
@@ -170,10 +126,6 @@ def _acquire_release(lock) -> None:
     lock.release()
 
 
-def test_queue_manager_lock_contended_across_loops(two_loops) -> None:
-    _contended_acquire(InMemoryQueueManager()._lock, two_loops)
-
-
 def test_task_store_lock_contended_across_loops(two_loops) -> None:
     _contended_acquire(_InMemoryTaskStoreImpl().lock, two_loops)
 
@@ -185,7 +137,7 @@ def test_active_task_registry_lock_contended_across_loops(two_loops) -> None:
     _contended_acquire(registry._lock, two_loops)
 
 
-# --- end-to-end: on_message_send driven from two loops through v2 handler ---
+# --- end-to-end: on_message_send driven from two loops through handler ---
 
 
 def test_on_message_send_across_event_loops(two_loops) -> None:
@@ -197,9 +149,7 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
     from a2a.helpers.proto_helpers import new_task_from_user_message
     from a2a.server.agent_execution import AgentExecutor
     from a2a.server.context import ServerCallContext
-    from a2a.server.request_handlers.default_request_handler_v2 import (
-        DefaultRequestHandlerV2,
-    )
+    from a2a.server.request_handlers import DefaultRequestHandler
     from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
     from a2a.types import (
         AgentCapabilities,
@@ -229,7 +179,7 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
             raise NotImplementedError
 
     loop_a, loop_b = two_loops
-    handler = DefaultRequestHandlerV2(
+    handler = DefaultRequestHandler(
         _CompletingAgent(),
         InMemoryTaskStore(),
         AgentCard(

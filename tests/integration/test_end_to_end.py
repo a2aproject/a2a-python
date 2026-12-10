@@ -17,7 +17,6 @@ from a2a.client.service_parameters import (
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers import DefaultRequestHandler, GrpcHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.routes.rest_routes import create_rest_routes
@@ -227,7 +226,6 @@ def base_e2e_setup(agent_card):
         agent_executor=MockAgentExecutor(),
         task_store=task_store,
         agent_card=agent_card,
-        queue_manager=InMemoryQueueManager(),
     )
     return task_store, handler
 

@@ -51,7 +51,7 @@ async def validate_push_notification_url(url: str) -> bool:
     Uses the running event-loop resolver so request handlers and the
     sender stay non-blocking. Deployments can pass this function as
     ``push_url_validator`` on ``DefaultRequestHandler`` /
-    ``DefaultRequestHandlerV2`` / ``BasePushNotificationSender``.
+    ``BasePushNotificationSender``.
     The default on those constructors is ``None`` (no library
     screening).
     """

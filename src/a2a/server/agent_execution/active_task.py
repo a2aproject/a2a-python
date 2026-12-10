@@ -62,7 +62,7 @@ from a2a.server.cluster.event_stream import (
     _stream_accepts_context,
 )
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
-from a2a.server.events.event_queue_v2 import (
+from a2a.server.events.event_queue import (
     AsyncQueue,
     Event,
     EventQueueSource,

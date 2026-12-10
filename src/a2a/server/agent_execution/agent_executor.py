@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 
 from a2a.server.agent_execution.context import RequestContext
-from a2a.server.events.event_queue_v2 import EventQueue
+from a2a.server.events.event_queue import EventQueue
 
 
 class AgentExecutor(ABC):
@@ -28,7 +28,7 @@ class AgentExecutor(ABC):
           `execute()` will not be called concurrently for the same request context.
         - **Exception Handling**: Unhandled exceptions raised by `execute()` will be
           caught by the framework and result in the task transitioning to
-          `TaskState.TASK_STATE_ERROR`.
+          `TaskState.TASK_STATE_FAILED`.
         - **Post-Completion**: Once `execute()` completes (returns or raises), the
           executor must not access the `context` or `event_queue` anymore.
         - **Terminal States**: Before completing the call normally, the executor

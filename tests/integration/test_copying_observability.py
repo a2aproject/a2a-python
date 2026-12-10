@@ -7,7 +7,6 @@ from a2a.client.client_factory import ClientFactory
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
-from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import TaskUpdater
@@ -105,7 +104,6 @@ def setup_client(agent_card: AgentCard, use_copying: bool) -> ClientSetup:
         agent_executor=MockMutatingAgentExecutor(),
         task_store=task_store,
         agent_card=agent_card,
-        queue_manager=InMemoryQueueManager(),
         extended_agent_card=agent_card,
     )
     agent_card_routes = create_agent_card_routes(
