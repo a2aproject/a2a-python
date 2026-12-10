@@ -8,6 +8,7 @@ from a2a.client._feature_guard import (
     ARTIFACT_UPDATES,
     CURRENT_GENERATION,
     IF_GENERATION_MATCH,
+    LAST_SEEN_GENERATION,
     PUSH_PROTOCOL_VERSION,
     SEND_PUSH_PROTOCOL_VERSION,
     FeatureGuard,
@@ -19,6 +20,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     SendMessageConfiguration,
     SendMessageRequest,
+    SubscribeToTaskRequest,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
 )
@@ -50,6 +52,10 @@ def _with_current_generation() -> GetTaskRequest:
     return GetTaskRequest(id='t', current_generation=3)
 
 
+def _with_last_seen_generation() -> SubscribeToTaskRequest:
+    return SubscribeToTaskRequest(id='t', last_seen_generation=3)
+
+
 def _with_push_protocol_version() -> TaskPushNotificationConfig:
     return TaskPushNotificationConfig(
         url='https://example.com/hook', protocol_version='1.1'
@@ -72,6 +78,11 @@ def _with_push_protocol_version() -> TaskPushNotificationConfig:
             lambda: GetTaskRequest(id='t'),
         ),
         (
+            LAST_SEEN_GENERATION,
+            _with_last_seen_generation,
+            lambda: SubscribeToTaskRequest(id='t'),
+        ),
+        (
             PUSH_PROTOCOL_VERSION,
             _with_push_protocol_version,
             lambda: TaskPushNotificationConfig(url='https://example.com/hook'),
@@ -82,6 +93,7 @@ def _with_push_protocol_version() -> TaskPushNotificationConfig:
         'artifact_updates',
         'send_push_protocol_version',
         'current_generation',
+        'last_seen_generation',
         'push_protocol_version',
     ],
 )
@@ -128,6 +140,14 @@ def test_current_generation_zero_counts_as_set() -> None:
         )
 
 
+def test_last_seen_generation_zero_counts_as_set() -> None:
+    """Verify an explicit zero generation is treated as used."""
+    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+        LAST_SEEN_GENERATION.check(
+            SubscribeToTaskRequest(id='t', last_seen_generation=0), '1.0'
+        )
+
+
 @pytest.mark.parametrize(
     'rule',
     [
@@ -135,6 +155,7 @@ def test_current_generation_zero_counts_as_set() -> None:
         ARTIFACT_UPDATES,
         SEND_PUSH_PROTOCOL_VERSION,
         CURRENT_GENERATION,
+        LAST_SEEN_GENERATION,
         PUSH_PROTOCOL_VERSION,
     ],
 )
@@ -150,6 +171,7 @@ def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
         ('send_message_streaming', _with_if_generation_match),
         ('send_message', _with_send_push_protocol_version),
         ('get_task', _with_current_generation),
+        ('subscribe', _with_last_seen_generation),
         ('create_task_push_notification_config', _with_push_protocol_version),
     ],
 )
