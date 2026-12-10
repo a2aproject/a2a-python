@@ -83,6 +83,7 @@ def create_rest_routes(
     base_routes = {
         ('/message:send', 'POST'): dispatcher.on_message_send,
         ('/message:stream', 'POST'): dispatcher.on_message_send_stream,
+        ('/message:live', 'POST'): dispatcher.on_send_live_message,
         ('/tasks/{id}:cancel', 'POST'): dispatcher.on_cancel_task,
         ('/tasks/{id}:subscribe', 'GET'): dispatcher.on_subscribe_to_task,
         ('/tasks/{id}:subscribe', 'POST'): dispatcher.on_subscribe_to_task,
