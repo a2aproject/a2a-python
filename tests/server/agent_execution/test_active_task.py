@@ -64,9 +64,7 @@ class TestActiveTask:
 
     @pytest.fixture
     def request_context(self) -> Mock:
-        request_context = Mock(spec=RequestContext)
-        request_context.call_context = ServerCallContext()
-        return request_context
+        return Mock(spec=RequestContext)
 
     @pytest_asyncio.fixture
     async def active_task(
@@ -456,7 +454,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[0] if events else None
@@ -503,7 +504,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[-1] if events else None
@@ -530,7 +534,9 @@ class TestActiveTask:
         # We need to wait a bit for the producer to fail and set the exception
         for _ in range(10):
             try:
-                async for _ in active_task.subscribe():
+                async for _ in active_task.subscribe(
+                    context=ServerCallContext()
+                ):
                     pass
             except ValueError:
                 return
@@ -568,7 +574,9 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        async for _ in active_task.subscribe(request=request_context):
+        async for _ in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        ):
             pass
 
         push_sender.send_notification.assert_called()
@@ -594,7 +602,9 @@ class TestActiveTask:
         # We need to wait for the consumer to fail
         for _ in range(10):
             try:
-                async for _ in active_task.subscribe():
+                async for _ in active_task.subscribe(
+                    context=ServerCallContext()
+                ):
                     pass
             except RuntimeError as e:
                 if str(e) == 'Consumer crash':
@@ -636,7 +646,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        subscriber = active_task.subscribe()
+        subscriber = active_task.subscribe(context=ServerCallContext())
         task = await anext(subscriber)
         assert task.status.state == TaskState.TASK_STATE_SUBMITTED
 
@@ -682,7 +692,9 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        async for _ in active_task.subscribe(request=request_context):
+        async for _ in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        ):
             pass
 
         await active_task._is_finished.wait()
@@ -712,7 +724,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        it = active_task.subscribe()
+        it = active_task.subscribe(context=ServerCallContext())
         it_obj = it.__aiter__()
 
         # This task will be waiting inside the loop in subscribe()
@@ -758,7 +770,7 @@ class TestActiveTask:
 
             _ = asyncio.create_task(close_later())
 
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         # Should finish normally after QueueShutDown
@@ -785,7 +797,12 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        events = [event async for event in active_task.subscribe()]
+        events = [
+            event
+            async for event in active_task.subscribe(
+                context=ServerCallContext()
+            )
+        ]
         assert len(events) == 1
         assert events[0] == msg
 
@@ -820,7 +837,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[-1] if events else None
@@ -846,7 +866,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        it = active_task.subscribe()
+        it = active_task.subscribe(context=ServerCallContext())
         async for event in it:
             assert event == msg
             # Cancel while we have the event (inside the loop)
@@ -917,7 +937,7 @@ class TestActiveTask:
             ),
             pytest.raises(RuntimeError, match='Tapped queue crash'),
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         mock_tapped_queue.close.assert_called_once()
@@ -965,7 +985,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[0] if events else None
@@ -996,7 +1019,7 @@ class TestActiveTask:
         with pytest.raises(
             UnsupportedOperationError, match=r'Task .* is already completed'
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1018,7 +1041,7 @@ class TestActiveTask:
 
         # Consumer should also finish
         with pytest.raises(ValueError, match='Quick failure'):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1043,7 +1066,7 @@ class TestActiveTask:
         )
 
         async def consume():
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         task = asyncio.create_task(consume())
@@ -1108,7 +1131,7 @@ class TestActiveTask:
             ),
             pytest.raises(Exception, match='Inner error'),
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1144,7 +1167,9 @@ class TestActiveTask:
         assert producer is not None
 
         # Subscribe before cancellation so the lifecycle event requires an ack.
-        subscription = active_task.subscribe(request=request_context)
+        subscription = active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        )
 
         async def drain() -> None:
             async for _event in subscription:
@@ -1184,7 +1209,7 @@ class TestActiveTask:
             ),
             pytest.raises(RuntimeError, match='boom'),
         ):
-            await anext(active_task.subscribe())
+            await anext(active_task.subscribe(context=ServerCallContext()))
 
         tapped_queue.task_done.assert_called_once_with()
 
@@ -1197,7 +1222,9 @@ class TestActiveTask:
         assert active_task.try_use()
         await active_task._lock.acquire()
         subscriber = asyncio.create_task(
-            anext(active_task.subscribe(in_use=True))
+            anext(
+                active_task.subscribe(in_use=True, context=ServerCallContext())
+            )
         )
         await asyncio.sleep(0)
         subscriber.cancel()
@@ -1237,7 +1264,12 @@ async def test_active_task_subscribe_include_initial_task():
         call_context=ServerCallContext(), create_task_if_missing=True
     )
 
-    events = [e async for e in active_task.subscribe(include_initial_task=True)]
+    events = [
+        e
+        async for e in active_task.subscribe(
+            include_initial_task=True, context=ServerCallContext()
+        )
+    ]
 
     # Verify that the first yielded event is the initial task
     assert len(events) >= 1
@@ -1250,7 +1282,6 @@ async def test_active_task_subscribe_request_parameter():
     agent_executor = Mock()
     task_manager = Mock()
     request_context = Mock(spec=RequestContext)
-    request_context.call_context = ServerCallContext()
 
     active_task = ActiveTask(
         agent_executor=agent_executor,
@@ -1279,7 +1310,12 @@ async def test_active_task_subscribe_request_parameter():
     )
 
     # Pass request_context directly to subscribe without enqueuing manually
-    events = [e async for e in active_task.subscribe(request=request_context)]
+    events = [
+        e
+        async for e in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        )
+    ]
 
     # Should complete without error, and yield no events (just _RequestCompleted which is hidden)
     assert len(events) == 0
@@ -1384,7 +1420,6 @@ async def test_producer_awaited_on_normal_completion():
     task_manager.process = AsyncMock(side_effect=lambda x: x)
 
     request_context = Mock(spec=RequestContext)
-    request_context.call_context = ServerCallContext()
     request_context.context_id = 'test-context'
     request_context.message = None
 
@@ -1573,7 +1608,9 @@ async def test_subscriber_taps_are_evict_on_full():
         call_context=ServerCallContext(), create_task_if_missing=True
     )
 
-    subscriber = active_task.subscribe(include_initial_task=True)
+    subscriber = active_task.subscribe(
+        include_initial_task=True, context=ServerCallContext()
+    )
     task = await anext(subscriber)
     assert task.id == 'test-task-id'
 
@@ -1775,7 +1812,9 @@ async def test_turn_ended_error_does_not_overwrite_input_required_to_failed(
         context_id='c-inp',
     )
     with contextlib.suppress(ClaimLostError):
-        async for _ in active.subscribe(request=req):
+        async for _ in active.subscribe(
+            request=req, context=ServerCallContext()
+        ):
             pass
     await active.aclose()
 
@@ -1861,7 +1900,9 @@ async def test_claim_ensure_active_fences_mid_turn_writes() -> None:
         context_id='c-fence',
     )
     with pytest.raises(ClaimLostError):
-        async for _ in active.subscribe(request=req):
+        async for _ in active.subscribe(
+            request=req, context=ServerCallContext()
+        ):
             pass
     await active.aclose()
 
