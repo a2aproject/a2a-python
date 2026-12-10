@@ -1,6 +1,7 @@
+import asyncio
 import logging
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from functools import wraps
 from typing import Any, NoReturn, cast
 
@@ -24,7 +25,7 @@ from google.rpc import (  # type: ignore[reportMissingModuleSource]
 
 from a2a.client.client import ClientConfig
 from a2a.client.optionals import Channel
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.types import a2a_pb2_grpc
 from a2a.types.a2a_pb2 import (
     AgentCard,
@@ -39,13 +40,18 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
-from a2a.utils.errors import A2A_REASON_TO_ERROR, A2AError
+from a2a.utils.errors import (
+    A2A_REASON_TO_ERROR,
+    A2AError,
+    UnsupportedOperationError,
+)
 from a2a.utils.grpc_status import status_from_call
 from a2a.utils.proto_utils import bad_request_to_validation_errors
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -54,7 +60,9 @@ from a2a.utils.telemetry import SpanKind, trace_class
 logger = logging.getLogger(__name__)
 
 
-def _map_grpc_error(e: grpc.aio.AioRpcError) -> NoReturn:
+def _map_grpc_error(
+    e: grpc.aio.AioRpcError, *, unimplemented_unsupported: bool = False
+) -> NoReturn:
     if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
         raise A2AClientTimeoutError('Client Request timed out') from e
 
@@ -81,6 +89,13 @@ def _map_grpc_error(e: grpc.aio.AioRpcError) -> NoReturn:
             if metadata:
                 data = {**metadata, **(data or {})}
             raise exception_cls(status.message, data=data) from e
+
+    if unimplemented_unsupported and e.code() == grpc.StatusCode.UNIMPLEMENTED:
+        # Only the live stream: a server without SendLiveMessage answers
+        # with a bare UNIMPLEMENTED. Other methods keep A2AClientError.
+        raise UnsupportedOperationError(
+            e.details() or 'Operation is not supported'
+        ) from e
 
     raise A2AClientError(f'gRPC Error {e.code().name}: {e.details()}') from e
 
@@ -182,6 +197,25 @@ class GrpcTransport(ClientTransport):
             context,
         ):
             yield response
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request."""
+        call = self.stub.SendLiveMessage(
+            metadata=self._get_grpc_metadata(context),
+            timeout=self._get_grpc_timeout(context),
+        )
+        stream = _GrpcLiveStream(call)
+        try:
+            await stream.send(request)
+        except BaseException:
+            await stream.close()
+            raise
+        return stream
 
     @_handle_grpc_exception
     async def get_task(
@@ -351,3 +385,108 @@ class GrpcTransport(ClientTransport):
             if response == grpc.aio.EOF:  # pyright: ignore[reportAttributeAccessIssue]
                 break
             yield response
+
+
+def _is_task_cancelled() -> bool:
+    task = asyncio.current_task()
+    cancelling = getattr(task, 'cancelling', None)
+    return cancelling is not None and cancelling() > 0
+
+
+class _GrpcLiveStream(LiveStream):
+    def __init__(self, call: Any) -> None:
+        self._call = call
+        # Set by close(): the pending read is then told to stop.
+        self._closed = asyncio.Event()
+        # grpc.aio.StreamStreamCall.write() / done_writing() cannot overlap.
+        self._write_lock = asyncio.Lock()
+        self._done_writing = False
+        self._reading = False
+        self._terminal_error: BaseException | None = None
+
+    def _raise_write_closed(
+        self, cause: BaseException | None = None
+    ) -> NoReturn:
+        if self._terminal_error is not None:
+            raise self._terminal_error from cause
+        if self._done_writing:
+            raise A2AClientError('Cannot send after done_sending()') from cause
+        raise A2AClientError('The live stream has ended') from cause
+
+    async def send(self, request: StreamRequest) -> None:
+        async with self._write_lock:
+            if self._closed.is_set() or self._done_writing:
+                self._raise_write_closed()
+            try:
+                await self._call.write(request)
+            except grpc.aio.AioRpcError as e:
+                _map_grpc_error(e, unimplemented_unsupported=True)
+            except asyncio.InvalidStateError as e:
+                self._raise_write_closed(e)
+            except asyncio.CancelledError as e:
+                if self._closed.is_set() and not _is_task_cancelled():
+                    self._raise_write_closed(e)
+                if not self._closed.is_set():
+                    await self.close()
+                raise
+
+    async def done_sending(self) -> None:
+        async with self._write_lock:
+            if self._closed.is_set():
+                self._raise_write_closed()
+            if self._done_writing:
+                return
+            try:
+                await self._call.done_writing()
+                self._done_writing = True
+            except grpc.aio.AioRpcError as e:
+                _map_grpc_error(e, unimplemented_unsupported=True)
+            except asyncio.InvalidStateError as e:
+                self._raise_write_closed(e)
+            except asyncio.CancelledError as e:
+                if self._closed.is_set() and not _is_task_cancelled():
+                    self._raise_write_closed(e)
+                if not self._closed.is_set():
+                    await self.close()
+                raise
+
+    async def responses(self) -> AsyncIterator[StreamResponse]:
+        if self._reading:
+            raise A2AClientError('Live stream responses are already being read')
+        self._reading = True
+        closed = asyncio.ensure_future(self._closed.wait())
+        read: asyncio.Future[Any] | None = None
+        try:
+            while True:
+                read = asyncio.ensure_future(self._call.read())
+                await asyncio.wait(
+                    {read, closed}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if closed.done():
+                    # close() ends the stream for this reader, not the reader.
+                    return
+                response = read.result()
+                if response == grpc.aio.EOF:  # pyright: ignore[reportAttributeAccessIssue]
+                    return
+                if response.WhichOneof('payload') is None:
+                    # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
+                    continue
+                yield response
+        except grpc.aio.AioRpcError as e:
+            if self._closed.is_set():
+                return
+            try:
+                _map_grpc_error(e, unimplemented_unsupported=True)
+            except BaseException as mapped:
+                self._terminal_error = mapped
+                raise
+        finally:
+            self._reading = False
+            pending = [f for f in (read, closed) if f is not None]
+            for future in pending:
+                future.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def close(self) -> None:
+        self._closed.set()
+        self._call.cancel()
