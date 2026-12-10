@@ -11,13 +11,15 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports._http_live import HttpLiveStream
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.client.transports.http_helpers import (
     get_http_args,
     handle_http_exceptions,
     send_http_request,
     send_http_stream_request,
 )
+from a2a.client.transports.tenant_decorator import _stream_request_tenant
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -31,6 +33,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -166,6 +169,48 @@ class RestTransport(ClientTransport):
             json=payload,
         ):
             yield event
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request.
+
+        Each request is its own ``POST /message:live`` call. A message with
+        a task ID is a follow-up call, sent like every other unary call and
+        answered with the task; a failed call raises the mapped error. A
+        stream opened with such a message yields the task and ends.
+        """
+
+        def open_stream(
+            live_request: StreamRequest,
+        ) -> AsyncGenerator[StreamResponse]:
+            return self._send_stream_request(
+                'POST',
+                '/message:live',
+                _stream_request_tenant(live_request),
+                context=context,
+                json=MessageToDict(live_request),
+            )
+
+        async def send_follow_up(
+            live_request: StreamRequest,
+        ) -> StreamResponse:
+            response_data = await self._execute_request(
+                'POST',
+                '/message:live',
+                _stream_request_tenant(live_request),
+                context=context,
+                json=MessageToDict(live_request),
+            )
+            response: StreamResponse = parse_lenient(
+                response_data, StreamResponse()
+            )
+            return response
+
+        return HttpLiveStream(request, open_stream, send_follow_up)
 
     async def get_task(
         self,

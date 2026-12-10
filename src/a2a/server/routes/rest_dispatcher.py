@@ -1,6 +1,7 @@
 import logging
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from google.protobuf.json_format import MessageToDict
@@ -11,7 +12,9 @@ from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
+    is_live_follow_up,
     serialize_list_tasks_response,
+    single_request,
 )
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import (
@@ -218,6 +221,47 @@ class RestDispatcher:
                 yield MessageToDict(response)
 
         return await self._handle_streaming(request, _handler)
+
+    @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
+    async def on_send_live_message(self, request: Request) -> Response:
+        """Handles the 'SendLiveMessage' REST method.
+
+        The body is one `StreamRequest`. A follow-up call (a message for an
+        existing task) answers with one `StreamResponse` holding the task;
+        every other call answers with an SSE stream. Failures answer with
+        the ordinary error response.
+        """
+        body = await request.body()
+        params = a2a_pb2.StreamRequest()
+        proto_utils.parse_lenient(body, params)
+
+        if not is_live_follow_up(params):
+
+            async def _stream(
+                context: ServerCallContext,
+            ) -> AsyncIterator[dict[str, Any]]:
+                async with aclosing(
+                    self.request_handler.on_send_live_message(
+                        single_request(params), context
+                    )
+                ) as events:
+                    async for event in events:
+                        yield MessageToDict(
+                            proto_utils._to_stream_response_strict(event)  # noqa: SLF001
+                        )
+
+            return await self._handle_streaming(request, _stream)
+
+        async def _handler(
+            context: ServerCallContext,
+        ) -> a2a_pb2.StreamResponse:
+            task = await self.request_handler.on_send_live_input(
+                params, context
+            )
+            return a2a_pb2.StreamResponse(task=task)
+
+        response = await self._handle_non_streaming(request, _handler)
+        return A2AJSONResponse(content=MessageToDict(response))
 
     @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_cancel_task(self, request: Request) -> Response:
