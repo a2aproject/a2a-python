@@ -359,6 +359,38 @@ class TestResponseHelpers(unittest.TestCase):
         self.assertIn('error', response)
         self.assertIsNone(response.get('id'))
 
+    def test_build_error_response_with_unexpected_exception_sanitizes_and_logs(
+        self,
+    ) -> None:
+        try:
+            raise RuntimeError('secret database credentials')
+        except RuntimeError as caught:
+            err = caught
+
+        with self.assertLogs(
+            'a2a.server.request_handlers.response_helpers', logging.ERROR
+        ) as logs:
+            response = build_error_response('req-exc', err)
+
+        self.assertEqual(
+            response,
+            {
+                'jsonrpc': '2.0',
+                'id': 'req-exc',
+                'error': {'code': -32603, 'message': 'Internal error'},
+            },
+        )
+        self.assertTrue(
+            any(
+                record.name == 'a2a.server.request_handlers.response_helpers'
+                and record.levelno == logging.ERROR
+                and record.exc_info is not None
+                and record.exc_info[1] is err
+                and record.exc_info[2] is not None
+                for record in logs.records
+            )
+        )
+
     def _create_sample_task(
         self, task_id: str = 'task123', context_id: str = 'ctx456'
     ) -> Task:
