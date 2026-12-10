@@ -663,9 +663,6 @@ class DefaultRequestHandlerV2(RequestHandler):
                         include_initial_task=False,
                         in_use=guard.take(),
                         on_turn_start=started.append,
-                        supports_message_updates=version_supports_message_updates(
-                            request_context.call_context.protocol_version
-                        ),
                     )
                 )
             except BaseException as e:
@@ -1669,9 +1666,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             _turn_events(
                 subscription,
                 admission,
-                supports_message_updates=version_supports_message_updates(
-                    context.protocol_version
-                ),
+                context=context,
             )
         ) as events:
             async for raw_event in events:
@@ -1764,9 +1759,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         task, snapshot_version = await self._reload_non_terminal_task(
             task_id, context
         )
-        supports_message_updates = version_supports_message_updates(
-            context.protocol_version
-        )
 
         stream = self._event_stream
         if (
@@ -1789,7 +1781,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 async for event in self._tail_events(
                     resume_subscription,
                     current_generation=task.generation,
-                    supports_message_updates=supports_message_updates,
+                    context=context,
                 ):
                     yielded = True
                     yield event
@@ -1804,9 +1796,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, in_use=True
             )
-            async for event in self._subscribe_with_guard(
-                active, supports_message_updates=supports_message_updates
-            ):
+            async for event in self._subscribe_with_guard(active, context):
                 yield event
             return
 
@@ -1815,9 +1805,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         if local is not None and local.try_use():
             yielded_any = False
             try:
-                async for event in self._subscribe_with_guard(
-                    local, supports_message_updates=supports_message_updates
-                ):
+                async for event in self._subscribe_with_guard(local, context):
                     yielded_any = True
                     yield event
             except (ActiveTaskReleasedError, UnsupportedOperationError):
@@ -1836,14 +1824,14 @@ class DefaultRequestHandlerV2(RequestHandler):
             yield event
 
     async def _subscribe_with_guard(
-        self, active_task: ActiveTask, *, supports_message_updates: bool = False
+        self, active_task: ActiveTask, context: ServerCallContext
     ) -> AsyncGenerator[TaskEvent, None]:
         guard = _UseGuard(active_task)
         try:
             async for event in active_task.subscribe(
                 include_initial_task=True,
                 in_use=guard.take(),
-                supports_message_updates=supports_message_updates,
+                context=context,
             ):
                 yield event
         finally:
@@ -1880,9 +1868,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             subscription_gen,
             after=snapshot_version,
             current_generation=task.generation,
-            supports_message_updates=version_supports_message_updates(
-                context.protocol_version
-            ),
+            context=context,
         ):
             yield event
 
@@ -1892,7 +1878,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         *,
         current_generation: int,
         after: TaskVersion | None = None,
-        supports_message_updates: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
@@ -1902,8 +1888,13 @@ class DefaultRequestHandlerV2(RequestHandler):
         already moved past when the subscription started is part of the
         replay and does not end it.
 
-        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set.
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`.
         """
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -2073,7 +2064,7 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
-    supports_message_updates: bool = False,
+    context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
@@ -2089,12 +2080,16 @@ async def _turn_events(  # noqa: PLR0912
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
 
-    When `live=False`, hides `TaskMessageUpdateEvent` unless
-    `supports_message_updates` is set (clients on A2A 1.1+). When `live=True`, keeps
-    the same subscription open across turns until a terminal event or direct
+    When `live=False`, hides `TaskMessageUpdateEvent` unless `context` is
+    from a client on A2A 1.1 or later. When `live=True`, keeps the same
+    subscription open across turns until a terminal event or direct
     `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream `Task`
     snapshot is duplicated and no events between turns are dropped.
     """
+    supports_message_updates = (
+        context is not None
+        and version_supports_message_updates(context.protocol_version)
+    )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
