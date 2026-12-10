@@ -70,7 +70,7 @@ async def send_http_request(
         response.raise_for_status()
         try:
             return response.json()
-        except RecursionError as e:  # Nested too deeply to parse.
+        except (UnicodeDecodeError, RecursionError) as e:
             raise A2AClientError(f'JSON Decode Error: {e}') from e
 
 
@@ -187,7 +187,11 @@ async def send_http_stream_request(
             # If the response is not a stream, read it standardly (e.g., upfront JSON-RPC error payload)
             if media_type != 'text/event-stream':
                 content = await response.aread()
-                yield content.decode('utf-8')
+                try:
+                    decoded = content.decode('utf-8')
+                except UnicodeDecodeError as e:
+                    raise A2AClientError(f'Response Decode Error: {e}') from e
+                yield decoded
                 return
 
             async for event_name, data in parse_sse_stream(response):
