@@ -111,7 +111,9 @@ class TestActiveTask:
 
     @pytest.fixture
     def request_context(self) -> Mock:
-        return Mock(spec=RequestContext)
+        request_context = Mock(spec=RequestContext)
+        request_context.call_context = ServerCallContext()
+        return request_context
 
     @pytest_asyncio.fixture
     async def active_task(
@@ -1276,6 +1278,7 @@ async def test_active_task_subscribe_request_parameter():
     agent_executor = Mock()
     task_manager = Mock()
     request_context = Mock(spec=RequestContext)
+    request_context.call_context = ServerCallContext()
 
     active_task = ActiveTask(
         agent_executor=agent_executor,
