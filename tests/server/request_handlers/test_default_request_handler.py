@@ -4785,7 +4785,9 @@ async def test_forwarded_turn_skips_earlier_events_read_after_its_start() -> (
     outcome = asyncio.get_running_loop().create_future()
     outcome.set_result(Outcome(end_version=TaskVersion(3)))
     admission = Admission(outcome=outcome, turn_start=started)
-    events = _turn_events(log(), admission)
+    events = _turn_events(
+        log(), admission, context=create_server_call_context()
+    )
     released.set()
 
     texts = [e.status.message.parts[0].text async for e in events]
@@ -4807,7 +4809,12 @@ async def test_turn_events_yields_direct_message_after_turn_start() -> None:
         yield  # pragma: no cover
 
     admission = Admission(outcome=outcome, turn_start=started)
-    events = [e async for e in _turn_events(empty_log(), admission)]
+    events = [
+        e
+        async for e in _turn_events(
+            empty_log(), admission, context=create_server_call_context()
+        )
+    ]
     assert events == [reply]
 
 
@@ -4830,7 +4837,12 @@ async def test_turn_events_missing_end_version_returns_without_hang() -> None:
 
     admission = Admission(outcome=outcome, turn_start=started)
     events = await asyncio.wait_for(
-        _collect(_turn_events(empty_log(), admission)), timeout=2
+        _collect(
+            _turn_events(
+                empty_log(), admission, context=create_server_call_context()
+            )
+        ),
+        timeout=2,
     )
     assert events == []
 
@@ -4866,7 +4878,12 @@ async def test_turn_events_stops_at_interrupted_state() -> None:
         )
 
     admission = Admission(outcome=outcome, turn_start=started)
-    events = [e async for e in _turn_events(log(), admission)]
+    events = [
+        e
+        async for e in _turn_events(
+            log(), admission, context=create_server_call_context()
+        )
+    ]
     assert [e.status.state for e in events] == [
         TaskState.TASK_STATE_WORKING,
         TaskState.TASK_STATE_INPUT_REQUIRED,

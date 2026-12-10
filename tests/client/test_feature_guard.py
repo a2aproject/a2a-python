@@ -1,7 +1,5 @@
 """Tests for the client feature guard."""
 
-from unittest.mock import MagicMock
-
 import pytest
 
 from a2a.client._feature_guard import (
@@ -10,8 +8,7 @@ from a2a.client._feature_guard import (
     IF_GENERATION_MATCH,
     PUSH_PROTOCOL_VERSION,
     SEND_PUSH_PROTOCOL_VERSION,
-    FeatureGuard,
-    FeatureRule,
+    ClientFeatureGuard,
 )
 from a2a.client.errors import A2AClientError
 from a2a.types.a2a_pb2 import (
@@ -22,6 +19,7 @@ from a2a.types.a2a_pb2 import (
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
 )
+from a2a.utils.feature_guard import FeatureRule
 
 
 def _with_if_generation_match() -> SendMessageRequest:
@@ -86,28 +84,22 @@ def _with_push_protocol_version() -> TaskPushNotificationConfig:
     ],
 )
 @pytest.mark.parametrize(
-    ('version', 'should_raise'),
+    ('version', 'too_old'),
     [('0.3', True), ('1.0', True), ('1.1', False), ('1.2', False)],
 )
 @pytest.mark.parametrize('field_used', [True, False])
-def test_feature_rule_check(  # noqa: PLR0913
+def test_feature_rule_is_supported(  # noqa: PLR0913
     rule: FeatureRule,
     make_request,
     make_plain_request,
     version: str,
-    should_raise: bool,
+    too_old: bool,
     field_used: bool,
 ) -> None:
-    """Verify rules raise only for versions below 1.1 when the field is used."""
+    """Verify rules fail only for versions below 1.1 when the field is used."""
     request = make_request() if field_used else make_plain_request()
 
-    if field_used and should_raise:
-        with pytest.raises(
-            A2AClientError, match=f'requires A2A 1.1.*{version}'
-        ):
-            rule.check(request, version)
-    else:
-        rule.check(request, version)
+    assert rule.is_supported(request, version) is not (field_used and too_old)
 
 
 def test_if_generation_match_zero_counts_as_set() -> None:
@@ -116,16 +108,14 @@ def test_if_generation_match_zero_counts_as_set() -> None:
         configuration=SendMessageConfiguration(if_generation_match=0)
     )
 
-    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
-        IF_GENERATION_MATCH.check(request, '1.0')
+    assert not IF_GENERATION_MATCH.is_supported(request, '1.0')
 
 
 def test_current_generation_zero_counts_as_set() -> None:
     """Verify an explicit zero generation is treated as used."""
-    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
-        CURRENT_GENERATION.check(
-            GetTaskRequest(id='t', current_generation=0), '1.0'
-        )
+    assert not CURRENT_GENERATION.is_supported(
+        GetTaskRequest(id='t', current_generation=0), '1.0'
+    )
 
 
 @pytest.mark.parametrize(
@@ -140,7 +130,7 @@ def test_current_generation_zero_counts_as_set() -> None:
 )
 def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
     """Verify a rule never triggers for a request type it doesn't check."""
-    rule.check(ListTasksRequest(), '1.0')
+    assert rule.is_supported(ListTasksRequest(), '1.0')
 
 
 @pytest.mark.parametrize(
@@ -158,31 +148,41 @@ def test_feature_guard_enforces_default_rules(
 ) -> None:
     """Verify every guarded method rejects its 1.1-only field by default."""
     with pytest.raises(A2AClientError, match='requires A2A 1.1'):
-        FeatureGuard('1.0').check(method, make_request())
+        ClientFeatureGuard('1.0').check(method, make_request())
 
 
 def test_feature_guard_unknown_method_is_noop() -> None:
     """Verify methods without rules are not checked."""
-    FeatureGuard('1.0').check('list_tasks', _with_if_generation_match())
+    ClientFeatureGuard('1.0').check('list_tasks', _with_if_generation_match())
 
 
 def test_feature_guard_custom_rules_replace_defaults() -> None:
     """Verify passing rules= drops the default rules."""
-    guard = FeatureGuard('1.0', rules={'send_message': []})
+    guard = ClientFeatureGuard('1.0', rules={'send_message': []})
 
     guard.check('send_message', _with_if_generation_match())
 
 
-def test_feature_guard_first_failing_rule_raises() -> None:
-    """Verify checking stops at the first failing rule."""
-    first = FeatureRule(name='first', is_used=lambda _: True, min_version='1.1')
-    second_is_used = MagicMock(return_value=True)
-    second = FeatureRule(
-        name='second', is_used=second_is_used, min_version='1.1'
+def test_feature_guard_error_names_rule_and_versions() -> None:
+    """Verify the error names the feature, its minimum and the interface version."""
+    with pytest.raises(A2AClientError) as exc_info:
+        ClientFeatureGuard('1.0').check(
+            'send_message', _with_if_generation_match()
+        )
+
+    assert str(exc_info.value) == (
+        'configuration.ifGenerationMatch requires A2A 1.1, '
+        'but the agent interface uses 1.0.'
     )
-    guard = FeatureGuard('1.0', rules={'send_message': [first, second]})
+
+
+def test_feature_guard_reports_first_failing_rule() -> None:
+    """Verify the error is for the first rule the request breaks."""
+    first = FeatureRule(name='first', is_used=lambda _: True, min_version='1.1')
+    second = FeatureRule(
+        name='second', is_used=lambda _: True, min_version='1.1'
+    )
+    guard = ClientFeatureGuard('1.0', rules={'send_message': [first, second]})
 
     with pytest.raises(A2AClientError, match='first requires A2A 1.1'):
         guard.check('send_message', SendMessageRequest())
-
-    second_is_used.assert_not_called()
