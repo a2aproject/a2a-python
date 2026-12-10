@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
     NO_TURN_MESSAGE,
@@ -78,7 +79,6 @@ from a2a.server.cluster.event_stream import (
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
-from a2a.server.context import _receives_message_updates
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
     Event,
@@ -111,6 +111,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
 
 
@@ -1654,13 +1655,12 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        context: ServerCallContext | None = None,
+        context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only when the protocol version
-        of `context`, or else of `request`'s call context, was set to 1.1 or
-        later.
+        Payloads newer than the client's protocol version in `context`, such
+        as `TaskMessageUpdateEvent` for a 1.0 client, are withheld.
 
         With `in_use`, the caller's `try_use` ends once the subscription is
         attached. `on_turn_start` gets the task version before the first
@@ -1695,7 +1695,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        context: ServerCallContext | None = None,
+        context: ServerCallContext,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
@@ -1716,9 +1716,9 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
-            context: The call context whose protocol version decides whether
-                `TaskMessageUpdateEvent` is yielded (only when it was set to
-                1.1 or later); defaults to `request`'s.
+            context: The call context; payloads newer than its protocol
+                version, such as `TaskMessageUpdateEvent` for a 1.0 client,
+                are withheld.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1758,14 +1758,12 @@ class ActiveTask:
         in_use: bool,
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
-        context: ServerCallContext | None,
+        context: ServerCallContext,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-        if context is None and request is not None:
-            context = request.call_context
-        supports_message_updates = _receives_message_updates(context)
+        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions
@@ -1852,10 +1850,7 @@ class ActiveTask:
                     if (
                         not own_turn_started
                         or isinstance(event, _Snapshot | _RejectedMarker)
-                        or (
-                            isinstance(event, TaskMessageUpdateEvent)
-                            and not supports_message_updates
-                        )
+                        or not guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue

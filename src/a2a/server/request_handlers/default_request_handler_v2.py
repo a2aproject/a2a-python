@@ -13,6 +13,7 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -53,7 +54,6 @@ from a2a.server.cluster.work_queue import (
     WorkItem,
     WorkQueue,
 )
-from a2a.server.context import _receives_message_updates
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers._task_streams import TaskStreams
 from a2a.server.request_handlers.live_session import LiveStreamHandler
@@ -89,7 +89,6 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     SubscribeToTaskRequest,
     Task,
-    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -110,6 +109,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -1602,7 +1602,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_id, TaskVersion.MISSING, context
         )
         async with aclosing(
-            _turn_events(subscription, admission, live=True)
+            _turn_events(subscription, admission, context=context, live=True)
         ) as events:
             async for raw_event in events:
                 event = _cleaned_for(raw_event, self._versioned_store)
@@ -1886,8 +1886,8 @@ class DefaultRequestHandlerV2(RequestHandler):
         subscription: AsyncGenerator[VersionedEvent, None],
         *,
         current_generation: int,
+        context: ServerCallContext,
         after: TaskVersion | None = None,
-        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
@@ -1897,18 +1897,15 @@ class DefaultRequestHandlerV2(RequestHandler):
         already moved past when the subscription started is part of the
         replay and does not end it.
 
-        `TaskMessageUpdateEvent` is yielded only when the protocol version
-        of `context` was set to 1.1 or later.
+        Payloads newer than the client's protocol version in `context` are
+        withheld.
         """
-        supports_message_updates = _receives_message_updates(context)
+        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                if (
-                    isinstance(versioned.event, TaskMessageUpdateEvent)
-                    and not supports_message_updates
-                ):
+                if not guard.allows(MESSAGE_UPDATE, versioned.event):
                     continue
                 event = _cleaned_for(versioned.event, self._versioned_store)
                 yield event
@@ -2066,8 +2063,8 @@ async def _turn_events(  # noqa: PLR0912
     subscription: AsyncGenerator[VersionedEvent, None],
     admission: Admission,
     *,
+    context: ServerCallContext,
     live: bool = False,
-    context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
@@ -2083,12 +2080,13 @@ async def _turn_events(  # noqa: PLR0912
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
 
-    When `live=False`, hides `TaskMessageUpdateEvent` unless the protocol
-    version of `context` was set to 1.1 or later. When `live=True`, keeps
+    When `live=False`, withholds payloads newer than the client's protocol
+    version in `context`. When `live=True`, keeps
     the same subscription open across turns until a terminal event or
     direct `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream
     `Task` snapshot is duplicated and no events between turns are dropped.
     """
+    guard = FeatureGuard(context.protocol_version, SERVER_RULES)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2128,11 +2126,7 @@ async def _turn_events(  # noqa: PLR0912
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if (
-                not live
-                and isinstance(versioned.event, TaskMessageUpdateEvent)
-                and not _receives_message_updates(context)
-            ):
+            if not live and not guard.allows(MESSAGE_UPDATE, versioned.event):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):
                     break
