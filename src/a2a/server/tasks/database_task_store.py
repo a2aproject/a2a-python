@@ -1,4 +1,5 @@
 import logging
+import threading
 
 from collections.abc import Callable
 from datetime import datetime
@@ -30,7 +31,14 @@ from a2a.compat.v0_3.model_conversions import (
     compat_task_model_to_core,
 )
 from a2a.server.context import ServerCallContext
-from a2a.server.models import Base, TaskModel, create_task_model
+from a2a.server.models import (
+    Base,
+    TaskModel,
+    _get_legacy_task_model,
+    _log_missing_generation_warning,
+    _table_has_column,
+    create_task_model,
+)
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
@@ -96,6 +104,9 @@ class DatabaseTaskStore(TaskStore):
             owner_resolver: Function to resolve the owner from the context.
             core_to_model_conversion: Optional function to convert a Task to a TaskModel.
             model_to_core_conversion: Optional function to convert a TaskModel to a Task.
+                On a database whose tasks table has no `generation` column yet,
+                the hook receives a row object without that column (its
+                `.generation` attribute returns `None`).
         """
         logger.debug(
             'Initializing DatabaseTaskStore with existing engine, table: %s',
@@ -116,6 +127,28 @@ class DatabaseTaskStore(TaskStore):
             if table_name == 'tasks'
             else create_task_model(table_name)
         )
+        self._query_model: type[Any] = self.task_model
+        self._has_generation_column = True
+        self._tasks_has_generation_column: bool | None = None
+        self._warn_missing_generation = True
+        self._missing_generation_warned = False
+        self._warn_lock = threading.Lock()
+
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether the backing tasks table has the `generation` column.
+
+        Reliable once `initialize()` or any store operation (`get`, `save`,
+        `list`, `delete`) has completed.
+        """
+        return self._has_generation_column
+
+    def _disable_generation_tracking(self) -> None:
+        table = class_mapper(self.task_model).local_table
+        self._query_model = _get_legacy_task_model(
+            self.task_model.__tablename__, schema=table.schema
+        )
+        self._has_generation_column = False
 
     async def initialize(self) -> None:
         """Initialize the database and create the table if needed."""
@@ -123,15 +156,38 @@ class DatabaseTaskStore(TaskStore):
             return
 
         logger.debug('Initializing database schema...')
+        mapper = class_mapper(self.task_model)
+        table_name = self.task_model.__tablename__
+        schema = mapper.local_table.schema
         if self.create_table:
             async with self.engine.begin() as conn:
-                mapper = class_mapper(self.task_model)
                 tables_to_create = [
                     table for table in mapper.tables if isinstance(table, Table)
                 ]
                 await conn.run_sync(
                     Base.metadata.create_all, tables=tables_to_create
                 )
+                has_generation = await conn.run_sync(
+                    _table_has_column, table_name, 'generation', schema
+                )
+        else:
+            async with self.engine.connect() as conn:
+                has_generation = await conn.run_sync(
+                    _table_has_column, table_name, 'generation', schema
+                )
+        if has_generation is None:
+            return
+        self._tasks_has_generation_column = has_generation
+        if not has_generation:
+            self._disable_generation_tracking()
+            if self._warn_missing_generation:
+                should_warn = False
+                with self._warn_lock:
+                    if not self._missing_generation_warned:
+                        self._missing_generation_warned = True
+                        should_warn = True
+                if should_warn:
+                    _log_missing_generation_warning([table_name], logger)
         self._initialized = True
         logger.debug('Database schema initialized.')
 
@@ -143,36 +199,64 @@ class DatabaseTaskStore(TaskStore):
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
-            return self.core_to_model_conversion(task, owner)
+            task_for_conversion = task
+            if not self._has_generation_column:
+                task_for_conversion = Task()
+                task_for_conversion.CopyFrom(task)
+                task_for_conversion.generation = 0
+            db_task = self.core_to_model_conversion(task_for_conversion, owner)
+            if not self._has_generation_column and not isinstance(
+                db_task, self._query_model
+            ):
+                legacy_kwargs: dict[str, Any] = {}
+                for attr in class_mapper(self._query_model).column_attrs:
+                    value = getattr(db_task, attr.key)
+                    if value is None and attr.columns[0].default is not None:
+                        continue
+                    legacy_kwargs[attr.key] = value
+                return self._query_model(**legacy_kwargs)
+            return db_task
 
-        return self.task_model(
-            id=task.id,
-            context_id=task.context_id,
-            kind='task',  # Default kind for tasks
-            owner=owner,
-            last_updated=(
+        kwargs: dict[str, Any] = {
+            'id': task.id,
+            'context_id': task.context_id,
+            'kind': 'task',  # Default kind for tasks
+            'owner': owner,
+            'last_updated': (
                 task.status.timestamp.ToDatetime()
                 if task.status.HasField('timestamp')
                 else None
             ),
-            status=MessageToDict(task.status),
-            artifacts=[MessageToDict(artifact) for artifact in task.artifacts],
-            history=[MessageToDict(history) for history in task.history],
-            task_metadata=(
+            'status': MessageToDict(task.status),
+            'artifacts': [
+                MessageToDict(artifact) for artifact in task.artifacts
+            ],
+            'history': [MessageToDict(history) for history in task.history],
+            'task_metadata': (
                 MessageToDict(task.metadata) if task.metadata.fields else None
             ),
-            protocol_version='1.0',
-        )
+            'protocol_version': '1.0',
+        }
+        if self._has_generation_column:
+            kwargs['generation'] = task.generation
+        return self._query_model(**kwargs)
 
     def _from_orm(self, task_model: TaskModel) -> Task:
         """Maps a SQLAlchemy TaskModel to a Proto Task instance."""
         if self.model_to_core_conversion:
-            return self.model_to_core_conversion(task_model)
+            task = self.model_to_core_conversion(task_model)
+            if not self._has_generation_column:
+                task.generation = 0
+            return task
 
+        generation = (
+            (task_model.generation or 0) if self._has_generation_column else 0
+        )
         if task_model.protocol_version == '1.0':
             task = Task(
                 id=task_model.id,
                 context_id=task_model.context_id,
+                generation=generation,
             )
             # These JSON columns are annotated with proto types but hold plain
             # dicts at rest; ParseDict wants the dict view.
@@ -193,7 +277,9 @@ class DatabaseTaskStore(TaskStore):
             return task
 
         # Legacy conversion
-        return compat_task_model_to_core(task_model)
+        task = compat_task_model_to_core(task_model)
+        task.generation = generation
+        return task
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the database for the resolved owner."""
@@ -214,11 +300,12 @@ class DatabaseTaskStore(TaskStore):
         """Retrieves a task from the database by ID, for the given owner."""
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
+        model = self._query_model
         async with self.async_session_maker() as session:
-            stmt = select(self.task_model).where(
+            stmt = select(model).where(
                 and_(
-                    self.task_model.id == task_id,
-                    self.task_model.owner == owner,
+                    model.id == task_id,
+                    model.owner == owner,
                 )
             )
             result = await session.execute(stmt)
@@ -246,21 +333,20 @@ class DatabaseTaskStore(TaskStore):
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
         logger.debug('Listing tasks for owner %s with params %s', owner, params)
+        model = self._query_model
 
         async with self.async_session_maker() as session:
-            timestamp_col = self.task_model.last_updated
-            base_stmt = select(self.task_model).where(
-                self.task_model.owner == owner
-            )
+            timestamp_col = model.last_updated
+            base_stmt = select(model).where(model.owner == owner)
 
             # Add filters
             if params.context_id:
                 base_stmt = base_stmt.where(
-                    self.task_model.context_id == params.context_id
+                    model.context_id == params.context_id
                 )
             if params.status:
                 base_stmt = base_stmt.where(
-                    self.task_model.status['state']
+                    model.status['state']
                     .as_string()
                     .in_(
                         [
@@ -284,7 +370,7 @@ class DatabaseTaskStore(TaskStore):
             stmt = base_stmt.order_by(
                 case((timestamp_col.is_(None), 1), else_=0).asc(),
                 timestamp_col.desc(),
-                self.task_model.id.desc(),
+                model.id.desc(),
             )
 
             # Get paginated results. The page token carries the position of the
@@ -338,11 +424,10 @@ class DatabaseTaskStore(TaskStore):
 
     def _after_cursor(self, cursor: ListTasksCursor) -> Any:
         """Rows strictly after `cursor` in the `ListTasks` sort order."""
-        timestamp_col = self.task_model.last_updated
+        model = self._query_model
+        timestamp_col = model.last_updated
         if cursor.timestamp_ns is None:
-            return and_(
-                timestamp_col.is_(None), self.task_model.id < cursor.task_id
-            )
+            return and_(timestamp_col.is_(None), model.id < cursor.task_id)
         try:
             cursor_timestamp = _ns_to_datetime(cursor.timestamp_ns)
         except (OverflowError, ValueError) as e:
@@ -351,7 +436,7 @@ class DatabaseTaskStore(TaskStore):
             timestamp_col < cursor_timestamp,
             and_(
                 timestamp_col == cursor_timestamp,
-                self.task_model.id < cursor.task_id,
+                model.id < cursor.task_id,
             ),
             timestamp_col.is_(None),
         )
@@ -360,14 +445,15 @@ class DatabaseTaskStore(TaskStore):
         self, session: AsyncSession, owner: str, page_token: str
     ) -> Any:
         """Resolves a legacy page token, which names the first task of the page."""
-        timestamp_col = self.task_model.last_updated
+        model = self._query_model
+        timestamp_col = model.last_updated
         start_task_id = decode_page_token(page_token)
         start_task = (
             await session.execute(
-                select(self.task_model).where(
+                select(model).where(
                     and_(
-                        self.task_model.id == start_task_id,
-                        self.task_model.owner == owner,
+                        model.id == start_task_id,
+                        model.owner == owner,
                     )
                 )
             )
@@ -380,26 +466,27 @@ class DatabaseTaskStore(TaskStore):
             return or_(
                 and_(
                     timestamp_col == start_task_timestamp,
-                    self.task_model.id <= start_task_id,
+                    model.id <= start_task_id,
                 ),
                 timestamp_col < start_task_timestamp,
                 timestamp_col.is_(None),
             )
         return and_(
             timestamp_col.is_(None),
-            self.task_model.id <= start_task_id,
+            model.id <= start_task_id,
         )
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         """Deletes a task from the database by ID, for the given owner."""
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
+        model = self._query_model
 
         async with self.async_session_maker.begin() as session:
-            stmt = delete(self.task_model).where(
+            stmt = delete(model).where(
                 and_(
-                    self.task_model.id == task_id,
-                    self.task_model.owner == owner,
+                    model.id == task_id,
+                    model.owner == owner,
                 )
             )
             result = await session.execute(stmt)

@@ -24,8 +24,8 @@ from a2a.server.cluster.event_stream import (
     _stream_accepts_context,
 )
 from a2a.server.cluster.task_store import (
-    ConcurrentTaskModificationError,
     LegacyTaskStoreAdapter,
+    StoredTask,
     VersionedTaskStore,
 )
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
@@ -52,6 +52,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatusUpdateEvent,
@@ -291,10 +292,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         stored = await self._versioned_store.get(task_id, context)
         if stored is None:
             raise TaskNotFoundError
-        task, version = stored.task, stored.version
 
         # Terminal tasks, including already cancelled ones, are not cancelable.
-        if task.status.state in TERMINAL_TASK_STATES:
+        if stored.task.status.state in TERMINAL_TASK_STATES:
             raise TaskNotCancelableError
 
         # This replica holds the task, running or waiting for input.
@@ -303,7 +303,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         # Running on another replica (or nowhere): record CANCELED in shared
         # state; the owner sees the version bump on its next save and aborts.
-        return await self._cancel_remote(task_id, task, version, context)
+        return await self._cancel_remote(task_id, context)
 
     async def _cancel_local(
         self, params: CancelTaskRequest, context: ServerCallContext
@@ -328,61 +328,73 @@ class DefaultRequestHandlerV2(RequestHandler):
         return result
 
     async def _cancel_remote(
-        self,
-        task_id: str,
-        task: Task,
-        version: TaskVersion,
-        context: ServerCallContext,
+        self, task_id: str, context: ServerCallContext
     ) -> Task:
-        try:
-            return await self._write_cancel(task_id, task, version, context)
-        except ConcurrentTaskModificationError:
-            reloaded_stored = await self._versioned_store.get(task_id, context)
-            if reloaded_stored is None:
-                raise TaskNotFoundError from None
-            if (
-                reloaded_stored.task.status.state
-                == TaskState.TASK_STATE_CANCELED
-            ):
-                return reloaded_stored.task
-            raise TaskNotCancelableError from None
+        """Writes CANCELED for a task this replica does not run.
 
-    async def _write_cancel(
+        The cancel is applied to the task as stored at write time, so it
+        never overwrites a change it has not seen and takes the next
+        generation. The replica running the task sees the new version on its
+        next save and stops.
+        """
+        written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
+
+        def cancel(current: Task) -> TaskStatusUpdateEvent | None:
+            written.clear()
+            if current.status.state in TERMINAL_TASK_STATES:
+                return None
+            from_state = current.status.state
+            current.status.state = TaskState.TASK_STATE_CANCELED
+            if self._versioned_store.tracks_generations:
+                current.generation += 1
+            else:
+                current.generation = 0
+            event = TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=current.context_id,
+                status=current.status,
+                generation=current.generation,
+            )
+            written.append((from_state, event))
+            return event
+
+        stored = await self._versioned_store.update(
+            task_id, cancel, context=context
+        )
+        if stored is None:
+            raise TaskNotFoundError
+        if not written:
+            if stored.task.status.state == TaskState.TASK_STATE_CANCELED:
+                return stored.task
+            raise TaskNotCancelableError
+        from_state, event = written[0]
+        await self._publish_remote_write(stored, from_state, event, context)
+        return stored.task
+
+    async def _publish_remote_write(
         self,
-        task_id: str,
-        current: Task,
-        version: TaskVersion,
+        stored: StoredTask,
+        from_state: TaskState,
+        event: TaskStatusUpdateEvent,
         context: ServerCallContext,
-    ) -> Task:
-        cancelled = Task()
-        cancelled.CopyFrom(current)
-        cancelled.status.state = TaskState.TASK_STATE_CANCELED
-        event = TaskStatusUpdateEvent(
-            task_id=task_id,
-            context_id=current.context_id,
-            status=cancelled.status,
-        )
-        new_version = await self._versioned_store.save(
-            cancelled,
-            event=event,
-            prev=current,
-            prev_version=version,
-            context=context,
-        )
+    ) -> None:
+        """Notifies everything TaskManager would after a write it did not make."""
+        task_id = stored.task.id
         if self._plugins.has_task_hooks:
-            # Remote cancel writes the store directly, bypassing TaskManager.
             await self._plugins.on_task_event(
                 TaskEventInfo(
                     task_id=task_id,
-                    from_state=current.status.state,
-                    to_state=cancelled.status.state,
+                    from_state=from_state,
+                    to_state=stored.task.status.state,
                     event=event,
-                    task=cancelled,
+                    task=stored.task,
                     context=context,
                 )
             )
         if self._event_stream is not None:
-            versioned_event = VersionedEvent(event=event, version=new_version)
+            versioned_event = VersionedEvent(
+                event=event, version=stored.version
+            )
             if _stream_accepts_context(self._event_stream, 'publish'):
                 # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
                 await self._event_stream.publish(
@@ -392,7 +404,6 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             else:
                 await self._event_stream.publish(task_id, versioned_event)
-        return cancelled
 
     def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
         if task_id != event_task_id:
@@ -471,6 +482,19 @@ class DefaultRequestHandlerV2(RequestHandler):
             create_task_if_missing=True,
             initial_message=request_context.message,
         )
+
+        if original_task_id:
+            # A follow-up is saved before its turn starts, so the terminal
+            # check sees the task as it is now and a rejected message changes
+            # nothing.
+            try:
+                await active_task.append_client_message(
+                    params.message, call_context
+                )
+            except BaseException:
+                # get_or_create stopped the idle timer and no turn follows.
+                active_task.schedule_idle_release()
+                raise
 
         return active_task, request_context
 
@@ -720,11 +744,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         else:
             subscription_gen = stream.subscribe(task_id, after=snapshot_version)
 
+        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(subscription_gen) as subscription:
             async for versioned in subscription:
                 if not versioned.version.is_after(snapshot_version):
                     continue
                 event = versioned.event
+                if isinstance(event, TaskMessageUpdateEvent):
+                    # Not sent to subscribers yet.
+                    continue
+                if clear_generation and not isinstance(event, Message):
+                    event.generation = 0
                 yield event
                 # Stop tailing once the stream ends: a Message, or a status
                 # update / Task in a terminal or interrupted state.

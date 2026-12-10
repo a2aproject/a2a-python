@@ -21,7 +21,10 @@ pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 # Now safe to import SQLAlchemy-dependent modules
 from a2a.auth.user import User
-from a2a.compat.v0_3.model_conversions import core_to_compat_task_model
+from a2a.compat.v0_3.model_conversions import (
+    compat_task_model_to_core,
+    core_to_compat_task_model,
+)
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base, TaskModel  # Important: To get Base.metadata
 from a2a.server.tasks.database_task_store import DatabaseTaskStore
@@ -1007,6 +1010,39 @@ async def test_get_0_3_task_detailed(
 
 
 @pytest.mark.asyncio
+async def test_get_0_3_task_keeps_generation(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """A legacy row keeps the generation the migration backfilled."""
+    task_id = 'legacy-generation-1'
+    context_user = ServerCallContext(user=SampleUser(user_name='legacy_user'))
+    legacy_task = types_v03.Task(
+        id=task_id,
+        context_id='legacy-ctx-1',
+        status=types_v03.TaskStatus(state=types_v03.TaskState.input_required),
+    )
+    async with db_store_parameterized.async_session_maker.begin() as session:
+        await session.execute(
+            insert(db_store_parameterized.task_model).values(
+                id=task_id,
+                context_id=legacy_task.context_id,
+                owner='legacy_user',
+                status=legacy_task.model_dump(mode='json')['status'],
+                kind='task',
+                generation=7,
+            )
+        )
+
+    retrieved_task = await db_store_parameterized.get(task_id, context_user)
+
+    assert retrieved_task is not None
+    assert retrieved_task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert retrieved_task.generation == 7
+
+    await db_store_parameterized.delete(task_id, context_user)
+
+
+@pytest.mark.asyncio
 async def test_custom_conversion():
     engine = MagicMock()
     # Custom callables
@@ -1073,6 +1109,92 @@ async def test_core_to_0_3_model_conversion(
     # Reset conversion attributes
     store.core_to_model_conversion = None
     await store.delete('v03-persistence-task', TEST_CONTEXT)
+
+
+@pytest.mark.asyncio
+async def test_core_to_0_3_model_conversion_persists_generation(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """v0.3 write conversion preserves task generation on a migrated database."""
+    store = DatabaseTaskStore(
+        engine=db_store_parameterized.engine,
+        create_table=False,
+        core_to_model_conversion=core_to_compat_task_model,
+    )
+    task_id = 'v03-generation-roundtrip'
+    original_task = Task(
+        id=task_id,
+        context_id='v03-context',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=5,
+    )
+    try:
+        await store.save(original_task, TEST_CONTEXT)
+
+        async with store.async_session_maker() as session:
+            db_task = await session.get(TaskModel, task_id)
+            assert db_task is not None
+            assert db_task.protocol_version == '0.3'
+            assert db_task.generation == 5
+
+        retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
+        assert retrieved_task is not None
+        assert retrieved_task.generation == 5
+    finally:
+        await store.delete(task_id, TEST_CONTEXT)
+
+
+@pytest.mark.asyncio
+async def test_both_0_3_model_conversions_roundtrip_generation(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """Migrated DB with both v0.3 compat hooks preserves generation on save and get."""
+    store = DatabaseTaskStore(
+        engine=db_store_parameterized.engine,
+        create_table=False,
+        core_to_model_conversion=core_to_compat_task_model,
+        model_to_core_conversion=compat_task_model_to_core,
+    )
+    task_id = 'v03-both-hooks-generation'
+    original_task = Task(
+        id=task_id,
+        context_id='v03-context',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=5,
+    )
+    try:
+        await store.save(original_task, TEST_CONTEXT)
+        retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
+        assert retrieved_task is not None
+        assert retrieved_task.generation == 5
+    finally:
+        await store.delete(task_id, TEST_CONTEXT)
+
+
+def test_compat_task_model_to_core_roundtrips_generation() -> None:
+    """Direct v0.3 conversion round-trip keeps generation and tolerates missing attribute."""
+    from types import SimpleNamespace
+
+    original = Task(
+        id='v03-direct-gen',
+        context_id='v03-ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=5,
+    )
+    model = core_to_compat_task_model(original, 'owner-1')
+    roundtripped = compat_task_model_to_core(model)
+    assert roundtripped.generation == 5
+
+    # Pre-migration / custom rows without a generation column read as 0.
+    legacy_row = SimpleNamespace(
+        id=model.id,
+        context_id=model.context_id,
+        status=model.status,
+        artifacts=model.artifacts,
+        history=model.history,
+        task_metadata=model.task_metadata,
+    )
+    assert compat_task_model_to_core(legacy_row).generation == 0  # type: ignore[arg-type]
 
 
 def _task(task_id: str, seconds: int | None) -> Task:

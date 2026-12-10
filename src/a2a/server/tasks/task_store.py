@@ -10,6 +10,19 @@ class TaskStore(ABC):
     Defines the methods for persisting and retrieving `Task` objects.
     """
 
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether this store persists and tracks task generations.
+
+        Stores that initialize lazily (such as the built-in database stores)
+        report a reliable value once any store operation (`get`, `save`,
+        `list`, `delete`) has completed. A store that learns only during its
+        first `save()` that it cannot track generations must itself store
+        generation 0 for that write. A store that wraps another store
+        should forward this property to the wrapped store.
+        """
+        return True
+
     @abstractmethod
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the store."""

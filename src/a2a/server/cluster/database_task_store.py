@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import threading
 
 from collections.abc import Callable
+from typing import Any
 
 
 try:
@@ -26,12 +28,14 @@ from a2a.server.cluster.task_store import (
 )
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
     TaskModel,
     TaskVersionModel,
+    _log_missing_generation_warning,
+    _table_has_column,
     create_task_event_model,
     create_task_version_model,
 )
@@ -42,9 +46,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     ListTasksResponse,
     Task,
-    TaskState,
 )
-from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.proto_utils import to_stream_response
 
 
@@ -64,6 +66,16 @@ def _is_transient(error: DBAPIError) -> bool:
         isinstance(error, OperationalError)
         or getattr(error.orig, 'sqlstate', None) in _TRANSIENT_ERROR_CODES
     )
+
+
+def _serialize_event(event: StoredEvent, *, clear_generation: bool) -> bytes:
+    """Serializes `event` to StreamResponse bytes, optionally clearing generation."""
+    response = to_stream_response(event)
+    if clear_generation:
+        which = response.WhichOneof('payload')
+        if which is not None and which != 'message':
+            getattr(response, which).generation = 0
+    return response.SerializeToString()
 
 
 class VersionedDatabaseTaskStore(VersionedTaskStore):
@@ -95,6 +107,9 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             core_to_model_conversion=core_to_model_conversion,
             model_to_core_conversion=model_to_core_conversion,
         )
+        # Warnings for missing `generation` columns are emitted once here so
+        # one store instance never logs two separate warnings.
+        self._db._warn_missing_generation = False  # noqa: SLF001
         self._create_table = create_table
         self._max_attempts = max_attempts
         self._retry_delay_s = retry_delay_s
@@ -108,7 +123,20 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             if version_table_name == 'task_versions'
             else create_task_version_model(version_table_name)
         )
-        self._cluster_tables_ready = False
+        self._initialized = False
+        self._events_has_generation_column: bool | None = None
+        self._tracks_generations = True
+        self._missing_generation_warned = False
+        self._warn_lock = threading.Lock()
+
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether both the tasks and task-events tables have `generation`.
+
+        Reliable once `initialize()` or any store operation (`get`, `save`,
+        `update`, `list`, `delete`) has completed.
+        """
+        return self._tracks_generations
 
     @property
     def as_task_store(self) -> TaskStore:
@@ -117,12 +145,41 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
 
     async def initialize(self) -> None:
         """Initializes the database schema (task, version and event tables)."""
-        await self._db.initialize()
-        await self._ensure_cluster_tables()
-
-    async def _ensure_cluster_tables(self) -> None:
-        if self._cluster_tables_ready:
+        if self._initialized:
             return
+        await self._db.initialize()
+        if self._events_has_generation_column is None:
+            self._events_has_generation_column = (
+                await self._ensure_cluster_tables()
+            )
+        tasks_has_generation = self._db._tasks_has_generation_column  # noqa: SLF001
+        events_has_generation = self._events_has_generation_column
+        missing: list[str] = []
+        if tasks_has_generation is False:
+            missing.append(self._db.task_model.__tablename__)
+        if events_has_generation is False:
+            missing.append(self._event_model.__tablename__)
+        if missing:
+            self._db._disable_generation_tracking()  # noqa: SLF001
+            self._tracks_generations = False
+            should_warn = False
+            with self._warn_lock:
+                if not self._missing_generation_warned:
+                    self._missing_generation_warned = True
+                    should_warn = True
+            if should_warn:
+                _log_missing_generation_warning(missing, logger)
+        if tasks_has_generation is None or events_has_generation is None:
+            return
+        self._initialized = True
+
+    async def _ensure_initialized(self) -> None:
+        if not self._initialized:
+            await self.initialize()
+
+    async def _ensure_cluster_tables(self) -> bool | None:
+        event_table_name = self._event_model.__tablename__
+        event_schema = class_mapper(self._event_model).local_table.schema
         if self._create_table:
             async with self._db.engine.begin() as conn:
                 tables = [
@@ -132,13 +189,27 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                     if isinstance(t, Table)
                 ]
                 await conn.run_sync(Base.metadata.create_all, tables=tables)
-        self._cluster_tables_ready = True
+                events_has_generation = await conn.run_sync(
+                    _table_has_column,
+                    event_table_name,
+                    'generation',
+                    event_schema,
+                )
+        else:
+            async with self._db.engine.connect() as conn:
+                events_has_generation = await conn.run_sync(
+                    _table_has_column,
+                    event_table_name,
+                    'generation',
+                    event_schema,
+                )
+        return events_has_generation
 
     async def save(
         self,
         task: Task,
         *,
-        event: Event | None = None,
+        event: StoredEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,
@@ -147,13 +218,12 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
 
         The version lives in ``task_versions``, not on the tasks row, and
         counts writes to the task: the first write sets 1 and every later
-        write adds 1. Updates CAS on it; cancel overwrites a non-terminal
-        task. When `event` is provided it is appended to ``task_events`` in the
-        same transaction for cross-replica replay.
+        write adds 1. When `event` is provided it is appended to
+        ``task_events`` in the same transaction, with the task's generation,
+        for cross-replica replay.
         """
         del prev
-        await self._db._ensure_initialized()  # noqa: SLF001
-        await self._ensure_cluster_tables()
+        await self._ensure_initialized()
         owner = self._db.owner_resolver(context)
 
         # Retry only transient DB contention (e.g. lock/serialization errors).
@@ -175,40 +245,16 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         self,
         task: Task,
         *,
-        event: Event | None,
+        event: StoredEvent | None,
         prev_version: TaskVersion,
         owner: str,
     ) -> TaskVersion:
         model = self._db._to_orm(task, owner)  # noqa: SLF001
 
-        # Every branch locks the task_versions row before the tasks row, so
+        # The task_versions row is written before the tasks row, so
         # concurrent writers cannot deadlock.
         async with self._db.async_session_maker.begin() as session:
-            if task.status.state == TaskState.TASK_STATE_CANCELED:
-                stored = await self._lock_version(session, task.id, owner)
-                current = await self._current_task(session, task.id, owner)
-                if (
-                    current is None
-                    or current.status.state in TERMINAL_TASK_STATES
-                ):
-                    raise ConcurrentTaskModificationError(task.id)
-                new_version = (stored or 0) + 1
-                if stored is None:
-                    await self._insert_version(
-                        session, task.id, owner, new_version
-                    )
-                else:
-                    await session.execute(
-                        update(self._version_model)
-                        .where(
-                            and_(
-                                self._version_model.task_id == task.id,
-                                self._version_model.owner == owner,
-                            )
-                        )
-                        .values(version=new_version)
-                    )
-            elif prev_version.is_missing:
+            if prev_version.is_missing:
                 new_version = 1
                 await self._insert_version(session, task.id, owner, new_version)
             else:
@@ -231,18 +277,137 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             await session.merge(model)
 
             if event is not None:
+                event_values: dict[str, Any] = {
+                    'task_id': task.id,
+                    'owner': owner,
+                    'task_version': new_version,
+                    'event_data': _serialize_event(
+                        event, clear_generation=not self._tracks_generations
+                    ),
+                }
+                if self._tracks_generations:
+                    event_values['generation'] = task.generation
                 await session.execute(
-                    insert(self._event_model).values(
-                        task_id=task.id,
-                        owner=owner,
-                        task_version=new_version,
-                        event_data=to_stream_response(
-                            event
-                        ).SerializeToString(),
-                    )
+                    insert(self._event_model).values(**event_values)
                 )
 
         return TaskVersion(new_version)
+
+    async def update(
+        self,
+        task_id: str,
+        change: Callable[[Task], StoredEvent | None],
+        *,
+        context: ServerCallContext,
+    ) -> StoredTask | None:
+        """Applies `change` to the current task in one locked transaction.
+
+        The version row is locked before the task is read, so writers that
+        compare-and-swap on it wait and `change` applies on the first
+        attempt.
+        """
+        await self._ensure_initialized()
+        owner = self._db.owner_resolver(context)
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return await self._update_once(task_id, change, owner)
+            except ConcurrentTaskModificationError:
+                # Only a version row created concurrently gets here.
+                if attempts >= self._max_attempts:
+                    raise
+            except DBAPIError as e:
+                if not _is_transient(e) or attempts >= self._max_attempts:
+                    raise
+                await asyncio.sleep(self._retry_delay_s * attempts)
+
+    async def _update_once(
+        self,
+        task_id: str,
+        change: Callable[[Task], StoredEvent | None],
+        owner: str,
+    ) -> StoredTask | None:
+        task_model = self._db._query_model  # noqa: SLF001
+        async with self._db.async_session_maker.begin() as session:
+            stored_version = await self._lock_version(session, task_id, owner)
+            row = (
+                await session.execute(
+                    select(task_model).where(
+                        and_(
+                            task_model.id == task_id,
+                            task_model.owner == owner,
+                        )
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            task = self._db._from_orm(row)  # noqa: SLF001
+            event = change(task)
+            version = (
+                TaskVersion(stored_version)
+                if stored_version is not None
+                else TaskVersion.MISSING
+            )
+            if event is None:
+                return StoredTask(task, version)
+            new_version = (stored_version or 0) + 1
+            if stored_version is None:
+                await self._insert_version(session, task_id, owner, new_version)
+            else:
+                result = await session.execute(
+                    update(self._version_model)
+                    .where(
+                        and_(
+                            self._version_model.task_id == task_id,
+                            self._version_model.owner == owner,
+                            self._version_model.version == stored_version,
+                        )
+                    )
+                    .values(version=new_version)
+                )
+                if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
+                    raise ConcurrentTaskModificationError(task_id)
+            await session.merge(self._db._to_orm(task, owner))  # noqa: SLF001
+            event_values: dict[str, Any] = {
+                'task_id': task_id,
+                'owner': owner,
+                'task_version': new_version,
+                'event_data': _serialize_event(
+                    event, clear_generation=not self._tracks_generations
+                ),
+            }
+            if self._tracks_generations:
+                event_values['generation'] = task.generation
+            await session.execute(
+                insert(self._event_model).values(**event_values)
+            )
+        return StoredTask(task, TaskVersion(new_version))
+
+    async def _lock_version(
+        self, session: AsyncSession, task_id: str, owner: str
+    ) -> int | None:
+        """Locks the task's version row and returns its version.
+
+        A no-op update rather than SELECT ... FOR UPDATE: it takes the same
+        row lock on PostgreSQL and MySQL, and on SQLite, which has no row
+        locks, it takes the database write lock up front.
+        """
+        where = and_(
+            self._version_model.task_id == task_id,
+            self._version_model.owner == owner,
+        )
+        await session.execute(
+            update(self._version_model)
+            .where(where)
+            .values(version=self._version_model.version)
+        )
+        return (
+            await session.execute(
+                select(self._version_model.version).where(where)
+            )
+        ).scalar_one_or_none()
 
     async def get(
         self, task_id: str, context: ServerCallContext
@@ -252,8 +417,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         Retries transient contention (e.g. a lock held while another writer
         commits) rather than failing the read.
         """
-        await self._db._ensure_initialized()  # noqa: SLF001
-        await self._ensure_cluster_tables()
+        await self._ensure_initialized()
         owner = self._db.owner_resolver(context)
         attempts = 0
         while True:
@@ -266,7 +430,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                 await asyncio.sleep(self._retry_delay_s * attempts)
 
     async def _get_once(self, task_id: str, owner: str) -> StoredTask | None:
-        task_model = self._db.task_model
+        task_model = self._db._query_model  # noqa: SLF001
         version_model = self._version_model
         async with self._db.async_session_maker() as session:
             stmt = (
@@ -297,37 +461,6 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             )
             return StoredTask(task, version)
 
-    async def _current_task(
-        self, session: AsyncSession, task_id: str, owner: str
-    ) -> Task | None:
-        task_model = self._db.task_model
-        row = (
-            await session.execute(
-                select(task_model)
-                .where(
-                    and_(task_model.id == task_id, task_model.owner == owner)
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        return self._db._from_orm(row) if row is not None else None  # noqa: SLF001
-
-    async def _lock_version(
-        self, session: AsyncSession, task_id: str, owner: str
-    ) -> int | None:
-        return (
-            await session.execute(
-                select(self._version_model.version)
-                .where(
-                    and_(
-                        self._version_model.task_id == task_id,
-                        self._version_model.owner == owner,
-                    )
-                )
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-
     async def _insert_version(
         self, session: AsyncSession, task_id: str, owner: str, version: int
     ) -> None:
@@ -347,12 +480,12 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         context: ServerCallContext,
     ) -> ListTasksResponse:
         """Lists tasks via the underlying store."""
+        await self._ensure_initialized()
         return await self._db.list(params, context)
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         """Deletes a task and its version row via the underlying store."""
-        await self._db._ensure_initialized()  # noqa: SLF001
-        await self._ensure_cluster_tables()
+        await self._ensure_initialized()
         owner = self._db.owner_resolver(context)
         await self._db.delete(task_id, context)
         async with self._db.async_session_maker.begin() as session:
