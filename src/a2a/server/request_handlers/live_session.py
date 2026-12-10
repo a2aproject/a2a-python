@@ -6,8 +6,9 @@ import asyncio
 import logging
 
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
+from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
 from a2a.plugins._sentinels import STREAM_END, StreamEnd
@@ -22,7 +23,9 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils.errors import (
     A2A_ERROR_MAPPING,
     A2AError,
+    InternalError,
     InvalidParamsError,
+    TaskGenerationMismatchError,
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
@@ -58,6 +61,10 @@ _BUFFER = 64
 # Bounds queued StreamError responses to prevent unbounded memory growth if a
 # slow client floods invalid requests without reading responses.
 _ERROR_BUFFER = 128
+# Decline codes a follow-up call reports as `UnsupportedOperationError`.
+_UNSUPPORTED_CODES = frozenset(
+    {'FAILED_PRECONDITION', 'UNAVAILABLE', 'RESOURCE_EXHAUSTED'}
+)
 # Seconds a stream whose task ended waits to report input still on its way.
 _SETTLE_TIMEOUT = 10.0
 
@@ -99,14 +106,7 @@ class LiveStreamHandler:
     ) -> AsyncGenerator[TaskEvent | StreamError, None]:
         """Yields what the stream sends, reading `requests` as they come."""
         # Spec §3.3.4: check streaming capability before waiting for requests.
-        if not self._handler.agent_card.capabilities.streaming:
-            raise UnsupportedOperationError(
-                message='Streaming is not supported by the agent'
-            )
-        if getattr(self._handler, '_validate_required_extensions', False):
-            validate_required_extensions(
-                self._context.requested_extensions, self._handler.agent_card
-            )
+        self._check_call()
         requests = aiter(requests)
         first: StreamRequest | None = None
         async for request in requests:
@@ -163,6 +163,86 @@ class LiveStreamHandler:
             await plugins.after_handler_run(
                 ServerResponse(_METHOD, None, self._context, error=error)
             )
+
+    async def send_input(self, request: StreamRequest) -> Task:
+        """Serves one follow-up call: a message for an existing task.
+
+        No stream is bound: the task is the one the message names, and the
+        message is checked and submitted exactly as a later request of a
+        stream would be. Returns the stored task once the message is saved;
+        raises on every failure.
+        """
+        self._check_call()
+        self._bind_input(request)
+        plugins = self._handler.plugins
+        if not plugins.has_server_hooks:
+            return await self._serve_input(request)
+        server_request = ServerRequest(
+            _METHOD, request, self._context, self._handler.agent_card
+        )
+        await plugins.before_handler_run(server_request)
+        try:
+            result = await plugins.wrap_server_call(
+                server_request, lambda: self._serve_input(request)
+            )
+        except (Exception, asyncio.CancelledError) as e:
+            await plugins.after_handler_run(
+                ServerResponse(_METHOD, None, self._context, error=e)
+            )
+            raise
+        await plugins.after_handler_run(
+            ServerResponse(_METHOD, result, self._context)
+        )
+        return result
+
+    def _check_call(self) -> None:
+        """Refuses the call if the agent cannot serve live messages."""
+        if not self._handler.agent_card.capabilities.streaming:
+            raise UnsupportedOperationError(
+                message='Streaming is not supported by the agent'
+            )
+        if getattr(self._handler, '_validate_required_extensions', False):
+            validate_required_extensions(
+                self._context.requested_extensions, self._handler.agent_card
+            )
+
+    def _bind_input(self, request: StreamRequest) -> None:
+        """Binds a follow-up call to the task and tenant its request names."""
+        params = request.request
+        if (
+            request.WhichOneof('payload') != 'request'
+            or not params.message.task_id
+        ):
+            raise InvalidParamsError(
+                message='A follow-up call needs a message with a task ID'
+            )
+        self._task_id = params.message.task_id
+        tenant = _request_tenant(request, params.tenant)
+        if tenant is None:
+            raise InvalidParamsError(
+                message='The request and its payload name different tenants'
+            )
+        existing = self._context.tenant
+        if existing and tenant and tenant != existing:
+            raise InvalidParamsError(
+                message='The request tenant does not match the call context tenant'
+            )
+        self._tenant = existing or tenant
+        self._context.tenant = self._tenant
+
+    async def _serve_input(self, request: StreamRequest) -> Task:
+        validated = self._validate_followup(request)
+        if isinstance(validated, StreamError):
+            _raise_decline(validated)
+        params, reference = validated
+        admission = await self._submit_followup(params)
+        error, _ = await self._until_saved(admission, reference, follow_up=True)
+        if error is not None:
+            _raise_decline(error)
+        task = await self._handler.task_streams.get(
+            self._task_id, self._context
+        )
+        return apply_history_length(task, params.configuration)
 
     def _bind_opening_tenant(self, first: StreamRequest) -> None:
         payload_tenant = (
@@ -526,17 +606,21 @@ class LiveStreamHandler:
             return validated
         params, reference = validated
         try:
-            params.message.task_id = self._task_id
-            validate_supported_send_fields(params)
-            validate_proto_required_fields(params)
-            await self._handler._validate_send_request(  # noqa: SLF001
-                params, self._context, strict_push_config=True, live=True
-            )
-            admission = await self._submit(params)
+            admission = await self._submit_followup(params)
         except Exception as e:  # noqa: BLE001
             return self._error_for(e, reference)
         self._report_unread(admission, reference)
         return None
+
+    async def _submit_followup(self, params: SendMessageRequest) -> Admission:
+        """Checks a validated later message for the task and submits it."""
+        params.message.task_id = self._task_id
+        validate_supported_send_fields(params)
+        validate_proto_required_fields(params)
+        await self._handler._validate_send_request(  # noqa: SLF001
+            params, self._context, strict_push_config=True, live=True
+        )
+        return await self._submit(params)
 
     async def _submit(
         self,
@@ -557,9 +641,18 @@ class LiveStreamHandler:
         )
 
     async def _until_saved(
-        self, admission: Admission, reference: str
+        self,
+        admission: Admission,
+        reference: str,
+        *,
+        follow_up: bool = False,
     ) -> tuple[StreamError | None, TaskVersion | None]:
-        """Waits until the message is saved; returns `(error, saved_version)`."""
+        """Waits until the message is saved; returns `(error, saved_version)`.
+
+        On a stream, an input saved but never read is reported on the stream
+        later. For a follow-up call nothing is reported after the save, and
+        an `A2AError` the outcome raises is raised as it is.
+        """
         outcome = asyncio.ensure_future(_await_present(admission.outcome))
         saved = asyncio.ensure_future(_await_present(admission.turn_start))
         saved_version: TaskVersion | None = None
@@ -573,6 +666,8 @@ class LiveStreamHandler:
                 # Never saved: the outcome says why.
                 await asyncio.wait({outcome})
             if outcome.done():
+                if follow_up:
+                    _raise_a2a_error(outcome)
                 error = self._outcome_error(outcome, reference)
                 if error is not None:
                     return error, None
@@ -581,7 +676,10 @@ class LiveStreamHandler:
             raise
         finally:
             saved.cancel()
-        self._report_unread(admission, reference, outcome)
+        if follow_up:
+            outcome.cancel()
+        else:
+            self._report_unread(admission, reference, outcome)
         return None, saved_version
 
     def _report_unread(
@@ -671,6 +769,32 @@ def _grpc_code(error: A2AError) -> str:
         if mapping is not None:
             return mapping.grpc_status
     return 'INTERNAL'
+
+
+def _raise_a2a_error(outcome: asyncio.Future[Any]) -> None:
+    """Raises the `A2AError` a finished outcome failed with, if any."""
+    if outcome.cancelled():
+        return
+    exception = outcome.exception()
+    if isinstance(exception, A2AError):
+        raise exception
+
+
+def _raise_decline(error: StreamError) -> NoReturn:
+    """Raises the exception a follow-up call reports for a declined message."""
+    if error.code == 'INVALID_ARGUMENT':
+        raise InvalidParamsError(message=error.message)
+    if error.code == 'ABORTED':
+        data = (
+            MessageToDict(error.metadata) if error.HasField('metadata') else {}
+        )
+        data.pop('reason', None)
+        raise TaskGenerationMismatchError(
+            message=error.message or None, data=data or None
+        )
+    if error.code in _UNSUPPORTED_CODES:
+        raise UnsupportedOperationError(message=error.message)
+    raise InternalError
 
 
 async def _await_present(awaitable: Awaitable[Any] | None) -> Any:

@@ -53,6 +53,7 @@ def test_method_types_contains_all_a2a_methods():
     expected = {
         'SendMessage',
         'SendStreamingMessage',
+        'SendLiveMessage',
         'GetTask',
         'ListTasks',
         'CancelTask',

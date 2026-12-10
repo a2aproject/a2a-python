@@ -10,7 +10,8 @@ from jsonrpc.jsonrpc2 import JSONRPC20Request
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports._http_live import HttpLiveStream
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.client.transports.http_helpers import (
     get_http_args,
     send_http_request,
@@ -29,6 +30,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -105,6 +107,48 @@ class JsonRpcTransport(ClientTransport):
             context,
         ):
             yield event
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request.
+
+        Each request is its own `SendLiveMessage` call. A message with a
+        task ID is a follow-up call, sent like every other unary call and
+        answered with the task; a failed call raises the mapped error. A
+        stream opened with such a message yields the task and ends.
+        """
+
+        def open_stream(
+            live_request: StreamRequest,
+        ) -> AsyncGenerator[StreamResponse]:
+            rpc_request = JSONRPC20Request(
+                method='SendLiveMessage',
+                params=json_format.MessageToDict(live_request),
+                _id=str(uuid4()),
+            )
+            return self._send_stream_request(dict(rpc_request.data), context)
+
+        async def send_follow_up(
+            live_request: StreamRequest,
+        ) -> StreamResponse:
+            rpc_request = JSONRPC20Request(
+                method='SendLiveMessage',
+                params=json_format.MessageToDict(live_request),
+                _id=str(uuid4()),
+            )
+            response_data = await self._send_request(
+                dict(rpc_request.data), context
+            )
+            response: StreamResponse = parse_lenient(
+                response_data['result'], StreamResponse()
+            )
+            return response
+
+        return HttpLiveStream(request, open_stream, send_follow_up)
 
     async def get_task(
         self,
