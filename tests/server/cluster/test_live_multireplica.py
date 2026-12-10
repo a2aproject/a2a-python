@@ -30,6 +30,7 @@ from a2a.server.events import EventQueue
 from a2a.server.id_generator import IDGenerator, IDGeneratorContext
 from a2a.server.models import Base
 from a2a.server.request_handlers import DefaultRequestHandlerV2
+from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -41,14 +42,19 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     StreamError,
     StreamRequest,
+    StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskState,
     TaskStatusUpdateEvent,
 )
+from a2a.utils import constants
+from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.errors import UnsupportedOperationError
+from google.protobuf.json_format import MessageToDict, ParseDict
 from sqlalchemy import event as sa_event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from starlette.applications import Starlette
 
 
 TIMEOUT = 15
@@ -959,3 +965,51 @@ async def test_forwarded_live_new_task_shapes_only_opening_task(
     finally:
         await engine_a.dispose()
         await engine_b.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_http_input_through_another_replica_reaches_the_running_agent(
+    tmp_path: Path,
+) -> None:
+    """A follow-up call to replica B is delivered to the agent running on A."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        app = Starlette(routes=create_rest_routes(request_handler=replica_b))
+        try:
+            async with httpx_lib.AsyncClient(
+                transport=httpx_lib.ASGITransport(app=app),
+                base_url='http://replica-b',
+                headers={
+                    constants.VERSION_HEADER: (
+                        constants.PROTOCOL_VERSION_CURRENT
+                    )
+                },
+                timeout=TIMEOUT,
+            ) as http:
+
+                async def send(text_: str) -> StreamResponse:
+                    response = await http.post(
+                        '/message:live',
+                        json=MessageToDict(
+                            StreamRequest(request=_send(text_, task_id))
+                        ),
+                    )
+                    assert response.status_code == 200, response.text
+                    return ParseDict(response.json(), StreamResponse())
+
+                hello = await send('hello')
+                assert hello.task.id == task_id
+                assert 'm-hello' in [m.message_id for m in hello.task.history]
+                done = await send('done')
+                assert done.task.id == task_id
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', 'hello', 'done']
+            assert agent_b.seen == []
+        finally:
+            await owner.close()

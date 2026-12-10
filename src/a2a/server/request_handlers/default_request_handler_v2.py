@@ -1489,6 +1489,16 @@ class DefaultRequestHandlerV2(RequestHandler):
             async for event in events:
                 yield event
 
+    async def on_send_live_input(
+        self,
+        params: StreamRequest,
+        context: ServerCallContext,
+    ) -> Task:
+        """Serves one follow-up call; see `LiveStreamHandler.send_input`."""
+        return await LiveStreamHandler(self._live_host(), context).send_input(
+            params
+        )
+
     async def _forwarded_events(
         self,
         task_id: str,

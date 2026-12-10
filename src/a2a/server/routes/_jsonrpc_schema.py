@@ -14,6 +14,7 @@ from a2a.types.a2a_pb2 import (
     ListTaskPushNotificationConfigsRequest,
     ListTasksRequest,
     SendMessageRequest,
+    StreamRequest,
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
 )
@@ -22,6 +23,7 @@ from a2a.types.a2a_pb2 import (
 METHOD_TYPES: dict[str, type[Message]] = {
     'SendMessage': SendMessageRequest,
     'SendStreamingMessage': SendMessageRequest,
+    'SendLiveMessage': StreamRequest,
     'GetTask': GetTaskRequest,
     'ListTasks': ListTasksRequest,
     'CancelTask': CancelTaskRequest,
@@ -41,6 +43,7 @@ A2A JSON-RPC 2.0 endpoint. The `method` field selects the operation;
 
 - `SendMessage` — Send a message to the agent (returns a Task or response Message).
 - `SendStreamingMessage` — Send a message and receive a Server-Sent Events stream.
+- `SendLiveMessage` — Send a live message: a Server-Sent Events stream, or the task when the message is for an existing task.
 - `GetTask` — Fetch a task by ID.
 - `ListTasks` — List tasks with pagination and filtering.
 - `CancelTask` — Cancel an in-progress task.
