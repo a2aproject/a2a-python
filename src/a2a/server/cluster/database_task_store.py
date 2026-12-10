@@ -28,7 +28,7 @@ from a2a.server.cluster.task_store import (
 )
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import StoredEvent
+from a2a.server.events.event_queue import TaskEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
@@ -69,7 +69,7 @@ def _is_transient(error: DBAPIError) -> bool:
     )
 
 
-def _serialize_event(event: StoredEvent, *, clear_generation: bool) -> bytes:
+def _serialize_event(event: TaskEvent, *, clear_generation: bool) -> bytes:
     """Serializes `event` to StreamResponse bytes, optionally clearing generation."""
     response = to_stream_response(event)
     if clear_generation:
@@ -210,7 +210,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None = None,
+        event: TaskEvent | None = None,
         prev: Task | None = None,
         prev_version: TaskVersion,
         context: ServerCallContext,
@@ -246,7 +246,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None,
+        event: TaskEvent | None,
         prev_version: TaskVersion,
         owner: str,
     ) -> TaskVersion:
@@ -313,7 +313,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
     async def update(
         self,
         task_id: str,
-        change: Callable[[Task], StoredEvent | None],
+        change: Callable[[Task], TaskEvent | None],
         *,
         context: ServerCallContext,
     ) -> StoredTask | None:
@@ -342,7 +342,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
     async def _update_once(
         self,
         task_id: str,
-        change: Callable[[Task], StoredEvent | None],
+        change: Callable[[Task], TaskEvent | None],
         owner: str,
     ) -> StoredTask | None:
         task_model = self._db._query_model  # noqa: SLF001

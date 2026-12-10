@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from a2a.client.client import ClientCallContext
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import StoredEvent
+    from a2a.server.events.event_queue import TaskEvent
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationEvent,
     )
@@ -132,7 +132,7 @@ class TaskEventInfo:
     task_id: str
     from_state: TaskState | None
     to_state: TaskState
-    event: StoredEvent | None
+    event: TaskEvent | None
     task: Task
     context: ServerCallContext
 

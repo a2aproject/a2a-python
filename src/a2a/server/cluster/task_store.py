@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import StoredEvent
+from a2a.server.events.event_queue import TaskEvent
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
 
@@ -48,7 +48,7 @@ class VersionedTaskStore(ABC):
         self,
         task: Task,
         *,
-        event: StoredEvent | None,
+        event: TaskEvent | None,
         prev: Task | None,
         prev_version: TaskVersion,
         context: ServerCallContext,
@@ -58,7 +58,9 @@ class VersionedTaskStore(ABC):
         Args:
             task: The task state to persist.
             event: The event that produced this state, or `None` for a direct
-                write. Carries the same `generation` as `task`.
+                write. Carries the same `generation` as `task`. Besides the
+                events agents enqueue, this can be a `TaskMessageUpdateEvent`
+                for a client message.
             prev: The task as previously read, for implementations that diff.
             prev_version: The version `task` was derived from. Implementations
                 MUST raise `ConcurrentTaskModificationError` if the currently
@@ -96,7 +98,7 @@ class VersionedTaskStore(ABC):
     async def update(
         self,
         task_id: str,
-        change: Callable[[Task], StoredEvent | None],
+        change: Callable[[Task], TaskEvent | None],
         *,
         context: ServerCallContext,
     ) -> StoredTask | None:
@@ -154,7 +156,7 @@ class LegacyTaskStoreAdapter(VersionedTaskStore):
         self,
         task: Task,
         *,
-        event: StoredEvent | None,
+        event: TaskEvent | None,
         prev: Task | None,
         prev_version: TaskVersion,
         context: ServerCallContext,

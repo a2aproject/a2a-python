@@ -144,5 +144,36 @@ class TestApplyHistoryLength(unittest.TestCase):
         self.assertEqual(len(result.history), 0)
 
 
+def test_validate_supported_send_fields() -> None:
+    from a2a.types.a2a_pb2 import (
+        SendMessageRequest,
+        TaskArtifactUpdateEvent,
+    )
+    from a2a.utils.errors import UnsupportedOperationError
+    from a2a.utils.task import validate_supported_send_fields
+
+    # artifact_updates rejected with UnsupportedOperationError.
+    with pytest.raises(UnsupportedOperationError, match='artifact'):
+        validate_supported_send_fields(
+            SendMessageRequest(
+                artifact_updates=[TaskArtifactUpdateEvent(task_id='t1')]
+            )
+        )
+
+    # ifGenerationMatch is supported for both new and existing tasks.
+    validate_supported_send_fields(
+        SendMessageRequest(
+            message=Message(message_id='m1'),
+            configuration=SendMessageConfiguration(if_generation_match=3),
+        )
+    )
+    validate_supported_send_fields(
+        SendMessageRequest(
+            message=Message(message_id='m1', task_id='t1'),
+            configuration=SendMessageConfiguration(if_generation_match=3),
+        )
+    )
+
+
 if __name__ == '__main__':
     unittest.main()

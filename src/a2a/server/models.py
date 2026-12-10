@@ -533,7 +533,7 @@ class WorkItemMixin:
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     # The replica waiting for the answer; its items are deleted if it dies.
     submitter: Mapped[str] = mapped_column(String(255), nullable=False)
-    # send | cancel
+    # send | cancel | live
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     streaming: Mapped[bool] = mapped_column(Boolean, nullable=False)
     # The serialized request: a SendMessageRequest or a CancelTaskRequest.
@@ -542,7 +542,8 @@ class WorkItemMixin:
     )
     # The encoded call context of the request.
     context: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    # For a streaming send, the task version where its turn started.
+    # For a streaming send, the task version where its turn started. For
+    # live input, the version once its message was saved.
     turn_start: Mapped[Any] = mapped_column(JSON, nullable=True)
     # The owner's answer: a serialized result or error, set with `done`.
     result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
