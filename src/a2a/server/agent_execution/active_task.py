@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
     NO_TURN_MESSAGE,
@@ -100,6 +101,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.constants import (
     INTERRUPTED_TASK_STATES,
+    PROTOCOL_VERSION_0_3,
     TERMINAL_TASK_STATES,
 )
 from a2a.utils.errors import (
@@ -109,8 +111,8 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
-from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -1605,8 +1607,9 @@ class ActiveTask:
         attached. `on_turn_start` gets the task version before the first
         saved event of `request`'s turn, and `on_turn_end` the version after
         its last one, just before the subscription ends.
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`, or else from `request`.
+        Payloads newer than the client's protocol version in `context` (or
+        else `request`), such as `TaskMessageUpdateEvent` for a 1.0 client,
+        are withheld.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -1694,9 +1697,13 @@ class ActiveTask:
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         if context is None and request is not None:
             context = request.call_context
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
+        # Without a caller context, assume the oldest protocol and withhold
+        # every payload a newer version introduced.
+        guard = FeatureGuard(
+            context.protocol_version
+            if context is not None
+            else PROTOCOL_VERSION_0_3,
+            SERVER_RULES,
         )
 
         # Passive observers (request is None) can be evicted if they fall
@@ -1781,10 +1788,7 @@ class ActiveTask:
                     if (
                         not own_turn_started
                         or isinstance(event, _Snapshot | _RejectedMarker)
-                        or (
-                            isinstance(event, TaskMessageUpdateEvent)
-                            and not supports_message_updates
-                        )
+                        or not guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue
