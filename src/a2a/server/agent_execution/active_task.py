@@ -105,6 +105,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.task import is_final_event
+from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -1269,14 +1270,20 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        supports_message_updates: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set,
-        for clients on A2A 1.1 or later.
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`, or else from `request`.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
+        if context is None and request is not None:
+            context = request.call_context
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=(request is None)
         )

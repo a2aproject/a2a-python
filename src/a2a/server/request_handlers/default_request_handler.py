@@ -1027,9 +1027,6 @@ class DefaultRequestHandler(RequestHandler):
                 include_initial_task=False,
                 in_use=guard.take(),
                 on_turn_start=started.append,
-                supports_message_updates=version_supports_message_updates(
-                    request_context.call_context.protocol_version
-                ),
             ):
                 produced_event = True
                 # Do NOT break here as we rely on AgentExecutor to yield control.
@@ -1148,9 +1145,7 @@ class DefaultRequestHandler(RequestHandler):
                 subscription,
                 admission,
                 live=False,
-                supports_message_updates=version_supports_message_updates(
-                    context.protocol_version
-                ),
+                context=context,
             )
         ) as events:
             async for event in events:
@@ -1355,17 +1350,21 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
-    supports_message_updates: bool = False,
+    context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
     When `live=False`, stops at the turn's `end_version` or an interrupted /
-    terminal state, and hides `TaskMessageUpdateEvent` unless
-    `supports_message_updates` is set (clients on A2A 1.1+). When `live=True`, keeps
+    terminal state, and hides `TaskMessageUpdateEvent` unless `context` is
+    from a client on A2A 1.1 or later. When `live=True`, keeps
     the same subscription open across turns until a terminal event or direct
     `Message`, so no mid-stream `Task` snapshot is duplicated and no events
     between turns are dropped.
     """
+    supports_message_updates = (
+        context is not None
+        and version_supports_message_updates(context.protocol_version)
+    )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)

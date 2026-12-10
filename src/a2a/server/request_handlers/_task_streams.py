@@ -100,9 +100,6 @@ class TaskStreams:
     ) -> AsyncGenerator[TaskEvent, None]:
         """Serves `SubscribeToTask`: resume by generation, local fast path, or remote tail."""
         task, snapshot_version = await self.get_non_terminal(task_id, context)
-        supports_message_updates = version_supports_message_updates(
-            context.protocol_version
-        )
 
         stream = self._event_stream
         if (
@@ -119,7 +116,7 @@ class TaskStreams:
                     stream, task_id, last_seen_generation, context
                 ),
                 current_generation=task.generation,
-                supports_message_updates=supports_message_updates,
+                context=context,
             ):
                 yield event
             return
@@ -128,9 +125,7 @@ class TaskStreams:
             active = await self._registry.get_or_create(
                 task_id, call_context=context
             )
-            async for event in _subscribe_local_guarded(
-                active, supports_message_updates=supports_message_updates
-            ):
+            async for event in _subscribe_local_guarded(active, context):
                 yield event
             return
 
@@ -138,9 +133,7 @@ class TaskStreams:
         if local is not None and local.try_use():
             yielded_any = False
             try:
-                async for event in _subscribe_local_guarded(
-                    local, supports_message_updates=supports_message_updates
-                ):
+                async for event in _subscribe_local_guarded(local, context):
                     yielded_any = True
                     yield event
             except (ActiveTaskReleasedError, UnsupportedOperationError):
@@ -170,9 +163,7 @@ class TaskStreams:
             self.subscribe_raw(task_id, snapshot_version, context),
             current_generation=task.generation,
             after=snapshot_version,
-            supports_message_updates=version_supports_message_updates(
-                context.protocol_version
-            ),
+            context=context,
         ):
             yield event
 
@@ -182,12 +173,17 @@ class TaskStreams:
         *,
         current_generation: int,
         after: TaskVersion | None = None,
-        supports_message_updates: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events until a terminal or current interrupted state.
 
-        `TaskMessageUpdateEvent` is yielded only when `supports_message_updates` is set.
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`.
         """
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -323,8 +319,7 @@ class TaskStreams:
 
 async def _subscribe_local_guarded(
     active_task: ActiveTask,
-    *,
-    supports_message_updates: bool = False,
+    context: ServerCallContext,
 ) -> AsyncGenerator[TaskEvent, None]:
     in_use = True
     try:
@@ -332,7 +327,7 @@ async def _subscribe_local_guarded(
         async for event in active_task.subscribe(
             include_initial_task=True,
             in_use=True,
-            supports_message_updates=supports_message_updates,
+            context=context,
         ):
             yield event
     finally:
