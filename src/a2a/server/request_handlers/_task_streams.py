@@ -52,6 +52,13 @@ class TaskStreams:
     def has_remote_stream(self) -> bool:
         return self._event_stream is not None
 
+    async def get(self, task_id: str, context: ServerCallContext) -> Task:
+        """Reads `task_id`, raising `TaskNotFoundError`."""
+        stored = await self._store.get(task_id, context)
+        if stored is None:
+            raise TaskNotFoundError
+        return stored.task
+
     async def get_non_terminal(
         self, task_id: str, context: ServerCallContext
     ) -> tuple[Task, TaskVersion]:

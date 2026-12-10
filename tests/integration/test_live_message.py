@@ -1,8 +1,10 @@
-"""SendLiveMessage over real gRPC, against `DefaultRequestHandlerV2`."""
+"""SendLiveMessage over real gRPC, REST and JSON-RPC, against `DefaultRequestHandlerV2`."""
 
 import asyncio
+import contextlib
 import functools
 import gc
+import socket
 import weakref
 
 from collections.abc import (
@@ -27,7 +29,7 @@ from a2a.server.agent_execution import (
     SimpleRequestContextBuilder,
     active_task as active_task_module,
 )
-from a2a.server.cluster.work_queue import WorkItem
+from a2a.server.cluster.work_queue import Admission, WorkItem
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource
@@ -36,6 +38,8 @@ from a2a.server.request_handlers import (
     GrpcHandler,
     RequestHandler,
 )
+from a2a.server.routes import create_jsonrpc_routes
+from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.server.tasks import TaskUpdater
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.types import (
@@ -61,12 +65,15 @@ from a2a.types import (
     a2a_pb2_grpc,
 )
 from a2a.utils import TransportProtocol
+from a2a.utils._httpx_compat import AsyncClient, httpx_lib
 from a2a.utils.errors import (
     InvalidAgentResponseError,
     InvalidParamsError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from google.protobuf.json_format import MessageToDict
+from starlette.applications import Starlette
 
 
 TIMEOUT = 10
@@ -86,6 +93,7 @@ class LiveAgent(AgentExecutor):
 
     def __init__(self) -> None:
         self.seen: list[str] = []
+        self.executions: list[str] = []
         self.gate = asyncio.Event()
         self.holding = asyncio.Event()
 
@@ -94,6 +102,7 @@ class LiveAgent(AgentExecutor):
     ) -> None:
         text = context.get_user_input()
         self.seen.append(text)
+        self.executions.append(text)
         if text == 'reply':
             await event_queue.enqueue_event(
                 Message(
@@ -2521,3 +2530,385 @@ async def test_live_opening_declined_by_a_task_ending_in_flight_fails_the_call()
             return_exceptions=True,
         )
         await handler.aclose()
+
+
+HTTP_BINDINGS = [
+    pytest.param(TransportProtocol.HTTP_JSON, id='REST'),
+    pytest.param(TransportProtocol.JSONRPC, id='JSON-RPC'),
+]
+
+
+class HttpServer:
+    """A `Server` whose handler is also served over REST and JSON-RPC."""
+
+    def __init__(self, server: Server, binding: str, base_url: str) -> None:
+        self.server = server
+        self.agent = server.agent
+        self.binding = binding
+        self.base_url = base_url
+        self._clients: list[tuple[Client, AsyncClient]] = []
+
+    @property
+    def url(self) -> str:
+        if self.binding == TransportProtocol.JSONRPC:
+            return f'{self.base_url}/jsonrpc'
+        return self.base_url
+
+    def client(
+        self, streaming: bool = True, http: AsyncClient | None = None
+    ) -> Client:
+        """A real client on this binding, closed with the server."""
+        card = AgentCard()
+        card.CopyFrom(self.server.agent_handler.agent_card)
+        del card.supported_interfaces[:]
+        card.supported_interfaces.append(
+            AgentInterface(protocol_binding=self.binding, url=self.url)
+        )
+        http = http or httpx_lib.AsyncClient(timeout=TIMEOUT)
+        client = ClientFactory(
+            config=ClientConfig(
+                httpx_client=http,
+                streaming=streaming,
+                supported_protocol_bindings=[self.binding],
+            )
+        ).create(card)
+        self._clients.append((client, http))
+        return client
+
+    def body(self, request: StreamRequest) -> object:
+        """The HTTP body of a `SendLiveMessage` call carrying `request`."""
+        payload = MessageToDict(request)
+        if self.binding == TransportProtocol.JSONRPC:
+            return {
+                'jsonrpc': '2.0',
+                'id': 1,
+                'method': 'SendLiveMessage',
+                'params': payload,
+            }
+        return payload
+
+    def path(self) -> str:
+        if self.binding == TransportProtocol.JSONRPC:
+            return '/jsonrpc'
+        return '/message:live'
+
+    async def aclose(self) -> None:
+        for client, http in self._clients:
+            await client.close()
+            await http.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _http(server: Server, binding: str) -> AsyncIterator[HttpServer]:
+    """Serves `server`'s handler over HTTP with uvicorn on a free port.
+
+    A real server, since an in-process ASGI transport buffers each response
+    whole and so cannot carry a stream that stays open.
+    """
+    uvicorn = pytest.importorskip('uvicorn')
+
+    class NoSignalServer(uvicorn.Server):
+        def install_signal_handlers(self) -> None:
+            pass
+
+        @contextlib.contextmanager
+        def capture_signals(self):  # type: ignore[override]  # noqa: ANN202
+            yield
+
+    handler = server.agent_handler
+    app = Starlette(
+        routes=[
+            *create_jsonrpc_routes(request_handler=handler, rpc_url='/jsonrpc'),
+            *create_rest_routes(request_handler=handler),
+        ]
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(128)
+    port = sock.getsockname()[1]
+    http_server = NoSignalServer(
+        uvicorn.Config(
+            app=app,
+            log_level='error',
+            lifespan='off',
+            timeout_graceful_shutdown=5,
+        )
+    )
+    serving = asyncio.create_task(http_server.serve(sockets=[sock]))
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    while not http_server.started:
+        assert not serving.done(), serving
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    served = HttpServer(server, binding, f'http://127.0.0.1:{port}')
+    try:
+        yield served
+    finally:
+        await served.aclose()
+        http_server.should_exit = True
+        await asyncio.wait_for(serving, TIMEOUT)
+        sock.close()
+
+
+async def _serve_http(
+    binding: str,
+    live_input: bool,
+    plugin_manager: plugins.PluginManager | None = None,
+) -> AsyncGenerator[HttpServer, None]:
+    async for server in _serve(
+        live_input=live_input, plugin_manager=plugin_manager
+    ):
+        async with _http(server, binding) as http:
+            yield http
+
+
+@pytest_asyncio.fixture(params=HTTP_BINDINGS)
+async def http_live(
+    request: pytest.FixtureRequest,
+) -> AsyncGenerator[HttpServer, None]:
+    async for http in _serve_http(request.param, live_input=True):
+        yield http
+
+
+@pytest_asyncio.fixture(params=HTTP_BINDINGS)
+async def http_queued(
+    request: pytest.FixtureRequest,
+) -> AsyncGenerator[HttpServer, None]:
+    async for http in _serve_http(request.param, live_input=False):
+        yield http
+
+
+async def _follow_up(
+    client: Client, request: SendMessageRequest
+) -> StreamResponse:
+    """Sends `request` as one follow-up call; returns its only response."""
+    async with await client.send_live_message(request) as session:
+        responses = await asyncio.wait_for(_collect(session), TIMEOUT)
+    assert len(responses) == 1, responses
+    return responses[0]
+
+
+async def _collect(
+    session: AsyncIterable[StreamResponse],
+) -> list[StreamResponse]:
+    return [response async for response in session]
+
+
+async def _http_waiting_task(client: Client, text: str = 'start') -> str:
+    """Creates a task that waits for input, over `client`."""
+    async for response in client.send_message(_send(text)):
+        if response.HasField('task'):
+            task_id = response.task.id
+    return task_id
+
+
+async def _until(ready: Callable[[], bool]) -> None:
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    while not ready():
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_http_live_session_sends_input_to_the_running_agent(
+    http_live: HttpServer,
+) -> None:
+    client = http_live.client()
+    async with await client.send_live_message(_send('read finish')) as session:
+        reader = Reader(session)
+        await reader.until(_state(TaskState.TASK_STATE_WORKING))
+        for text in ('a', 'b', 'done'):
+            await session.send(_send(text))
+        events = await reader.end()
+
+    assert events[0].HasField('task')
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert not reader.errors()
+    assert [
+        _text(e.message_update.message)
+        for e in events
+        if e.HasField('message_update')
+    ] == ['a', 'b', 'done']
+    assert http_live.agent.executions == ['read finish']
+    assert http_live.agent.seen == ['read finish', 'a', 'b', 'done']
+
+
+@pytest.mark.asyncio
+async def test_http_subscribe_then_send_continues_a_task(
+    http_live: HttpServer,
+) -> None:
+    client = http_live.client()
+    task_id = await _http_waiting_task(client)
+
+    async with await client.send_live_message(
+        SubscribeToTaskRequest(id=task_id)
+    ) as session:
+        reader = Reader(session)
+        first = await reader.until(lambda e: True)
+        await session.send(_send('finish'))
+        events = await reader.end()
+
+    assert first.task.id == task_id
+    assert first.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert any(_update_for('finish')(e) for e in events)
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert not reader.errors()
+    assert http_live.agent.executions == ['start', 'finish']
+
+
+@pytest.mark.asyncio
+async def test_http_opening_message_for_a_task_is_one_follow_up(
+    http_live: HttpServer,
+) -> None:
+    client = http_live.client()
+    task_id = await _http_waiting_task(client)
+
+    # The task keeps waiting for input, so an opened stream would not end.
+    response = await _follow_up(client, _send('next', task_id))
+
+    assert response.task.id == task_id
+    assert [
+        _text(m) for m in response.task.history if m.role == Role.ROLE_USER
+    ] == ['start', 'next']
+    await _until(lambda: http_live.agent.executions == ['start', 'next'])
+
+
+@pytest.mark.asyncio
+async def test_http_declined_follow_up_raises_and_the_stream_goes_on(
+    http_queued: HttpServer,
+) -> None:
+    agent = http_queued.agent
+    client = http_queued.client()
+    async with await client.send_live_message(_send('hold')) as session:
+        reader = Reader(session)
+        await reader.until(lambda e: True)
+        await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+        with pytest.raises(UnsupportedOperationError):
+            await session.send(_send('busy'))
+        agent.gate.set()
+        await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await session.send(_send('finish'))
+        events = await reader.end()
+
+    assert not reader.errors()
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert agent.executions == ['hold', 'finish']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', HTTP_BINDINGS)
+async def test_http_input_from_another_client_reaches_the_open_stream(
+    binding: str,
+) -> None:
+    recorder = ServerRecorder()
+    async for http in _serve_http(
+        binding, live_input=True, plugin_manager=plugins.sequential(recorder)
+    ):
+        async with await http.client().send_live_message(
+            _send('read finish')
+        ) as session:
+            reader = Reader(session)
+            task_id = (await reader.until(lambda e: True)).task.id
+            await reader.until(_state(TaskState.TASK_STATE_WORKING))
+            other = http.client()
+            hello = await _follow_up(other, _send('hello', task_id))
+            await reader.until(_update_for('hello'))
+            done = await _follow_up(other, _send('done', task_id))
+            events = await reader.end()
+        agent = http.agent
+
+    assert hello.task.id == task_id
+    assert done.task.id == task_id
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert agent.executions == ['read finish']
+    assert agent.seen == ['read finish', 'hello', 'done']
+    # Plugins see follow-up calls under the same method as the stream.
+    assert [
+        (method, payload.request.message.message_id)  # type: ignore[attr-defined]
+        for method, payload in recorder.calls
+        if method != 'after'
+    ] == [
+        ('send_live_message', 'msg-read finish'),
+        ('send_live_message', 'msg-hello'),
+        ('send_live_message', 'msg-done'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_input_reaches_a_task_started_by_send_message(
+    http_live: HttpServer,
+) -> None:
+    agent = http_live.agent
+    client = http_live.client()
+    sender = http_live.client(streaming=False)
+    queue = http_live.server.agent_handler._work_queue  # noqa: SLF001
+    submit = queue.submit
+    plain_queued = asyncio.Event()
+
+    async def recording_submit(item: WorkItem) -> Admission:
+        admission = await submit(item)
+        if item.request.message.message_id == 'msg-plain':  # type: ignore[union-attr]
+            plain_queued.set()
+        return admission
+
+    queue.submit = recording_submit  # type: ignore[method-assign]
+    start = _send('hold read')
+    start.configuration.return_immediately = True
+    [started] = [r async for r in sender.send_message(start)]
+    task_id = started.task.id
+    await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+
+    live = await _follow_up(client, _send('live', task_id))
+    # An ordinary send made while execute() runs queues its own turn.
+    plain = _send('plain', task_id)
+    plain.configuration.return_immediately = True
+    plain_sent = asyncio.ensure_future(_collect(sender.send_message(plain)))
+    await asyncio.wait_for(plain_queued.wait(), TIMEOUT)
+    agent.gate.set()
+    await _follow_up(client, _send('done', task_id))
+    [queued] = await asyncio.wait_for(plain_sent, TIMEOUT)
+    await _until(lambda: len(agent.executions) == 2)
+
+    assert live.task.id == task_id
+    assert queued.task.id == task_id
+    assert agent.executions == ['hold read', 'plain']
+    assert agent.seen == ['hold read', 'live', 'done', 'plain']
+
+
+@pytest.mark.asyncio
+async def test_live_input_reaches_a_task_started_by_streaming_send(
+    http_live: HttpServer,
+) -> None:
+    agent = http_live.agent
+    client = http_live.client()
+    reader = Reader(client.send_message(_send('hold read')))
+    task_id = (await reader.until(lambda e: True)).task.id
+    await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+
+    response = await _follow_up(client, _send('http', task_id))
+    async with await http_live.server.client.send_live_message(
+        SubscribeToTaskRequest(id=task_id)
+    ) as grpc_session:
+        grpc_reader = Reader(grpc_session)
+        await grpc_reader.until(lambda e: True)
+        await grpc_session.send(_send('grpc'))
+        await grpc_reader.until(_update_for('grpc'))
+        agent.gate.set()
+        await _follow_up(client, _send('done', task_id))
+        await reader.end()
+
+    assert response.task.id == task_id
+    assert not grpc_reader.errors()
+    assert reader.events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+    assert agent.executions == ['hold read']
+    assert agent.seen == ['hold read', 'http', 'grpc', 'done']

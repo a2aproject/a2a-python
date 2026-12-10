@@ -26,8 +26,9 @@ class LiveSession:
 
     Send messages with `send()` at any time, including while the agent
     works, and read what the agent sends with `async for`. The stream ends
-    when the task reaches a terminal state. A declined message comes back as
-    a `StreamResponse` whose `error` is set; the stream stays open.
+    when the task reaches a terminal state. Over gRPC a declined message
+    comes back as a `StreamResponse` whose `error` is set; over JSON-RPC and
+    REST `send()` raises instead. The stream stays open either way.
 
     Use the session as an async context manager so that it is closed::
 
@@ -68,7 +69,8 @@ class LiveSession:
     async def send(self, request: SendMessageRequest) -> None:
         """Sends a message to the task the stream is bound to.
 
-        The message's `task_id` may be left empty.
+        The message's `task_id` may be left empty. Over JSON-RPC and REST
+        this is one HTTP call, and it raises if the call fails.
         """
         if self._closed:
             raise A2AClientError('The live session is closed')

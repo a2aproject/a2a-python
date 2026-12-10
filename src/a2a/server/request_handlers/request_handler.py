@@ -154,6 +154,37 @@ class RequestHandler(ABC):
         raise UnsupportedOperationError
         yield
 
+    async def on_send_live_input(
+        self,
+        params: StreamRequest,
+        context: ServerCallContext,
+    ) -> Task:
+        """Handles a 'SendLiveMessage' follow-up call for an existing task.
+
+        Used by the HTTP bindings, where each call carries one request. A
+        follow-up delivers a message to the task its message names and opens
+        no stream; it is valid with no stream open. Not supported unless a
+        handler overrides it.
+
+        The call answers once the message is saved. If the message is
+        dropped after that (for example, the task ends before the agent
+        reads it), the drop is not reported on this call.
+
+        Args:
+            params: The request, whose message names the task.
+            context: Context provided by the server.
+
+        Returns:
+            The task, once the message is saved.
+
+        Raises:
+            A2AError: If the call fails for any reason, for example
+                `TaskNotFoundError` if the task does not exist, or
+                `UnsupportedOperationError` if the handler does not serve
+                live messages or the task cannot take the message.
+        """
+        raise UnsupportedOperationError
+
     @abstractmethod
     async def on_create_task_push_notification_config(
         self,
