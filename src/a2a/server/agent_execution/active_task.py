@@ -41,7 +41,7 @@ import contextvars
 import logging
 import uuid
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.server.agent_execution._live_inbox import (
@@ -105,6 +105,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.task import is_final_event
+from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -127,7 +128,11 @@ def _included_in_snapshot(event: object, snapshot_generation: int) -> bool:
     return (
         snapshot_generation > 0
         and isinstance(
-            event, Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+            event,
+            Task
+            | TaskStatusUpdateEvent
+            | TaskArtifactUpdateEvent
+            | TaskMessageUpdateEvent,
         )
         and 0 < event.generation <= snapshot_generation
     )
@@ -204,7 +209,7 @@ class ActiveTaskReleasedError(UnsupportedOperationError):
 
 def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
     status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-    status.timestamp.FromDatetime(datetime.now(timezone.utc))
+    status.timestamp.FromDatetime(datetime.now(UTC))
     return TaskStatusUpdateEvent(
         task_id=task.id, context_id=task.context_id, status=status
     )
@@ -306,7 +311,7 @@ class EventConsumer:
                 self.active_task._task_id, task_manager.context_id or ''
             )
             task.status.state = TaskState.TASK_STATE_FAILED
-            task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            task.status.timestamp.FromDatetime(datetime.now(UTC))
             await task_manager.save_task_event(task)
             await self.active_task._publish(task)
             await send_push_notification(
@@ -320,7 +325,7 @@ class EventConsumer:
         # last_updated.
         for _ in range(_MAX_APPEND_ATTEMPTS):
             status = TaskStatus(state=TaskState.TASK_STATE_FAILED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            status.timestamp.FromDatetime(datetime.now(UTC))
             handled_event = TaskStatusUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,
@@ -1265,9 +1270,20 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-    ) -> AsyncGenerator[Event, None]:
-        """Creates a queue tap and yields events as they are produced."""
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Creates a queue tap and yields events as they are produced.
+
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`, or else from `request`.
+        """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
+        if context is None and request is not None:
+            context = request.call_context
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=(request is None)
         )
@@ -1343,9 +1359,13 @@ class ActiveTask:
                                 on_turn_start(event.version)
                         continue
                     # Live-stream payloads, which 1.0 clients do not know.
-                    if not own_turn_started or isinstance(
-                        event,
-                        _Snapshot | _RejectedMarker | TaskMessageUpdateEvent,
+                    if (
+                        not own_turn_started
+                        or isinstance(event, _Snapshot | _RejectedMarker)
+                        or (
+                            isinstance(event, TaskMessageUpdateEvent)
+                            and not supports_message_updates
+                        )
                     ):
                         tapped_queue.task_done()
                         continue
@@ -1353,7 +1373,7 @@ class ActiveTask:
                         tapped_queue.task_done()
                         continue
                     try:
-                        yield cast('Event', event)
+                        yield cast('TaskEvent', event)
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
@@ -1628,7 +1648,7 @@ class ActiveTask:
                 return task
             await self._claim.ensure_active()
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            status.timestamp.FromDatetime(datetime.now(UTC))
             event = TaskStatusUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,

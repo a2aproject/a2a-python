@@ -99,6 +99,7 @@ from a2a.utils.task import (
     validate_page_size,
     validate_supported_send_fields,
 )
+from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -113,7 +114,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event, TaskEvent
+    from a2a.server.events import TaskEvent
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
@@ -985,7 +986,7 @@ class DefaultRequestHandler(RequestHandler):
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = await self._validate_send(params, context)
         # Read before the owner can write, so a forwarded turn is not missed.
         stored = await self.task_store.get(task_id, context)
@@ -1001,13 +1002,13 @@ class DefaultRequestHandler(RequestHandler):
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
-                    yield cast('Event', event)
+                    yield event
             return
 
         async for event in self._forwarded_events(
             task_id, snapshot_version, admission, params, context
         ):
-            yield cast('Event', event)
+            yield event
 
     async def _send_events(
         self,
@@ -1015,7 +1016,7 @@ class DefaultRequestHandler(RequestHandler):
         request_context: RequestContext,
         params: SendMessageRequest,
         guard: _UseGuard,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         task_id = cast('str', request_context.task_id)
 
         produced_event = False
@@ -1140,7 +1141,12 @@ class DefaultRequestHandler(RequestHandler):
             task_id, snapshot_version, context
         )
         async with aclosing(
-            _turn_events(subscription, admission, live=False)
+            _turn_events(
+                subscription,
+                admission,
+                live=False,
+                context=context,
+            )
         ) as events:
             async for event in events:
                 if isinstance(event, Task):
@@ -1223,7 +1229,7 @@ class DefaultRequestHandler(RequestHandler):
         self,
         params: SubscribeToTaskRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         last_seen = (
             params.last_seen_generation
             if params.HasField('last_seen_generation')
@@ -1344,15 +1350,21 @@ async def _turn_events(  # noqa: PLR0912
     admission: Admission,
     *,
     live: bool = False,
+    context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
     When `live=False`, stops at the turn's `end_version` or an interrupted /
-    terminal state and hides `TaskMessageUpdateEvent`. When `live=True`, keeps
+    terminal state, and hides `TaskMessageUpdateEvent` unless `context` is
+    from a client on A2A 1.1 or later. When `live=True`, keeps
     the same subscription open across turns until a terminal event or direct
     `Message`, so no mid-stream `Task` snapshot is duplicated and no events
     between turns are dropped.
     """
+    supports_message_updates = (
+        context is not None
+        and version_supports_message_updates(context.protocol_version)
+    )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -1388,7 +1400,11 @@ async def _turn_events(  # noqa: PLR0912
             if not versioned.version.is_after(start):
                 continue
             last = versioned.version
-            if not live and isinstance(versioned.event, TaskMessageUpdateEvent):
+            if (
+                not live
+                and not supports_message_updates
+                and isinstance(versioned.event, TaskMessageUpdateEvent)
+            ):
                 continue
             yield versioned.event
             if _ends_stream(versioned.event, live=live):

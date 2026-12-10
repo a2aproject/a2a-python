@@ -16,6 +16,14 @@ def major_minor(version: str) -> tuple[int, int]:
     return (parsed.major, parsed.minor)
 
 
+def version_supports_message_updates(version: str) -> bool:
+    """Returns whether a client on `version` is sent `TaskMessageUpdateEvent`.
+
+    The event exists since 1.1; older clients don't know the payload kind.
+    """
+    return major_minor(version) >= (1, 1)
+
+
 def resolve_requested_version(requested: str | None, served: str) -> str:
     """Validates `requested` against `served` and returns it as `Major.Minor`.
 
