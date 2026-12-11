@@ -240,6 +240,25 @@ async def test_get_task_not_found(
 
 
 @pytest.mark.asyncio
+async def test_cancel_task_rejects_extra_path_segment(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    request = a2a_v0_3_pb2.CancelTaskRequest(name='tasks/task-1/extra')
+    mock_request_handler.on_cancel_task.return_value = a2a_pb2.Task(
+        id='task-1', context_id='ctx-1'
+    )
+
+    await handler.CancelTask(request, mock_grpc_context)
+
+    mock_request_handler.on_cancel_task.assert_not_called()
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.INVALID_ARGUMENT, ANY
+    )
+
+
+@pytest.mark.asyncio
 async def test_cancel_task_success(
     handler: compat_grpc_handler.CompatGrpcHandler,
     mock_request_handler: AsyncMock,
@@ -453,6 +472,24 @@ async def test_get_agent_card_success(
         ),
     )
     assert response == expected_res
+
+
+@pytest.mark.asyncio
+async def test_delete_push_config_rejects_extra_path_segment(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    request = a2a_v0_3_pb2.DeleteTaskPushNotificationConfigRequest(
+        name='tasks/task-1/pushNotificationConfigs/config-1/extra'
+    )
+
+    await handler.DeleteTaskPushNotificationConfig(request, mock_grpc_context)
+
+    mock_request_handler.on_delete_task_push_notification_config.assert_not_called()
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.INVALID_ARGUMENT, ANY
+    )
 
 
 @pytest.mark.asyncio
