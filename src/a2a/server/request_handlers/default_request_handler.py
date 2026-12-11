@@ -170,6 +170,13 @@ class DefaultRequestHandler(RequestHandler):
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
 
+    ``allow_artifact_collaboration`` defaults to ``True``: an artifact update
+    may target an artifact created by the other party (an agent updating a
+    client artifact, or the reverse). The artifact keeps the ``role`` it was
+    created with. Pass ``False`` to reject such updates, as A2A 1.1 section
+    3.2.1 allows: the agent decides whether an artifact may be worked on
+    collaboratively.
+
     Parameters after ``agent_card`` are keyword-only.
     """
 
@@ -197,6 +204,7 @@ class DefaultRequestHandler(RequestHandler):
         work_queue: WorkQueue | None = None,
         interrupted_task_timeout: float | None = None,
         live_input: bool = False,
+        allow_artifact_collaboration: bool = True,
     ) -> None:
         if long_poll_timeout <= 0:
             raise ValueError('long_poll_timeout must be greater than 0.')
@@ -272,6 +280,7 @@ class DefaultRequestHandler(RequestHandler):
             plugins=self._plugins,
             change_notifier=self._change_notifier,
             live_input=live_input,
+            allow_artifact_collaboration=allow_artifact_collaboration,
         )
         self._task_streams = TaskStreams(
             self._active_task_registry,
