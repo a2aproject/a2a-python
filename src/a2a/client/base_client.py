@@ -10,6 +10,7 @@ from a2a.client.client import (
     ClientCallContext,
     ClientConfig,
 )
+from a2a.client.errors import A2AClientError
 from a2a.client.live_session import LiveSession
 from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.plugins._sentinels import STREAM_END, StreamEnd
@@ -96,6 +97,7 @@ class BaseClient(Client):
             An async iterator of `StreamResponse`
         """
         self._apply_client_config(request)
+        self._check_user_artifacts(request)
         if not self._config.streaming or not self._card.capabilities.streaming:
             response = await self._execute(
                 input_data=request,
@@ -395,6 +397,7 @@ class BaseClient(Client):
         if isinstance(request, SubscribeToTaskRequest):
             first.subscribe.CopyFrom(request)
         else:
+            self._check_user_artifacts(request)
             first.request.CopyFrom(request)
             self._apply_client_config(first.request, apply_polling=False)
         stream, responses = await self._open_live(first, context)
@@ -404,12 +407,24 @@ class BaseClient(Client):
             to_request=self._live_request,
         )
 
+    def _check_user_artifacts(self, request: SendMessageRequest) -> None:
+        """Checks if card accepts user artifacts updates."""
+        if (
+            request.artifact_updates
+            and not self._card.capabilities.user_artifacts
+        ):
+            raise A2AClientError(
+                'artifactUpdates requires the agent card to set '
+                'capabilities.userArtifacts.'
+            )
+
     def _live_request(self, request: SendMessageRequest) -> StreamRequest:
         """A later request on a live stream.
 
         Only `accepted_output_modes` defaults apply to follow-up live inputs;
         `polling` and `push_notification_config` belong to the opening request.
         """
+        self._check_user_artifacts(request)
         live = StreamRequest()
         live.request.CopyFrom(request)
         if (

@@ -95,10 +95,10 @@ from a2a.utils.proto_utils import validate_agent_card
 from a2a.utils.push_url_validator import validate_push_notification_url
 from a2a.utils.task import (
     apply_history_length,
+    get_task_context_id,
     is_final_event,
     validate_history_length,
     validate_page_size,
-    validate_supported_send_fields,
 )
 
 
@@ -170,6 +170,9 @@ class DefaultRequestHandler(RequestHandler):
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
 
+    ``allow_artifact_collaboration`` defaults to ``True``: specifies if saving
+      to artiffact via mutual parties is allowed.
+
     Parameters after ``agent_card`` are keyword-only.
     """
 
@@ -197,6 +200,7 @@ class DefaultRequestHandler(RequestHandler):
         work_queue: WorkQueue | None = None,
         interrupted_task_timeout: float | None = None,
         live_input: bool = False,
+        allow_artifact_collaboration: bool = True,
     ) -> None:
         if long_poll_timeout <= 0:
             raise ValueError('long_poll_timeout must be greater than 0.')
@@ -272,6 +276,7 @@ class DefaultRequestHandler(RequestHandler):
             plugins=self._plugins,
             change_notifier=self._change_notifier,
             live_input=live_input,
+            allow_artifact_collaboration=allow_artifact_collaboration,
         )
         self._task_streams = TaskStreams(
             self._active_task_registry,
@@ -694,7 +699,7 @@ class DefaultRequestHandler(RequestHandler):
         request, so the queue can route it before any agent runs.
         """
         validate_history_length(params.configuration)
-        validate_supported_send_fields(params)
+        self._validate_artifact_updates(params)
         if params.configuration.HasField('task_push_notification_config'):
             if strict_push_config and (
                 not self._agent_card.capabilities.push_notifications
@@ -710,7 +715,7 @@ class DefaultRequestHandler(RequestHandler):
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
 
-        task_id = params.message.task_id
+        task_id, context_id = get_task_context_id(params)
         if task_id:
             stored = await self.task_store.get(task_id, call_context)
             if stored is None:
@@ -718,7 +723,6 @@ class DefaultRequestHandler(RequestHandler):
             task = stored.task
             # Agents must reject a message whose contextId differs from that
             # of the task it names.
-            context_id = params.message.context_id
             if context_id and task.context_id != context_id:
                 raise InvalidParamsError(
                     message=(
@@ -728,7 +732,8 @@ class DefaultRequestHandler(RequestHandler):
                 )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
-            params.message.context_id = task.context_id
+            if params.HasField('message'):
+                params.message.context_id = task.context_id
             if task.status.state in TERMINAL_TASK_STATES:
                 raise UnsupportedOperationError(
                     message=f'Task {task_id} is in terminal state: '
@@ -750,6 +755,36 @@ class DefaultRequestHandler(RequestHandler):
         self, params: SendMessageRequest, call_context: ServerCallContext
     ) -> str:
         return await self.validate_send_request(params, call_context)
+
+    def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
+        """Checks `artifact_updates`.
+
+        They need `capabilities.user_artifacts` on the agent card, a request
+        that creates a task needs a `message`, and every update names the
+        request's task and, if set, its context.
+        """
+        if not req.artifact_updates:
+            return
+        if not self._agent_card.capabilities.user_artifacts:
+            raise UnsupportedOperationError(
+                message='The agent does not accept client-written artifacts'
+            )
+        task_id, context_id = get_task_context_id(req)
+        if not task_id and not req.HasField('message'):
+            # message MUST be present when creating a new task.
+            raise InvalidParamsError(
+                message='message is required to create a task'
+            )
+        for update in req.artifact_updates:
+            if update.task_id != task_id or (
+                context_id
+                and update.context_id
+                and update.context_id != context_id
+            ):
+                raise InvalidParamsError(
+                    message='Every artifact update must name the task and '
+                    'context of the request'
+                )
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim

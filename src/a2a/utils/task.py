@@ -53,6 +53,14 @@ def validate_supported_send_fields(params: SendMessageRequest) -> None:
         )
 
 
+def get_task_context_id(req: SendMessageRequest) -> tuple[str, str]:
+    """Returns the `(task_id, context_id)` a send request names."""
+    if req.HasField('message') or not req.artifact_updates:
+        return req.message.task_id, req.message.context_id
+    first = req.artifact_updates[0]
+    return first.task_id, first.context_id
+
+
 def apply_history_length(
     task: Task, config: HistoryLengthConfig | None
 ) -> Task:

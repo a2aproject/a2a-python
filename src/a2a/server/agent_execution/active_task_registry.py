@@ -39,6 +39,7 @@ class ActiveTaskRegistry:
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
         live_input: bool = False,
+        allow_artifact_collaboration: bool = True,
     ):
         self._agent_executor = agent_executor
         self._change_notifier = change_notifier
@@ -47,6 +48,7 @@ class ActiveTaskRegistry:
         self._push_sender = push_sender
         self._event_stream = event_stream
         self._live_input = live_input
+        self._allow_artifact_collaboration = allow_artifact_collaboration
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -90,6 +92,9 @@ class ActiveTaskRegistry:
                     context=call_context,
                     plugins=self._plugins,
                     change_notifier=self._change_notifier,
+                    allow_artifact_collaboration=(
+                        self._allow_artifact_collaboration
+                    ),
                 )
 
                 active_task = ActiveTask(
