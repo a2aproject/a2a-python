@@ -1875,7 +1875,7 @@ class ActiveTask:
             context = request.call_context
         # Without a caller context, assume the oldest protocol and withhold
         # every payload a newer version introduced.
-        guard = FeatureGuard(
+        feature_guard = FeatureGuard(
             context.protocol_version
             if context is not None
             else PROTOCOL_VERSION_0_3,
@@ -1969,7 +1969,7 @@ class ActiveTask:
                         or isinstance(
                             event, _Snapshot | _RejectedMarker | _InputTaken
                         )
-                        or not guard.allows(MESSAGE_UPDATE, event)
+                        or not feature_guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue

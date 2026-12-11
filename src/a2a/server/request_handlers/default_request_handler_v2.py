@@ -1949,7 +1949,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         interrupted state with a positive generation strictly below that
         bound is part of the replay and does not end the stream.
         """
-        guard = FeatureGuard(
+        feature_guard = FeatureGuard(
             context.protocol_version
             if context is not None
             else PROTOCOL_VERSION_0_3,
@@ -1959,7 +1959,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                if not guard.allows(MESSAGE_UPDATE, versioned.event):
+                if not feature_guard.allows(MESSAGE_UPDATE, versioned.event):
                     continue
                 event = cleaned_for(versioned.event, self._versioned_store)
                 yield event
@@ -2132,7 +2132,7 @@ async def _turn_events(  # noqa: PLR0912
     on the owning replica waits until the turn that took the input reaches an
     interrupted or terminal state or finishes.
     """
-    guard = FeatureGuard(
+    feature_guard = FeatureGuard(
         context.protocol_version
         if context is not None
         else PROTOCOL_VERSION_0_3,
@@ -2181,7 +2181,9 @@ async def _turn_events(  # noqa: PLR0912
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if not live and not guard.allows(MESSAGE_UPDATE, versioned.event):
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
+            ):
                 # Client message updates are not sent on 1.0 streams.
                 continue
             if _is_failed(versioned.event):
