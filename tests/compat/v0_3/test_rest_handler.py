@@ -319,6 +319,43 @@ async def test_set_push_notification_takes_the_task_from_the_path(
 
 
 @pytest.mark.anyio
+async def test_set_push_notification_preserves_request_config_id(
+    rest_handler: REST03Handler,
+    mock_request: MagicMock,
+    mock_context: ServerCallContext,
+) -> None:
+    mock_request.path_params = {'id': 'task-1'}
+    request_body = {
+        'parent': 'tasks/body-task',
+        'configId': 'cfg-A',
+        'config': {
+            'pushNotificationConfig': {'url': 'https://callback.example/notify'}
+        },
+    }
+    mock_request.body = AsyncMock(
+        return_value=json.dumps(request_body).encode('utf-8')
+    )
+    create = rest_handler.handler03.on_create_task_push_notification_config
+    create.return_value = types_v03.TaskPushNotificationConfig(
+        task_id='task-1',
+        push_notification_config=types_v03.PushNotificationConfig(
+            id='cfg-A', url='https://callback.example/notify'
+        ),
+    )
+
+    await rest_handler.set_push_notification(mock_request, mock_context)
+
+    create.assert_awaited_once()
+    called_req = create.await_args.args[0]
+    assert called_req.params.push_notification_config.id == 'cfg-A'
+    assert called_req.params.task_id == 'task-1'
+    assert (
+        called_req.params.push_notification_config.url
+        == 'https://callback.example/notify'
+    )
+
+
+@pytest.mark.anyio
 async def test_on_get_task(rest_handler, mock_request, mock_context):
     mock_request.path_params = {'id': 'task-1'}
     mock_request.query_params = {'historyLength': '5'}
