@@ -1,8 +1,6 @@
-import argparse
 import asyncio
 
 import grpc
-import uvicorn
 
 from a2a.grpc import a2a_pb2_grpc
 from a2a.server.agent_execution.agent_executor import AgentExecutor
@@ -35,7 +33,7 @@ from a2a.types import (
 )
 from a2a.utils.task import new_task
 from fastapi import FastAPI
-from server_common import CustomLoggingMiddleware
+from server_common import CustomLoggingMiddleware, run_server
 
 
 class MockAgentExecutor(AgentExecutor):
@@ -153,11 +151,9 @@ class MockAgentExecutor(AgentExecutor):
         await task_updater.update_status(TaskState.canceled)
 
 
-async def main_async(http_port: int, grpc_port: int):
-    print(
-        f'SERVER: Starting server on http_port={http_port}, grpc_port={grpc_port}'
-    )
-
+def create_app(
+    http_port: int, grpc_port: int, grpc_server: grpc.aio.Server
+) -> FastAPI:
     agent_card = AgentCard(
         name='Server 0.3',
         description='Server running on a2a v0.3.0',
@@ -202,33 +198,12 @@ async def main_async(http_port: int, grpc_port: int):
             http_handler=handler, agent_card=agent_card
         ).build(),
     )
-    # Start gRPC Server
-    server = grpc.aio.server()
     servicer = GrpcHandler(agent_card, handler)
-    a2a_pb2_grpc.add_A2AServiceServicer_to_server(servicer, server)
-    server.add_insecure_port(f'127.0.0.1:{grpc_port}')
-    await server.start()
+    a2a_pb2_grpc.add_A2AServiceServicer_to_server(servicer, grpc_server)
 
     app.add_middleware(CustomLoggingMiddleware)
-
-    # Start Uvicorn
-    config = uvicorn.Config(
-        app, host='127.0.0.1', port=http_port, log_level='info', access_log=True
-    )
-    uvicorn_server = uvicorn.Server(config)
-    await uvicorn_server.serve()
-
-
-def main():
-    print('Starting server_0_3...')
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--http-port', type=int, required=True)
-    parser.add_argument('--grpc-port', type=int, required=True)
-    args = parser.parse_args()
-
-    asyncio.run(main_async(args.http_port, args.grpc_port))
+    return app
 
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(run_server(create_app))
