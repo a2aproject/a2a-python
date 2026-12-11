@@ -1,8 +1,6 @@
-import argparse
 import asyncio
 
 import grpc
-import uvicorn
 
 from a2a.compat.v0_3 import a2a_v0_3_pb2_grpc
 from a2a.compat.v0_3.grpc_handler import CompatGrpcHandler
@@ -33,7 +31,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils import TransportProtocol
 from fastapi import FastAPI
 from google.protobuf.struct_pb2 import Struct, Value
-from server_common import CustomLoggingMiddleware
+from server_common import CustomLoggingMiddleware, run_server
 
 
 class MockAgentExecutor(AgentExecutor):
@@ -136,7 +134,9 @@ class MockAgentExecutor(AgentExecutor):
         await task_updater.update_status(TaskState.TASK_STATE_CANCELED)
 
 
-async def main_async(http_port: int, grpc_port: int):
+def create_app(
+    http_port: int, grpc_port: int, grpc_server: grpc.aio.Server
+) -> FastAPI:
     agent_card = AgentCard(
         name='Server 1.0',
         description='Server running on a2a v1.0',
@@ -222,35 +222,15 @@ async def main_async(http_port: int, grpc_port: int):
         FastAPI(routes=rest_routes + agent_card_routes),
     )
 
-    # Start gRPC Server
-    server = grpc.aio.server()
     servicer = GrpcHandler(handler)
-    a2a_pb2_grpc.add_A2AServiceServicer_to_server(servicer, server)
+    a2a_pb2_grpc.add_A2AServiceServicer_to_server(servicer, grpc_server)
 
     compat_servicer = CompatGrpcHandler(handler)
-    a2a_v0_3_pb2_grpc.add_A2AServiceServicer_to_server(compat_servicer, server)
-
-    server.add_insecure_port(f'127.0.0.1:{grpc_port}')
-    await server.start()
-
-    # Start Uvicorn
-    config = uvicorn.Config(
-        app, host='127.0.0.1', port=http_port, log_level='info', access_log=True
+    a2a_v0_3_pb2_grpc.add_A2AServiceServicer_to_server(
+        compat_servicer, grpc_server
     )
-    uvicorn_server = uvicorn.Server(config)
-    await uvicorn_server.serve()
-
-
-def main():
-    print('Starting server_1_0...')
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--http-port', type=int, required=True)
-    parser.add_argument('--grpc-port', type=int, required=True)
-    args = parser.parse_args()
-
-    asyncio.run(main_async(args.http_port, args.grpc_port))
+    return app
 
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(run_server(create_app))

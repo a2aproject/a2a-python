@@ -1,10 +1,14 @@
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import time
 
+from collections.abc import Iterator
+from contextlib import ExitStack
+from pathlib import Path
+
+import httpx
 import pytest
 
 
@@ -13,29 +17,33 @@ LEGACY_ENV_FLAGS = ['--no-project', '--isolated']
 CLIENT_03_DEPS = ['--with', 'a2a-sdk[grpc]==0.3.24', *LEGACY_ENV_FLAGS]
 
 
-def get_free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
-def wait_for_port(proc: subprocess.Popen, proc_name: str, port, timeout=5.0):
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        print(
-            f'Waiting for port {port} to be available for {timeout - (time.time() - start_time)} seconds...'
-        )
-        try:
+def wait_for_server(
+    proc: subprocess.Popen[str],
+    name: str,
+    port_file: Path,
+    timeout: float = 5.0,
+) -> int:
+    deadline = time.monotonic() + timeout
+    with httpx.Client(trust_env=False, timeout=0.25) as client:
+        while time.monotonic() < deadline:
             if proc.poll() is not None:
-                print(
-                    f'Process {proc_name} died before port {port} was available'
+                pytest.fail(
+                    f'{name} exited with code {proc.returncode} during startup'
                 )
-                return False
-            with socket.create_connection(('127.0.0.1', port), timeout=0.1):
-                return True
-        except OSError:
+            if port_file.is_file():
+                port = int(port_file.read_text(encoding='utf-8'))
+                try:
+                    response = client.get(
+                        f'http://127.0.0.1:{port}/jsonrpc/.well-known/agent-card.json'
+                    )
+                except httpx.TransportError:
+                    pass
+                else:
+                    response.raise_for_status()
+                    assert response.json()['name'] == name
+                    return port
             time.sleep(0.1)
-    return False
+    pytest.fail(f'{name} did not serve its agent card within {timeout} seconds')
 
 
 def get_env(script: str) -> dict[str, str]:
@@ -93,100 +101,61 @@ def finalize_process(
 
 
 @pytest.fixture(scope='session')
-def running_servers():
+def running_servers(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[str, dict[str, int]]]:
     uv_path = shutil.which('uv')
-    if not os.path.exists(uv_path):
-        pytest.fail(f"Could not find 'uv' executable at {uv_path}")
+    if uv_path is None:
+        pytest.fail("Could not find 'uv' executable")
 
-    # Server 1.0 setup
-    s10_http_port = get_free_port()
-    s10_grpc_port = get_free_port()
-    s10_deps = ['--with', 'uvicorn', '--with', 'fastapi', '--with', 'grpcio']
-    s10_cmd = (
-        [uv_path, 'run']
-        + s10_deps
-        + [
-            'python',
-            'tests/integration/cross_version/client_server/server_1_0.py',
-            '--http-port',
-            str(s10_http_port),
-            '--grpc-port',
-            str(s10_grpc_port),
-        ]
-    )
-    s10_proc = subprocess.Popen(
-        s10_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=get_env('server_1_0.py'),
-        text=True,
-        start_new_session=True,
-    )
+    port_dir = tmp_path_factory.mktemp('cross_version')
+    with ExitStack() as cleanup:
+        pending = {}
+        for script, name, deps in (
+            (
+                'server_1_0.py',
+                'Server 1.0',
+                ['--with', 'uvicorn', '--with', 'fastapi', '--with', 'grpcio'],
+            ),
+            (
+                'server_0_3.py',
+                'Server 0.3',
+                [
+                    '--with',
+                    'a2a-sdk[grpc,http-server]==0.3.24',
+                    '--with',
+                    'uvicorn',
+                    '--with',
+                    'fastapi',
+                    *LEGACY_ENV_FLAGS,
+                ],
+            ),
+        ):
+            port_file = port_dir / f'{script}.port'
+            proc = subprocess.Popen(
+                [
+                    uv_path,
+                    'run',
+                    *deps,
+                    'python',
+                    f'tests/integration/cross_version/client_server/{script}',
+                    '--port-file',
+                    str(port_file),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=get_env(script),
+                text=True,
+                start_new_session=True,
+            )
+            cleanup.callback(finalize_process, proc, script)
+            pending[script] = (proc, name, port_file)
 
-    # Server 0.3 setup
-    s03_http_port = get_free_port()
-    s03_grpc_port = get_free_port()
-    s03_deps = [
-        '--with',
-        'a2a-sdk[grpc,http-server]==0.3.24',
-        '--with',
-        'uvicorn',
-        '--with',
-        'fastapi',
-        *LEGACY_ENV_FLAGS,
-    ]
-    s03_cmd = (
-        [uv_path, 'run']
-        + s03_deps
-        + [
-            'python',
-            'tests/integration/cross_version/client_server/server_0_3.py',
-            '--http-port',
-            str(s03_http_port),
-            '--grpc-port',
-            str(s03_grpc_port),
-        ]
-    )
-    s03_proc = subprocess.Popen(
-        s03_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=get_env('server_0_3.py'),
-        text=True,
-        start_new_session=True,
-    )
-
-    try:
-        # Wait for ports
-        assert wait_for_port(
-            s10_proc, 'server_1_0.py', s10_http_port, timeout=3.0
-        ), 'Server 1.0 HTTP failed to start'
-        assert wait_for_port(
-            s10_proc, 'server_1_0.py', s10_grpc_port, timeout=3.0
-        ), 'Server 1.0 GRPC failed to start'
-        assert wait_for_port(
-            s03_proc, 'server_0_3.py', s03_http_port, timeout=3.0
-        ), 'Server 0.3 HTTP failed to start'
-        assert wait_for_port(
-            s03_proc, 'server_0_3.py', s03_grpc_port, timeout=3.0
-        ), 'Server 0.3 GRPC failed to start'
-
-        print('SERVER READY')
-
-        yield {
-            'server_1_0.py': s10_http_port,
-            'server_0_3.py': s03_http_port,
-            'uv_path': uv_path,
-            'procs': {'server_1_0.py': s10_proc, 'server_0_3.py': s03_proc},
+        ports = {
+            script: wait_for_server(proc, name, port_file)
+            for script, (proc, name, port_file) in pending.items()
         }
-
-    finally:
-        print('SERVER CLEANUP')
-        for proc, name in [
-            (s03_proc, 'server_0_3.py'),
-            (s10_proc, 'server_1_0.py'),
-        ]:
-            finalize_process(proc, name)
+        yield uv_path, ports
 
 
 @pytest.mark.timeout(15)
@@ -226,8 +195,8 @@ def running_servers():
 def test_cross_version(
     running_servers, server_script, client_script, client_deps, protocols
 ):
-    http_port = running_servers[server_script]
-    uv_path = running_servers['uv_path']
+    uv_path, ports = running_servers
+    http_port = ports[server_script]
 
     card_url = f'http://127.0.0.1:{http_port}/jsonrpc/'
     client_cmd = (
