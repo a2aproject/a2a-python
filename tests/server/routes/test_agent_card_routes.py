@@ -147,8 +147,9 @@ def test_etag_tracks_the_modified_card_not_the_original():
         lambda etag: etag.removeprefix('W/'),
         lambda etag: '*',
         lambda etag: f'"other", {etag}',
+        lambda etag: f'"other,tag", {etag}',
     ],
-    ids=['exact', 'strong-spelling', 'star', 'list'],
+    ids=['exact', 'strong-spelling', 'star', 'list', 'quoted-comma'],
 )
 def test_matching_if_none_match_gets_304(make_header):
     url = '/.well-known/agent-card.json'
@@ -161,11 +162,25 @@ def test_matching_if_none_match_gets_304(make_header):
     assert response.content == b''
 
 
-def test_stale_if_none_match_gets_the_card():
+def test_repeated_if_none_match_fields_get_304() -> None:
+    url = '/.well-known/agent-card.json'
+    client = card_client(agent_card=AgentCard(name='a', version='1'))
+    etag = client.get(url).headers['etag']
+
+    response = client.get(
+        url, headers=[('If-None-Match', '"stale"'), ('If-None-Match', etag)]
+    )
+
+    assert response.status_code == 304
+    assert response.content == b''
+
+
+@pytest.mark.parametrize('validator', ['"stale"', '"other,*,tag"'])
+def test_stale_if_none_match_gets_the_card(validator: str) -> None:
     url = '/.well-known/agent-card.json'
     client = card_client(agent_card=AgentCard(name='a', version='1'))
 
-    response = client.get(url, headers={'If-None-Match': '"stale"'})
+    response = client.get(url, headers={'If-None-Match': validator})
 
     assert response.status_code == 200
     assert response.json()['name'] == 'a'
