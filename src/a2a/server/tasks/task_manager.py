@@ -153,6 +153,7 @@ class TaskManager:
         # versioned store reports a real version.
         self._current_version: TaskVersion = TaskVersion.MISSING
         self._local_revision = 0
+        self._cache_generation = 0
         # Transient: the event currently being persisted, read by _save_task.
         self._pending_event: Event | None = None
         self._plugins = (
@@ -176,6 +177,7 @@ class TaskManager:
         """
         from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
 
+        self._cache_generation += 1
         self._current_task = None
         self._current_version = TaskVersion.MISSING
         self._persisted_state = None
@@ -203,20 +205,25 @@ class TaskManager:
             logger.debug('task_id is not set, cannot get task.')
             return None
 
-        if self._current_task:
+        # Invalidation requires a fresh read even if an earlier one is still
+        # pending. Only a read from the current request boundary may fill it.
+        while self._current_task is None:
+            generation = self._cache_generation
+            stored = await self._versioned_store.get(
+                self.task_id, self._call_context
+            )
+            if generation == self._cache_generation:
+                break
+        else:
             return self._current_task
 
-        logger.debug(
-            'Attempting to get task from store with id: %s', self.task_id
-        )
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
-        stored = await self._versioned_store.get(
-            self.task_id, self._call_context
-        )
-        # A concurrent read or write may have populated the cache while the
-        # store was answering. Keep that snapshot and its revision together.
-        if self._current_task is not None:
+        # A concurrent read or write may already have filled the cache. Keep
+        # it unless the store can identify a strictly newer snapshot.
+        if self._current_task is not None and (
+            stored is None
+            or stored.version.is_missing
+            or not stored.version.is_after(self._current_version)
+        ):
             return self._current_task
         if stored is not None:
             self._current_task = stored.task
@@ -225,6 +232,8 @@ class TaskManager:
             self._persisted_state = stored.task.status.state
             logger.debug('Task %s retrieved successfully.', self.task_id)
         else:
+            from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
+
             self._current_task = None
             self._current_version = TaskVersion.MISSING
             self._persisted_state = None
@@ -315,23 +324,9 @@ class TaskManager:
         Returns:
             An existing or newly created `Task` object.
         """
-        from a2a.server.cluster.version import TaskVersion  # noqa: PLC0415
-
         task: Task | None = self._current_task
-        if not task and self.task_id:
-            logger.debug(
-                'Attempting to retrieve existing task with id: %s', self.task_id
-            )
-            stored = await self._versioned_store.get(
-                self.task_id, self._call_context
-            )
-            if stored is not None:
-                task = stored.task
-                self._current_version = stored.version
-                self._persisted_state = stored.task.status.state
-            else:
-                self._current_version = TaskVersion.MISSING
-                self._persisted_state = None
+        if task is None and self.task_id:
+            task = await self.get_task()
 
         if not task:
             logger.info(
