@@ -1900,12 +1900,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         Payloads newer than the client's protocol version in `context` are
         withheld.
         """
-        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                if not guard.allows(MESSAGE_UPDATE, versioned.event):
+                if not feature_guard.allows(MESSAGE_UPDATE, versioned.event):
                     continue
                 event = _cleaned_for(versioned.event, self._versioned_store)
                 yield event
@@ -2086,7 +2086,7 @@ async def _turn_events(  # noqa: PLR0912
     direct `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream
     `Task` snapshot is duplicated and no events between turns are dropped.
     """
-    guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+    feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2126,7 +2126,9 @@ async def _turn_events(  # noqa: PLR0912
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if not live and not guard.allows(MESSAGE_UPDATE, versioned.event):
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
+            ):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):
                     break

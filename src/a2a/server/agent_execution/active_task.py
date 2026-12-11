@@ -1763,7 +1763,7 @@ class ActiveTask:
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions
@@ -1850,7 +1850,7 @@ class ActiveTask:
                     if (
                         not own_turn_started
                         or isinstance(event, _Snapshot | _RejectedMarker)
-                        or not guard.allows(MESSAGE_UPDATE, event)
+                        or not feature_guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue
