@@ -170,12 +170,8 @@ class DefaultRequestHandler(RequestHandler):
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
 
-    ``allow_artifact_collaboration`` defaults to ``True``: an artifact update
-    may target an artifact created by the other party (an agent updating a
-    client artifact, or the reverse). The artifact keeps the ``role`` it was
-    created with. Pass ``False`` to reject such updates, as A2A 1.1 section
-    3.2.1 allows: the agent decides whether an artifact may be worked on
-    collaboratively.
+    ``allow_artifact_collaboration`` defaults to ``True``: specifies if saving
+      to artiffact via mutual parties is allowed.
 
     Parameters after ``agent_card`` are keyword-only.
     """

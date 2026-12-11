@@ -92,11 +92,7 @@ def _set_generation_bounds(
 
 
 def _effective_role(artifact: Artifact) -> Role:
-    """Returns the artifact's role, reading `ROLE_UNSPECIFIED` as `ROLE_AGENT`.
-
-    Artifacts written before A2A 1.1 have no role; the spec treats them as
-    agent artifacts.
-    """
+    """Returns the artifact's role, reading ROLE_UNSPECIFIED as ROLE_AGENT."""
     return artifact.role or Role.ROLE_AGENT
 
 
