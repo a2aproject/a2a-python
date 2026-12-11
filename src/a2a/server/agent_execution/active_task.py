@@ -44,6 +44,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
     NO_TURN_MESSAGE,
@@ -104,8 +105,8 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
-from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -1270,20 +1271,15 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        context: ServerCallContext | None = None,
+        context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`, or else from `request`.
+        Payloads newer than the client's protocol version in `context`, such
+        as `TaskMessageUpdateEvent` for a 1.0 client, are withheld.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-        if context is None and request is not None:
-            context = request.call_context
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
-        )
+        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=(request is None)
         )
@@ -1362,10 +1358,7 @@ class ActiveTask:
                     if (
                         not own_turn_started
                         or isinstance(event, _Snapshot | _RejectedMarker)
-                        or (
-                            isinstance(event, TaskMessageUpdateEvent)
-                            and not supports_message_updates
-                        )
+                        or not feature_guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue

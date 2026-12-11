@@ -1,7 +1,6 @@
 """Refuses requests using features the negotiated agent interface lacks."""
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from a2a.client.errors import A2AClientError
@@ -10,26 +9,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     TaskPushNotificationConfig,
 )
-from a2a.utils.versions import major_minor
-
-
-@dataclass(frozen=True)
-class FeatureRule:
-    """A request feature that needs a minimum A2A protocol version."""
-
-    name: str
-    is_used: Callable[[Any], bool]
-    min_version: str
-
-    def check(self, request: Any, protocol_version: str) -> None:
-        """Raises if `request` uses this feature and the version is too old."""
-        if self.is_used(request) and major_minor(
-            protocol_version
-        ) < major_minor(self.min_version):
-            raise A2AClientError(
-                f'{self.name} requires A2A {self.min_version}, '
-                f'but the agent interface uses {protocol_version}.'
-            )
+from a2a.utils.feature_guard import FeatureGuard, FeatureRule
 
 
 IF_GENERATION_MATCH = FeatureRule(
@@ -89,7 +69,7 @@ DEFAULT_RULES: Mapping[str, Sequence[FeatureRule]] = {
 }
 
 
-class FeatureGuard:
+class ClientFeatureGuard(FeatureGuard):
     """Checks outgoing requests against the negotiated protocol version."""
 
     def __init__(
@@ -97,11 +77,14 @@ class FeatureGuard:
         protocol_version: str,
         rules: Mapping[str, Sequence[FeatureRule]] = DEFAULT_RULES,
     ) -> None:
-        self._protocol_version = protocol_version
         # `BaseClient` method name -> rules checked before that call.
-        self._rules = rules
+        super().__init__(protocol_version, rules)
 
     def check(self, method: str, request: Any) -> None:
         """Raises `A2AClientError` if `request` can't be sent to the interface."""
-        for rule in self._rules.get(method, ()):
-            rule.check(request, self._protocol_version)
+        rule = self.first_unsupported(method, request)
+        if rule is not None:
+            raise A2AClientError(
+                f'{rule.name} requires A2A {rule.min_version}, '
+                f'but the agent interface uses {self._protocol_version}.'
+            )
