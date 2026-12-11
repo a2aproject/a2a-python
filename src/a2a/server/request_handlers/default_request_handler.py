@@ -1364,7 +1364,7 @@ async def _turn_events(  # noqa: PLR0912
     `Message`, so no mid-stream `Task` snapshot is duplicated and no events
     between turns are dropped.
     """
-    guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+    feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -1400,7 +1400,9 @@ async def _turn_events(  # noqa: PLR0912
             if not versioned.version.is_after(start):
                 continue
             last = versioned.version
-            if not live and not guard.allows(MESSAGE_UPDATE, versioned.event):
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
+            ):
                 continue
             yield versioned.event
             if _ends_stream(versioned.event, live=live):

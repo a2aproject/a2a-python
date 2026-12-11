@@ -1279,7 +1279,7 @@ class ActiveTask:
         as `TaskMessageUpdateEvent` for a 1.0 client, are withheld.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         tapped_queue, request_id = await self._attach(
             request, in_use, evict_on_full=(request is None)
         )
@@ -1358,7 +1358,7 @@ class ActiveTask:
                     if (
                         not own_turn_started
                         or isinstance(event, _Snapshot | _RejectedMarker)
-                        or not guard.allows(MESSAGE_UPDATE, event)
+                        or not feature_guard.allows(MESSAGE_UPDATE, event)
                     ):
                         tapped_queue.task_done()
                         continue

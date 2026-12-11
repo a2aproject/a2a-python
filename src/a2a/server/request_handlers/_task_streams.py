@@ -180,13 +180,13 @@ class TaskStreams:
         Payloads newer than the client's protocol version in `context` are
         withheld.
         """
-        guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
-                if not guard.allows(MESSAGE_UPDATE, event):
+                if not feature_guard.allows(MESSAGE_UPDATE, event):
                     continue
                 yield event
                 if isinstance(event, Message):
