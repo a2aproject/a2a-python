@@ -1,7 +1,9 @@
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import time
 
 from collections.abc import Iterator
@@ -156,6 +158,46 @@ def running_servers(
             for script, (proc, name, port_file) in pending.items()
         }
         yield uv_path, ports
+
+
+def test_restart_on_explicit_http_port(tmp_path: Path) -> None:
+    script = 'server_1_0.py'
+    port = 0
+    for attempt in range(2):
+        port_file = tmp_path / f'{attempt}.port'
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).with_name(script)),
+                '--http-port',
+                str(port),
+                '--port-file',
+                str(port_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=get_env(script),
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            actual_port = wait_for_server(proc, 'Server 1.0', port_file)
+            if port:
+                assert actual_port == port
+                return
+            port = actual_port
+            # Read through EOF so the server actively closes this connection.
+            with socket.create_connection(
+                ('127.0.0.1', port), timeout=5
+            ) as conn:
+                conn.sendall(
+                    b'GET /jsonrpc/.well-known/agent-card.json HTTP/1.1\r\n'
+                    b'Host: localhost\r\nConnection: close\r\n\r\n'
+                )
+                with conn.makefile('rb') as response:
+                    assert response.read().startswith(b'HTTP/1.1 200')
+        finally:
+            finalize_process(proc, script)
 
 
 @pytest.mark.timeout(15)

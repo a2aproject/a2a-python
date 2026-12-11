@@ -22,8 +22,7 @@ async def run_server(
     parser.add_argument('--port-file', type=Path)
     args = parser.parse_args()
 
-    with socket.socket() as http_socket:
-        http_socket.bind(('127.0.0.1', args.http_port))
+    with socket.create_server(('127.0.0.1', args.http_port)) as http_socket:
         http_port = http_socket.getsockname()[1]
         grpc_server = grpc.aio.server(options=(('grpc.so_reuseport', 0),))
         try:
