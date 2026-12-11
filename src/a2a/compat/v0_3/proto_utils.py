@@ -21,9 +21,9 @@ logger = logging.getLogger(__name__)
 
 
 # Regexp patterns for matching
-TASK_NAME_MATCH = re.compile(r'tasks/([^/]+)')
+TASK_NAME_MATCH = re.compile(r'tasks/([^/]+)\Z')
 TASK_PUSH_CONFIG_NAME_MATCH = re.compile(
-    r'tasks/([^/]+)/pushNotificationConfigs/([^/]+)'
+    r'tasks/([^/]+)/pushNotificationConfigs/([^/]+)\Z'
 )
 
 
