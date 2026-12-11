@@ -1,10 +1,12 @@
+import asyncio
+
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from a2a.auth.user import User
-from a2a.server.cluster import VersionedTaskStore
+from a2a.server.cluster import StoredTask, TaskVersion, VersionedTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import TaskManager
 from a2a.server.tasks.task_manager import append_artifact_to_task
@@ -99,6 +101,107 @@ async def test_get_task_existing(
     retrieved_task = await task_manager.get_task()
     assert retrieved_task == expected_task
     mock_task_store.get.assert_called_once_with(MINIMAL_TASK_ID, TEST_CONTEXT)
+
+
+@pytest.mark.asyncio
+async def test_in_flight_read_preserves_a_concurrent_write(
+    task_manager: TaskManager, mock_task_store: AsyncMock
+) -> None:
+    previous = create_minimal_task()
+    completed = create_minimal_task()
+    completed.status.state = TaskState.TASK_STATE_COMPLETED
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read_previous(task_id: str, context: ServerCallContext) -> Task:
+        reading.set()
+        await release.wait()
+        return previous
+
+    mock_task_store.get.side_effect = read_previous
+    reader = asyncio.create_task(task_manager.get_task())
+    try:
+        await reading.wait()
+        await task_manager.save_task_event(completed)
+    finally:
+        release.set()
+
+    assert await reader == completed
+    assert await task_manager.get_task() == completed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ensure', [False, True])
+async def test_invalidation_discards_a_read_started_before_the_refresh(
+    task_manager: TaskManager, mock_task_store: AsyncMock, *, ensure: bool
+) -> None:
+    previous = create_minimal_task()
+    completed = create_minimal_task()
+    completed.status.state = TaskState.TASK_STATE_COMPLETED
+    old_read_started = asyncio.Event()
+    fresh_read_started = asyncio.Event()
+    release_old_read = asyncio.Event()
+
+    async def read_snapshot(task_id: str, context: ServerCallContext) -> Task:
+        if not old_read_started.is_set():
+            old_read_started.set()
+            await release_old_read.wait()
+            return previous
+        fresh_read_started.set()
+        await release_old_read.wait()
+        return completed
+
+    mock_task_store.get.side_effect = read_snapshot
+    old_reader = asyncio.create_task(
+        task_manager.ensure_task_id(MINIMAL_TASK_ID, MINIMAL_CONTEXT_ID)
+        if ensure
+        else task_manager.get_task()
+    )
+    await old_read_started.wait()
+    task_manager.invalidate()
+    fresh_reader = asyncio.create_task(task_manager.get_task())
+    await fresh_read_started.wait()
+    release_old_read.set()
+    assert await fresh_reader == completed
+    assert await old_reader == completed
+    assert await task_manager.get_task() == completed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late_version', [1, 3])
+async def test_overlapping_versioned_reads_keep_the_newest_snapshot(
+    late_version: int,
+) -> None:
+    store = AsyncMock(spec=VersionedTaskStore)
+    manager = TaskManager(
+        store, TEST_CONTEXT, MINIMAL_TASK_ID, MINIMAL_CONTEXT_ID, None
+    )
+    late_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read_snapshot(
+        task_id: str, context: ServerCallContext
+    ) -> StoredTask:
+        version = 2
+        if not late_started.is_set():
+            late_started.set()
+            await release.wait()
+            version = late_version
+        task = create_minimal_task()
+        task.metadata['version'] = version
+        return StoredTask(task, TaskVersion(version))
+
+    store.get.side_effect = read_snapshot
+    late = asyncio.create_task(manager.get_task())
+    await late_started.wait()
+    try:
+        await manager.get_task()
+    finally:
+        release.set()
+    result = await late
+    assert result is not None
+    assert result.metadata['version'] == max(2, late_version)
+    assert manager.current_version == TaskVersion(max(2, late_version))
 
 
 @pytest.mark.asyncio
