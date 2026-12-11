@@ -1,3 +1,5 @@
+import asyncio
+
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -99,6 +101,33 @@ async def test_get_task_existing(
     retrieved_task = await task_manager.get_task()
     assert retrieved_task == expected_task
     mock_task_store.get.assert_called_once_with(MINIMAL_TASK_ID, TEST_CONTEXT)
+
+
+@pytest.mark.asyncio
+async def test_in_flight_read_preserves_a_concurrent_write(
+    task_manager: TaskManager, mock_task_store: AsyncMock
+) -> None:
+    previous = create_minimal_task()
+    completed = create_minimal_task()
+    completed.status.state = TaskState.TASK_STATE_COMPLETED
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read_previous(task_id: str, context: ServerCallContext) -> Task:
+        reading.set()
+        await release.wait()
+        return previous
+
+    mock_task_store.get.side_effect = read_previous
+    reader = asyncio.create_task(task_manager.get_task())
+    try:
+        await reading.wait()
+        await task_manager.save_task_event(completed)
+    finally:
+        release.set()
+
+    assert await reader == completed
+    assert await task_manager.get_task() == completed
 
 
 @pytest.mark.asyncio

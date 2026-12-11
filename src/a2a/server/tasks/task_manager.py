@@ -152,6 +152,7 @@ class TaskManager:
         # Version of `_current_task` as last read/written. MISSING until a
         # versioned store reports a real version.
         self._current_version: TaskVersion = TaskVersion.MISSING
+        self._local_revision = 0
         # Transient: the event currently being persisted, read by _save_task.
         self._pending_event: Event | None = None
         self._plugins = (
@@ -184,6 +185,11 @@ class TaskManager:
         """The version of the most recently read/written task snapshot."""
         return self._current_version
 
+    @property
+    def local_revision(self) -> int:
+        """The snapshot revision within this manager, including for unversioned stores."""
+        return self._local_revision
+
     async def get_task(self) -> Task | None:
         """Retrieves the current task object, either from memory or the store.
 
@@ -208,9 +214,14 @@ class TaskManager:
         stored = await self._versioned_store.get(
             self.task_id, self._call_context
         )
+        # A concurrent read or write may have populated the cache while the
+        # store was answering. Keep that snapshot and its revision together.
+        if self._current_task is not None:
+            return self._current_task
         if stored is not None:
             self._current_task = stored.task
             self._current_version = stored.version
+            self._local_revision += 1
             self._persisted_state = stored.task.status.state
             logger.debug('Task %s retrieved successfully.', self.task_id)
         else:
@@ -406,6 +417,7 @@ class TaskManager:
             context=self._call_context,
         )
         self._current_task = task
+        self._local_revision += 1
         if not self.task_id:
             logger.info('New task created with id: %s', task.id)
             self.task_id = task.id
