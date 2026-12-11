@@ -65,6 +65,8 @@ def serialize_list_tasks_response(
 def create_event_source_response(
     content: Any,
     shutdown_grace_period: float = 0,
+    *,
+    response_class: type['EventSourceResponse'] | None = None,
 ) -> 'EventSourceResponse':
     """Creates an SSE response, preserving support for older sse-starlette.
 
@@ -73,20 +75,21 @@ def create_event_source_response(
     """
     if shutdown_grace_period < 0:
         raise ValueError('shutdown_grace_period must be >= 0')
+    response_type = response_class or EventSourceResponse
     if shutdown_grace_period:
         if (
             'shutdown_grace_period'
-            not in signature(EventSourceResponse.__init__).parameters
+            not in signature(response_type.__init__).parameters
         ):
             raise RuntimeError(
                 'Configuring shutdown_grace_period requires sse-starlette with '
                 'cooperative shutdown support. Upgrade the dependencies for '
                 'a2a-sdk[http-server].'
             )
-        return EventSourceResponse(
+        return response_type(
             content, shutdown_grace_period=shutdown_grace_period
         )
-    return EventSourceResponse(content)
+    return response_type(content)
 
 
 class StarletteUser(User):
