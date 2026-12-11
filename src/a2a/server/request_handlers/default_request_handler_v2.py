@@ -1802,7 +1802,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         replay and does not end it.
         """
         clear_generation = not self._versioned_store.tracks_generations
-        guard = FeatureGuard(
+        feature_guard = FeatureGuard(
             context.protocol_version
             if context is not None
             else PROTOCOL_VERSION_0_3,
@@ -1813,7 +1813,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
-                if not guard.allows(MESSAGE_UPDATE, event):
+                if not feature_guard.allows(MESSAGE_UPDATE, event):
                     continue
                 if clear_generation and not isinstance(event, Message):
                     event.generation = 0
@@ -1995,7 +1995,7 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
     turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
     on only to clients on A2A 1.1 or later, read from `context`.
     """
-    guard = FeatureGuard(
+    feature_guard = FeatureGuard(
         context.protocol_version
         if context is not None
         else PROTOCOL_VERSION_0_3,
@@ -2040,7 +2040,9 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if not live and not guard.allows(MESSAGE_UPDATE, versioned.event):
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
+            ):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):
                     break
