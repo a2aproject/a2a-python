@@ -45,7 +45,7 @@ def sample_agent_card() -> AgentCard:
             AgentInterface(url='http://test.com', protocol_binding='HTTP+JSON')
         ],
         version='1.0',
-        capabilities=AgentCapabilities(streaming=True),
+        capabilities=AgentCapabilities(streaming=True, user_artifacts=True),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         skills=[],
