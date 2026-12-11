@@ -184,12 +184,8 @@ class DefaultRequestHandlerV2(RequestHandler):
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
 
-    ``allow_artifact_collaboration`` defaults to ``True``: an artifact update
-    may target an artifact created by the other party (an agent updating a
-    client artifact, or the reverse). The artifact keeps the ``role`` it was
-    created with. Pass ``False`` to reject such updates, as A2A 1.1 section
-    3.2.1 allows: the agent decides whether an artifact may be worked on
-    collaboratively.
+    ``allow_artifact_collaboration`` defaults to ``True``: specifies whether
+    the agent and the client may both write to the same artifact.
     """
 
     _background_tasks: set[asyncio.Task]
