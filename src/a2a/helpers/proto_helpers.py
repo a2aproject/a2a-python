@@ -622,8 +622,8 @@ def new_url_artifact_update_event(  # noqa: PLR0913
 def new_client_artifact_update(
     artifact: Artifact,
     *,
-    task_id: str | None = None,
-    context_id: str | None = None,
+    task_id: str,
+    context_id: str,
     append: bool = False,
     last_chunk: bool = False,
 ) -> TaskArtifactUpdateEvent:
@@ -632,9 +632,8 @@ def new_client_artifact_update(
     Args:
         artifact: The artifact to send, e.g. from `new_text_artifact`.
             Its `role` is overwritten.
-        task_id: The task to update. May be omitted when the update is sent
-            with a message that creates a new task.
-        context_id: The task's context ID. May be omitted like `task_id`.
+        task_id: The task to update.
+        context_id: The task's context ID.
         append: Whether to append the parts to the existing artifact with
             the same `artifact_id`.
         last_chunk: Whether this is the last chunk of the artifact.
