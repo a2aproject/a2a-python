@@ -18,6 +18,7 @@ from a2a.server.tasks._timeline import (
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
+    Role,
     Task,
     TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
@@ -90,25 +91,63 @@ def _set_generation_bounds(
     new_artifact.end_generation = generation
 
 
+def _effective_role(artifact: Artifact) -> Role:
+    """Returns the artifact's role, reading `ROLE_UNSPECIFIED` as `ROLE_AGENT`.
+
+    Artifacts written before A2A 1.1 have no role; the spec treats them as
+    agent artifacts.
+    """
+    return artifact.role or Role.ROLE_AGENT
+
+
+def _check_collaboration(
+    artifact: Artifact, sender_role: Role, *, allow_collaboration: bool
+) -> None:
+    """Rejects an update to an artifact created by the other party if collaboration is disabled."""
+    stored_role = _effective_role(artifact)
+    if allow_collaboration or stored_role == sender_role:
+        return
+    message = (
+        f'Artifact {artifact.artifact_id!r} was created with role '
+        f'{Role.Name(stored_role)} and cannot be updated with role '
+        f'{Role.Name(sender_role)}: artifact collaboration is disabled.'
+    )
+    if sender_role == Role.ROLE_USER:
+        raise InvalidParamsError(message=message)
+    raise InvalidAgentResponseError(message)
+
+
 @trace_function()
 def append_artifact_to_task(
     task: Task,
     event: TaskArtifactUpdateEvent,
     *,
     record_timeline: bool = True,
+    sender_role: Role = Role.ROLE_AGENT,
+    allow_collaboration: bool = True,
 ) -> None:
     """Helper method for updating a Task object with new artifact data from an event.
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
-    Also sets the artifact's generation bounds and keeps its `updated_at`,
-    unless `record_timeline` is false.
+    Also sets the artifact's `role`, and its generation bounds and
+    `updated_at` unless `record_timeline` is false.
 
     Args:
         task: The `Task` object to modify.
         event: The `TaskArtifactUpdateEvent` containing the artifact data.
         record_timeline: Whether to set `start_generation` and
             `end_generation` and copy `updated_at` onto the artifact.
+        sender_role: Who sent the update: `ROLE_AGENT` for the agent,
+            `ROLE_USER` for a client.
+        allow_collaboration: Whether an update may target an artifact created
+            with a different role.
+
+    Raises:
+        InvalidAgentResponseError: If the agent updates a client artifact while
+            collaboration is disabled, or appends to a nonexistent artifact.
+        InvalidParamsError: If a client updates an agent artifact while
+            collaboration is disabled.
     """
     new_artifact_data: Artifact = event.artifact
     artifact_id: str = new_artifact_data.artifact_id
@@ -123,6 +162,18 @@ def append_artifact_to_task(
             existing_artifact = art
             existing_artifact_list_index = i
             break
+
+    # Role is immutable once set
+    if existing_artifact is not None:
+        _check_collaboration(
+            existing_artifact,
+            sender_role,
+            allow_collaboration=allow_collaboration,
+        )
+        new_artifact_data.role = _effective_role(existing_artifact)
+        existing_artifact.role = new_artifact_data.role
+    else:
+        new_artifact_data.role = sender_role
 
     # On the event first: a new or replaced artifact is copied from it below.
     if record_timeline:
@@ -262,6 +313,7 @@ class TaskManager:
         initial_message: Message | None,
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
+        allow_artifact_collaboration: bool = True,
         *,
         record_timeline: bool = True,
     ):
@@ -278,6 +330,8 @@ class TaskManager:
             plugins: Plugin manager notified of every successful task write
                 via `on_task_event`. ``None`` disables the notifications.
             change_notifier: Signaled after every successful task write.
+            allow_artifact_collaboration: Whether an artifact update may
+                target an artifact created with a different `role`.
             record_timeline: Whether to record the task timeline and the
                 write times: `timeline`, `created_at` and `updated_at` on the
                 task, generation bounds and `updated_at` on artifacts, event
@@ -317,6 +371,7 @@ class TaskManager:
             plugins if plugins is not None and plugins.has_task_hooks else None
         )
         self._change_notifier = change_notifier
+        self._allow_artifact_collaboration = allow_artifact_collaboration
         # Bumped on every change to the cached snapshot, so a store read that
         # finishes after a newer write does not replace it.
         self._cache_epoch = 0
@@ -608,7 +663,12 @@ class TaskManager:
             ts = mutation_time(task, event.artifact.updated_at)
             event.artifact.updated_at.CopyFrom(ts)
             task.updated_at.CopyFrom(ts)
-        append_artifact_to_task(task, event, record_timeline=timeline)
+        append_artifact_to_task(
+            task,
+            event,
+            record_timeline=timeline,
+            allow_collaboration=self._allow_artifact_collaboration,
+        )
 
     async def append_client_message(
         self,
@@ -789,6 +849,7 @@ class TaskManager:
         for artifact in task.artifacts:
             artifact.start_generation = artifact.end_generation = 1
             artifact.updated_at.CopyFrom(ts)
+            artifact.role = Role.ROLE_AGENT
 
     def _stamp_replacement_task(self, task: Task, prev: Task) -> None:
         """Sets the server-owned fields of a `Task` that replaces `prev`.

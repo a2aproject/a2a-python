@@ -195,6 +195,13 @@ class DefaultRequestHandlerV2(RequestHandler):
     ``current_generation`` waits for the task to change before it returns
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
+
+    ``allow_artifact_collaboration`` defaults to ``True``: an artifact update
+    may target an artifact created by the other party (an agent updating a
+    client artifact, or the reverse). The artifact keeps the ``role`` it was
+    created with. Pass ``False`` to reject such updates, as A2A 1.1 section
+    3.2.1 allows: the agent decides whether an artifact may be worked on
+    collaboratively.
     """
 
     _background_tasks: set[asyncio.Task]
@@ -222,6 +229,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_required_extensions: bool = False,
         long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
         work_queue: WorkQueue | None = None,
+        allow_artifact_collaboration: bool = True,
     ) -> None:
         if (
             interrupted_task_timeout is not None
@@ -327,6 +335,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             plugins=self._plugins,
             change_notifier=self._change_notifier,
             live_input=live_input,
+            allow_artifact_collaboration=allow_artifact_collaboration,
         )
         self._task_streams = TaskStreams(
             self._active_task_registry,
