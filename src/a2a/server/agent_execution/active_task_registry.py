@@ -44,6 +44,7 @@ class ActiveTaskRegistry:
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
         live_input: bool = False,
+        allow_artifact_collaboration: bool = True,
     ):
         """Initializes the registry.
 
@@ -59,6 +60,8 @@ class ActiveTaskRegistry:
             plugins: Optional plugin manager whose hooks run for the tasks.
             change_notifier: Optional notifier signaled after every task save.
             live_input: Whether tasks accept client input while a turn runs.
+            allow_artifact_collaboration: Whether an artifact update may
+                target an artifact created with a different `role`.
         """
         del interrupted_task_timeout
         self._agent_executor = agent_executor
@@ -68,6 +71,7 @@ class ActiveTaskRegistry:
         self._push_sender = push_sender
         self._event_stream = event_stream
         self._live_input = live_input
+        self._allow_artifact_collaboration = allow_artifact_collaboration
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -146,6 +150,9 @@ class ActiveTaskRegistry:
                         context=call_context,
                         plugins=self._plugins,
                         change_notifier=self._change_notifier,
+                        allow_artifact_collaboration=(
+                            self._allow_artifact_collaboration
+                        ),
                     )
 
                     active_task = ActiveTask(
