@@ -121,10 +121,10 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    get_task_context_id,
     is_final_event,
     validate_history_length,
     validate_page_size,
-    validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
 
@@ -1155,7 +1155,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         carrying the generated `context_id` in case the item is forwarded.
         """
         validate_history_length(params.configuration)
-        validate_supported_send_fields(params)
+        self._validate_artifact_updates(params)
         if strict_push_config and (
             params.configuration.HasField('task_push_notification_config')
             and (
@@ -1173,7 +1173,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 call_context.requested_extensions, self._agent_card
             )
 
-        task_id = params.message.task_id
+        task_id, context_id = get_task_context_id(params)
         if task_id:
             stored = await self._versioned_store.get(task_id, call_context)
             if stored is None:
@@ -1181,7 +1181,6 @@ class DefaultRequestHandlerV2(RequestHandler):
             task = stored.task
             # Agents must reject a message whose contextId differs from that
             # of the task it names.
-            context_id = params.message.context_id
             if context_id and task.context_id != context_id:
                 raise InvalidParamsError(
                     message=(
@@ -1191,7 +1190,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
-            params.message.context_id = task.context_id
+            if params.HasField('message'):
+                params.message.context_id = task.context_id
             if (
                 params.configuration.HasField('if_generation_match')
                 and not self._versioned_store.tracks_generations
@@ -1271,6 +1271,34 @@ class DefaultRequestHandlerV2(RequestHandler):
             await self._reject_unsafe_push_url(
                 params.configuration.task_push_notification_config.url
             )
+
+    def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
+        """Checks `artifact_updates`.
+
+        They need `capabilities.user_artifacts` on the agent card, a request
+        that creates a task needs a `message`, and every update names the
+        request's task and context.
+        """
+        if not req.artifact_updates:
+            return
+        if not self._agent_card.capabilities.user_artifacts:
+            raise UnsupportedOperationError(
+                message='The agent does not accept client-written artifacts'
+            )
+        task_id, context_id = get_task_context_id(req)
+        if not task_id and not req.HasField('message'):
+            # message MUST be present when creating a new task.
+            raise InvalidParamsError(
+                message='message is required to create a task'
+            )
+        for update in req.artifact_updates:
+            if update.task_id != task_id or (
+                context_id and update.context_id != context_id
+            ):
+                raise InvalidParamsError(
+                    message='Every artifact update must name the task and '
+                    'context of the request'
+                )
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim
