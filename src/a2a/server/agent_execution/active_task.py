@@ -78,6 +78,7 @@ from a2a.server.cluster.event_stream import (
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
+from a2a.server.context import _receives_message_updates
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
     Event,
@@ -111,7 +112,6 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.task import is_final_event
-from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -1658,8 +1658,9 @@ class ActiveTask:
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`, or else from `request`.
+        `TaskMessageUpdateEvent` is yielded only when the protocol version
+        of `context`, or else of `request`'s call context, was set to 1.1 or
+        later.
 
         With `in_use`, the caller's `try_use` ends once the subscription is
         attached. `on_turn_start` gets the task version before the first
@@ -1716,7 +1717,8 @@ class ActiveTask:
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
             context: The call context whose protocol version decides whether
-                `TaskMessageUpdateEvent` is yielded; defaults to `request`'s.
+                `TaskMessageUpdateEvent` is yielded (only when it was set to
+                1.1 or later); defaults to `request`'s.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1763,10 +1765,7 @@ class ActiveTask:
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         if context is None and request is not None:
             context = request.call_context
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
-        )
+        supports_message_updates = _receives_message_updates(context)
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions

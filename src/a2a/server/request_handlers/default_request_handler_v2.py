@@ -53,6 +53,7 @@ from a2a.server.cluster.work_queue import (
     WorkItem,
     WorkQueue,
 )
+from a2a.server.context import _receives_message_updates
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers._task_streams import TaskStreams
 from a2a.server.request_handlers.live_session import LiveStreamHandler
@@ -119,7 +120,6 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -663,6 +663,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         include_initial_task=False,
                         in_use=guard.take(),
                         on_turn_start=started.append,
+                        context=item.call_context,
                     )
                 )
             except BaseException as e:
@@ -702,7 +703,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         return Admission(
             outcome=await self._admit(
                 self._stream_bounds(
-                    active_task, request_context, turn_start, guard, queued
+                    active_task,
+                    request_context,
+                    item.call_context,
+                    turn_start,
+                    guard,
+                    queued,
                 ),
                 guard,
                 queued,
@@ -1287,6 +1293,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 in_use=guard.take(),
                 on_turn_start=started.append,
                 on_turn_end=ended.append,
+                context=item.call_context,
                 queue_behind_turn=(
                     saved is not None
                     and params.configuration.return_immediately
@@ -1380,10 +1387,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise _ended_before_turn(task_id)
         return stored.task
 
-    async def _stream_bounds(
+    async def _stream_bounds(  # noqa: PLR0913
         self,
         active_task: ActiveTask,
         request_context: RequestContext,
+        call_context: ServerCallContext,
         turn_start: asyncio.Future[TaskVersion],
         guard: _UseGuard,
         queued: asyncio.Future[None],
@@ -1410,6 +1418,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 in_use=guard.take(),
                 on_turn_start=started,
                 on_turn_end=end_versions.append,
+                context=call_context,
             )
             queued.set_result(None)
             async with aclosing(events):
@@ -1888,13 +1897,10 @@ class DefaultRequestHandlerV2(RequestHandler):
         already moved past when the subscription started is part of the
         replay and does not end it.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`.
+        `TaskMessageUpdateEvent` is yielded only when the protocol version
+        of `context` was set to 1.1 or later.
         """
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
-        )
+        supports_message_updates = _receives_message_updates(context)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -1904,10 +1910,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     and not supports_message_updates
                 ):
                     continue
-                event = cast(
-                    'TaskEvent',
-                    _cleaned_for(versioned.event, self._versioned_store),
-                )
+                event = _cleaned_for(versioned.event, self._versioned_store)
                 yield event
                 if isinstance(event, Message):
                     return
@@ -2080,16 +2083,12 @@ async def _turn_events(  # noqa: PLR0912
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
 
-    When `live=False`, hides `TaskMessageUpdateEvent` unless `context` is
-    from a client on A2A 1.1 or later. When `live=True`, keeps the same
-    subscription open across turns until a terminal event or direct
-    `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream `Task`
-    snapshot is duplicated and no events between turns are dropped.
+    When `live=False`, hides `TaskMessageUpdateEvent` unless the protocol
+    version of `context` was set to 1.1 or later. When `live=True`, keeps
+    the same subscription open across turns until a terminal event or
+    direct `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream
+    `Task` snapshot is duplicated and no events between turns are dropped.
     """
-    supports_message_updates = (
-        context is not None
-        and version_supports_message_updates(context.protocol_version)
-    )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2131,8 +2130,8 @@ async def _turn_events(  # noqa: PLR0912
             last = versioned.version
             if (
                 not live
-                and not supports_message_updates
                 and isinstance(versioned.event, TaskMessageUpdateEvent)
+                and not _receives_message_updates(context)
             ):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):

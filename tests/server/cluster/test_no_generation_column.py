@@ -4494,7 +4494,9 @@ async def test_cleaning_for_one_subscriber_leaves_shared_events_unchanged() -> (
         message=Message(message_id='m', task_id='shared')
     )
 
-    async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
+    async def _fake_turn_events(
+        subscription, admission, *, live=False, context=None
+    ):  # noqa: ANN001, ARG001
         async for versioned in subscription:
             yield versioned.event
 
@@ -4665,7 +4667,9 @@ async def test_forwarded_new_task_stream_on_an_untouched_store(
         logged.generation = 1
         logged.status.state = TaskState.TASK_STATE_COMPLETED
 
-        async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
+        async def _fake_turn_events(
+            subscription, admission, *, live=False, context=None
+        ):  # noqa: ANN001, ARG001
             yield logged
 
         stream = _FanOutStream([])

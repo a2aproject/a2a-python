@@ -19,7 +19,7 @@ import pytest
 import pytest_asyncio
 
 from a2a import plugins
-from a2a.client import Client, ClientConfig
+from a2a.client import Client, ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins import ServerRequest, ServerResponse
@@ -66,6 +66,7 @@ from a2a.types import (
 )
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import AsyncClient, httpx_lib
+from a2a.utils.constants import VERSION_HEADER
 from a2a.utils.errors import (
     InvalidAgentResponseError,
     InvalidParamsError,
@@ -325,6 +326,10 @@ def _error(event: StreamResponse) -> bool:
     return event.HasField('error')
 
 
+# A released 1.0 client: no TaskMessageUpdateEvent on its streams.
+_V1_0 = ClientCallContext(service_parameters={VERSION_HEADER: '1.0'})
+
+
 async def _waiting_task(server: Server, text: str = 'start') -> str:
     """Creates a task that waits for input."""
     async for response in server.client.send_message(_send(text)):
@@ -578,26 +583,37 @@ async def test_errors_and_message_updates_reach_only_live_streams(
         plain = Reader(
             live.client.subscribe(SubscribeToTaskRequest(id=task_id))
         )
+        plain_1_0 = Reader(
+            live.client.subscribe(
+                SubscribeToTaskRequest(id=task_id), context=_V1_0
+            )
+        )
         # Attached once it has the task.
         await plain.until(lambda e: True)
+        await plain_1_0.until(lambda e: True)
         await a.send(SendMessageRequest())
         await reader_a.until(_error)
         await b.send(_send('finish'))
         await reader_a.end()
         await reader_b.end()
         plain_events = await plain.end()
+        plain_1_0_events = await plain_1_0.end()
 
     assert len(reader_a.errors()) == 1
     assert not reader_b.errors()
     assert any(_update_for('finish')(e) for e in reader_a.events)
     assert any(_update_for('finish')(e) for e in reader_b.events)
+    # The client speaks 1.1: a plain stream carries the message update.
+    assert any(_update_for('finish')(e) for e in plain_events)
+    assert not any(e.HasField('error') for e in plain_events)
     assert not any(
         e.HasField('error') or e.HasField('message_update')
-        for e in plain_events
+        for e in plain_1_0_events
     )
-    assert plain_events[-1].status_update.status.state == (
-        TaskState.TASK_STATE_COMPLETED
-    )
+    for events in (plain_events, plain_1_0_events):
+        assert events[-1].status_update.status.state == (
+            TaskState.TASK_STATE_COMPLETED
+        )
 
 
 @pytest.mark.asyncio
@@ -2232,15 +2248,21 @@ async def test_minimal_custom_request_handler_subclass_still_works() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('context', 'sees_update'),
+    [pytest.param(None, True, id='1.1'), pytest.param(_V1_0, False, id='1.0')],
+)
 async def test_send_streaming_message_never_delivers_message_update_or_error(
-    live: Server,
+    live: Server, context: ClientCallContext | None, sees_update: bool
 ) -> None:
-    """SendStreamingMessage on the running replica never delivers messageUpdate or error payloads."""
+    """SendStreamingMessage on the running replica never delivers error payloads, and messageUpdate only to 1.1 clients."""
     streaming_events: list[StreamResponse] = []
     working = asyncio.Event()
 
     async def run_plain_stream() -> None:
-        async for resp in live.client.send_message(_send('read')):
+        async for resp in live.client.send_message(
+            _send('read'), context=context
+        ):
             streaming_events.append(resp)
             if (
                 resp.HasField('status_update')
@@ -2267,10 +2289,13 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
 
     await asyncio.wait_for(stream_task, TIMEOUT)
     assert streaming_events
-    assert not any(
-        e.HasField('message_update') or e.HasField('error')
+    assert not any(e.HasField('error') for e in streaming_events)
+    updates = [
+        _text(e.message_update.message)
         for e in streaming_events
-    )
+        if e.HasField('message_update')
+    ]
+    assert updates == (['note', 'done'] if sees_update else [])
     assert (
         streaming_events[-1].status_update.status.state
         == TaskState.TASK_STATE_INPUT_REQUIRED
@@ -2910,3 +2935,86 @@ async def test_live_input_reaches_a_task_started_by_streaming_send(
     )
     assert agent.executions == ['hold read']
     assert agent.seen == ['hold read', 'http', 'grpc', 'done']
+
+
+class _ClientRecorder(plugins.ClientPlugin):
+    def __init__(self) -> None:
+        self.stream_events: list[StreamResponse] = []
+
+    async def after_client_request(
+        self, response: plugins.ClientResponse
+    ) -> None:
+        if response.is_stream_event:
+            self.stream_events.append(response.payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', HTTP_BINDINGS)
+@pytest.mark.parametrize(
+    ('context', 'sees_update'),
+    [pytest.param(None, True, id='1.1'), pytest.param(_V1_0, False, id='1.0')],
+)
+async def test_http_plain_streams_carry_message_update_only_for_1_1(
+    binding: str, context: ClientCallContext | None, sees_update: bool
+) -> None:
+    """A follow-up stream and a subscription get messageUpdate over HTTP
+    only for 1.1, and the client and its plugins pass it through."""
+    from a2a.helpers.proto_helpers import get_stream_response_text
+
+    recorder = _ClientRecorder()
+    previous = plugins.get_global()
+    plugins.set_global(plugins.sequential(recorder))
+    try:
+        async for http in _serve_http(binding, live_input=False):
+            client = http.client()
+            agent = http.agent
+            task_id = await _http_waiting_task(client)
+            follow_up = Reader(
+                client.send_message(_send('hold', task_id), context=context)
+            )
+            await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+            subscription = Reader(
+                client.subscribe(
+                    SubscribeToTaskRequest(id=task_id), context=context
+                )
+            )
+            await subscription.until(lambda e: True)
+            # Queued behind 'hold' and saved during its turn.
+            finish = asyncio.ensure_future(
+                _collect(
+                    http.client(streaming=False).send_message(
+                        _send('finish', task_id)
+                    )
+                )
+            )
+            deadline = asyncio.get_running_loop().time() + TIMEOUT
+            while 'finish' not in [
+                _text(m)
+                for m in (
+                    await client.get_task(GetTaskRequest(id=task_id))
+                ).history
+            ]:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+            agent.gate.set()
+            followed = await follow_up.end()
+            subscribed = await subscription.end()
+            await asyncio.wait_for(finish, TIMEOUT)
+    finally:
+        plugins.set_global(previous)
+
+    for events in (followed, subscribed):
+        assert not any(e.HasField('error') for e in events)
+        assert any(_update_for('finish')(e) for e in events) is sees_update
+    assert followed[-1].status_update.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+    assert subscribed[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    updates = [
+        e for e in recorder.stream_events if e.HasField('message_update')
+    ]
+    assert len(updates) == (2 if sees_update else 0)
+    # The text helper knows no messageUpdate payload and returns ''.
+    assert all(get_stream_response_text(e) == '' for e in updates)

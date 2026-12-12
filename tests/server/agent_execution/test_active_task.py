@@ -18,6 +18,7 @@ from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
     Task,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -1284,6 +1285,53 @@ async def test_active_task_subscribe_request_parameter():
     assert len(events) == 0
 
     await active_task.cancel(request_context)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_subscribe_skips_message_update_covered_by_the_snapshot():
+    """A message update already in the snapshot is not sent again; a later one is."""
+    task_manager = Mock()
+    task_manager.get_task = AsyncMock(
+        return_value=Task(
+            id='test-task-id',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=3,
+        )
+    )
+    active_task = ActiveTask(
+        agent_executor=Mock(),
+        task_id='test-task-id',
+        task_manager=task_manager,
+        push_sender=Mock(),
+    )
+    active_task._task_created.set()
+
+    def update(text: str, generation: int) -> TaskMessageUpdateEvent:
+        return TaskMessageUpdateEvent(
+            task_id='test-task-id',
+            message=Message(message_id=text),
+            generation=generation,
+        )
+
+    events = await active_task.attach(
+        include_initial_task=True,
+        context=ServerCallContext(protocol_version='1.1'),
+    )
+    try:
+        snapshot = await anext(events)
+        assert isinstance(snapshot, Task)
+        for event in (update('covered', 3), update('later', 4)):
+            await active_task._event_queue_subscribers.enqueue_event(
+                (event, None)  # type: ignore[arg-type]
+            )
+        following = await asyncio.wait_for(anext(events), timeout=2)
+    finally:
+        await events.aclose()
+
+    assert isinstance(following, TaskMessageUpdateEvent)
+    assert following.message.message_id == 'later'
+    assert following.generation == 4
 
 
 @pytest.mark.timeout(5)

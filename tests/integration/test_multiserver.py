@@ -1518,8 +1518,9 @@ async def test_live_if_generation_match_across_replicas(dsn: str) -> None:
 async def test_ordinary_streams_never_deliver_message_update_or_error_across_replicas(
     dsn: str, use_work_queue: bool, protocol_version: str
 ) -> None:
-    """SendStreamingMessage and SubscribeToTask never emit messageUpdate or StreamError
-    on owner or remote replicas, with or without a shared work queue."""
+    """SendStreamingMessage and SubscribeToTask never emit StreamError on
+    owner or remote replicas, with or without a shared work queue, and emit
+    messageUpdate only to 1.1 clients."""
     from a2a.types.a2a_pb2 import StreamError, Task
 
     agent_a, agent_b = ReadingAgent(), ReadingAgent()
@@ -1637,10 +1638,17 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
             send_stream_b,
         ):
             assert stream_events
-            assert not any(
-                isinstance(e, TaskMessageUpdateEvent | StreamError)
+            assert not any(isinstance(e, StreamError) for e in stream_events)
+            updates = [
+                e.message.parts[0].text
                 for e in stream_events
-            )
+                if isinstance(e, TaskMessageUpdateEvent)
+            ]
+            if protocol_version == '1.0':
+                assert updates == []
+            elif stream_events is not send_stream_b:
+                # The live inputs are saved during the watched turn.
+                assert {'note', 'done'} <= set(updates)
         assert send_stream_b[-1].status.state == TaskState.TASK_STATE_COMPLETED
     finally:
         if owner_live is not None:

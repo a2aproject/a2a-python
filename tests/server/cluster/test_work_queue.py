@@ -591,6 +591,39 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
     assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
 
 
+def test_codec_keeps_an_undeclared_protocol_version_undeclared() -> None:
+    """A context that did not set protocol_version is rebuilt without one."""
+    from a2a.server.context import _receives_message_updates
+
+    codec = DefaultCallContextCodec()
+
+    encoded = codec.encode(ServerCallContext(tenant='t1'))
+    assert 'protocol_version' not in encoded
+    decoded = codec.decode(encoded)
+    assert 'protocol_version' not in decoded.model_fields_set
+    assert not _receives_message_updates(decoded)
+
+    declared = ServerCallContext(tenant='t1')
+    declared.protocol_version = '1.1'
+    decoded_declared = codec.decode(codec.encode(declared))
+    assert 'protocol_version' in decoded_declared.model_fields_set
+    assert _receives_message_updates(decoded_declared)
+
+    # A row written by a replica that always sends the key is read as
+    # declared, as before.
+    older_row = {
+        'tenant': 't1',
+        'extensions': [],
+        'user': '',
+        'authenticated': False,
+        'protocol_version': '1.1',
+    }
+    assert _receives_message_updates(codec.decode(older_row))
+    assert not _receives_message_updates(
+        codec.decode({**older_row, 'protocol_version': '1.0'})
+    )
+
+
 @pytest.mark.asyncio
 async def test_cancel_remote_records_timeline_and_timestamp() -> None:
     """The remote cancel write records what TaskManager writes record."""

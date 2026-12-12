@@ -24,6 +24,7 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
+from a2a.server.agent_execution.active_task import ActiveTask
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.cluster import TaskVersion
 from a2a.server.cluster.event_stream import VersionedEvent
@@ -3955,6 +3956,331 @@ async def test_subscriber_gets_message_update_only_on_1_1(
     await handler.aclose()
 
 
+class _HoldingTurnsAgent(AgentExecutor):
+    """Asks for input on a new task; later turns wait for their release."""
+
+    def __init__(self) -> None:
+        self.started: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+
+    def events_for(self, text: str) -> tuple[asyncio.Event, asyncio.Event]:
+        return (
+            self.started.setdefault(text, asyncio.Event()),
+            self.release.setdefault(text, asyncio.Event()),
+        )
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_input()
+            return
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        started, release = self.events_for(context.get_user_input())
+        started.set()
+        await release.wait()
+        await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+# A context built by hand keeps the default version: it was not declared.
+_CONTEXTS = [
+    pytest.param(ServerCallContext, False, id='undeclared'),
+    pytest.param(
+        lambda: ServerCallContext(protocol_version='1.0'), False, id='1.0'
+    ),
+    pytest.param(
+        lambda: ServerCallContext(protocol_version='1.1'), True, id='1.1'
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ('make_context', 'expected'),
+    [
+        *_CONTEXTS,
+        pytest.param(lambda: None, False, id='none'),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='0.3'), False, id='0.3'
+        ),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.2'), True, id='1.2'
+        ),
+    ],
+)
+def test_message_updates_need_a_declared_version(
+    make_context, expected: bool
+) -> None:
+    """Only a context whose version was set to 1.1+ gets message updates."""
+    from a2a.server.context import _receives_message_updates
+
+    assert _receives_message_updates(make_context()) is expected
+    assigned = ServerCallContext()
+    assigned.protocol_version = '1.1'
+    assert _receives_message_updates(assigned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('method', ['stream', 'subscribe'])
+@pytest.mark.parametrize(('make_context', 'sees_update'), _CONTEXTS)
+async def test_streams_carry_message_updates_only_for_a_declared_1_1(
+    method: str, make_context, sees_update: bool
+) -> None:
+    """A message added during a turn reaches a plain stream only on 1.1."""
+    agent = _HoldingTurnsAgent()
+    handler = _interrupting_handler(agent)
+    try:
+        task = await handler.on_message_send(
+            _text_request('start'), create_server_call_context()
+        )
+        assert isinstance(task, Task)
+        context = make_context()
+        started, release = agent.events_for('first')
+        if method == 'stream':
+            stream = handler.on_message_send_stream(
+                _text_request('first', task), context
+            )
+        else:
+            stream = handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task.id), context
+            )
+        first = await anext(stream)
+        events: list = [first]
+
+        async def collect() -> None:
+            async for event in stream:
+                events.append(event)
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state
+                    == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    return
+
+        collector = asyncio.create_task(collect())
+        if method == 'subscribe':
+            follow_up = asyncio.create_task(
+                handler.on_message_send(
+                    _text_request('first', task), create_server_call_context()
+                )
+            )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # Saved while the turn of 'first' runs: a message update.
+        second = asyncio.create_task(
+            handler.on_message_send(
+                _text_request('second', task), create_server_call_context()
+            )
+        )
+        while 'second' not in [
+            m.parts[0].text
+            for m in (await handler.task_store.get(task.id, context)).history
+        ]:
+            await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.wait_for(collector, timeout=5)
+        await stream.aclose()
+        if method == 'subscribe':
+            await asyncio.wait_for(follow_up, timeout=5)
+        agent.events_for('second')[1].set()
+        await asyncio.wait_for(second, timeout=5)
+    finally:
+        await handler.aclose()
+
+    updates = [
+        e.message.parts[0].text
+        for e in events
+        if isinstance(e, TaskMessageUpdateEvent)
+    ]
+    # A subscriber also sees the follow-up that started the turn it watches.
+    expected = ['second'] if method == 'stream' else ['first', 'second']
+    assert updates == (expected if sees_update else [])
+    assert events[-1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+
+class _RebuildingContextBuilder(SimpleRequestContextBuilder):
+    """Puts a new `ServerCallContext` into the `RequestContext`."""
+
+    def __init__(self, rebuild) -> None:  # noqa: ANN001
+        super().__init__()
+        self._rebuild = rebuild
+
+    async def build(
+        self,
+        context: ServerCallContext,
+        params: SendMessageRequest | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        task: Task | None = None,
+    ) -> RequestContext:
+        return await super().build(
+            context=self._rebuild(context),
+            params=params,
+            task_id=task_id,
+            context_id=context_id,
+            task=task,
+        )
+
+
+def _four_fields(context: ServerCallContext) -> ServerCallContext:
+    return ServerCallContext(
+        user=context.user,
+        state=context.state,
+        tenant=context.tenant,
+        requested_extensions=context.requested_extensions,
+    )
+
+
+def _from_model_dump(context: ServerCallContext) -> ServerCallContext:
+    return ServerCallContext(**context.model_dump())
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'rebuild',
+    [
+        pytest.param(_four_fields, id='four_fields'),
+        pytest.param(_from_model_dump, id='model_dump'),
+    ],
+)
+@pytest.mark.parametrize(('make_context', 'sees_update'), _CONTEXTS)
+async def test_stream_message_updates_follow_the_caller_context_not_the_builder(
+    rebuild, make_context, sees_update: bool
+) -> None:
+    """A custom request context builder does not change who gets message updates."""
+    agent = _HoldingTurnsAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        request_context_builder=_RebuildingContextBuilder(rebuild),
+    )
+    try:
+        task = await handler.on_message_send(
+            _text_request('start'), create_server_call_context()
+        )
+        assert isinstance(task, Task)
+        context = make_context()
+        started, release = agent.events_for('first')
+        stream = handler.on_message_send_stream(
+            _text_request('first', task), context
+        )
+        events: list = [await anext(stream)]
+
+        async def collect() -> None:
+            async for event in stream:
+                events.append(event)
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state
+                    == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    return
+
+        collector = asyncio.create_task(collect())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        second = asyncio.create_task(
+            handler.on_message_send(
+                _text_request('second', task), create_server_call_context()
+            )
+        )
+        while 'second' not in [
+            m.parts[0].text
+            for m in (await handler.task_store.get(task.id, context)).history
+        ]:
+            await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.wait_for(collector, timeout=5)
+        await stream.aclose()
+        agent.events_for('second')[1].set()
+        await asyncio.wait_for(second, timeout=5)
+    finally:
+        await handler.aclose()
+
+    updates = [
+        e.message.parts[0].text
+        for e in events
+        if isinstance(e, TaskMessageUpdateEvent)
+    ]
+    assert updates == (['second'] if sees_update else [])
+    assert events[-1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(('make_context', 'sees_update'), _CONTEXTS)
+async def test_send_message_result_does_not_depend_on_message_updates(
+    make_context, sees_update: bool
+) -> None:
+    """A unary send returns the same task whether or not its subscription sees a message update."""
+    agent = _HoldingTurnsAgent()
+    handler = _interrupting_handler(agent)
+    seen: list[type] = []
+    original_attach = ActiveTask.attach
+
+    async def recording_attach(self, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        events = await original_attach(self, **kwargs)
+
+        async def recorded():  # noqa: ANN202
+            async for event in events:
+                seen.append(type(event))
+                yield event
+
+        return recorded()
+
+    try:
+        task = await handler.on_message_send(
+            _text_request('start'), create_server_call_context()
+        )
+        assert isinstance(task, Task)
+        started, release = agent.events_for('first')
+        with patch.object(ActiveTask, 'attach', recording_attach):
+            first = asyncio.create_task(
+                handler.on_message_send(
+                    _text_request('first', task), make_context()
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+        second = asyncio.create_task(
+            handler.on_message_send(
+                _text_request('second', task), create_server_call_context()
+            )
+        )
+        context = create_server_call_context()
+        while 'second' not in [
+            m.parts[0].text
+            for m in (await handler.task_store.get(task.id, context)).history
+        ]:
+            await asyncio.sleep(0.01)
+        release.set()
+        result = await asyncio.wait_for(first, timeout=5)
+        agent.events_for('second')[1].set()
+        await asyncio.wait_for(second, timeout=5)
+    finally:
+        await handler.aclose()
+
+    assert (TaskMessageUpdateEvent in seen) is sees_update
+    assert isinstance(result, Task)
+    assert result.id == task.id
+    assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert [m.parts[0].text for m in result.history] == [
+        'start',
+        'first',
+        'second',
+    ]
+
+
 @pytest.mark.asyncio
 async def test_running_request_keeps_interrupted_task_active() -> None:
     """A task is not released while its executor is still running."""
@@ -6394,6 +6720,81 @@ async def test_turn_events_stops_at_message_update_at_end_version() -> None:
 
 
 @pytest.mark.asyncio
+async def test_turn_events_yields_message_update_at_end_version_for_1_1() -> (
+    None
+):
+    """For a 1.1 context, a TaskMessageUpdateEvent at end_version is yielded and ends the turn."""
+    loop = asyncio.get_running_loop()
+    turn_start: asyncio.Future[TaskVersion] = loop.create_future()
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    all_buffered = asyncio.Event()
+
+    async def log() -> AsyncIterator[VersionedEvent]:
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                context_id='c1',
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=new_text_message('turn 1'),
+                ),
+            ),
+            version=TaskVersion(2),
+        )
+        yield VersionedEvent(
+            event=TaskMessageUpdateEvent(
+                task_id='t1',
+                context_id='c1',
+                message=new_text_message('follow-up'),
+            ),
+            version=TaskVersion(3),
+        )
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                context_id='c1',
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=new_text_message('turn 2 leaked'),
+                ),
+            ),
+            version=TaskVersion(4),
+        )
+        all_buffered.set()
+        await asyncio.Event().wait()
+
+    async def release_bounds() -> None:
+        await all_buffered.wait()
+        outcome.set_result(
+            Outcome(start_version=TaskVersion(1), end_version=TaskVersion(3))
+        )
+        turn_start.set_result(TaskVersion(1))
+
+    release_task = asyncio.create_task(release_bounds())
+    admission = Admission(outcome=outcome, turn_start=turn_start)
+    try:
+        events = await asyncio.wait_for(
+            _collect(
+                _turn_events(
+                    log(),  # type: ignore[arg-type]
+                    admission,
+                    context=ServerCallContext(protocol_version='1.1'),
+                )
+            ),
+            timeout=2.0,
+        )
+    finally:
+        await release_task
+
+    assert [type(e) for e in events] == [
+        TaskStatusUpdateEvent,
+        TaskMessageUpdateEvent,
+    ]
+    assert events[0].status.message.parts[0].text == 'turn 1'
+    assert events[1].message.parts[0].text == 'follow-up'
+
+
+@pytest.mark.asyncio
 async def test_turn_events_does_not_yield_events_past_known_end_version() -> (
     None
 ):
@@ -6837,7 +7238,9 @@ async def test_forwarded_events_clear_untracked_timeline_fields(
         ),
     )
 
-    async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
+    async def _fake_turn_events(
+        subscription, admission, *, live=False, context=None
+    ):  # noqa: ANN001, ARG001
         yield logged_task
         yield logged_artifact
 
