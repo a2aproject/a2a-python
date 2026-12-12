@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
     NO_TURN_MESSAGE,
@@ -111,7 +111,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
 
 
@@ -1655,12 +1654,14 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        context: ServerCallContext,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
         Payloads newer than the client's protocol version in `context`, such
-        as `TaskMessageUpdateEvent` for a 1.0 client, are withheld.
+        as `TaskMessageUpdateEvent` for a 1.0 client, are withheld. Without
+        `context`, `request`'s call context is used; a caller that declared
+        no protocol version gets the events of a 1.0 client.
 
         With `in_use`, the caller's `try_use` ends once the subscription is
         attached. `on_turn_start` gets the task version before the first
@@ -1695,7 +1696,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-        context: ServerCallContext,
+        context: ServerCallContext | None = None,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
@@ -1718,7 +1719,9 @@ class ActiveTask:
                 event of `request`'s turn.
             context: The call context; payloads newer than its protocol
                 version, such as `TaskMessageUpdateEvent` for a 1.0 client,
-                are withheld.
+                are withheld. Defaults to `request`'s call context; a
+                context that declared no protocol version, or none at all,
+                gets the events of a 1.0 client.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1758,12 +1761,14 @@ class ActiveTask:
         in_use: bool,
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
-        context: ServerCallContext,
+        context: ServerCallContext | None,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
-        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        if context is None and request is not None:
+            context = request.call_context
+        feature_guard = server_feature_guard(context)
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions

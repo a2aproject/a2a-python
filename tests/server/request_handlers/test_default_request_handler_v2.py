@@ -18,6 +18,7 @@ from a2a.helpers.proto_helpers import (
     new_task_from_user_message,
     new_text_message,
 )
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -4005,6 +4006,13 @@ _CONTEXTS = [
 ]
 
 
+def _receives_message_updates(context: ServerCallContext | None) -> bool:
+    """Whether the server's guard for `context` passes a message update."""
+    return server_feature_guard(context).allows(
+        MESSAGE_UPDATE, TaskMessageUpdateEvent()
+    )
+
+
 @pytest.mark.parametrize(
     ('make_context', 'expected'),
     [
@@ -4022,8 +4030,6 @@ def test_message_updates_need_a_declared_version(
     make_context, expected: bool
 ) -> None:
     """Only a context whose version was set to 1.1+ gets message updates."""
-    from a2a.server.context import _receives_message_updates
-
     assert _receives_message_updates(make_context()) is expected
     assigned = ServerCallContext()
     assigned.protocol_version = '1.1'
@@ -6594,7 +6600,11 @@ async def test_turn_events_raises_exception_when_failed_arrives_before_outcome(
     seen: list[TaskState] = []
     try:
         with pytest.raises(RuntimeError, match='agent boom'):
-            async for event in _turn_events(log(), admission):  # type: ignore[arg-type]
+            async for event in _turn_events(
+                log(),  # type: ignore[arg-type]
+                admission,
+                context=ServerCallContext(),
+            ):
                 if isinstance(event, Task | TaskStatusUpdateEvent):
                     seen.append(event.status.state)
     finally:
@@ -6652,7 +6662,14 @@ async def test_turn_events_yields_clean_failed_when_outcome_succeeds() -> None:
     resolve_task = asyncio.create_task(resolve_outcome())
     admission = Admission(outcome=outcome, turn_start=turn_start)
     try:
-        events = [e async for e in _turn_events(log(), admission)]  # type: ignore[arg-type]
+        events = [
+            e
+            async for e in _turn_events(
+                log(),  # type: ignore[arg-type]
+                admission,
+                context=ServerCallContext(),
+            )
+        ]
     finally:
         await resolve_task
 
@@ -6722,7 +6739,13 @@ async def test_turn_events_stops_at_message_update_at_end_version() -> None:
     admission = Admission(outcome=outcome, turn_start=turn_start)
     try:
         events = await asyncio.wait_for(
-            _collect(_turn_events(log(), admission)),  # type: ignore[arg-type]
+            _collect(
+                _turn_events(
+                    log(),  # type: ignore[arg-type]
+                    admission,
+                    context=ServerCallContext(),
+                )
+            ),
             timeout=2.0,
         )
     finally:
@@ -6864,6 +6887,7 @@ async def test_turn_events_does_not_yield_events_past_known_end_version() -> (
                 _turn_events(
                     log1(),  # type: ignore[arg-type]
                     Admission(outcome=outcome1, turn_start=turn_start1),
+                    context=ServerCallContext(),
                 )
             ),
             timeout=2.0,
@@ -6912,6 +6936,7 @@ async def test_turn_events_does_not_yield_events_past_known_end_version() -> (
                 _turn_events(
                     log2(),  # type: ignore[arg-type]
                     Admission(outcome=outcome2, turn_start=turn_start2),
+                    context=ServerCallContext(),
                 )
             ),
             timeout=2.0,

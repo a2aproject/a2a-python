@@ -4506,6 +4506,7 @@ async def test_cleaning_for_one_subscriber_leaves_shared_events_unchanged() -> (
             handler._tail_events(  # noqa: SLF001
                 stream.subscribe('shared', after=TaskVersion.MISSING),
                 current_generation=0,
+                context=ServerCallContext(),
                 after=TaskVersion.MISSING,
             )
         )
@@ -4606,6 +4607,7 @@ async def test_cleaning_without_generations_copies_shared_events() -> None:
             handler._tail_events(  # noqa: SLF001
                 stream.subscribe('nogen', after=TaskVersion.MISSING),
                 current_generation=0,
+                context=ServerCallContext(),
                 after=TaskVersion.MISSING,
             )
         )

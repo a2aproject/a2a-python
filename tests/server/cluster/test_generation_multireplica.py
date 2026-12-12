@@ -18,6 +18,7 @@ import pytest_asyncio
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.cluster import DatabaseTaskEventStream, DatabaseWorkQueue
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
@@ -430,6 +431,13 @@ _CONTEXTS = [
 ]
 
 
+def _receives_message_updates(context: ServerCallContext | None) -> bool:
+    """Whether the server's guard for `context` passes a message update."""
+    return server_feature_guard(context).allows(
+        MESSAGE_UPDATE, TaskMessageUpdateEvent()
+    )
+
+
 async def _saved(c: _Cluster, task_id: str, message_id: str) -> None:
     """Waits until `message_id` is in the task's history."""
     await _wait_until(
@@ -508,8 +516,6 @@ async def test_forwarded_streaming_send_sends_message_update_only_to_1_1(
 ) -> None:
     """A SendStreamingMessage forwarded to the owner follows the rule, and
     the owner decides from the same declared (or undeclared) version."""
-    from a2a.server.context import _receives_message_updates
-
     cluster = _Cluster(
         db_dsn, use_work_queue=True, agent_factory=_TurnGatedAgent
     )

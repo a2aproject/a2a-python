@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.cluster import InMemoryWorkQueue
 from a2a.server.cluster.call_context_codec import (
     DefaultCallContextCodec,
@@ -27,6 +28,7 @@ from a2a.types.a2a_pb2 import (
     Role,
     SendMessageRequest,
     Task,
+    TaskMessageUpdateEvent,
     TaskState,
 )
 
@@ -591,10 +593,15 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
     assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
 
 
+def _receives_message_updates(context: ServerCallContext | None) -> bool:
+    """Whether the server's guard for `context` passes a message update."""
+    return server_feature_guard(context).allows(
+        MESSAGE_UPDATE, TaskMessageUpdateEvent()
+    )
+
+
 def test_codec_keeps_an_undeclared_protocol_version_undeclared() -> None:
     """A context that did not set protocol_version is rebuilt without one."""
-    from a2a.server.context import _receives_message_updates
-
     codec = DefaultCallContextCodec()
 
     encoded = codec.encode(ServerCallContext(tenant='t1'))

@@ -13,7 +13,7 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -109,7 +109,6 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
-from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -1900,7 +1899,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         Payloads newer than the client's protocol version in `context` are
         withheld.
         """
-        feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+        feature_guard = server_feature_guard(context)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -2059,7 +2058,7 @@ def _is_failed(event: TaskEvent) -> bool:
     )
 
 
-async def _turn_events(  # noqa: PLR0912
+async def _turn_events(  # noqa: PLR0912, PLR0915
     subscription: AsyncGenerator[VersionedEvent, None],
     admission: Admission,
     *,
@@ -2086,7 +2085,7 @@ async def _turn_events(  # noqa: PLR0912
     direct `Message`, passing `TaskMessageUpdateEvent` on, so no mid-stream
     `Task` snapshot is duplicated and no events between turns are dropped.
     """
-    feature_guard = FeatureGuard(context.protocol_version, SERVER_RULES)
+    feature_guard = server_feature_guard(context)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)

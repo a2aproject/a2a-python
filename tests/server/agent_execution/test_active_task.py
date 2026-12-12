@@ -1372,6 +1372,123 @@ async def test_subscribe_skips_message_update_covered_by_the_snapshot():
 
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['subscribe', 'attach'])
+async def test_subscribe_without_context_withholds_message_update(
+    method: str,
+):
+    """Without a context, subscribe and attach work and stream as for 1.0."""
+    task_manager = Mock()
+    task_manager.get_task = AsyncMock(
+        return_value=Task(
+            id='test-task-id',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=3,
+        )
+    )
+    active_task = ActiveTask(
+        agent_executor=Mock(),
+        task_id='test-task-id',
+        task_manager=task_manager,
+        push_sender=Mock(),
+    )
+    active_task._task_created.set()
+
+    if method == 'subscribe':
+        events = active_task.subscribe(include_initial_task=True)
+    else:
+        events = await active_task.attach(include_initial_task=True)
+    try:
+        snapshot = await anext(events)
+        assert isinstance(snapshot, Task)
+        for event in (
+            TaskMessageUpdateEvent(
+                task_id='test-task-id',
+                message=Message(message_id='m'),
+                generation=4,
+            ),
+            TaskStatusUpdateEvent(
+                task_id='test-task-id',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                generation=5,
+            ),
+        ):
+            await active_task._event_queue_subscribers.enqueue_event(
+                (event, None)  # type: ignore[arg-type]
+            )
+        following = await asyncio.wait_for(anext(events), timeout=2)
+    finally:
+        await events.aclose()
+
+    assert isinstance(following, TaskStatusUpdateEvent)
+    assert following.generation == 5
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['subscribe', 'attach'])
+@pytest.mark.parametrize(
+    ('make_call_context', 'sees_update'),
+    [
+        (ServerCallContext, False),
+        (lambda: ServerCallContext(protocol_version='1.0'), False),
+        (lambda: ServerCallContext(protocol_version='1.1'), True),
+    ],
+    ids=['undeclared', '1.0', '1.1'],
+)
+async def test_subscribe_without_context_uses_the_request_call_context(
+    method: str, make_call_context, sees_update: bool
+):
+    """Without `context`, the version `request`'s call context declared decides."""
+    agent_executor = Mock()
+    task_manager = Mock()
+    request_context = Mock(spec=RequestContext)
+    request_context.call_context = make_call_context()
+
+    active_task = ActiveTask(
+        agent_executor=agent_executor,
+        task_id='test-task-id',
+        task_manager=task_manager,
+        push_sender=Mock(),
+    )
+
+    async def execute_mock(req, q):
+        # Through the agent's queue, so it arrives inside the request's turn.
+        await q.enqueue_event(
+            TaskMessageUpdateEvent(
+                task_id='test-task-id',
+                message=Message(message_id='m'),
+            )
+        )
+
+    agent_executor.execute = AsyncMock(side_effect=execute_mock)
+    agent_executor.cancel = AsyncMock()
+    task_manager.get_task = AsyncMock(
+        return_value=Task(
+            id='test-task-id',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
+    )
+    task_manager.save_task_event = AsyncMock()
+    task_manager.process = AsyncMock(side_effect=lambda x: x)
+
+    await active_task.start(
+        call_context=ServerCallContext(), create_task_if_missing=True
+    )
+
+    if method == 'subscribe':
+        stream = active_task.subscribe(request=request_context)
+    else:
+        stream = await active_task.attach(request=request_context)
+    events = [event async for event in stream]
+
+    expected = [TaskMessageUpdateEvent] if sees_update else []
+    assert [type(event) for event in events] == expected
+
+    await active_task.cancel(request_context)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
 async def test_producer_awaited_on_normal_completion():
     """Verify producer is awaited before cleanup to prevent GC warnings.
 
