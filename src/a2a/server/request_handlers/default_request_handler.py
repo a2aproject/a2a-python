@@ -245,6 +245,7 @@ class LegacyRequestHandler(RequestHandler):
             task_store=self.task_store,
             initial_message=None,
             context=context,
+            record_timeline=False,
         )
         result_aggregator = ResultAggregator(task_manager)
 
@@ -321,6 +322,7 @@ class LegacyRequestHandler(RequestHandler):
             task_store=self.task_store,
             initial_message=params.message,
             context=context,
+            record_timeline=False,
         )
         task: Task | None = await task_manager.get_task()
 
@@ -683,6 +685,7 @@ class LegacyRequestHandler(RequestHandler):
             task_store=self.task_store,
             initial_message=None,
             context=context,
+            record_timeline=False,
         )
 
         result_aggregator = ResultAggregator(task_manager)

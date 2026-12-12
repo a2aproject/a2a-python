@@ -303,8 +303,20 @@ class _LegacyBase(DeclarativeBase):
     """Private declarative base for pre-migration table mappings."""
 
 
-class _LegacyTaskMixin:
-    """`TaskMixin` without the `generation` column for un-migrated tables."""
+class _PreTimelineBase(DeclarativeBase):
+    """Private declarative base for tables without the timeline columns.
+
+    Separate from `_LegacyBase` so both variants can map the same table name.
+    """
+
+
+# Columns added by migration 9d1e6b2f4a85. A table missing any of them is
+# treated as missing all of them.
+_TIMELINE_COLUMNS = ('timeline', 'created_at', 'updated_at')
+
+
+class _LegacyTaskColumns:
+    """The `TaskMixin` columns every supported tasks table has."""
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, index=True)
     context_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -331,25 +343,64 @@ class _LegacyTaskMixin:
         return mapped_column(JSON, nullable=True, name='metadata')
 
     @property
+    def timeline(self) -> list[TimelineEntry] | None:
+        """Tables before migration 9d1e6b2f4a85 have no `timeline` column."""
+        return None
+
+    @property
+    def created_at(self) -> datetime | None:
+        """Tables before migration 9d1e6b2f4a85 have no `created_at` column."""
+        return None
+
+    @property
+    def updated_at(self) -> datetime | None:
+        """Tables before migration 9d1e6b2f4a85 have no `updated_at` column."""
+        return None
+
+
+class _LegacyTaskMixin(_LegacyTaskColumns):
+    """`TaskMixin` without `generation` (and the later columns) for un-migrated tables."""
+
+    @property
     def generation(self) -> int | None:
         """Un-migrated task tables have no `generation` column."""
         return None
 
 
+class _PreTimelineTaskMixin(_LegacyTaskColumns):
+    """`TaskMixin` without the timeline columns, for tables before 9d1e6b2f4a85."""
+
+    generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 _LEGACY_MODEL_LOCK = threading.Lock()
 _LEGACY_TASK_MODELS: dict[tuple[str, str | None], type[Any]] = {}
+_PRE_TIMELINE_TASK_MODELS: dict[tuple[str, str | None], type[Any]] = {}
 
 
 def _get_legacy_task_model(
-    table_name: str, schema: str | None = None
+    table_name: str,
+    schema: str | None = None,
+    *,
+    has_generation: bool = False,
 ) -> type[Any]:
-    """Returns a cached ORM model for `(table_name, schema)` omitting `generation`."""
+    """Returns a cached ORM model for `(table_name, schema)` without newer columns.
+
+    Without `has_generation` the model omits `generation` and the timeline
+    columns; with it, only the timeline columns.
+    """
     key = (table_name, schema)
+    if has_generation:
+        cache, prefix = _PRE_TIMELINE_TASK_MODELS, '_PreTimelineTaskModel'
+        bases: tuple[type, ...] = (_PreTimelineTaskMixin, _PreTimelineBase)
+    else:
+        cache, prefix = _LEGACY_TASK_MODELS, '_LegacyTaskModel'
+        bases = (_LegacyTaskMixin, _LegacyBase)
     with _LEGACY_MODEL_LOCK:
-        cached = _LEGACY_TASK_MODELS.get(key)
+        cached = cache.get(key)
         if cached is not None:
             return cached
-        class_name = f'_LegacyTaskModel_{len(_LEGACY_TASK_MODELS)}_{table_name}'
+        class_name = f'{prefix}_{len(cache)}_{table_name}'
         attrs: dict[str, Any] = {
             '__tablename__': table_name,
             '__module__': __name__,
@@ -357,8 +408,8 @@ def _get_legacy_task_model(
         }
         if schema is not None:
             attrs['__table_args__'] = {'schema': schema}
-        cls = type(class_name, (_LegacyTaskMixin, _LegacyBase), attrs)
-        _LEGACY_TASK_MODELS[key] = cls
+        cls = type(class_name, bases, attrs)
+        cache[key] = cls
         return cls
 
 
@@ -380,6 +431,35 @@ def _table_has_column(
         target = column_name.lower()
         return any(col['name'].lower() == target for col in columns)
     return any(col['name'] == column_name for col in columns)
+
+
+def _table_has_columns(
+    sync_conn: Connection,
+    table_name: str,
+    column_names: Sequence[str],
+    schema: str | None = None,
+) -> bool | None:
+    """Returns whether `table_name` has all `column_names`, or `None` if the table is absent."""
+    inspector = inspect(sync_conn)
+    if not inspector.has_table(table_name, schema=schema):
+        return None
+    columns = inspector.get_columns(table_name, schema=schema)
+    if sync_conn.dialect.name in _CASE_INSENSITIVE_DIALECTS:
+        present = {col['name'].lower() for col in columns}
+        return all(name.lower() in present for name in column_names)
+    present = {col['name'] for col in columns}
+    return all(name in present for name in column_names)
+
+
+def _log_missing_timeline_warning(table_name: str, log: logging.Logger) -> None:
+    """Logs one warning naming a tasks table lacking the timeline columns."""
+    log.warning(
+        "Table '%s' lacks the 'timeline', 'created_at' or 'updated_at' "
+        'column; task timelines and task timestamps are not recorded until '
+        "the database migration is applied (run 'a2a-db upgrade', revision "
+        '9d1e6b2f4a85).',
+        table_name,
+    )
 
 
 def _log_missing_generation_warning(

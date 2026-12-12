@@ -88,3 +88,62 @@ def test_migration_9d1e6b2f4a85_matches_the_models(temp_db: str) -> None:
     _setup_previous_head(temp_db, db_url)
     _run(db_url, 'upgrade', REVISION)
     assert _columns(temp_db, 'tasks') == set(TaskModel.__table__.columns.keys())
+
+
+def test_migration_9d1e6b2f4a85_second_upgrade_is_a_no_op(
+    temp_db: str,
+) -> None:
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_previous_head(temp_db, db_url)
+    _run(db_url, 'upgrade', REVISION)
+    conn = sqlite3.connect(temp_db)
+    conn.execute(
+        'INSERT INTO tasks (id, context_id, kind, timeline) '
+        "VALUES ('t1', 'c1', 'task', '[]')"
+    )
+    # Run the revision body again, as when two deployments upgrade at once.
+    conn.execute(
+        'UPDATE a2a_alembic_version SET version_num = ?', (PREV_REVISION,)
+    )
+    conn.commit()
+    conn.close()
+    before = _columns(temp_db, 'tasks')
+
+    _run(db_url, 'upgrade', REVISION)
+
+    assert _columns(temp_db, 'tasks') == before
+    conn = sqlite3.connect(temp_db)
+    try:
+        assert conn.execute('SELECT timeline FROM tasks').fetchall() == [
+            ('[]',)
+        ]
+    finally:
+        conn.close()
+
+
+def test_migration_9d1e6b2f4a85_custom_tasks_table(temp_db: str) -> None:
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_previous_head(temp_db, db_url)
+    conn = sqlite3.connect(temp_db)
+    conn.execute(
+        'CREATE TABLE custom_tasks (id VARCHAR(36) PRIMARY KEY, kind VARCHAR(16))'
+    )
+    conn.commit()
+    conn.close()
+
+    with patch(
+        'sys.argv',
+        [
+            'a2a-db',
+            '--database-url',
+            db_url,
+            '--tasks-table',
+            'custom_tasks',
+            'upgrade',
+            REVISION,
+        ],
+    ):
+        run_migrations()
+
+    assert NEW_COLUMNS <= _columns(temp_db, 'custom_tasks')
+    assert not NEW_COLUMNS & _columns(temp_db, 'tasks')

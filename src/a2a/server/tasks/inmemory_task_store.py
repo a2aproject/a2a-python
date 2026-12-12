@@ -238,6 +238,11 @@ class InMemoryTaskStore(TaskStore):
         """Whether this store persists and tracks task generations."""
         return self._store.tracks_generations
 
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether this store persists task timelines and timestamps."""
+        return self._store.tracks_timeline
+
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the store."""
         await self._store.save(task, context)

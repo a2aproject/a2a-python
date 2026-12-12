@@ -3889,3 +3889,223 @@ async def test_send_without_message_or_artifact_updates_is_invalid_params(
             pass
 
     assert agent.executions == 0
+
+
+class _TaskTwiceAgent(AgentExecutor):
+    """Emits Task, artifact, status, then Task again; cancels with a Task."""
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+
+    async def _emit(self, queue: EventQueue, event: object) -> None:
+        self.events.append(event)
+        await queue.enqueue_event(event)  # type: ignore[arg-type]
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task or new_task_from_user_message(
+            context.message
+        )
+        await self._emit(event_queue, task)
+        await self._emit(
+            event_queue,
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(artifact_id='a-1', parts=[Part(text='x')]),
+            ),
+        )
+        await self._emit(
+            event_queue,
+            TaskStatusUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            ),
+        )
+        again = Task(
+            id=task.id,
+            context_id=task.context_id,
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            artifacts=[Artifact(artifact_id='a-1', parts=[Part(text='y')])],
+        )
+        await self._emit(event_queue, again)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.task_id is not None
+        await self._emit(
+            event_queue,
+            Task(
+                id=context.task_id,
+                context_id=context.context_id or '',
+                status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+            ),
+        )
+
+
+def _assert_without_timeline_fields(item: object) -> None:
+    if isinstance(item, Task):
+        assert not item.timeline
+        assert not item.HasField('created_at')
+        assert not item.HasField('updated_at')
+        assert not item.status.HasField('timestamp')
+        artifacts = list(item.artifacts)
+    elif isinstance(item, TaskArtifactUpdateEvent):
+        artifacts = [item.artifact]
+    else:
+        assert isinstance(item, TaskStatusUpdateEvent)
+        assert not item.HasField('timestamp')
+        assert not item.status.HasField('timestamp')
+        artifacts = []
+    for artifact in artifacts:
+        assert artifact.start_generation == artifact.end_generation == 0
+        assert not artifact.HasField('updated_at')
+
+
+@pytest.mark.asyncio
+async def test_legacy_handler_records_no_timeline_fields(agent_card):
+    """The legacy handler stores and returns tasks as before the timeline."""
+    store = InMemoryTaskStore()
+    agent = _TaskTwiceAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent, task_store=store, agent_card=agent_card
+    )
+    context = create_server_call_context()
+
+    first = await handler.on_message_send(
+        SendMessageRequest(
+            message=new_text_message('one', role=Role.ROLE_USER)
+        ),
+        context,
+    )
+    assert isinstance(first, Task)
+    follow_up = new_text_message(
+        'two',
+        role=Role.ROLE_USER,
+        task_id=first.id,
+        context_id=first.context_id,
+    )
+    second = await handler.on_message_send(
+        SendMessageRequest(message=follow_up), context
+    )
+    assert isinstance(second, Task)
+    canceled = await handler.on_cancel_task(
+        CancelTaskRequest(id=first.id), context
+    )
+    assert canceled is not None
+    assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+
+    stored = await store.get(first.id, context)
+    assert stored is not None
+    for item in (first, second, canceled, stored, *agent.events):
+        _assert_without_timeline_fields(item)
+
+
+class _GatedStreamAgent(AgentExecutor):
+    """Emits a Task, waits for a gate, then an artifact and two statuses."""
+
+    def __init__(self) -> None:
+        self.events: list[object] = []
+        self.gate = asyncio.Event()
+
+    async def _emit(self, queue: EventQueue, event: object) -> None:
+        self.events.append(event)
+        await queue.enqueue_event(event)  # type: ignore[arg-type]
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = new_task_from_user_message(context.message)
+        await self._emit(event_queue, task)
+        await self.gate.wait()
+        await self._emit(
+            event_queue,
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(artifact_id='a-1', parts=[Part(text='x')]),
+            ),
+        )
+        for state in (
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_COMPLETED,
+        ):
+            await self._emit(
+                event_queue,
+                TaskStatusUpdateEvent(
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    status=TaskStatus(state=state),
+                ),
+            )
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        raise NotImplementedError
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_legacy_streams_record_no_timeline_fields(agent_card):
+    """on_message_send_stream and on_subscribe_to_task add no timeline field."""
+
+    class _SignalingQueueManager(InMemoryQueueManager):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tapped = asyncio.Event()
+
+        async def tap(self, task_id: str):  # noqa: ANN201
+            queue = await super().tap(task_id)
+            self.tapped.set()
+            return queue
+
+    store = InMemoryTaskStore()
+    agent = _GatedStreamAgent()
+    queue_manager = _SignalingQueueManager()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=store,
+        queue_manager=queue_manager,
+        agent_card=agent_card,
+    )
+    context = create_server_call_context()
+    stream = handler.on_message_send_stream(
+        SendMessageRequest(
+            message=new_text_message('one', role=Role.ROLE_USER)
+        ),
+        context,
+    )
+    first = await anext(stream)
+    assert isinstance(first, Task)
+
+    async def _rest(agen) -> list[object]:  # noqa: ANN001
+        return [event async for event in agen]
+
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=first.id), context
+    )
+    snapshot = await anext(subscription)
+    subscribed = asyncio.create_task(_rest(subscription))
+    await asyncio.wait_for(queue_manager.tapped.wait(), timeout=5)
+    agent.gate.set()
+    streamed = await asyncio.wait_for(_rest(stream), timeout=5)
+    from_subscription = await asyncio.wait_for(subscribed, timeout=5)
+
+    assert from_subscription
+    assert streamed
+    stored = await store.get(first.id, context)
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_COMPLETED
+    for item in (
+        first,
+        snapshot,
+        stored,
+        *streamed,
+        *from_subscription,
+        *agent.events,
+    ):
+        _assert_without_timeline_fields(item)

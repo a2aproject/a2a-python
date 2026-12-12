@@ -29,6 +29,13 @@ class CopyingTaskStoreAdapter(TaskStore):
         """Whether the underlying store persists and tracks task generations."""
         return bool(getattr(self._store, 'tracks_generations', True))
 
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether the underlying store persists task timelines and timestamps."""
+        return self.tracks_generations and bool(
+            getattr(self._store, 'tracks_timeline', True)
+        )
+
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves a copy of the task to the underlying store."""
         task_copy = Task()

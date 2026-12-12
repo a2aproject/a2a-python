@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import uuid
+import warnings
 
 from collections.abc import AsyncGenerator, AsyncIterator
 from unittest.mock import patch
@@ -40,11 +41,13 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.events.event_queue import StoredEvent
 from a2a.server.models import (
+    _TIMELINE_COLUMNS,
     Base,
     TaskEventModel,
     TaskModel,
     _get_legacy_task_model,
     _table_has_column,
+    _table_has_columns,
     create_task_event_model,
     create_task_model,
     create_task_version_model,
@@ -66,6 +69,7 @@ from a2a.server.tasks import (
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    Artifact,
     CancelTaskRequest,
     GetTaskRequest,
     ListTasksRequest,
@@ -84,6 +88,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.proto_utils import to_stream_response
+from google.protobuf.json_format import MessageToDict
 from sqlalchemy import Table, insert, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, class_mapper
@@ -249,6 +254,16 @@ async def _drop_generation_column(engine: AsyncEngine, table_name: str) -> None:
         )
 
 
+def _assert_no_timeline_fields(task: Task) -> None:
+    """Without `generation`, nothing of the timeline feature is stored."""
+    assert not task.timeline
+    assert not task.HasField('created_at')
+    assert not task.HasField('updated_at')
+    for artifact in task.artifacts:
+        assert artifact.start_generation == 0
+        assert artifact.end_generation == 0
+
+
 def _migration_warnings(
     records: list[logging.LogRecord],
 ) -> list[logging.LogRecord]:
@@ -335,6 +350,8 @@ async def test_database_task_store_without_generation_column(
                 assert fetched is not None
                 assert fetched.status.state == TaskState.TASK_STATE_COMPLETED
                 assert fetched.generation == 0
+                _assert_no_timeline_fields(fetched)
+                assert store.tracks_timeline is False
 
                 # 4. Second task + local cancel.
                 task2 = await handler.on_message_send(
@@ -348,6 +365,7 @@ async def test_database_task_store_without_generation_column(
                 assert canceled is not None
                 assert canceled.status.state == TaskState.TASK_STATE_CANCELED
                 assert canceled.generation == 0
+                _assert_no_timeline_fields(canceled)
 
                 # 5. ListTasks (with pagination).
                 page1 = await handler.on_list_tasks(
@@ -490,6 +508,8 @@ async def test_versioned_store_and_stream_without_generation_column(
                 assert isinstance(done, Task)
                 assert done.status.state == TaskState.TASK_STATE_COMPLETED
                 assert done.generation == 0
+                _assert_no_timeline_fields(done)
+                assert store_a.tracks_timeline is False
                 assert sub_events
                 assert all(_event_generation(ev) == 0 for ev in sub_events)
                 assert store_b.tracks_generations is False
@@ -523,6 +543,7 @@ async def test_versioned_store_and_stream_without_generation_column(
                 assert canceled is not None
                 assert canceled.status.state == TaskState.TASK_STATE_CANCELED
                 assert canceled.generation == 0
+                _assert_no_timeline_fields(canceled)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(run_b, timeout=5)
 
@@ -555,6 +576,11 @@ async def test_versioned_store_and_stream_without_generation_column(
             payload = getattr(sr, which)
             if not isinstance(payload, Message):
                 assert payload.generation == 0
+            if isinstance(payload, Task):
+                _assert_no_timeline_fields(payload)
+            elif which == 'artifact_update':
+                assert payload.artifact.start_generation == 0
+                assert payload.artifact.end_generation == 0
 
         # Schema must remain untouched.
         assert 'generation' not in await _column_names(engine_a, 'tasks')
@@ -1162,6 +1188,272 @@ def test_tracks_generations_after_alembic_upgrade(
     assert _migration_warnings(caplog.records) == []
 
 
+def _timeline_warnings(
+    records: list[logging.LogRecord],
+) -> list[logging.LogRecord]:
+    return [
+        rec
+        for rec in records
+        if rec.levelno == logging.WARNING and '9d1e6b2f4a85' in rec.getMessage()
+    ]
+
+
+def _create_pre_migration_tables(db_path) -> None:  # noqa: ANN001
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            id VARCHAR(36) PRIMARY KEY,
+            context_id VARCHAR(36) NOT NULL,
+            kind VARCHAR(16) NOT NULL,
+            status TEXT,
+            artifacts TEXT,
+            history TEXT,
+            metadata TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE push_notification_configs (
+            task_id VARCHAR(36),
+            config_id VARCHAR(255),
+            config_data BLOB NOT NULL,
+            PRIMARY KEY (task_id, config_id)
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def _upgrade(async_url: str, revision: str) -> None:
+    from a2a.a2a_db_cli import run_migrations
+
+    with (
+        patch('logging.basicConfig'),
+        patch('logging.config.fileConfig'),
+        patch(
+            'sys.argv',
+            ['a2a-db', '--database-url', async_url, 'upgrade', revision],
+        ),
+    ):
+        run_migrations()
+
+
+async def _exercise_every_writer(
+    async_url: str, task_id: str
+) -> tuple[VersionedDatabaseTaskStore, list[Task], list[object]]:
+    """Writes one task through every writer of task state.
+
+    TaskManager (create, status, client message, artifact), `fail_task`, the
+    locking cancel in `ActiveTask` and the remote cancel in the handler.
+    Returns the store, every task as read back, and the written events.
+    """
+    from a2a.server.agent_execution.active_task import ActiveTask
+    from a2a.server.cluster.recovery import fail_task
+
+    engine = create_async_engine(async_url)
+    store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+    stream = DatabaseTaskEventStream(
+        engine=engine, create_table=False, poll_interval_s=0.02
+    )
+    ctx = ServerCallContext()
+    reads: list[Task] = []
+    events: list[object] = []
+    try:
+        tm = TaskManager(
+            task_store=store,
+            context=ctx,
+            task_id=None,
+            context_id=None,
+            initial_message=_message(f'{task_id}-m1'),
+        )
+        await tm.save_task_event(
+            Task(
+                id=task_id,
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+            )
+        )
+        status = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id='ctx',
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+        )
+        await tm.save_task_event(status)
+        message_event = TaskMessageUpdateEvent(
+            task_id=task_id, context_id='ctx', message=_message('m2')
+        )
+        await tm.append_client_message(_message('m2'), event=message_event)
+        artifact = TaskArtifactUpdateEvent(
+            task_id=task_id,
+            context_id='ctx',
+            artifact=Artifact(artifact_id='a-1', parts=[Part(text='x')]),
+        )
+        await tm.save_task_event(artifact)
+        events += [status, message_event, artifact]
+        stored = await store.get(task_id, ctx)
+        assert stored is not None
+        reads.append(stored.task)
+
+        failed = await fail_task(store, task_id, ctx, event_stream=stream)
+        assert failed is not None
+        events.append(failed.event)
+        reads.append(failed.task)
+
+        # Locking cancel of ActiveTask, on a second task.
+        cancel_id = f'{task_id}-a'
+        tm_a = TaskManager(
+            task_store=store,
+            context=ctx,
+            task_id=None,
+            context_id=None,
+            initial_message=None,
+        )
+        await tm_a.save_task_event(
+            Task(
+                id=cancel_id,
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        active = ActiveTask(
+            agent_executor=_CancelableAgent(),
+            task_id=cancel_id,
+            task_manager=tm_a,
+        )
+        cancelled, cancel_event = await active._write_canceled_locked()  # noqa: SLF001
+        assert cancel_event is not None
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        events.append(cancel_event)
+        stored = await store.get(cancel_id, ctx)
+        assert stored is not None
+        reads.append(stored.task)
+
+        # Remote cancel of the handler, on a third task.
+        remote_id = f'{task_id}-r'
+        tm_r = TaskManager(
+            task_store=store,
+            context=ctx,
+            task_id=None,
+            context_id=None,
+            initial_message=None,
+        )
+        await tm_r.save_task_event(
+            Task(
+                id=remote_id,
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        with pytest.warns(UserWarning, match='without a shared work_queue'):
+            handler = DefaultRequestHandlerV2(
+                agent_executor=_CancelableAgent(),
+                task_store=store,
+                agent_card=_agent_card(),
+                event_stream=stream,
+            )
+        try:
+            remote = await handler.on_cancel_task(
+                CancelTaskRequest(id=remote_id), ctx
+            )
+        finally:
+            await handler.aclose()
+        assert remote is not None
+        assert remote.status.state == TaskState.TASK_STATE_CANCELED
+        async with store._db.async_session_maker() as session:  # noqa: SLF001
+            raw = (
+                await session.execute(
+                    select(store._event_model.event_data)  # noqa: SLF001
+                    .where(store._event_model.task_id == remote_id)  # noqa: SLF001
+                    .order_by(store._event_model.seq.desc())  # noqa: SLF001
+                    .limit(1)
+                )
+            ).scalar_one()
+        logged = StreamResponse()
+        logged.ParseFromString(raw)
+        events.append(logged.status_update)
+        stored = await store.get(remote_id, ctx)
+        assert stored is not None
+        reads.append(stored.task)
+        return store, reads, events
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.timeout(30)
+def test_timeline_columns_missing_then_added_by_alembic_upgrade(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A table at c4f2a91e7d30 works without timelines; 9d1e6b2f4a85 enables them."""
+    pytest.importorskip('alembic', reason='Alembic required for migration test')
+
+    db_path = tmp_path / 'timeline_upgrade.db'
+    async_url = f'sqlite+aiosqlite:///{db_path}'
+    _create_pre_migration_tables(db_path)
+    _upgrade(async_url, 'c4f2a91e7d30')
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        store, reads, events = asyncio.run(
+            _exercise_every_writer(async_url, 'pre')
+        )
+    assert store.tracks_generations is True
+    assert store.tracks_timeline is False
+    assert store.as_task_store.tracks_timeline is False
+    assert LegacyTaskStoreAdapter(store.as_task_store).tracks_timeline is False
+    for task in reads:
+        assert task.generation > 0
+        assert not task.timeline
+        assert not task.HasField('created_at')
+        assert not task.HasField('updated_at')
+    created = reads[0]
+    assert created.generation == 4
+    # Artifact bounds and updated_at need the migration too.
+    assert (
+        created.artifacts[0].start_generation,
+        created.artifacts[0].end_generation,
+    ) == (0, 0)
+    assert not created.artifacts[0].HasField('updated_at')
+    assert reads[1].status.state == TaskState.TASK_STATE_FAILED
+    assert reads[1].generation == 5
+    for event in events:
+        assert _event_generation(event) > 0
+    for event in events:
+        if not isinstance(event, TaskArtifactUpdateEvent):
+            assert event.HasField('timestamp')
+    assert len(_timeline_warnings(caplog.records)) == 1
+    assert _migration_warnings(caplog.records) == []
+
+    _upgrade(async_url, '9d1e6b2f4a85')
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        store, reads, events = asyncio.run(
+            _exercise_every_writer(async_url, 'post')
+        )
+    assert store.tracks_generations is True
+    assert store.tracks_timeline is True
+    created = reads[0]
+    assert [
+        (e.generation, e.WhichOneof('entry')) for e in created.timeline
+    ] == [(1, 'message'), (2, 'status'), (3, 'message')]
+    assert created.HasField('created_at')
+    assert created.updated_at == created.artifacts[0].updated_at
+    for task in reads[1:]:
+        entry = task.timeline[-1]
+        assert entry.generation == task.generation
+        assert entry.status.state == task.status.state
+        assert task.updated_at == entry.timestamp
+    for event in events[3:]:
+        assert isinstance(event, TaskStatusUpdateEvent)
+        assert event.HasField('timestamp')
+    assert _timeline_warnings(caplog.records) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(20)
 async def test_direct_task_manager_first_write_detects_missing_column(
@@ -1414,9 +1706,7 @@ async def test_custom_subclasses_keep_working_and_get_generations() -> None:
             await handler.aclose()
 
 
-def test_legacy_task_model_matches_task_model_without_generation() -> None:
-    """The pre-migration task model stays in column parity with TaskModel minus generation."""
-
+def _task_column_specs(model: type) -> dict[str, tuple]:
     def _column_spec(col) -> tuple:  # noqa: ANN001
         default_spec = (
             (type(col.default), col.default.arg)
@@ -1437,21 +1727,67 @@ def test_legacy_task_model_matches_task_model_without_generation() -> None:
             server_default_spec,
         )
 
-    task_mapper = class_mapper(TaskModel)
-    expected_cols = {
+    return {
         col.name: _column_spec(col)
-        for col in task_mapper.local_table.columns
-        if col.name != 'generation'
+        for col in class_mapper(model).local_table.columns
     }
+
+
+_TIMELINE_COLUMN_NAMES = {'timeline', 'created_at', 'updated_at'}
+
+
+def test_legacy_task_model_matches_task_model_without_generation() -> None:
+    """The pre-migration task model stays in column parity with TaskModel minus generation.
+
+    It also omits the timeline columns: a table without `generation` predates
+    migration 9d1e6b2f4a85.
+    """
+    task_cols = _task_column_specs(TaskModel)
     legacy_model = _get_legacy_task_model('tasks')
-    legacy_mapper = class_mapper(legacy_model)
-    actual_cols = {
-        col.name: _column_spec(col) for col in legacy_mapper.local_table.columns
+    omitted = {'generation'} | _TIMELINE_COLUMN_NAMES
+    assert _task_column_specs(legacy_model) == {
+        name: spec for name, spec in task_cols.items() if name not in omitted
     }
-    assert actual_cols == expected_cols
-    assert {attr.key for attr in legacy_mapper.column_attrs} == {
-        attr.key for attr in task_mapper.column_attrs
-    } - {'generation'}
+    assert {attr.key for attr in class_mapper(legacy_model).column_attrs} == {
+        attr.key for attr in class_mapper(TaskModel).column_attrs
+    } - omitted
+    assert legacy_model().generation is None
+    assert legacy_model().timeline is None
+
+
+@pytest.mark.parametrize(
+    ('has_generation', 'omitted'),
+    [
+        (False, {'generation'} | _TIMELINE_COLUMN_NAMES),
+        (True, _TIMELINE_COLUMN_NAMES),
+    ],
+)
+def test_task_model_variants_have_expected_columns(
+    has_generation: bool, omitted: set[str]
+) -> None:
+    """Each table mapping names exactly the columns its schema has."""
+    task_cols = _task_column_specs(TaskModel)
+    assert _TIMELINE_COLUMN_NAMES | {'generation'} <= set(task_cols)
+    for table_name, schema in (('tasks', None), ('custom_tasks', 'alt')):
+        model = _get_legacy_task_model(
+            table_name, schema=schema, has_generation=has_generation
+        )
+        assert model is _get_legacy_task_model(
+            table_name, schema=schema, has_generation=has_generation
+        )
+        assert class_mapper(model).local_table.schema == schema
+        assert _task_column_specs(model) == {
+            name: spec
+            for name, spec in task_cols.items()
+            if name not in omitted
+        }
+        row = model()
+        assert row.timeline is None
+        assert row.created_at is None
+        assert row.updated_at is None
+    assert _get_legacy_task_model(
+        'tasks', has_generation=True
+    ) is not _get_legacy_task_model('tasks')
 
 
 @pytest.mark.asyncio
@@ -1978,6 +2314,131 @@ async def test_custom_core_to_model_conversion_receives_zero_generation_copy_wit
         got = await store_tm.get('conv-direct-1', ctx)
         assert got is not None
         assert got.generation == 0
+    finally:
+        await engine.dispose()
+
+
+_F1_ARTIFACT_KEYS = {
+    'artifactId',
+    'name',
+    'description',
+    'parts',
+    'metadata',
+    'extensions',
+}
+
+
+def _assert_no_f1_fields(task: Task) -> None:
+    """No field of the timeline feature, on the task or its artifacts."""
+    assert not task.timeline
+    assert not task.HasField('created_at')
+    assert not task.HasField('updated_at')
+    for artifact in task.artifacts:
+        assert artifact.start_generation == 0
+        assert artifact.end_generation == 0
+        assert not artifact.HasField('updated_at')
+
+
+def _timeline_task(task_id: str) -> Task:
+    """A task carrying every field of the timeline feature."""
+    return Task(
+        id=task_id,
+        context_id='ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=3,
+        created_at={'seconds': 1_000},
+        updated_at={'seconds': 2_000},
+        timeline=[{'generation': 1, 'message': _message(f'{task_id}-m')}],
+        artifacts=[
+            Artifact(
+                artifact_id='a-1',
+                parts=[Part(text='x')],
+                start_generation=2,
+                end_generation=3,
+                updated_at={'seconds': 2_000},
+            )
+        ],
+    )
+
+
+async def _drop_timeline_columns(
+    engine: AsyncEngine, table_name: str, columns: tuple[str, ...]
+) -> None:
+    async with engine.begin() as conn:
+        for column in columns:
+            await conn.execute(
+                text(f'ALTER TABLE {table_name} DROP COLUMN {column}')
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize('with_columns', [True, False])
+async def test_conversion_hooks_disable_timeline_tracking(
+    tmp_path, with_columns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With a conversion hook the store tracks no timeline, columns or not."""
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "conv_hooks.db"}'
+    engine = create_async_engine(dsn)
+    ctx = ServerCallContext()
+    seen: list[Task] = []
+
+    def _to_model(task: Task, owner: str) -> TaskModel:
+        copy = Task()
+        copy.CopyFrom(task)
+        seen.append(copy)
+        return TaskModel(
+            id=task.id,
+            context_id=task.context_id,
+            kind='task',
+            owner=owner,
+            status=MessageToDict(task.status),
+            artifacts=[MessageToDict(a) for a in task.artifacts],
+            history=[],
+            protocol_version='1.0',
+        )
+
+    def _to_core(model: TaskModel) -> Task:
+        # A hook that returns every field, as a custom format might.
+        task = _timeline_task(model.id)
+        task.context_id = model.context_id
+        return task
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        if not with_columns:
+            await _drop_timeline_columns(engine, 'tasks', _TIMELINE_COLUMNS)
+        with caplog.at_level(logging.INFO):
+            store = DatabaseTaskStore(
+                engine=engine,
+                create_table=False,
+                core_to_model_conversion=_to_model,
+                model_to_core_conversion=_to_core,
+            )
+        assert any(
+            'custom model conversion' in rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+        await store.save(_timeline_task('conv-1'), ctx)
+        got = await store.get('conv-1', ctx)
+
+        assert store.tracks_generations is True
+        assert store.tracks_timeline is False
+        [hooked] = seen
+        _assert_no_f1_fields(hooked)
+        assert got is not None
+        _assert_no_f1_fields(got)
+        assert got.generation == 3
+        for only in (
+            {'core_to_model_conversion': _to_model},
+            {'model_to_core_conversion': _to_core},
+        ):
+            assert (
+                DatabaseTaskStore(engine=engine, **only).tracks_timeline  # type: ignore[arg-type]
+                is False
+            )
     finally:
         await engine.dispose()
 
@@ -2783,6 +3244,10 @@ async def test_fail_task_recovery_stamps_generation_zero_without_column(
             assert stored is not None
             assert stored.task.status.state == TaskState.TASK_STATE_FAILED
             assert stored.task.generation == 0
+            assert store.tracks_timeline is False
+            _assert_no_timeline_fields(failed.task)
+            _assert_no_timeline_fields(stored.task)
+            assert failed.event.HasField('timestamp')
 
             # Handler._recover also honors generation 0 across plugins/push.
             task2 = await handler.on_message_send(
@@ -3414,5 +3879,822 @@ async def test_live_if_generation_match_rejected_without_column(
                 await driver.close()
             await server.stop(0)
             await handler.aclose()
+    finally:
+        await engine.dispose()
+
+
+async def _stored_artifact_dicts(engine: AsyncEngine) -> list[dict]:
+    import json
+
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text('SELECT artifacts FROM tasks'))).all()
+    dicts: list[dict] = []
+    for (raw,) in rows:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+        dicts.extend(value or [])
+    return dicts
+
+
+async def _logged_payloads(engine: AsyncEngine) -> list[object]:
+    async with engine.connect() as conn:
+        rows = (
+            await conn.execute(text('SELECT event_data FROM task_events'))
+        ).all()
+    payloads: list[object] = []
+    for (raw,) in rows:
+        sr = StreamResponse()
+        sr.ParseFromString(raw)
+        which = sr.WhichOneof('payload')
+        assert which is not None
+        payloads.append(getattr(sr, which))
+    return payloads
+
+
+def _assert_payload_without_f1_fields(payload: object) -> None:
+    if isinstance(payload, Task):
+        _assert_no_f1_fields(payload)
+    elif isinstance(payload, TaskArtifactUpdateEvent):
+        assert payload.artifact.start_generation == 0
+        assert payload.artifact.end_generation == 0
+        assert not payload.artifact.HasField('updated_at')
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize('revision', ['b5e3d1c8a2f7', 'c4f2a91e7d30'])
+def test_untracked_timeline_stores_only_fields_older_releases_read(
+    tmp_path, revision: str
+) -> None:
+    """Without the timeline columns the artifacts JSON has only older keys.
+
+    `b5e3d1c8a2f7` is the newest table shape of release 1.4.0 (no
+    `generation`); `c4f2a91e7d30` has `generation` but no timeline columns.
+    """
+    pytest.importorskip('alembic', reason='Alembic required for migration test')
+    db_path = tmp_path / 'f1.db'
+    async_url = f'sqlite+aiosqlite:///{db_path}'
+    _create_pre_migration_tables(db_path)
+    _upgrade(async_url, revision)
+
+    async def _run() -> list[Task]:
+        engine = create_async_engine(async_url)
+        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        ctx = ServerCallContext()
+        try:
+            tm = TaskManager(
+                task_store=store,
+                context=ctx,
+                task_id=None,
+                context_id=None,
+                initial_message=_message('f1-m1'),
+            )
+            created = Task(
+                id='f1',
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                artifacts=[Artifact(artifact_id='a-0', parts=[Part(text='0')])],
+            )
+            await tm.save_task_event(created)
+            await tm.save_task_event(
+                TaskStatusUpdateEvent(
+                    task_id='f1',
+                    context_id='ctx',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                )
+            )
+            await tm.save_task_event(
+                TaskArtifactUpdateEvent(
+                    task_id='f1',
+                    context_id='ctx',
+                    artifact=Artifact(
+                        artifact_id='a-1', parts=[Part(text='x')]
+                    ),
+                )
+            )
+            returned = await tm.save_task_event(
+                TaskArtifactUpdateEvent(
+                    task_id='f1',
+                    context_id='ctx',
+                    append=True,
+                    artifact=Artifact(
+                        artifact_id='a-1', parts=[Part(text='y')]
+                    ),
+                )
+            )
+            assert returned is not None
+            stored = await store.get('f1', ctx)
+            assert stored is not None
+            dicts = await _stored_artifact_dicts(engine)
+            assert len(dicts) == 2
+            for artifact in dicts:
+                assert set(artifact) <= _F1_ARTIFACT_KEYS
+            for payload in await _logged_payloads(engine):
+                _assert_payload_without_f1_fields(payload)
+            return [created, returned, stored.task]
+        finally:
+            await engine.dispose()
+
+    for task in asyncio.run(_run()):
+        _assert_no_f1_fields(task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_lazy_first_save_on_pre_timeline_table(tmp_path) -> None:
+    """A first write with no prior read stores none of the timeline fields."""
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "lazy.db"}'
+    engine = create_async_engine(dsn)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await _drop_timeline_columns(engine, 'tasks', _TIMELINE_COLUMNS)
+        for store in (
+            DatabaseTaskStore(engine=engine, create_table=False),
+            VersionedDatabaseTaskStore(engine=engine, create_table=False),
+        ):
+            task_id = f'lazy-{type(store).__name__}'
+            tm = TaskManager(
+                task_store=store,
+                context=ServerCallContext(),
+                task_id=None,
+                context_id=None,
+                initial_message=_message(f'{task_id}-m'),
+            )
+            saved = await tm.save_task_event(
+                Task(
+                    id=task_id,
+                    context_id='ctx',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                    artifacts=[
+                        Artifact(artifact_id='a', parts=[Part(text='x')])
+                    ],
+                )
+            )
+            assert saved is not None
+            assert saved.generation == 1
+            assert store.tracks_timeline is False
+            _assert_no_f1_fields(saved)
+        for artifact in await _stored_artifact_dicts(engine):
+            assert set(artifact) <= _F1_ARTIFACT_KEYS
+        payloads = await _logged_payloads(engine)
+        assert payloads
+        for payload in payloads:
+            _assert_payload_without_f1_fields(payload)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize(
+    'missing',
+    [('timeline',), ('created_at',), ('timeline', 'updated_at')],
+)
+async def test_partial_timeline_columns_count_as_untracked(
+    tmp_path, missing: tuple[str, ...], caplog: pytest.LogCaptureFixture
+) -> None:
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "partial_tl.db"}'
+    engine = create_async_engine(dsn)
+    ctx = ServerCallContext()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await _drop_timeline_columns(engine, 'tasks', missing)
+        store = DatabaseTaskStore(engine=engine, create_table=False)
+        with caplog.at_level(logging.WARNING):
+            await store.save(_timeline_task('partial'), ctx)
+            got = await store.get('partial', ctx)
+        assert store.tracks_generations is True
+        assert store.tracks_timeline is False
+        assert got is not None
+        assert got.generation == 3
+        _assert_no_f1_fields(got)
+        assert len(_timeline_warnings(caplog.records)) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_late_pre_timeline_table_with_create_table_false(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A table created later at c4f2a91e7d30 is detected on first use."""
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "late_tl.db"}'
+    engine = create_async_engine(dsn)
+    ctx = ServerCallContext()
+    try:
+        plain = DatabaseTaskStore(engine=engine, create_table=False)
+        versioned = VersionedDatabaseTaskStore(
+            engine=engine, create_table=False
+        )
+        with caplog.at_level(logging.WARNING):
+            await plain.initialize()
+            await versioned.initialize()
+            assert _timeline_warnings(caplog.records) == []
+
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            await _drop_timeline_columns(engine, 'tasks', _TIMELINE_COLUMNS)
+
+            await plain.save(_timeline_task('late-1'), ctx)
+            got = await plain.get('late-1', ctx)
+            task2 = _timeline_task('late-2')
+            await versioned.save(
+                task2,
+                event=task2,
+                prev=None,
+                prev_version=TaskVersion.MISSING,
+                context=ctx,
+            )
+            got2 = await versioned.get('late-2', ctx)
+        assert plain.tracks_timeline is False
+        assert versioned.tracks_generations is True
+        assert versioned.tracks_timeline is False
+        assert got is not None
+        assert got2 is not None
+        _assert_no_f1_fields(got)
+        _assert_no_f1_fields(got2.task)
+        assert got2.task.generation == 3
+        for payload in await _logged_payloads(engine):
+            _assert_payload_without_f1_fields(payload)
+        assert len(_timeline_warnings(caplog.records)) == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_table_has_columns(tmp_path) -> None:
+    """All names must be present; SQLite matches case-insensitively."""
+    from types import SimpleNamespace
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "has_cols.db"}'
+    engine = create_async_engine(dsn)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    'CREATE TABLE t (id INTEGER, TIMELINE TEXT, Created_At TEXT)'
+                )
+            )
+            assert await conn.run_sync(
+                _table_has_columns, 't', ('timeline', 'created_at')
+            )
+            assert not await conn.run_sync(
+                _table_has_columns, 't', ('timeline', 'updated_at')
+            )
+            assert (
+                await conn.run_sync(_table_has_columns, 'absent', ('timeline',))
+                is None
+            )
+    finally:
+        await engine.dispose()
+
+    fake_conn = SimpleNamespace(dialect=SimpleNamespace(name='postgresql'))
+    fake_inspector = SimpleNamespace(
+        has_table=lambda _t, schema=None: True,
+        get_columns=lambda _t, schema=None: [
+            {'name': 'TIMELINE'},
+            {'name': 'created_at'},
+        ],
+    )
+    with patch('a2a.server.models.inspect', return_value=fake_inspector):
+        assert not _table_has_columns(fake_conn, 't', ('timeline',))  # type: ignore[arg-type]
+        assert _table_has_columns(fake_conn, 't', ('TIMELINE', 'created_at'))  # type: ignore[arg-type]
+
+
+async def _seed_logged_timeline_events(
+    engine: AsyncEngine, task_id: str, ctx: ServerCallContext
+) -> None:
+    """Writes a task and log rows carrying every field of the timeline."""
+    seed = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+    task = _timeline_task(task_id)
+    task.generation = 1
+    await seed.save(
+        task,
+        event=task,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    artifact = TaskArtifactUpdateEvent(
+        task_id=task_id,
+        context_id='ctx',
+        generation=2,
+        artifact=Artifact(
+            artifact_id='a-1',
+            parts=[Part(text='x')],
+            start_generation=2,
+            end_generation=2,
+            updated_at={'seconds': 3_000},
+        ),
+    )
+    done = TaskStatusUpdateEvent(
+        task_id=task_id,
+        context_id='ctx',
+        generation=3,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        timestamp={'seconds': 4_000},
+    )
+    owner = resolve_user_scope(ctx)
+    async with engine.begin() as conn:
+        await conn.execute(
+            insert(TaskEventModel).values(
+                [
+                    {
+                        'task_id': task_id,
+                        'owner': owner,
+                        'task_version': version,
+                        'generation': event.generation,
+                        'event_data': to_stream_response(
+                            event
+                        ).SerializeToString(),
+                    }
+                    for version, event in ((2, artifact), (3, done))
+                ]
+            )
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_logged_events_are_cleaned_like_written_events(
+    tmp_path,
+) -> None:
+    """Log rows written with timeline fields reach readers without them."""
+    from a2a.server.cluster.database_event_stream import _logged_event
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "logged.db"}'
+    engine = create_async_engine(dsn)
+    ctx = ServerCallContext()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await _seed_logged_timeline_events(engine, 'logged', ctx)
+        await _drop_timeline_columns(engine, 'tasks', _TIMELINE_COLUMNS)
+
+        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine=engine, create_table=False, poll_interval_s=0.02
+        )
+        await store.initialize()
+        assert store.tracks_generations is True
+        assert store.tracks_timeline is False
+
+        # The handler's subscription path (_tail_events).
+        handler = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnGatedAgent(),
+            task_store=store,
+            agent_card=_agent_card(),
+            event_stream=stream,
+        )
+        try:
+            sub_events = await asyncio.wait_for(
+                _collect(
+                    handler.on_subscribe_to_task(
+                        SubscribeToTaskRequest(id='logged'),
+                        ctx,
+                    )
+                ),
+                timeout=10,
+            )
+        finally:
+            await handler.aclose()
+        assert [type(ev).__name__ for ev in sub_events][-2:] == [
+            'TaskArtifactUpdateEvent',
+            'TaskStatusUpdateEvent',
+        ]
+        for event in sub_events:
+            _assert_payload_without_f1_fields(event)
+        assert sub_events[-1].timestamp.seconds == 4_000
+
+        # TaskStreams.tail_remote_live, anchored before the log rows.
+        streams = handler._task_streams  # noqa: SLF001
+        live = await asyncio.wait_for(
+            _collect(streams.tail_remote_live('logged', ctx)), timeout=10
+        )
+        assert [type(ev).__name__ for ev in live] == [
+            'Task',
+            'TaskArtifactUpdateEvent',
+            'TaskStatusUpdateEvent',
+        ]
+        for event in live:
+            _assert_payload_without_f1_fields(event)
+
+        # TaskStreams.resume_live_from_generation (SendLiveMessage resume).
+        assert await streams.can_resume_from_generation()
+        resumed = await asyncio.wait_for(
+            _collect(streams.resume_live_from_generation('logged', 1, ctx)),
+            timeout=10,
+        )
+        assert [type(ev).__name__ for ev in resumed] == [
+            'TaskArtifactUpdateEvent',
+            'TaskStatusUpdateEvent',
+        ]
+        for event in resumed:
+            _assert_payload_without_f1_fields(event)
+        assert resumed[0].generation == 2
+
+        # The log reader itself, without generation tracking.
+        raw = to_stream_response(_timeline_task('raw')).SerializeToString()
+        parsed = _logged_event(raw, 5, clear_generation=True)
+        assert isinstance(parsed, Task)
+        assert parsed.generation == 0
+        _assert_no_f1_fields(parsed)
+        kept = _logged_event(raw, 5)
+        assert isinstance(kept, Task)
+        assert kept.timeline
+    finally:
+        await engine.dispose()
+
+
+class _FanOutStream(TaskEventStream):
+    """Hands the same event objects to every subscriber, like an in-process broker."""
+
+    def __init__(self, events: list[VersionedEvent]) -> None:
+        self.events = events
+
+    @property
+    def tracks_generations(self) -> bool:
+        return True
+
+    async def publish(self, task_id: str, event: VersionedEvent) -> None:
+        raise NotImplementedError
+
+    async def subscribe(  # type: ignore[override]
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        for versioned in self.events:
+            if versioned.version.is_after(after):
+                yield versioned
+
+    async def subscribe_after_generation(  # type: ignore[override]
+        self,
+        task_id: str,
+        *,
+        after_generation: int,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        for versioned in self.events:
+            if versioned.event.generation > after_generation:
+                yield versioned
+
+    async def destroy(self, task_id: str) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_cleaning_for_one_subscriber_leaves_shared_events_unchanged() -> (
+    None
+):
+    """Read-side cleaning copies an event instead of changing it in place.
+
+    Every read-side site reads the same event objects from one fan-out
+    stream for a store without timeline columns; the objects, which other
+    subscribers of the stream also receive, keep every field.
+    """
+
+    class _PreTimelineStore(InMemoryTaskStore):
+        @property
+        def tracks_timeline(self) -> bool:
+            return False
+
+    shared_task = _timeline_task('shared')
+    shared_task.generation = 1
+    shared_task.status.state = TaskState.TASK_STATE_WORKING
+    shared_artifact = TaskArtifactUpdateEvent(
+        task_id='shared',
+        context_id='ctx',
+        generation=2,
+        artifact=Artifact(
+            artifact_id='a-1',
+            parts=[Part(text='x')],
+            start_generation=2,
+            end_generation=2,
+            updated_at={'seconds': 3_000},
+        ),
+    )
+    shared_done = TaskStatusUpdateEvent(
+        task_id='shared',
+        context_id='ctx',
+        generation=3,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        timestamp={'seconds': 4_000},
+    )
+    shared = [shared_task, shared_artifact, shared_done]
+    originals = [type(e).FromString(e.SerializeToString()) for e in shared]
+    stream = _FanOutStream(
+        [
+            VersionedEvent(event=e, version=TaskVersion(n))
+            for n, e in enumerate(shared, start=1)
+        ]
+    )
+    store = _PreTimelineStore()
+    ctx = ServerCallContext()
+    seed = _timeline_task('shared')
+    seed.status.state = TaskState.TASK_STATE_WORKING
+    await store.save(seed, ctx)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TwoTurnGatedAgent(),
+        task_store=store,
+        agent_card=_agent_card(),
+        event_stream=stream,
+    )
+    streams = handler._task_streams  # noqa: SLF001
+    params = SendMessageRequest(
+        message=Message(message_id='m', task_id='shared')
+    )
+
+    async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
+        async for versioned in subscription:
+            yield versioned.event
+
+    results: dict[str, list[object]] = {}
+    try:
+        results['tail_events'] = await _collect(
+            handler._tail_events(  # noqa: SLF001
+                stream.subscribe('shared', after=TaskVersion.MISSING),
+                current_generation=0,
+                after=TaskVersion.MISSING,
+            )
+        )
+        # tail_remote_live replays after the stored snapshot's version; the
+        # in-memory store reports none, so every log event is newer.
+        results['tail_remote_live'] = (
+            await _collect(streams.tail_remote_live('shared', ctx))
+        )[1:]
+        results['resume_live'] = await _collect(
+            streams.resume_live_from_generation('shared', 0, ctx)
+        )
+        with patch(
+            'a2a.server.request_handlers.default_request_handler_v2._turn_events',
+            _fake_turn_events,
+        ):
+            results['forwarded'] = await _collect(
+                handler._forwarded_events(  # noqa: SLF001
+                    'shared', TaskVersion.MISSING, None, params, ctx
+                )
+            )
+            results['forwarded_live'] = await _collect(
+                handler.forwarded_live_new_task_events(
+                    'shared', None, params, ctx
+                )
+            )
+    finally:
+        await handler.aclose()
+
+    for site, events in results.items():
+        assert events, site
+        for event in events:
+            _assert_payload_without_f1_fields(event)
+        # Nothing to clear on the status event, so it is passed on as is;
+        # the others are cleaned copies.
+        assert events[-1] is shared_done, site
+        assert all(e is not shared_artifact for e in events), site
+        assert all(e is not shared_task for e in events), site
+    # The objects every other subscriber of the stream receives.
+    assert shared == originals
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_cleaning_without_generations_copies_shared_events() -> None:
+    """Without generation tracking, shared events with a generation are copied.
+
+    Two subscribers read the same status and message update objects from one
+    fan-out stream; each gets a copy with `generation` 0, and the shared
+    objects keep their generation.
+    """
+
+    class _NoGenerationStore(InMemoryTaskStore):
+        @property
+        def tracks_generations(self) -> bool:
+            return False
+
+    shared_message = TaskMessageUpdateEvent(
+        task_id='nogen',
+        context_id='ctx',
+        generation=2,
+        message=Message(message_id='m-2', role=Role.ROLE_USER),
+    )
+    shared_done = TaskStatusUpdateEvent(
+        task_id='nogen',
+        context_id='ctx',
+        generation=3,
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+    )
+    shared = [shared_message, shared_done]
+    originals = [type(e).FromString(e.SerializeToString()) for e in shared]
+    stream = _FanOutStream(
+        [
+            VersionedEvent(event=e, version=TaskVersion(n))
+            for n, e in enumerate(shared, start=1)
+        ]
+    )
+    store = _NoGenerationStore()
+    ctx = ServerCallContext()
+    seed = Task(
+        id='nogen',
+        context_id='ctx',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    await store.save(seed, ctx)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TwoTurnGatedAgent(),
+        task_store=store,
+        agent_card=_agent_card(),
+        event_stream=stream,
+    )
+    streams = handler._task_streams  # noqa: SLF001
+    try:
+        first, second = await asyncio.gather(
+            _collect(streams.tail_remote_live('nogen', ctx)),
+            _collect(streams.tail_remote_live('nogen', ctx)),
+        )
+        tailed = await _collect(
+            handler._tail_events(  # noqa: SLF001
+                stream.subscribe('nogen', after=TaskVersion.MISSING),
+                current_generation=0,
+                after=TaskVersion.MISSING,
+            )
+        )
+    finally:
+        await handler.aclose()
+
+    for events in (first[1:], second[1:]):
+        assert [type(e) for e in events] == [
+            TaskMessageUpdateEvent,
+            TaskStatusUpdateEvent,
+        ]
+        for event, original in zip(events, shared, strict=True):
+            assert event is not original
+            assert event.generation == 0
+    assert first[1] is not second[1]
+    [done] = tailed
+    assert done is not shared_done
+    assert done.generation == 0
+    assert shared == originals
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize('live', [False, True])
+@pytest.mark.parametrize('kind', ['plain', 'copying', 'versioned', 'foreign'])
+async def test_forwarded_new_task_stream_on_an_untouched_store(
+    tmp_path, live: bool, kind: str
+) -> None:
+    """A forwarded new task is cleaned although nothing read the store yet.
+
+    The handler initializes the SDK's lazy database stores (also when
+    wrapped) before reading their flags, and calls nothing on other stores.
+    """
+    from a2a.server.tasks.copying_task_store import CopyingTaskStoreAdapter
+
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "fwd_new.db"}'
+    engine = create_async_engine(dsn)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await _drop_timeline_columns(engine, 'tasks', _TIMELINE_COLUMNS)
+
+        class _ForeignStore(InMemoryTaskStore):
+            calls = 0
+
+            async def initialize(self, config) -> None:  # noqa: ANN001
+                type(self).calls += 1
+
+        db = DatabaseTaskStore(engine=engine, create_table=False)
+        store: TaskStore | VersionedTaskStore = {
+            'plain': lambda: db,
+            'copying': lambda: CopyingTaskStoreAdapter(db),
+            'versioned': lambda: VersionedDatabaseTaskStore(
+                engine=engine, create_table=False
+            ),
+            'foreign': _ForeignStore,
+        }[kind]()
+        logged = _timeline_task('fwd-new')
+        logged.generation = 1
+        logged.status.state = TaskState.TASK_STATE_COMPLETED
+
+        async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
+            yield logged
+
+        stream = _FanOutStream([])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            handler = DefaultRequestHandlerV2(
+                agent_executor=_TwoTurnGatedAgent(),
+                task_store=store,
+                agent_card=_agent_card(),
+                event_stream=stream,
+            )
+        params = SendMessageRequest(
+            message=Message(message_id='m', task_id='fwd-new')
+        )
+        ctx = ServerCallContext()
+        try:
+            with patch(
+                'a2a.server.request_handlers.default_request_handler_v2._turn_events',
+                _fake_turn_events,
+            ):
+                if live:
+                    events = await _collect(
+                        handler.forwarded_live_new_task_events(
+                            'fwd-new', None, params, ctx
+                        )
+                    )
+                else:
+                    events = await _collect(
+                        handler._forwarded_events(  # noqa: SLF001
+                            'fwd-new', TaskVersion.MISSING, None, params, ctx
+                        )
+                    )
+        finally:
+            await handler.aclose()
+
+        [event] = events
+        assert isinstance(event, Task)
+        if kind == 'foreign':
+            # Reports tracking; nothing is called on it.
+            assert _ForeignStore.calls == 0
+            assert event.timeline
+        else:
+            assert store.tracks_timeline is False
+            _assert_no_f1_fields(event)
+            assert event.generation == 1
+        # The logged object itself is not changed.
+        assert logged.timeline
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_initialize_builtin_store_leaves_a_third_party_store_alone() -> (
+    None
+):
+    """A store that is not one of the SDK's stores is not called."""
+    from unittest.mock import AsyncMock
+
+    class _ThirdPartyStore(TaskStore):
+        def __init__(self) -> None:
+            self.initialize = AsyncMock()
+
+        async def save(self, task, context):  # noqa: ANN001
+            raise NotImplementedError
+
+        async def get(self, task_id, context):  # noqa: ANN001
+            raise NotImplementedError
+
+        async def list(self, params, context):  # noqa: ANN001
+            raise NotImplementedError
+
+        async def delete(self, task_id, context):  # noqa: ANN001
+            raise NotImplementedError
+
+    store = _ThirdPartyStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_TwoTurnGatedAgent(),
+        task_store=store,
+        agent_card=_agent_card(),
+    )
+    try:
+        await handler._initialize_builtin_store()  # noqa: SLF001
+    finally:
+        await handler.aclose()
+    store.initialize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_initialize_builtin_store_without_the_database_modules(
+    tmp_path,
+) -> None:
+    """Without the database extra the store is left as it is, without error."""
+    import sys
+
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / "no_extra.db"}'
+    )
+    try:
+        db = DatabaseTaskStore(engine=engine, create_table=False)
+        handler = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnGatedAgent(),
+            task_store=db,
+            agent_card=_agent_card(),
+        )
+        blocked = {
+            'a2a.server.cluster.database_task_store': None,
+            'a2a.server.tasks.database_task_store': None,
+        }
+        try:
+            with patch.dict(sys.modules, blocked):
+                await handler._initialize_builtin_store()  # noqa: SLF001
+        finally:
+            await handler.aclose()
+        assert db._initialized is False  # noqa: SLF001
     finally:
         await engine.dispose()

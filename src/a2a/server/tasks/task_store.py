@@ -23,6 +23,17 @@ class TaskStore(ABC):
         """
         return True
 
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether this store persists task timelines and task timestamps.
+
+        Covers `Task.timeline`, `Task.created_at` and `Task.updated_at`. False
+        whenever `tracks_generations` is false. Reliable at the same point as
+        `tracks_generations`. A store that wraps another store should forward
+        this property to the wrapped store.
+        """
+        return self.tracks_generations
+
     @abstractmethod
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the store."""

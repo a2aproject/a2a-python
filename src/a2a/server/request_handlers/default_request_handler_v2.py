@@ -7,7 +7,6 @@ import warnings
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from google.protobuf.json_format import MessageToDict
@@ -68,6 +67,10 @@ from a2a.server.tasks.push_notification_config_store import (
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import (
+    _cleaned_for,
+    _record_status_change,
+)
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -868,17 +871,18 @@ class DefaultRequestHandlerV2(RequestHandler):
             if current.status.HasField('message'):
                 current.history.append(current.status.message)
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            current.status.CopyFrom(status)
-            if self._versioned_store.tracks_generations:
-                current.generation += 1
-            else:
-                current.generation = 0
+            generation, ts = _record_status_change(
+                current,
+                status,
+                tracks_generations=self._versioned_store.tracks_generations,
+                tracks_timeline=self._versioned_store.tracks_timeline,
+            )
             event = TaskStatusUpdateEvent(
                 task_id=task_id,
                 context_id=current.context_id,
                 status=current.status,
-                generation=current.generation,
+                generation=generation,
+                timestamp=ts,
             )
             written.append((from_state, event))
             return event
@@ -1583,21 +1587,56 @@ class DefaultRequestHandlerV2(RequestHandler):
         there is never a duplicate mid-stream `Task` snapshot or a gap between
         Turn 1 and subsequent turns.
         """
+        await self._initialize_builtin_store()
         subscription = self._task_streams.subscribe_raw(
             task_id, TaskVersion.MISSING, context
         )
-        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(
             _turn_events(subscription, admission, live=True)
         ) as events:
-            async for event in events:
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
+            async for raw_event in events:
+                event = _cleaned_for(raw_event, self._versioned_store)
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
                     yield apply_history_length(event, params.configuration)
                 else:
                     yield event
+
+    async def _initialize_builtin_store(self) -> None:
+        """Initializes the handler's store if it is a built-in lazy store.
+
+        A new task is forwarded to its owner without a store read, so on a
+        fresh replica the database stores may not know yet whether the table
+        tracks generations and timelines. Only the SDK's own database stores
+        are initialized (after unwrapping the SDK's adapters); a store of any
+        other type is left as it is.
+        """
+        try:
+            from a2a.server.cluster.database_task_store import (  # noqa: PLC0415
+                VersionedDatabaseTaskStore,
+            )
+            from a2a.server.tasks.database_task_store import (  # noqa: PLC0415
+                DatabaseTaskStore,
+            )
+        except ImportError:
+            return
+        from a2a.server.tasks.copying_task_store import (  # noqa: PLC0415
+            CopyingTaskStoreAdapter,
+        )
+        from a2a.server.tasks.inmemory_task_store import (  # noqa: PLC0415
+            InMemoryTaskStore,
+        )
+
+        store: object = self._versioned_store
+        while True:
+            if isinstance(store, LegacyTaskStoreAdapter):
+                store = store.store
+            elif isinstance(store, CopyingTaskStoreAdapter | InMemoryTaskStore):
+                store = store._store  # noqa: SLF001
+            else:
+                break
+        if isinstance(store, DatabaseTaskStore | VersionedDatabaseTaskStore):
+            await store.initialize()
 
     async def _forwarded_events(
         self,
@@ -1618,14 +1657,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Streaming a task run by another replica needs an '
                 'event_stream'
             )
+        await self._initialize_builtin_store()
         subscription = self._stream_subscribe(
             self._event_stream, task_id, snapshot_version, context
         )
-        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(_turn_events(subscription, admission)) as events:
-            async for event in events:
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
+            async for raw_event in events:
+                event = _cleaned_for(raw_event, self._versioned_store)
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
                     yield apply_history_length(event, params.configuration)
@@ -1838,17 +1876,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         already moved past when the subscription started is part of the
         replay and does not end it.
         """
-        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                event = versioned.event
-                if isinstance(event, TaskMessageUpdateEvent):
+                if isinstance(versioned.event, TaskMessageUpdateEvent):
                     # Not sent to subscribers yet.
                     continue
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
+                event = cast(
+                    'Event',
+                    _cleaned_for(versioned.event, self._versioned_store),
+                )
                 yield event
                 if isinstance(event, Message):
                     return

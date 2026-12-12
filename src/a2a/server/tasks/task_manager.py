@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import logging
 
 from typing import TYPE_CHECKING
@@ -33,6 +34,34 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _WriteMarker:
+    """Records whether the store accepted the write of one call's event."""
+
+    __slots__ = ('accepted', 'event', 'manager')
+
+    def __init__(self, manager: TaskManager, event: TaskEvent) -> None:
+        self.manager: TaskManager | None = manager
+        self.event: TaskEvent | None = event
+        self.accepted = False
+
+    def release(self) -> None:
+        """Drops the manager and the event when the call ends.
+
+        A task started during the call copies the context and so keeps this
+        marker for as long as it runs.
+        """
+        self.manager = None
+        self.event = None
+
+
+# The write of the current call that restores its event on failure. Held per
+# call (each asyncio task has its own context) so that a re-entrant or
+# concurrent call on the same manager does not change another call's outcome.
+_current_write: contextvars.ContextVar[_WriteMarker | None] = (
+    contextvars.ContextVar('_current_write', default=None)
+)
 
 
 def _next_generation(task: Task) -> int:
@@ -75,6 +104,119 @@ def _timeline_entry(
     return entry
 
 
+def _clear_untracked(
+    item: Task | TaskEvent,
+    *,
+    tracks_generations: bool,
+    tracks_timeline: bool,
+) -> None:
+    """Clears from a task or event what the store does not track.
+
+    Without generation tracking, `generation` is 0. Without timeline tracking,
+    a task has no `timeline`, `created_at` or `updated_at`, and artifacts have
+    no generation bounds and no `updated_at`. Event timestamps are kept.
+    """
+    if isinstance(item, Message):
+        return
+    if not tracks_generations:
+        item.generation = 0
+    if tracks_generations and tracks_timeline:
+        return
+    if isinstance(item, Task):
+        item.ClearField('timeline')
+        item.ClearField('created_at')
+        item.ClearField('updated_at')
+        artifacts: list[Artifact] = list(item.artifacts)
+    elif isinstance(item, TaskArtifactUpdateEvent):
+        artifacts = [item.artifact]
+    else:
+        return
+    for artifact in artifacts:
+        artifact.ClearField('start_generation')
+        artifact.ClearField('end_generation')
+        artifact.ClearField('updated_at')
+
+
+def _has_untracked(
+    item: Task | TaskEvent,
+    *,
+    tracks_generations: bool,
+    tracks_timeline: bool,
+) -> bool:
+    """Whether `_clear_untracked` would change `item`."""
+    if isinstance(item, Message):
+        return False
+    if not tracks_generations and item.generation:
+        return True
+    if tracks_generations and tracks_timeline:
+        return False
+    if isinstance(item, Task):
+        if (
+            item.timeline
+            or item.HasField('created_at')
+            or item.HasField('updated_at')
+        ):
+            return True
+        artifacts: list[Artifact] = list(item.artifacts)
+    elif isinstance(item, TaskArtifactUpdateEvent):
+        artifacts = [item.artifact]
+    else:
+        return False
+    return any(
+        a.start_generation or a.end_generation or a.HasField('updated_at')
+        for a in artifacts
+    )
+
+
+def _cleaned_for(
+    item: TaskEvent, store: TaskStore | VersionedTaskStore
+) -> TaskEvent:
+    """Returns `item` without what `store` does not track.
+
+    `item` itself is returned when there is nothing to clear; otherwise a
+    cleaned copy, so an event that other subscribers may hold is never
+    changed.
+    """
+    flags = {
+        'tracks_generations': store.tracks_generations,
+        'tracks_timeline': store.tracks_timeline,
+    }
+    if not _has_untracked(item, **flags):
+        return item
+    copy = type(item)()
+    copy.CopyFrom(item)
+    _clear_untracked(copy, **flags)
+    return copy
+
+
+def _record_status_change(
+    task: Task,
+    status: TaskStatus,
+    *,
+    tracks_generations: bool,
+    tracks_timeline: bool,
+) -> tuple[int, Timestamp]:
+    """Applies `status` to `task` for a write made outside `TaskManager`.
+
+    Sets `status.timestamp` when it is unset, sets the task's status and its
+    next `generation` (0 when untracked), and, when the store tracks
+    timelines, sets `updated_at` and appends the timeline entry. Returns the
+    generation and the event timestamp, which never precedes the task's
+    `updated_at`.
+    """
+    ts = _mutation_time(task, status.timestamp)
+    if not status.HasField('timestamp'):
+        status.timestamp.CopyFrom(ts)
+    task.status.CopyFrom(status)
+    task.generation = _next_generation(task) if tracks_generations else 0
+    if tracks_generations and tracks_timeline:
+        task.updated_at.CopyFrom(ts)
+        task.timeline.append(
+            _timeline_entry(task.generation, ts, status=task.status)
+        )
+    return task.generation, ts
+
+
 def _set_generation_bounds(
     new_artifact: Artifact,
     existing_artifact: Artifact | None,
@@ -93,16 +235,24 @@ def _set_generation_bounds(
 
 
 @trace_function()
-def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
+def append_artifact_to_task(
+    task: Task,
+    event: TaskArtifactUpdateEvent,
+    *,
+    record_timeline: bool = True,
+) -> None:
     """Helper method for updating a Task object with new artifact data from an event.
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
-    Also sets the artifact's generation bounds.
+    Also sets the artifact's generation bounds and keeps its `updated_at`,
+    unless `record_timeline` is false.
 
     Args:
         task: The `Task` object to modify.
         event: The `TaskArtifactUpdateEvent` containing the artifact data.
+        record_timeline: Whether to set `start_generation` and
+            `end_generation` and copy `updated_at` onto the artifact.
     """
     new_artifact_data: Artifact = event.artifact
     artifact_id: str = new_artifact_data.artifact_id
@@ -119,9 +269,10 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
             break
 
     # On the event first: a new or replaced artifact is copied from it below.
-    _set_generation_bounds(
-        new_artifact_data, existing_artifact, _next_generation(task)
-    )
+    if record_timeline:
+        _set_generation_bounds(
+            new_artifact_data, existing_artifact, _next_generation(task)
+        )
 
     if not append_parts:
         # This represents the first chunk for this artifact index.
@@ -152,10 +303,15 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
         existing_artifact.metadata.update(
             dict(new_artifact_data.metadata.items())
         )
-        existing_artifact.start_generation = new_artifact_data.start_generation
-        existing_artifact.end_generation = new_artifact_data.end_generation
-        if new_artifact_data.HasField('updated_at'):
-            existing_artifact.updated_at.CopyFrom(new_artifact_data.updated_at)
+        if record_timeline:
+            existing_artifact.start_generation = (
+                new_artifact_data.start_generation
+            )
+            existing_artifact.end_generation = new_artifact_data.end_generation
+            if new_artifact_data.HasField('updated_at'):
+                existing_artifact.updated_at.CopyFrom(
+                    new_artifact_data.updated_at
+                )
     else:
         # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
@@ -186,6 +342,8 @@ class TaskManager:
         initial_message: Message | None,
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
+        *,
+        record_timeline: bool = True,
     ):
         """Initializes the TaskManager.
 
@@ -200,6 +358,11 @@ class TaskManager:
             plugins: Plugin manager notified of every successful task write
                 via `on_task_event`. ``None`` disables the notifications.
             change_notifier: Signaled after every successful task write.
+            record_timeline: Whether to record the task timeline and the
+                write times: `timeline`, `created_at` and `updated_at` on the
+                task, generation bounds and `updated_at` on artifacts, event
+                timestamps, and `status.timestamp` when the agent leaves it
+                unset. With ``False`` none of them is set.
         """
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')
@@ -239,6 +402,7 @@ class TaskManager:
         # if it is not known to exist. Tracked separately because writes
         # mutate `_current_task` in place before saving it.
         self._persisted_state: TaskState | None = None
+        self._record_timeline = record_timeline
         logger.debug(
             'TaskManager initialized with task_id: %s, context_id: %s',
             task_id,
@@ -345,8 +509,48 @@ class TaskManager:
             type(event).__name__,
             task_id_from_event,
         )
+        if not self._record_timeline:
+            return await self._apply_and_save(event)
+        # The server-owned fields are set on `event` itself. If the write
+        # fails, the event is restored so a retry with the same object does
+        # not take them for values the agent supplied.
+        original = type(event)()
+        original.CopyFrom(event)
+        marker = _WriteMarker(self, event)
+        token = _current_write.set(marker)
+        try:
+            return await self._apply_and_save(event)
+        except BaseException:
+            if not marker.accepted:
+                self._restore_event(event, original)
+            raise
+        finally:
+            _current_write.reset(token)
+            marker.release()
+
+    def _restore_event(
+        self,
+        event: Task
+        | TaskStatusUpdateEvent
+        | TaskArtifactUpdateEvent
+        | TaskMessageUpdateEvent,
+        original: Task
+        | TaskStatusUpdateEvent
+        | TaskArtifactUpdateEvent
+        | TaskMessageUpdateEvent,
+    ) -> None:
+        """Restores `event` after a failed write; `generation` is kept."""
+        generation = event.generation
+        event.CopyFrom(original)
+        event.generation = generation
+
+    async def _apply_and_save(
+        self, event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+    ) -> Task:
+        """Applies `event` and saves the resulting task."""
         if isinstance(event, Task):
-            self._stamp_gen_initial_task(event)
+            if self._record_timeline:
+                self._stamp_task_event(event)
             self._pending_event = event
             try:
                 await self._save_task(event)
@@ -359,33 +563,11 @@ class TaskManager:
         # store, so the failure path does not take an unsaved terminal state
         # for a saved one, and `prev` is the task as last read. A task that
         # does not exist yet is created by this same save.
-        task = Task()
-        task.CopyFrom(
-            await self.get_task()
-            or self._init_task_obj(event.task_id, event.context_id)
-        )
-
+        task = await self._working_copy(event.task_id, event.context_id)
         if isinstance(event, TaskStatusUpdateEvent):
-            logger.debug(
-                'Updating task %s status to: %s', task.id, event.status.state
-            )
-            if task.status.HasField('message'):
-                task.history.append(task.status.message)
-            if event.metadata:
-                task.metadata.MergeFrom(event.metadata)
-            ts = _mutation_time(task, event.status.timestamp)
-            event.timestamp.CopyFrom(ts)
-            event.status.timestamp.CopyFrom(ts)
-            task.status.CopyFrom(event.status)
-            task.timeline.append(
-                _timeline_entry(_next_generation(task), ts, status=event.status)
-            )
+            self._apply_status_event(task, event)
         else:
-            logger.debug('Appending artifact to task %s', task.id)
-            ts = _mutation_time(task, event.artifact.updated_at)
-            event.artifact.updated_at.CopyFrom(ts)
-            append_artifact_to_task(task, event)
-        task.updated_at.CopyFrom(ts)
+            self._apply_artifact_event(task, event)
 
         self._pending_event = event
         try:
@@ -393,6 +575,75 @@ class TaskManager:
         finally:
             self._pending_event = None
         return task
+
+    async def _working_copy(self, task_id: str, context_id: str) -> Task:
+        """Returns a copy of the current task, or a new task to create."""
+        current = await self.get_task()
+        task = Task()
+        if current is not None:
+            task.CopyFrom(current)
+        else:
+            task.CopyFrom(self._init_task_obj(task_id, context_id))
+            self._stamp_new_task(task)
+        return task
+
+    def _stamp_task_event(self, event: Task) -> None:
+        """Sets the server-owned fields of a `Task` event.
+
+        A `Task` replaces the task only when this manager already holds it;
+        otherwise it is stamped as a new task. The store is not read here.
+        When nothing was read before, the store's flags may become reliable
+        only during the save; `_save_task` then clears what is untracked.
+        """
+        prev = self._current_task
+        if prev is None:
+            self._stamp_gen_initial_task(event)
+        else:
+            self._stamp_replacement_task(event, prev)
+
+    def _apply_status_event(
+        self, task: Task, event: TaskStatusUpdateEvent
+    ) -> None:
+        """Applies a status update to `task`, a copy of the current task.
+
+        An agent-supplied `status.timestamp` is kept; the event timestamp,
+        `updated_at` and the timeline entry use the write time, which never
+        precedes the task's `updated_at`.
+        """
+        logger.debug(
+            'Updating task %s status to: %s', task.id, event.status.state
+        )
+        if task.status.HasField('message'):
+            task.history.append(task.status.message)
+        if event.metadata:
+            task.metadata.MergeFrom(event.metadata)
+        if self._record_timeline:
+            ts = _mutation_time(task, event.status.timestamp)
+            event.timestamp.CopyFrom(ts)
+            if not event.status.HasField('timestamp'):
+                event.status.timestamp.CopyFrom(ts)
+            if self._timeline_tracked():
+                task.timeline.append(
+                    _timeline_entry(
+                        _next_generation(task), ts, status=event.status
+                    )
+                )
+                task.updated_at.CopyFrom(ts)
+        task.status.CopyFrom(event.status)
+
+    def _apply_artifact_event(
+        self, task: Task, event: TaskArtifactUpdateEvent
+    ) -> None:
+        """Applies an artifact update to `task`, a copy of the current task."""
+        logger.debug('Appending artifact to task %s', task.id)
+        timeline = self._timeline_tracked()
+        if timeline:
+            ts = _mutation_time(task, event.artifact.updated_at)
+            event.artifact.updated_at.CopyFrom(ts)
+            task.updated_at.CopyFrom(ts)
+        elif self._record_timeline:
+            self._clear_untracked(event)
+        append_artifact_to_task(task, event, record_timeline=timeline)
 
     async def append_client_message(
         self,
@@ -430,11 +681,6 @@ class TaskManager:
         task = Task()
         task.CopyFrom(current)
         self.update_with_message(message, task)
-        ts = _mutation_time(current)
-        task.timeline.append(
-            _timeline_entry(_next_generation(current), ts, message=message)
-        )
-        task.updated_at.CopyFrom(ts)
         self._current_task = current
         update = (
             event
@@ -443,12 +689,38 @@ class TaskManager:
                 task_id=task.id, context_id=task.context_id, message=message
             )
         )
-        update.timestamp.CopyFrom(ts)
+        original: TaskMessageUpdateEvent | None = None
+        if self._record_timeline:
+            if event is not None:
+                original = TaskMessageUpdateEvent()
+                original.CopyFrom(event)
+            ts = _mutation_time(current)
+            if self._timeline_tracked():
+                task.timeline.append(
+                    _timeline_entry(
+                        _next_generation(current), ts, message=message
+                    )
+                )
+                task.updated_at.CopyFrom(ts)
+            update.timestamp.CopyFrom(ts)
         self._pending_event = update
+        marker: _WriteMarker | None = None
+        token: contextvars.Token[_WriteMarker | None] | None = None
+        if original is not None:
+            marker = _WriteMarker(self, update)
+            token = _current_write.set(marker)
         try:
             await self._save_task(task)
+        except BaseException:
+            if original is not None and marker and not marker.accepted:
+                self._restore_event(update, original)
+            raise
         finally:
             self._pending_event = None
+            if token is not None:
+                _current_write.reset(token)
+            if marker is not None:
+                marker.release()
         return task
 
     async def ensure_task_id(self, task_id: str, context_id: str) -> Task:
@@ -474,6 +746,7 @@ class TaskManager:
             # streaming agent did not previously stream task object.
             # Create a task object with the available information and persist the event
             task = self._init_task_obj(task_id, context_id)
+            self._stamp_new_task(task)
             await self._save_task(task)
 
         return task
@@ -510,6 +783,46 @@ class TaskManager:
 
         return event
 
+    def _timeline_tracked(self) -> bool:
+        """Whether this manager records timelines and the store keeps them."""
+        store = self._versioned_store
+        return (
+            self._record_timeline
+            and store.tracks_generations
+            and store.tracks_timeline
+        )
+
+    def _clear_untracked(self, item: Task | TaskEvent | None) -> None:
+        """Clears from `item` what the store does not track."""
+        if item is None:
+            return
+        store = self._versioned_store
+        _clear_untracked(
+            item,
+            tracks_generations=store.tracks_generations,
+            tracks_timeline=store.tracks_timeline,
+        )
+
+    def _stamp_new_task(self, task: Task) -> None:
+        """Sets the server-owned fields of a task this manager creates.
+
+        The task is created at generation 1, together with its request
+        message. `status.timestamp` is set only when unset.
+        """
+        if not self._record_timeline:
+            return
+        ts = _mutation_time(None)
+        if not task.status.HasField('timestamp'):
+            task.status.timestamp.CopyFrom(ts)
+        if not self._timeline_tracked():
+            return
+        task.created_at.CopyFrom(ts)
+        task.updated_at.CopyFrom(ts)
+        if self._initial_message:
+            task.timeline.append(
+                _timeline_entry(1, ts, message=self._initial_message)
+            )
+
     def _stamp_gen_initial_task(self, task: Task) -> None:
         """Sets the server-owned fields of a `Task` the agent creates.
 
@@ -517,10 +830,13 @@ class TaskManager:
         and any initial artifacts, all recorded at the creation time.
         """
         ts = _mutation_time(None)
-        task.created_at.CopyFrom(ts)
-        task.updated_at.CopyFrom(ts)
         if not task.status.HasField('timestamp'):
             task.status.timestamp.CopyFrom(ts)
+        if not self._timeline_tracked():
+            self._clear_untracked(task)
+            return
+        task.created_at.CopyFrom(ts)
+        task.updated_at.CopyFrom(ts)
         del task.timeline[:]
         if self._initial_message:
             task.timeline.append(
@@ -528,6 +844,40 @@ class TaskManager:
             )
         for artifact in task.artifacts:
             artifact.start_generation = artifact.end_generation = 1
+            artifact.updated_at.CopyFrom(ts)
+
+    def _stamp_replacement_task(self, task: Task, prev: Task) -> None:
+        """Sets the server-owned fields of a `Task` that replaces `prev`.
+
+        The stored `created_at` and `timeline` are kept, artifacts that already
+        exist keep their `start_generation`, and the replacement is recorded
+        as one status change at the next generation. `task` may be `prev`
+        itself (the cached task, changed and saved back).
+        """
+        starts = {a.artifact_id: a.start_generation for a in prev.artifacts}
+        ts = _mutation_time(prev, task.status.timestamp)
+        if not task.status.HasField('timestamp'):
+            task.status.timestamp.CopyFrom(ts)
+        if not self._timeline_tracked():
+            self._clear_untracked(task)
+            return
+        generation = _next_generation(prev)
+        if task is not prev:
+            if prev.HasField('created_at'):
+                task.created_at.CopyFrom(prev.created_at)
+            else:
+                task.ClearField('created_at')
+            del task.timeline[:]
+            task.timeline.extend(prev.timeline)
+        task.updated_at.CopyFrom(ts)
+        task.timeline.append(
+            _timeline_entry(generation, ts, status=task.status)
+        )
+        for artifact in task.artifacts:
+            artifact.start_generation = (
+                starts.get(artifact.artifact_id) or generation
+            )
+            artifact.end_generation = generation
             artifact.updated_at.CopyFrom(ts)
 
     def _init_task_obj(self, task_id: str, context_id: str) -> Task:
@@ -546,23 +896,11 @@ class TaskManager:
             context_id,
         )
         history = [self._initial_message] if self._initial_message else []
-        ts = _mutation_time(None)
-        # The task is created at generation 1, together with its request message.
-        timeline = (
-            [_timeline_entry(1, ts, message=self._initial_message)]
-            if self._initial_message
-            else []
-        )
         return Task(
             id=task_id,
             context_id=context_id,
-            status=TaskStatus(
-                state=TaskState.TASK_STATE_SUBMITTED, timestamp=ts
-            ),
+            status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
             history=history,
-            timeline=timeline,
-            created_at=ts,
-            updated_at=ts,
         )
 
     async def _save_task(self, task: Task) -> None:
@@ -589,24 +927,26 @@ class TaskManager:
             | TaskMessageUpdateEvent,
         ):
             self._pending_event.generation = task.generation
+        self._clear_untracked_fields(task)
+        event = self._pending_event
         self._current_version = await self._versioned_store.save(
             task,
-            event=self._pending_event,
+            event=event,
             prev=prev,
             prev_version=self._current_version,
             context=self._call_context,
         )
+        marker = _current_write.get()
+        if (
+            marker is not None
+            and marker.manager is self
+            and marker.event is event
+        ):
+            marker.accepted = True
         # Stores that initialize lazily (e.g. database stores on a first write
-        # with no prior read) finalize tracks_generations during save().
-        if not self._versioned_store.tracks_generations:
-            task.generation = 0
-            if isinstance(
-                self._pending_event,
-                TaskStatusUpdateEvent
-                | TaskArtifactUpdateEvent
-                | TaskMessageUpdateEvent,
-            ):
-                self._pending_event.generation = 0
+        # with no prior read) finalize tracks_generations and tracks_timeline
+        # during save().
+        self._clear_untracked_fields(task)
         self._current_task = task
         self._cache_epoch += 1
         if not self.task_id:
@@ -628,6 +968,24 @@ class TaskManager:
                     context=self._call_context,
                 )
             )
+
+    def _clear_untracked_fields(self, task: Task) -> None:
+        """Clears what the store does not track from `task` and the pending event.
+
+        Without generation tracking, `generation` is 0. Without timeline
+        tracking, the fields of the timeline feature are unset (see
+        `_clear_untracked`). Without `record_timeline` only `generation` is
+        handled, as this manager sets none of the other fields.
+        """
+        store = self._versioned_store
+        event = self._pending_event
+        if self._record_timeline:
+            self._clear_untracked(task)
+            self._clear_untracked(event)
+        elif not store.tracks_generations:
+            task.generation = 0
+            if event is not None and not isinstance(event, Message):
+                event.generation = 0
 
     def update_with_message(self, message: Message, task: Task) -> Task:
         """Updates a task object in memory by adding a new message to its history.

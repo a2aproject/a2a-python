@@ -589,3 +589,66 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
 
     decoded_null = codec.decode({**legacy_row, 'protocol_version': None})
     assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
+
+
+@pytest.mark.asyncio
+async def test_cancel_remote_records_timeline_and_timestamp() -> None:
+    """The remote cancel write records what TaskManager writes record."""
+    from a2a.server.cluster import TaskVersion, VersionedEvent
+    from a2a.types.a2a_pb2 import TaskStatus
+    from google.protobuf.timestamp_pb2 import Timestamp
+
+    from .conftest import InMemoryTaskEventStream, VersionedInMemoryTaskStore
+
+    future = Timestamp(seconds=2_000_000_000)
+    store = VersionedInMemoryTaskStore()
+    published: list[VersionedEvent] = []
+
+    class _RecordingStream(InMemoryTaskEventStream):
+        async def publish(self, task_id: str, event: VersionedEvent) -> None:
+            published.append(event)
+            await super().publish(task_id, event)
+
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id='t-remote',
+            context_id='c1',
+            generation=2,
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            updated_at=future,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    with pytest.warns(UserWarning, match='without a shared work_queue'):
+        handler = DefaultRequestHandlerV2(
+            agent_executor=None,  # ty: ignore[invalid-argument-type]
+            task_store=store,
+            agent_card=AgentCard(),
+            event_stream=_RecordingStream(),
+        )
+    try:
+        res = await handler.on_cancel_task(
+            CancelTaskRequest(id='t-remote'), ctx
+        )
+    finally:
+        await handler.aclose()
+
+    assert res is not None
+    assert res.status.state == TaskState.TASK_STATE_CANCELED
+    [versioned] = published
+    event = versioned.event
+    assert event.generation == res.generation == 3
+    assert event.timestamp == future
+    assert event.status.timestamp == event.timestamp
+    assert res.updated_at == event.timestamp
+    entry = res.timeline[-1]
+    assert entry.generation == 3
+    assert entry.timestamp == event.timestamp
+    assert entry.status.state == TaskState.TASK_STATE_CANCELED
+    stored = await store.get('t-remote', ctx)
+    assert stored is not None
+    assert stored.task == res
