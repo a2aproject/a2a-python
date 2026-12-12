@@ -4,6 +4,9 @@ from a2a.server.context import ServerCallContext
 
 
 # Definition
+# The owner scopes access to stored data, so derive it from authenticated
+# values. `ServerCallContext.tenant` is client-supplied unless the context
+# builder sets it.
 OwnerResolver = Callable[[ServerCallContext], str]
 
 
