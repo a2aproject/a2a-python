@@ -180,7 +180,11 @@ class RequestContext:
 
         if not self._task_id and not self._params.message.task_id:
             self._params.message.task_id = self._task_id_generator.generate(
-                IDGeneratorContext(context_id=self._context_id)
+                IDGeneratorContext(
+                    context_id=self._context_id
+                    or self._params.message.context_id
+                    or None
+                )
             )
         if self._params.message.task_id:
             self._task_id = self._params.message.task_id
