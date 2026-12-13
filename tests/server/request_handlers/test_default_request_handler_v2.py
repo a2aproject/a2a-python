@@ -3930,3 +3930,194 @@ async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
         assert len(result.signatures) == 1
 
     assert len(stored.signatures) == 0
+
+
+class _AskAgainAgent(AgentExecutor):
+    """Asks for input, then asks again after every answer.
+
+    An answer's turn waits on `release` before it asks the next question, so
+    a test can send a second answer while the first is still running.
+    """
+
+    def __init__(self, *, emit_working: bool) -> None:
+        self.emit_working = emit_working
+        self.answers: list[str] = []
+        self.answer_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.task: Task | None = None
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        if not context.current_task:
+            self.task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(self.task)
+            updater = TaskUpdater(
+                event_queue, self.task.id, self.task.context_id
+            )
+            await updater.update_status(TaskState.TASK_STATE_INPUT_REQUIRED)
+            return
+        assert context.message is not None
+        self.answers.append(context.message.parts[0].text)
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        if self.emit_working:
+            await updater.update_status(TaskState.TASK_STATE_WORKING)
+        self.answer_started.set()
+        await self.release.wait()
+        await updater.update_status(
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            message=updater.new_agent_message(
+                [Part(text=f'question {len(self.answers) + 1}')]
+            ),
+        )
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+def _answer_request(task: Task, text: str) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            message_id=f'msg-{text}',
+            role=Role.ROLE_USER,
+            parts=[Part(text=text)],
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+    )
+
+
+async def _send_answer(
+    handler: DefaultRequestHandlerV2,
+    params: SendMessageRequest,
+    streaming: bool,
+) -> None:
+    if streaming:
+        async for _ in handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+    else:
+        await handler.on_message_send(params, create_server_call_context())
+
+
+async def _start_input_required_task(
+    handler: DefaultRequestHandlerV2, agent: _AskAgainAgent
+) -> Task:
+    await handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                message_id='msg-start',
+                role=Role.ROLE_USER,
+                parts=[Part(text='book a flight')],
+            )
+        ),
+        create_server_call_context(),
+    )
+    assert agent.task is not None
+    return agent.task
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_second_answer_to_an_input_request_is_rejected(streaming):
+    """A2A 3.4.3: an input request is answered by at most one message.
+
+    Both answers are sent while the task is still input-required; the second
+    is refused and never reaches the agent.
+    """
+    agent = _AskAgainAgent(emit_working=False)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    task = await _start_input_required_task(handler, agent)
+
+    first = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    )
+    await agent.answer_started.wait()
+
+    active_task = await handler._active_task_registry.get(task.id)
+    assert active_task is not None
+    references = active_task._reference_count
+    with pytest.raises(UnsupportedOperationError, match='already answered'):
+        await _send_answer(
+            handler, _answer_request(task, 'Saturday'), streaming
+        )
+    # The refused request leaves no subscription behind.
+    assert active_task._reference_count == references
+
+    agent.release.set()
+    await first
+    assert agent.answers == ['Friday']
+    await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_queued_answer_does_not_answer_the_next_input_request(
+    streaming,
+):
+    """A message queued behind an answer must not answer the agent's next question.
+
+    The first answer's turn moves the task to WORKING before the second
+    answer arrives, so the second is queued, and the turn then ends with a
+    new input request.
+    """
+    agent = _AskAgainAgent(emit_working=True)
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    task = await _start_input_required_task(handler, agent)
+
+    first = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    )
+    await agent.answer_started.wait()
+    # Wait until WORKING is applied, so the second answer finds no open
+    # input request and is queued instead of refused on arrival.
+    while True:
+        stored = await task_store.get(task.id, create_server_call_context())
+        assert stored is not None
+        if stored.status.state == TaskState.TASK_STATE_WORKING:
+            break
+        await asyncio.sleep(0)
+    second = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Saturday'), streaming)
+    )
+    # Let the second request reach the queue before the first turn ends.
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    agent.release.set()
+    await first
+    if streaming:
+        # The stream relays the first turn, then ends with the refusal.
+        with pytest.raises(UnsupportedOperationError, match='new input'):
+            await second
+    else:
+        # The blocking call returns on the first turn's input request, before
+        # its own message is refused; the refusal still keeps it from the agent.
+        await second
+        for _ in range(20):
+            await asyncio.sleep(0)
+    assert agent.answers == ['Friday']
+    stored = await task_store.get(task.id, create_server_call_context())
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert 'msg-Saturday' not in [m.message_id for m in stored.history]
+
+    # A later answer to the new question is still accepted.
+    agent.answer_started.clear()
+    await _send_answer(handler, _answer_request(task, 'Sunday'), streaming)
+    assert agent.answers == ['Friday', 'Sunday']
+    await handler.aclose()

@@ -101,8 +101,18 @@ class _RequestStarted:
 
 
 class _RequestCompleted:
-    def __init__(self, request_id: uuid.UUID):
+    def __init__(
+        self, request_id: uuid.UUID, error: Exception | None = None
+    ) -> None:
         self.request_id = request_id
+        # Set when the request was refused without running the agent; only
+        # the request's own subscriber raises it.
+        self.error = error
+
+    def raise_if_refused(self) -> None:
+        """Raises the error the request was refused with, if any."""
+        if self.error is not None:
+            raise self.error
 
 
 class EventConsumer:
@@ -392,6 +402,7 @@ class EventConsumer:
         | TaskArtifactUpdateEvent
         | PushNotificationEvent,
     ) -> None:
+        self.active_task._track_input_request(updated_task.status)
         is_terminal = updated_task.status.state in TERMINAL_TASK_STATES
 
         if is_terminal:
@@ -553,10 +564,19 @@ class ActiveTask:
         # Protected by `_lock`.
         self._reference_count = 0
 
-        # Queue for incoming requests
+        # Queue for incoming requests, each with the input request it answers.
         self._request_queue: AsyncQueue[
-            tuple[RequestContext, uuid.UUID, contextvars.Context]
+            tuple[RequestContext, uuid.UUID, contextvars.Context, int | None]
         ] = create_async_queue()
+
+        # --- Input requests (A2A 3.4.3) ---
+        # Each input request is answered by at most one message. Input
+        # requests are numbered in the order the task makes them.
+        self._input_request_seq = 0
+        # Status of the open input request, None while none is open.
+        self._input_request_status: TaskStatus | None = None
+        # Number of the last input request a message was queued to answer.
+        self._answered_input_request_seq = 0
 
     @property
     def task_id(self) -> str:
@@ -568,6 +588,21 @@ class ActiveTask:
         """Whether the task's active lifecycle has ended."""
         return self._is_finished.is_set()
 
+    def _track_input_request(self, status: TaskStatus) -> None:
+        """Records whether `status` opens a new input request.
+
+        A status that is not input-required closes the open request. An
+        input-required status equal to the open request's (e.g. the agent
+        re-emitting the current task) does not open a new one.
+        """
+        if status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
+            self._input_request_status = None
+            return
+        if status != self._input_request_status:
+            self._input_request_seq += 1
+            self._input_request_status = TaskStatus()
+            self._input_request_status.CopyFrom(status)
+
     async def enqueue_request(
         self, request_context: RequestContext
     ) -> uuid.UUID:
@@ -576,10 +611,26 @@ class ActiveTask:
         The caller's contextvars are captured so the producer runs
         `AgentExecutor.execute` in the context of the request that sent the
         message, not the request that started the producer.
+
+        A message sent while an input request is open answers that request.
+        The request is bound to the message here, with no await between the
+        check and the binding, so two concurrent messages cannot both answer
+        it: the second is refused.
         """
+        answers: int | None = None
+        if self._input_request_status is not None:
+            if self._answered_input_request_seq == self._input_request_seq:
+                raise UnsupportedOperationError(
+                    message=(
+                        f'The input request of task {self._task_id} was '
+                        'already answered by another message'
+                    )
+                )
+            self._answered_input_request_seq = self._input_request_seq
+            answers = self._input_request_seq
         request_id = uuid.uuid4()
         await self._request_queue.put(
-            (request_context, request_id, contextvars.copy_context())
+            (request_context, request_id, contextvars.copy_context(), answers)
         )
         return request_id
 
@@ -624,6 +675,7 @@ class ActiveTask:
 
                 if task:
                     self._task_created.set()
+                    self._track_input_request(task.status)
                     if task.status.state in TERMINAL_TASK_STATES:
                         raise UnsupportedOperationError(
                             message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
@@ -673,6 +725,7 @@ class ActiveTask:
                     request_context,
                     request_id,
                     sender_context,
+                    answers,
                 ) = await self._request_queue.get()
                 await self._request_lock.acquire()
                 # TODO: Should we create task manager every time?
@@ -701,6 +754,28 @@ class ActiveTask:
                 )
 
                 try:
+                    if (
+                        self._input_request_status is not None
+                        and answers != self._input_request_seq
+                    ):
+                        # The message was sent before the agent asked for
+                        # this input, so it does not answer it.
+                        await self._event_queue_agent.enqueue_event(
+                            cast(
+                                'Event',
+                                _RequestCompleted(
+                                    request_id,
+                                    error=UnsupportedOperationError(
+                                        message=(
+                                            f'Task {self._task_id} asked for new '
+                                            'input after this message was '
+                                            'sent; send it again to answer'
+                                        )
+                                    ),
+                                ),
+                            )
+                        )
+                        continue
                     await self._event_queue_agent.enqueue_event(
                         cast(
                             'Event',
@@ -805,9 +880,14 @@ class ActiveTask:
         tapped_queue = await self._event_queue_subscribers.tap(
             evict_on_full=True
         )
-        request_id = await self.enqueue_request(request) if request else None
-
+        request_id: uuid.UUID | None = None
         try:
+            # Inside the try: a refused request must still release the tap
+            # and the reference taken above.
+            request_id = (
+                await self.enqueue_request(request) if request else None
+            )
+
             if include_initial_task:
                 logger.debug(
                     'Subscribe[%s]: Including initial task',
@@ -857,6 +937,7 @@ class ActiveTask:
                                 'Subscriber[%s]: Request completed',
                                 self._task_id,
                             )
+                            event.raise_if_refused()
                             return
                         continue
                     elif isinstance(event, _RequestStarted):
