@@ -3993,14 +3993,14 @@ async def _send_answer(
     handler: DefaultRequestHandlerV2,
     params: SendMessageRequest,
     streaming: bool,
-) -> None:
+) -> Task | Message | None:
     if streaming:
         async for _ in handler.on_message_send_stream(
             params, create_server_call_context()
         ):
             pass
-    else:
-        await handler.on_message_send(params, create_server_call_context())
+        return None
+    return await handler.on_message_send(params, create_server_call_context())
 
 
 async def _start_input_required_task(
@@ -4024,7 +4024,7 @@ async def _start_input_required_task(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('streaming', [False, True])
 async def test_second_answer_to_an_input_request_is_rejected(streaming):
-    """A2A 3.4.3: an input request is answered by at most one message.
+    """With one_answer_per_input_request, an input request takes one answer.
 
     Both answers are sent while the task is still input-required; the second
     is refused and never reaches the agent.
@@ -4034,6 +4034,7 @@ async def test_second_answer_to_an_input_request_is_rejected(streaming):
         agent_executor=agent,
         task_store=InMemoryTaskStore(),
         agent_card=create_default_agent_card(),
+        one_answer_per_input_request=True,
     )
     task = await _start_input_required_task(handler, agent)
 
@@ -4076,40 +4077,19 @@ async def test_queued_answer_does_not_answer_the_next_input_request(
         agent_executor=agent,
         task_store=task_store,
         agent_card=create_default_agent_card(),
+        one_answer_per_input_request=True,
     )
     task = await _start_input_required_task(handler, agent)
-
-    first = asyncio.create_task(
-        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    first, second = await _queue_second_answer(
+        handler, task_store, agent, task, streaming
     )
-    await agent.answer_started.wait()
-    # Wait until WORKING is applied, so the second answer finds no open
-    # input request and is queued instead of refused on arrival.
-    while True:
-        stored = await task_store.get(task.id, create_server_call_context())
-        assert stored is not None
-        if stored.status.state == TaskState.TASK_STATE_WORKING:
-            break
-        await asyncio.sleep(0)
-    second = asyncio.create_task(
-        _send_answer(handler, _answer_request(task, 'Saturday'), streaming)
-    )
-    # Let the second request reach the queue before the first turn ends.
-    for _ in range(20):
-        await asyncio.sleep(0)
 
     agent.release.set()
     await first
-    if streaming:
-        # The stream relays the first turn, then ends with the refusal.
-        with pytest.raises(UnsupportedOperationError, match='new input'):
-            await second
-    else:
-        # The blocking call returns on the first turn's input request, before
-        # its own message is refused; the refusal still keeps it from the agent.
+    # The sender is told its message was refused, whether it streams or
+    # blocks: the first turn's events are not its result.
+    with pytest.raises(UnsupportedOperationError, match='new input'):
         await second
-        for _ in range(20):
-            await asyncio.sleep(0)
     assert agent.answers == ['Friday']
     stored = await task_store.get(task.id, create_server_call_context())
     assert stored is not None
@@ -4120,4 +4100,96 @@ async def test_queued_answer_does_not_answer_the_next_input_request(
     agent.answer_started.clear()
     await _send_answer(handler, _answer_request(task, 'Sunday'), streaming)
     assert agent.answers == ['Friday', 'Sunday']
+    await handler.aclose()
+
+
+async def _queue_second_answer(
+    handler: DefaultRequestHandlerV2,
+    task_store: InMemoryTaskStore,
+    agent: _AskAgainAgent,
+    task: Task,
+    streaming: bool,
+) -> tuple[asyncio.Task, asyncio.Task]:
+    """Sends 'Friday', then queues 'Saturday' behind its turn.
+
+    'Saturday' is sent once WORKING is applied, so it finds no open input
+    request and is queued rather than refused on arrival.
+    """
+    first = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    )
+    await agent.answer_started.wait()
+    while True:
+        stored = await task_store.get(task.id, create_server_call_context())
+        assert stored is not None
+        if stored.status.state == TaskState.TASK_STATE_WORKING:
+            break
+        await asyncio.sleep(0)
+    second = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Saturday'), streaming)
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return first, second
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_several_answers_are_accepted_by_default(streaming):
+    """A2A 1.1 lets a server keep accepting messages for an interrupted task.
+
+    Without one_answer_per_input_request, both answers reach the agent.
+    """
+    agent = _AskAgainAgent(emit_working=False)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    task = await _start_input_required_task(handler, agent)
+
+    first = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    )
+    await agent.answer_started.wait()
+    second = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Saturday'), streaming)
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+    agent.release.set()
+    await first
+    await second
+    assert agent.answers == ['Friday', 'Saturday']
+    await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_blocking_send_returns_the_task_after_its_own_turn():
+    """A blocking send queued behind another turn waits for its own turn.
+
+    It must not return the task as the earlier turn left it, which would hide
+    whether its own message ran.
+    """
+    agent = _AskAgainAgent(emit_working=True)
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    task = await _start_input_required_task(handler, agent)
+    first, second = await _queue_second_answer(
+        handler, task_store, agent, task, streaming=False
+    )
+    agent.release.set()
+    await first
+
+    result = await second
+    assert agent.answers == ['Friday', 'Saturday']
+    assert isinstance(result, Task)
+    assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert result.status.message.parts[0].text == 'question 3'
     await handler.aclose()

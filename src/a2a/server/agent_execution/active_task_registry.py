@@ -37,12 +37,14 @@ class ActiveTaskRegistry:
         event_stream: TaskEventStream | None = None,
         interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
+        one_answer_per_input_request: bool = False,
     ):
         self._agent_executor = agent_executor
         self._plugins = plugins
         self._task_store = task_store
         self._push_sender = push_sender
         self._interrupted_task_timeout = interrupted_task_timeout
+        self._one_answer_per_input_request = one_answer_per_input_request
         self._event_stream = event_stream
         self._active_tasks: dict[str, ActiveTask] = {}
         self._lock = threading.RLock()
@@ -86,6 +88,9 @@ class ActiveTaskRegistry:
                     on_cleanup=self._on_active_task_cleanup,
                     event_stream=self._event_stream,
                     interrupted_task_timeout=self._interrupted_task_timeout,
+                    one_answer_per_input_request=(
+                        self._one_answer_per_input_request
+                    ),
                 )
                 self._active_tasks[task_id] = active_task
 

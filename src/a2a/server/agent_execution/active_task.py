@@ -508,6 +508,7 @@ class ActiveTask:
         on_cleanup: Callable[[ActiveTask], None] | None = None,
         event_stream: TaskEventStream | None = None,
         interrupted_task_timeout: float | None = None,
+        one_answer_per_input_request: bool = False,
     ) -> None:
         """Initializes the ActiveTask.
 
@@ -523,6 +524,12 @@ class ActiveTask:
                         published to it so other replicas can observe them.
             interrupted_task_timeout: Optional seconds after which an idle
                         interrupted task is finished; ``None`` disables it.
+            one_answer_per_input_request: Whether an input request is
+                        answered by at most one message. When set, a second
+                        message for an input request that already has an
+                        answer, or a message sent before the agent asked for
+                        the input now pending, is refused with
+                        `UnsupportedOperationError` instead of run.
         """
         # --- Core Dependencies ---
         self._agent_executor = agent_executor
@@ -536,6 +543,7 @@ class ActiveTask:
         self._on_cleanup = on_cleanup
         self._event_stream = event_stream
         self._interrupted_task_timeout = interrupted_task_timeout
+        self._one_answer_per_input_request = one_answer_per_input_request
         # Pending timer that releases a task parked in an interrupted state.
         self._idle_release_task: asyncio.Task[None] | None = None
 
@@ -569,9 +577,9 @@ class ActiveTask:
             tuple[RequestContext, uuid.UUID, contextvars.Context, int | None]
         ] = create_async_queue()
 
-        # --- Input requests (A2A 3.4.3) ---
-        # Each input request is answered by at most one message. Input
-        # requests are numbered in the order the task makes them.
+        # --- Input requests ---
+        # Used only with `one_answer_per_input_request`. Input requests are
+        # numbered in the order the task makes them.
         self._input_request_seq = 0
         # Status of the open input request, None while none is open.
         self._input_request_status: TaskStatus | None = None
@@ -612,13 +620,16 @@ class ActiveTask:
         `AgentExecutor.execute` in the context of the request that sent the
         message, not the request that started the producer.
 
-        A message sent while an input request is open answers that request.
-        The request is bound to the message here, with no await between the
-        check and the binding, so two concurrent messages cannot both answer
-        it: the second is refused.
+        With `one_answer_per_input_request`, a message sent while an input
+        request is open answers that request. The request is bound to the
+        message here, with no await between the check and the binding, so two
+        concurrent messages cannot both answer it: the second is refused.
         """
         answers: int | None = None
-        if self._input_request_status is not None:
+        if (
+            self._one_answer_per_input_request
+            and self._input_request_status is not None
+        ):
             if self._answered_input_request_seq == self._input_request_seq:
                 raise UnsupportedOperationError(
                     message=(
@@ -755,7 +766,8 @@ class ActiveTask:
 
                 try:
                     if (
-                        self._input_request_status is not None
+                        self._one_answer_per_input_request
+                        and self._input_request_status is not None
                         and answers != self._input_request_seq
                     ):
                         # The message was sent before the agent asked for
@@ -852,8 +864,13 @@ class ActiveTask:
         request: RequestContext | None = None,
         include_initial_task: bool = False,
         replace_status_update_with_task: bool = False,
+        own_request_events_only: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Creates a queue tap and yields events as they are produced.
+
+        With `own_request_events_only`, a subscriber that sends `request`
+        yields no events until that request starts: events of an earlier
+        request still running when it was queued are not its result.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -881,6 +898,7 @@ class ActiveTask:
             evict_on_full=True
         )
         request_id: uuid.UUID | None = None
+        own_request_started = request is None or not own_request_events_only
         try:
             # Inside the try: a refused request must still release the tap
             # and the reference taken above.
@@ -926,9 +944,16 @@ class ActiveTask:
                         )
                         event = updated_task
                     # Acknowledge internal lifecycle events before skipping them.
-                    if isinstance(event, _RequestStarted | _RequestCompleted):
+                    if isinstance(event, _RequestStarted):
                         tapped_queue.task_done()
+                        logger.debug(
+                            'Subscriber[%s]: Request started',
+                            self._task_id,
+                        )
+                        own_request_started |= event.request_id == request_id
+                        continue
                     if isinstance(event, _RequestCompleted):
+                        tapped_queue.task_done()
                         if (
                             request_id is not None
                             and event.request_id == request_id
@@ -940,11 +965,8 @@ class ActiveTask:
                             event.raise_if_refused()
                             return
                         continue
-                    elif isinstance(event, _RequestStarted):
-                        logger.debug(
-                            'Subscriber[%s]: Request started',
-                            self._task_id,
-                        )
+                    if not own_request_started:
+                        tapped_queue.task_done()
                         continue
                     try:
                         yield event

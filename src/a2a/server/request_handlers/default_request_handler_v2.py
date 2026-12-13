@@ -114,6 +114,16 @@ class DefaultRequestHandlerV2(RequestHandler):
     follow-up recreates it from the store. ``None`` (default) never releases;
     any other value must be greater than 0.
 
+    ``one_answer_per_input_request`` lets each ``input-required`` request be
+    answered by at most one message. A second message for an input request
+    that already has an answer, or a message sent before the agent asked for
+    the input now pending, is refused with `UnsupportedOperationError` and
+    never reaches the agent. It is off by default: A2A 1.1 lets a server keep
+    accepting messages for an interrupted task, and the agent then decides
+    whether its input request is satisfied. The check runs in the replica
+    that runs the task's messages; it does not see messages handled by
+    another replica.
+
     ``plugins`` selects the plugin manager whose hooks run for this handler.
     It defaults to the global manager (`a2a.plugins.get_global()`) at
     construction time.
@@ -142,6 +152,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         interrupted_task_timeout: float | None = None,
         plugins: PluginManager | None = None,
         validate_required_extensions: bool = False,
+        one_answer_per_input_request: bool = False,
     ) -> None:
         if (
             interrupted_task_timeout is not None
@@ -211,6 +222,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             event_stream=self._event_stream,
             interrupted_task_timeout=interrupted_task_timeout,
             plugins=self._plugins,
+            one_answer_per_input_request=one_answer_per_input_request,
         )
         self._background_tasks = set()
 
@@ -492,6 +504,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             request=request_context,
             include_initial_task=False,
             replace_status_update_with_task=True,
+            # A send queued behind another request waits for its own turn,
+            # so it cannot return the task as the earlier turn left it.
+            own_request_events_only=(
+                not params.configuration.return_immediately
+            ),
         ):
             event = raw_event
             logger.debug(
