@@ -106,6 +106,47 @@ async def test_compat_grpc_error_unmapped_stays_client_error():
     assert type(excinfo.value) is A2AClientError
 
 
+@pytest.mark.parametrize(
+    'status_bin',
+    [
+        pytest.param(
+            status_pb2.Status(
+                code=grpc.StatusCode.NOT_FOUND.value[0],
+                message='task not found',
+            ).SerializeToString(),
+            id='mismatched-code',
+        ),
+        pytest.param(
+            status_pb2.Status(
+                code=grpc.StatusCode.UNAVAILABLE.value[0],
+                message='original message',
+            ).SerializeToString(),
+            id='mismatched-message',
+        ),
+        pytest.param(b'\xff\xff\xff', id='malformed'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_compat_grpc_error_invalid_status_details_stays_client_error(
+    status_bin: bytes,
+):
+    rpc_error = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.UNAVAILABLE,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(
+            ('grpc-status-details-bin', status_bin),
+        ),
+        details='task not found',
+    )
+    transport = _transport_raising(rpc_error)
+
+    with pytest.raises(A2AClientError) as excinfo:
+        await transport.get_task(GetTaskRequest(id='t1'))
+
+    assert type(excinfo.value) is A2AClientError
+    assert excinfo.value.__cause__ is rpc_error
+
+
 @pytest.mark.asyncio
 async def test_compat_grpc_transport_send_message_response_msg_parsing():
     mock_channel = AsyncMock(spec=Channel)
