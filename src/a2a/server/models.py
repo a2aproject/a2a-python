@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 
 if TYPE_CHECKING:
+    from sqlalchemy import Table
+    from sqlalchemy.ext.asyncio import AsyncEngine
     from typing_extensions import override
 else:
 
@@ -25,6 +27,7 @@ try:
         String,
         inspect,
     )
+    from sqlalchemy.exc import IntegrityError, ProgrammingError
     from sqlalchemy.orm import (
         DeclarativeBase,
         Mapped,
@@ -298,3 +301,29 @@ class TaskVersionModel(TaskVersionMixin, Base):
     """Default task-version model with standard table name."""
 
     __tablename__ = 'task_versions'
+
+
+async def create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
+    """Creates `tables` if missing, safe when replicas start at the same time.
+
+    `Base.metadata.create_all` checks for each table and then creates it, which
+    is not atomic: on an empty database every replica sees no tables, and
+    the ones that lose the race fail with a duplicate-key (`IntegrityError`)
+    or duplicate-table (`ProgrammingError`) error. After such an error this
+    checks, in a fresh transaction, that every table now exists and
+    re-raises only if one is still missing.
+    """
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=tables)
+    except (IntegrityError, ProgrammingError):
+        async with engine.connect() as conn:
+            missing = await conn.run_sync(
+                lambda sync_conn: [
+                    t.name
+                    for t in tables
+                    if not inspect(sync_conn).has_table(t.name, schema=t.schema)
+                ]
+            )
+        if missing:
+            raise
