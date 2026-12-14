@@ -161,6 +161,8 @@ class TaskManager:
         # if it is not known to exist. Tracked separately because writes
         # mutate `_current_task` in place before saving it.
         self._persisted_state: TaskState | None = None
+        # Call context of the events applied by `_apply_unsaved`.
+        self._unsaved_context: ServerCallContext | None = None
         logger.debug(
             'TaskManager initialized with task_id: %s, context_id: %s',
             task_id,
@@ -271,21 +273,7 @@ class TaskManager:
         # accepts it. If the save raises, the cached task still matches the
         # store, so the failure path does not take an unsaved terminal state
         # for a saved one, and `prev` is the task as last read.
-        task = Task()
-        task.CopyFrom(await self.ensure_task(event))
-
-        if isinstance(event, TaskStatusUpdateEvent):
-            logger.debug(
-                'Updating task %s status to: %s', task.id, event.status.state
-            )
-            if task.status.HasField('message'):
-                task.history.append(task.status.message)
-            if event.metadata:
-                task.metadata.MergeFrom(event.metadata)
-            task.status.CopyFrom(event.status)
-        else:
-            logger.debug('Appending artifact to task %s', task.id)
-            append_artifact_to_task(task, event)
+        task = self._applied_copy(await self.ensure_task(event), event)
 
         self._pending_event = event
         try:
@@ -293,6 +281,61 @@ class TaskManager:
         finally:
             self._pending_event = None
         return task
+
+    def _applied_copy(
+        self, task: Task, event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+    ) -> Task:
+        updated = Task()
+        updated.CopyFrom(task)
+        if isinstance(event, TaskStatusUpdateEvent):
+            logger.debug(
+                'Updating task %s status to: %s',
+                updated.id,
+                event.status.state,
+            )
+            if updated.status.HasField('message'):
+                updated.history.append(updated.status.message)
+            if event.metadata:
+                updated.metadata.MergeFrom(event.metadata)
+            updated.status.CopyFrom(event.status)
+        else:
+            logger.debug('Appending artifact to task %s', updated.id)
+            append_artifact_to_task(updated, event)
+        return updated
+
+    def _apply_unsaved(
+        self,
+        task: Task,
+        event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
+    ) -> Task:
+        """Applies `event` to the cached `task` without writing to the store.
+
+        The caller owns the write: it must call `_save_current` before any
+        other write or `invalidate()`.
+        """
+        if self.task_id != event.task_id:
+            raise InvalidParamsError(
+                message=f"Task in event doesn't match TaskManager {self.task_id} : {event.task_id}"
+            )
+        self._current_task = self._applied_copy(task, event)
+        # Written under the request that applied it, not whichever context
+        # the manager holds when the write runs.
+        self._unsaved_context = self._call_context
+        return self._current_task
+
+    async def _save_current(self) -> None:
+        """Writes the cached task, as left by `_apply_unsaved`, to the store."""
+        task = self._current_task
+        if task is None:
+            return
+        self._current_version = await self._versioned_store.save(
+            task,
+            event=None,
+            prev=None,
+            prev_version=self._current_version,
+            context=self._unsaved_context or self._call_context,
+        )
+        self._persisted_state = task.status.state
 
     async def ensure_task_id(self, task_id: str, context_id: str) -> Task:
         """Ensures a Task object exists in memory, loading from store or creating new if needed.
