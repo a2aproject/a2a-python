@@ -11,6 +11,7 @@ from a2a.helpers import (
     get_text_parts,
     get_url_parts,
     new_artifact,
+    new_client_artifact_update,
     new_data_artifact,
     new_data_artifact_update_event,
     new_data_message,
@@ -401,6 +402,19 @@ def test_new_text_artifact_update_event() -> None:
     assert event.artifact.parts[0].text == 'content'
     assert event.append is True
     assert event.last_chunk is True
+
+
+def test_new_client_artifact_update() -> None:
+    artifact = new_text_artifact(name='n', text='hi', artifact_id='a1')
+    artifact.role = Role.ROLE_AGENT
+    event = new_client_artifact_update(
+        artifact, task_id='t1', context_id='c1', append=True
+    )
+    assert event.task_id == 't1'
+    assert event.context_id == 'c1'
+    assert event.append is True
+    assert event.artifact.role == Role.ROLE_USER
+    assert event.generation == 0
 
 
 def test_new_text_artifact_update_event_with_id() -> None:
