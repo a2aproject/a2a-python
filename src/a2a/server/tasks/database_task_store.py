@@ -366,7 +366,7 @@ class DatabaseTaskStore(TaskStore):
             return updated, literal(0)
 
         # ProtoJSON uses 0, 3, 6 or 9 fractional digits. Only the last
-        # form (YYYY-MM-DDTHH:MM:SS.fffffffffZ) has a nonzero remainder.
+        # form (2026-01-01T00:00:00.123456001Z) has a nonzero remainder.
         stamp = self.task_model.status['timestamp'].as_string()
         remainder = case(
             (

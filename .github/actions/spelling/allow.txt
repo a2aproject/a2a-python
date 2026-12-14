@@ -59,6 +59,7 @@ FastAPI
 fernet
 fetchrow
 fetchval
+fsp
 GBP
 genai
 getkwargs
