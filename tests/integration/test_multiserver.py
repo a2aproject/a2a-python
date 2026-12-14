@@ -887,10 +887,14 @@ async def test_live_input_on_another_replica_reaches_the_running_turn(
         )
         assert (await remote.until(lambda e: True)).HasField('task')
         await remote.until(_status(TaskState.TASK_STATE_WORKING))
+        # A 1.0 client: TaskMessageUpdateEvent is not sent to it.
         plain = asyncio.create_task(
             _events(
                 cluster.replica_b.on_subscribe_to_task(
-                    SubscribeToTaskRequest(id=task_id), ctx
+                    SubscribeToTaskRequest(id=task_id),
+                    ServerCallContext(
+                        user=SampleUser('test_user'), protocol_version='1.0'
+                    ),
                 )
             )
         )
@@ -1482,142 +1486,6 @@ async def test_live_if_generation_match_across_replicas(dsn: str) -> None:
         for call in (remote, owner):
             if call is not None:
                 await call.close()
-        await cluster.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-@pytest.mark.parametrize('protocol_version', ['1.0', '1.1'])
-async def test_ordinary_streams_never_deliver_message_update_or_error_across_replicas(
-    dsn: str, use_work_queue: bool, protocol_version: str
-) -> None:
-    """SendStreamingMessage and SubscribeToTask never emit messageUpdate or StreamError
-    on owner or remote replicas, with or without a shared work queue."""
-    from a2a.types.a2a_pb2 import StreamError, Task
-
-    agent_a, agent_b = ReadingAgent(), ReadingAgent()
-    cluster = Cluster(
-        dsn,
-        agent_a,
-        agent_b,
-        use_work_queue=use_work_queue,
-        live_input=True,
-    )
-    await cluster.start()
-    ctx = make_context()
-    ctx.protocol_version = protocol_version
-    owner_live = None
-    try:
-        send_stream_a: list = []
-        send_started = asyncio.Event()
-
-        async def _consume_send_a() -> None:
-            async for ev in cluster.replica_a.on_message_send_stream(
-                build_send_request('read', message_id='m1'), ctx
-            ):
-                send_stream_a.append(ev)
-                send_started.set()
-
-        send_task_a = asyncio.create_task(_consume_send_a())
-        await asyncio.wait_for(send_started.wait(), 15)
-        await asyncio.wait_for(agent_a.reading.wait(), 15)
-        assert isinstance(send_stream_a[0], Task)
-        task_id = send_stream_a[0].id
-
-        sub_a_events: list = []
-        sub_a_ready = asyncio.Event()
-        sub_a_input_required = asyncio.Event()
-        sub_b_events: list = []
-        sub_b_ready = asyncio.Event()
-
-        async def _consume_sub(
-            handler,  # noqa: ANN001
-            dest: list,
-            ready: asyncio.Event,
-            on_input_required: asyncio.Event | None = None,
-        ) -> None:
-            async for ev in handler.on_subscribe_to_task(
-                SubscribeToTaskRequest(id=task_id), ctx
-            ):
-                dest.append(ev)
-                ready.set()
-                if (
-                    on_input_required is not None
-                    and getattr(ev, 'status', None) is not None
-                    and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-                ):
-                    on_input_required.set()
-
-        sub_task_a = asyncio.create_task(
-            _consume_sub(
-                cluster.replica_a,
-                sub_a_events,
-                sub_a_ready,
-                sub_a_input_required,
-            )
-        )
-        sub_task_b = asyncio.create_task(
-            _consume_sub(cluster.replica_b, sub_b_events, sub_b_ready)
-        )
-        await asyncio.wait_for(sub_a_ready.wait(), 15)
-        await asyncio.wait_for(sub_b_ready.wait(), 15)
-
-        owner_live = LiveCall(
-            cluster.replica_a,
-            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
-            ctx,
-        )
-        await owner_live.until(lambda _e: True)
-        owner_live.send(SendMessageRequest())
-        await owner_live.until(lambda e: e.HasField('error'))
-        owner_live.send(build_send_request('note', message_id='m-note'))
-        await owner_live.until(_update('note'))
-        owner_live.send(build_send_request('done', message_id='m-done'))
-        await owner_live.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
-
-        await asyncio.wait_for(
-            asyncio.gather(
-                send_task_a, sub_task_b, sub_a_input_required.wait()
-            ),
-            15,
-        )
-
-        # Follow-up SendStreamingMessage on replica B (forwarded to A when
-        # use_work_queue=True because owner_live holds ownership on A).
-        if not use_work_queue:
-            sub_task_a.cancel()
-            await asyncio.gather(sub_task_a, return_exceptions=True)
-            await owner_live.close()
-            owner_live = None
-        send_stream_b = await asyncio.wait_for(
-            _events(
-                cluster.replica_b.on_message_send_stream(
-                    build_send_request(
-                        'finish', task_id=task_id, message_id='m-fin'
-                    ),
-                    ctx,
-                )
-            ),
-            15,
-        )
-        if use_work_queue:
-            await asyncio.wait_for(sub_task_a, 15)
-
-        for stream_events in (
-            send_stream_a,
-            sub_a_events,
-            sub_b_events,
-            send_stream_b,
-        ):
-            assert stream_events
-            assert not any(
-                isinstance(e, TaskMessageUpdateEvent | StreamError)
-                for e in stream_events
-            )
-        assert send_stream_b[-1].status.state == TaskState.TASK_STATE_COMPLETED
-    finally:
-        if owner_live is not None:
-            await owner_live.close()
         await cluster.aclose()
 
 
