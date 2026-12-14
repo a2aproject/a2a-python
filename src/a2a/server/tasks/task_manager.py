@@ -141,7 +141,7 @@ def append_artifact_to_task(
         InvalidAgentResponseError: If the agent updates a client artifact while
             collaboration is disabled, or appends to a nonexistent artifact.
         InvalidParamsError: If a client updates an agent artifact while
-            collaboration is disabled.
+            collaboration is disabled, or appends to a nonexistent artifact.
     """
     new_artifact_data: Artifact = event.artifact
     artifact_id: str = new_artifact_data.artifact_id
@@ -212,13 +212,16 @@ def append_artifact_to_task(
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
         #   "append — If true, the content of this artifact should be
         #    appended to a previously sent artifact."
-        # append=True with no prior artifact of this ID is an agent
-        # protocol violation (#1038).
-        raise InvalidAgentResponseError(
+        message = (
             f'append=True for nonexistent artifact_id={artifact_id!r} '
             f'in task {task.id!r}. The artifact must be created (append=False) '
             f'before appending parts to it.'
         )
+        if sender_role == Role.ROLE_USER:
+            raise InvalidParamsError(message=message)
+        # append=True with no prior artifact of this ID is an agent
+        # protocol violation (#1038).
+        raise InvalidAgentResponseError(message)
 
 
 class TaskManager:
@@ -362,7 +365,10 @@ class TaskManager:
         return None
 
     async def save_task_event(
-        self, event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+        self,
+        event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
+        *,
+        sender_role: Role = Role.ROLE_AGENT,
     ) -> Task | None:
         """Processes a task-related event (Task, Status, Artifact) and saves the updated task state.
 
@@ -370,6 +376,8 @@ class TaskManager:
 
         Args:
             event: The task-related event (`Task`, `TaskStatusUpdateEvent`, or `TaskArtifactUpdateEvent`).
+            sender_role: Who sent a `TaskArtifactUpdateEvent`: `ROLE_AGENT`
+                for the agent, `ROLE_USER` for a client-written artifact.
 
         Returns:
             The updated `Task` object after processing the event.
@@ -442,6 +450,7 @@ class TaskManager:
             append_artifact_to_task(
                 task,
                 event,
+                sender_role=sender_role,
                 allow_collaboration=self._allow_artifact_collaboration,
             )
         task.updated_at.CopyFrom(ts)

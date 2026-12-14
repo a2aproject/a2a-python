@@ -16,6 +16,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageConfiguration,
     SendMessageRequest,
     Task,
+    TaskArtifactUpdateEvent,
 )
 from a2a.utils.errors import InvalidParamsError
 
@@ -70,8 +71,9 @@ class RequestContext:
         )
         self._inputs = TaskInputs(closed=True)
         # If the task id and context id were provided, make sure they
-        # match the request. Otherwise, create them
-        if self._params:
+        # match the request. Otherwise, create them. A request with only
+        # artifact updates has no message to write them to.
+        if self._params and self._params.HasField('message'):
             if task_id:
                 self._params.message.task_id = task_id
                 if task and task.id != task_id:
@@ -96,10 +98,10 @@ class RequestContext:
             joined by the specified delimiter. Returns an empty string if no
             user message is present or if it contains no text parts.
         """
-        if not self._params:
+        if self.message is None:
             return ''
 
-        return get_message_text(self._params.message, delimiter)
+        return get_message_text(self.message, delimiter)
 
     def attach_related_task(self, task: Task) -> None:
         """Attaches a related task to the context.
@@ -114,8 +116,23 @@ class RequestContext:
 
     @property
     def message(self) -> Message | None:
-        """The incoming `Message` object from the request, if available."""
-        return self._params.message if self._params else None
+        """The incoming `Message` object from the request, if available.
+
+        `None` for a request that carries only `artifact_updates`.
+        """
+        if self._params is None or not self._params.HasField('message'):
+            return None
+        return self._params.message
+
+    @property
+    def artifact_updates(self) -> list[TaskArtifactUpdateEvent]:
+        """Client-written artifact updates sent with the request.
+
+        They are saved to the task before the turn starts.
+        """
+        if self._params is None:
+            return []
+        return list(self._params.artifact_updates)
 
     @property
     def inputs(self) -> TaskInputs:
