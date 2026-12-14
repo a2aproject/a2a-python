@@ -509,3 +509,29 @@ def test_append_artifact_to_task():
         match='append=True for nonexistent artifact_id',
     ):
         append_artifact_to_task(task, append_event_5)
+
+
+def test_append_artifact_to_task_role() -> None:
+    task = create_minimal_task()
+    agent_event = TaskArtifactUpdateEvent(
+        artifact=Artifact(artifact_id='a', parts=[Part(text='x')])
+    )
+    append_artifact_to_task(task, agent_event)
+    assert task.artifacts[0].role == Role.ROLE_AGENT
+
+    # A client replacement keeps the role the artifact was created with.
+    client_event = TaskArtifactUpdateEvent(
+        artifact=Artifact(artifact_id='a', parts=[Part(text='y')])
+    )
+    append_artifact_to_task(task, client_event, sender_role=Role.ROLE_USER)
+    assert task.artifacts[0].role == Role.ROLE_AGENT
+    assert client_event.artifact.role == Role.ROLE_AGENT
+    assert task.artifacts[0].parts[0].text == 'y'
+
+    with pytest.raises(InvalidParamsError, match='collaboration is disabled'):
+        append_artifact_to_task(
+            task,
+            client_event,
+            sender_role=Role.ROLE_USER,
+            allow_collaboration=False,
+        )
