@@ -17,6 +17,7 @@ from a2a.server.tasks.task_manager import TaskManager
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
+    Part,
     Task,
     TaskState,
     TaskStatus,
@@ -1139,7 +1140,10 @@ class TestActiveTask:
         await asyncio.wait_for(asyncio.shield(producer), timeout=2)
 
         reader.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        # The subscriber's own request never ran, so it may be told so.
+        with contextlib.suppress(
+            asyncio.CancelledError, UnsupportedOperationError
+        ):
             await reader
         hang.set()
         await active_task.aclose()
@@ -1549,3 +1553,38 @@ async def test_active_task_start_setup_failure_closes_event_queues(
     assert active_task.is_finished
     assert active_task._event_queue_agent._dispatcher_task.done()
     assert active_task._event_queue_subscribers._dispatcher_task.done()
+
+
+@pytest.mark.asyncio
+async def test_repeated_input_required_status_keeps_the_open_input_request():
+    """An agent re-emitting the open input request does not open a new one.
+
+    The message bound to the open request therefore still answers it.
+    """
+    active_task = ActiveTask(
+        agent_executor=Mock(),
+        task_id='test-task-id',
+        task_manager=Mock(),
+        push_sender=Mock(),
+        one_answer_per_input_request=True,
+    )
+    question = TaskStatus(
+        state=TaskState.TASK_STATE_INPUT_REQUIRED,
+        message=Message(message_id='q1', parts=[Part(text='which day?')]),
+    )
+    active_task._track_input_request(question)
+    await active_task.enqueue_request(Mock(spec=RequestContext))
+    *_, answers = active_task._request_queue.get_nowait()
+
+    repeated = TaskStatus()
+    repeated.CopyFrom(question)
+    active_task._track_input_request(repeated)
+    assert active_task._input_request_seq == answers
+
+    active_task._track_input_request(
+        TaskStatus(
+            state=TaskState.TASK_STATE_INPUT_REQUIRED,
+            message=Message(message_id='q2', parts=[Part(text='what time?')]),
+        )
+    )
+    assert active_task._input_request_seq == answers + 1

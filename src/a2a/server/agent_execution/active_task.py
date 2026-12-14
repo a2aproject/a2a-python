@@ -101,8 +101,23 @@ class _RequestStarted:
 
 
 class _RequestCompleted:
-    def __init__(self, request_id: uuid.UUID):
+    def __init__(
+        self,
+        request_id: uuid.UUID,
+        error: Exception | None = None,
+        answered: int | None = None,
+    ) -> None:
         self.request_id = request_id
+        # Set when the request was refused without running the agent; only
+        # the request's own subscriber raises it.
+        self.error = error
+        # Number of the input request the request's message answered, if any.
+        self.answered = answered
+
+    def raise_if_refused(self) -> None:
+        """Raises the error the request was refused with, if any."""
+        if self.error is not None:
+            raise self.error
 
 
 class EventConsumer:
@@ -241,6 +256,7 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
+            self.active_task._end_answer_turn(event.answered)
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -392,6 +408,7 @@ class EventConsumer:
         | TaskArtifactUpdateEvent
         | PushNotificationEvent,
     ) -> None:
+        self.active_task._track_input_request(updated_task.status)
         is_terminal = updated_task.status.state in TERMINAL_TASK_STATES
 
         if is_terminal:
@@ -497,6 +514,7 @@ class ActiveTask:
         on_cleanup: Callable[[ActiveTask], None] | None = None,
         event_stream: TaskEventStream | None = None,
         interrupted_task_timeout: float | None = None,
+        one_answer_per_input_request: bool = False,
     ) -> None:
         """Initializes the ActiveTask.
 
@@ -512,6 +530,12 @@ class ActiveTask:
                         published to it so other replicas can observe them.
             interrupted_task_timeout: Optional seconds after which an idle
                         interrupted task is finished; ``None`` disables it.
+            one_answer_per_input_request: Whether an input request is
+                        answered by at most one message. When set, a second
+                        message for an input request that already has an
+                        answer, or a message sent before the agent asked for
+                        the input now pending, is refused with
+                        `UnsupportedOperationError` instead of run.
         """
         # --- Core Dependencies ---
         self._agent_executor = agent_executor
@@ -525,6 +549,7 @@ class ActiveTask:
         self._on_cleanup = on_cleanup
         self._event_stream = event_stream
         self._interrupted_task_timeout = interrupted_task_timeout
+        self._one_answer_per_input_request = one_answer_per_input_request
         # Pending timer that releases a task parked in an interrupted state.
         self._idle_release_task: asyncio.Task[None] | None = None
 
@@ -553,10 +578,26 @@ class ActiveTask:
         # Protected by `_lock`.
         self._reference_count = 0
 
-        # Queue for incoming requests
+        # Queue for incoming requests, each with the input request it answers.
         self._request_queue: AsyncQueue[
-            tuple[RequestContext, uuid.UUID, contextvars.Context]
+            tuple[RequestContext, uuid.UUID, contextvars.Context, int | None]
         ] = create_async_queue()
+
+        # --- Input requests ---
+        # Used only with `one_answer_per_input_request`. Input requests are
+        # numbered in the order the task makes them.
+        self._input_request_seq = 0
+        # Status of the open input request, None while none is open.
+        self._input_request_status: TaskStatus | None = None
+        # Number of the last input request a message was queued to answer.
+        self._answered_input_request_seq = 0
+        # Number of the input request whose answer's turn is running, until
+        # that turn reports an input request of its own.
+        self._answer_in_turn: int | None = None
+        # State of the last status applied, None until the task has one.
+        self._last_state: TaskState.ValueType | None = None
+        # Request the producer was handling when it failed, if it did.
+        self._failed_request_id: uuid.UUID | None = None
 
     @property
     def task_id(self) -> str:
@@ -568,6 +609,107 @@ class ActiveTask:
         """Whether the task's active lifecycle has ended."""
         return self._is_finished.is_set()
 
+    def _track_input_request(self, status: TaskStatus) -> None:
+        """Records whether `status` opens a new input request.
+
+        A status that is not input-required closes the open request. An
+        input-required status equal to the open request's (e.g. the agent
+        re-emitting the current task) does not open a new one, unless the
+        open request's answer is being run: the agent then still waits for
+        input after that answer, so it waits for another one.
+        """
+        self._last_state = status.state
+        if status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
+            self._input_request_status = None
+            self._answer_in_turn = None
+            return
+        if (
+            status != self._input_request_status
+            or self._answer_in_turn == self._input_request_seq
+        ):
+            self._input_request_seq += 1
+            self._input_request_status = TaskStatus()
+            self._input_request_status.CopyFrom(status)
+            self._answer_in_turn = None
+
+    def _refusal_at_turn(
+        self, answers: int | None
+    ) -> UnsupportedOperationError | None:
+        """Returns why a queued message must not run now, or None.
+
+        A message queued behind a turn that finished the task must not run
+        against the finished task. The consumer marks the task finished when
+        it applies the terminal state, before it lets the next turn start. (A
+        task finished by another replica is handled before this, by ending the
+        producer.) With `one_answer_per_input_request`, neither may a message
+        sent before the agent asked for the input it now waits for.
+        """
+        if self._is_finished.is_set():
+            return UnsupportedOperationError(
+                message=(
+                    f'Task {self._task_id} finished before this message was '
+                    'processed'
+                )
+            )
+        if (
+            self._one_answer_per_input_request
+            and self._input_request_status is not None
+            and answers != self._input_request_seq
+        ):
+            return UnsupportedOperationError(
+                message=(
+                    f'Task {self._task_id} asked for new input after this '
+                    'message was sent; send it again to answer'
+                )
+            )
+        return None
+
+    def _end_answer_turn(self, answered: int | None) -> None:
+        """Reopens an input request its answer's turn left open.
+
+        The turn that ran an answer may end with the task still waiting for
+        the same input without reporting it again, e.g. when the agent emits
+        nothing. That request has had its answer, so the task is now waiting
+        for another one: count it as a new input request, or every later
+        message would be refused as a second answer.
+        """
+        self._answer_in_turn = None
+        if (
+            answered is not None
+            and self._input_request_status is not None
+            and answered == self._input_request_seq
+        ):
+            self._input_request_seq += 1
+
+    def _failed_other_request(
+        self, request_id: uuid.UUID | None, *, own_request_started: bool
+    ) -> bool:
+        """Whether a failure belongs to a request other than `request_id`.
+
+        The producer records the request it failed on. A failure it did not
+        record, such as the consumer rejecting an event, belongs to the turn
+        that is running, which is this request's only once it has started.
+        """
+        if request_id is None:
+            return False
+        if self._failed_request_id is not None:
+            return self._failed_request_id != request_id
+        return not own_request_started
+
+    def _raise_if_dropped(self, *, taken_up: bool) -> None:
+        """Refuses a request the task finished before taking up.
+
+        Finishing the task drops the requests still queued, so their senders
+        are told rather than left to end as if their message had run.
+        """
+        if not taken_up and self._is_finished.is_set():
+            raise UnsupportedOperationError(
+                message=(
+                    f'Task {self._task_id} finished before this message was '
+                    'processed'
+                )
+            )
+
     async def enqueue_request(
         self, request_context: RequestContext
     ) -> uuid.UUID:
@@ -576,10 +718,44 @@ class ActiveTask:
         The caller's contextvars are captured so the producer runs
         `AgentExecutor.execute` in the context of the request that sent the
         message, not the request that started the producer.
+
+        With `one_answer_per_input_request`, a message sent while an input
+        request is open answers that request. The request is bound to the
+        message here, with no await between the check and the binding, so two
+        concurrent messages cannot both answer it: the second is refused. A
+        message to a task that is neither waiting for input nor for auth is
+        refused here too, so even a caller that does not wait for its turn
+        learns that it will not run.
         """
+        answers: int | None = None
+        if (
+            self._one_answer_per_input_request
+            and self._input_request_status is None
+            and self._last_state is not None
+            and self._last_state != TaskState.TASK_STATE_AUTH_REQUIRED
+        ):
+            raise UnsupportedOperationError(
+                message=(
+                    f'Task {self._task_id} has no input request open for '
+                    'this message to answer'
+                )
+            )
+        if (
+            self._one_answer_per_input_request
+            and self._input_request_status is not None
+        ):
+            if self._answered_input_request_seq == self._input_request_seq:
+                raise UnsupportedOperationError(
+                    message=(
+                        f'The input request of task {self._task_id} was '
+                        'already answered by another message'
+                    )
+                )
+            self._answered_input_request_seq = self._input_request_seq
+            answers = self._input_request_seq
         request_id = uuid.uuid4()
         await self._request_queue.put(
-            (request_context, request_id, contextvars.copy_context())
+            (request_context, request_id, contextvars.copy_context(), answers)
         )
         return request_id
 
@@ -624,6 +800,7 @@ class ActiveTask:
 
                 if task:
                     self._task_created.set()
+                    self._track_input_request(task.status)
                     if task.status.state in TERMINAL_TASK_STATES:
                         raise UnsupportedOperationError(
                             message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
@@ -667,12 +844,14 @@ class ActiveTask:
         Runs as a detached asyncio.Task. Safe to cancel.
         """
         logger.debug('Producer[%s]: Started', self._task_id)
+        request_id: uuid.UUID | None = None
         try:
             while True:
                 (
                     request_context,
                     request_id,
                     sender_context,
+                    answers,
                 ) = await self._request_queue.get()
                 await self._request_lock.acquire()
                 # TODO: Should we create task manager every time?
@@ -701,6 +880,16 @@ class ActiveTask:
                 )
 
                 try:
+                    refusal = self._refusal_at_turn(answers)
+                    if refusal is not None:
+                        await self._event_queue_agent.enqueue_event(
+                            cast(
+                                'Event',
+                                _RequestCompleted(request_id, error=refusal),
+                            )
+                        )
+                        continue
+                    self._answer_in_turn = answers
                     await self._event_queue_agent.enqueue_event(
                         cast(
                             'Event',
@@ -719,7 +908,10 @@ class ActiveTask:
                         self._task_id,
                     )
                     await self._event_queue_agent.enqueue_event(
-                        cast('Event', _RequestCompleted(request_id))
+                        cast(
+                            'Event',
+                            _RequestCompleted(request_id, answered=answers),
+                        )
                     )
                 finally:
                     self._request_queue.task_done()
@@ -734,6 +926,9 @@ class ActiveTask:
                 'Producer[%s]: Execution failed',
                 self._task_id,
             )
+            # Only the request that failed raises the error; the senders of
+            # requests still queued are refused instead.
+            self._failed_request_id = request_id
             # The consumer writes FAILED: writing here would race its save of
             # an event the executor enqueued just before raising.
             await self._event_queue_agent.enqueue_event(cast('Event', e))
@@ -771,14 +966,19 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
         include_initial_task: bool = False,
         replace_status_update_with_task: bool = False,
+        own_request_events_only: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Creates a queue tap and yields events as they are produced.
+
+        With `own_request_events_only`, a subscriber that sends `request`
+        yields no events until that request starts: events of an earlier
+        request still running when it was queued are not its result.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -805,9 +1005,17 @@ class ActiveTask:
         tapped_queue = await self._event_queue_subscribers.tap(
             evict_on_full=True
         )
-        request_id = await self.enqueue_request(request) if request else None
-
+        request_id: uuid.UUID | None = None
+        own_request_started = request is None or not own_request_events_only
+        # Whether the producer took up this subscriber's request, if any.
+        request_taken_up = request is None
         try:
+            # Inside the try: a refused request must still release the tap
+            # and the reference taken above.
+            request_id = (
+                await self.enqueue_request(request) if request else None
+            )
+
             if include_initial_task:
                 logger.debug(
                     'Subscribe[%s]: Including initial task',
@@ -828,12 +1036,22 @@ class ActiveTask:
                         updated_task,
                     )
                     if isinstance(event, BaseException):
+                        tapped_queue.task_done()
+                        if (
+                            own_request_events_only
+                            and self._failed_other_request(
+                                request_id,
+                                own_request_started=own_request_started,
+                            )
+                        ):
+                            # Another request's failure is not this one's
+                            # result: it ends with the refusal below.
+                            continue
                         logger.debug(
                             'Subscriber[%s]: Raising exception: %s',
                             self._task_id,
                             event,
                         )
-                        tapped_queue.task_done()
                         raise event
 
                     if replace_status_update_with_task and isinstance(
@@ -846,9 +1064,18 @@ class ActiveTask:
                         )
                         event = updated_task
                     # Acknowledge internal lifecycle events before skipping them.
-                    if isinstance(event, _RequestStarted | _RequestCompleted):
+                    if isinstance(event, _RequestStarted):
                         tapped_queue.task_done()
+                        logger.debug(
+                            'Subscriber[%s]: Request started',
+                            self._task_id,
+                        )
+                        is_own = event.request_id == request_id
+                        request_taken_up |= is_own
+                        own_request_started |= is_own
+                        continue
                     if isinstance(event, _RequestCompleted):
+                        tapped_queue.task_done()
                         if (
                             request_id is not None
                             and event.request_id == request_id
@@ -857,13 +1084,11 @@ class ActiveTask:
                                 'Subscriber[%s]: Request completed',
                                 self._task_id,
                             )
+                            event.raise_if_refused()
                             return
                         continue
-                    elif isinstance(event, _RequestStarted):
-                        logger.debug(
-                            'Subscriber[%s]: Request started',
-                            self._task_id,
-                        )
+                    if not own_request_started:
+                        tapped_queue.task_done()
                         continue
                     try:
                         yield event
@@ -871,6 +1096,7 @@ class ActiveTask:
                         tapped_queue.task_done()
                 except QueueShutDown:
                     break
+            self._raise_if_dropped(taken_up=request_taken_up)
         finally:
             logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
             await tapped_queue.close(immediate=True)
