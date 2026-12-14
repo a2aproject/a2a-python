@@ -33,7 +33,7 @@ Data Flow and Event Handling:
      subscription that yields events and automatically finishes once the request is completed.
 
 4. Push sender (`ActiveTask._run_push_sender`):
-   - Delivers the events the consumer puts into `ActiveTask._push_queue`, one at a time and in order,
+   - Delivers the events the consumer and its writer put into `ActiveTask._push_queue`, one at a time and in order,
      so a slow webhook delays neither the subscribers nor the caller.
 """
 
@@ -66,7 +66,10 @@ from a2a.server.cluster.event_stream import (
     VersionedEvent,
     _stream_accepts_context,
 )
-from a2a.server.cluster.task_store import ConcurrentTaskModificationError
+from a2a.server.cluster.task_store import (
+    ConcurrentTaskModificationError,
+    LegacyTaskStoreAdapter,
+)
 from a2a.server.events.event_queue import DEFAULT_MAX_QUEUE_SIZE
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
@@ -100,6 +103,9 @@ from a2a.utils.errors import (
 
 logger = logging.getLogger(__name__)
 
+# How long a cancelled consumer waits for the write already behind it.
+_FINAL_SAVE_TIMEOUT_S = 5.0
+
 
 class _RequestStarted:
     def __init__(self, request_id: uuid.UUID, request_context: RequestContext):
@@ -117,6 +123,27 @@ class EventConsumer:
 
     def __init__(self, active_task: ActiveTask) -> None:
         self.active_task = active_task
+        task_manager = active_task._task_manager
+        # WORKING status and artifact updates reach subscribers first and are
+        # written behind them, coalesced to the latest snapshot. Not for
+        # versioned stores, whose saves also feed the cross-replica event
+        # log, nor when plugins observe every task write.
+        self._coalesce_saves = (
+            isinstance(
+                getattr(task_manager, '_versioned_store', None),
+                LegacyTaskStoreAdapter,
+            )
+            and active_task._event_stream is None
+            and task_manager._plugins is None
+        )
+        self._save_pending = False
+        self._save_error: Exception | None = None
+        self._writer: asyncio.Task[None] | None = None
+        # Push notifications for events saved behind, queued once their save
+        # lands.
+        self._pending_pushes: list[PushNotificationEvent] = []
+        self._saved_behind: Event | None = None
+
         self.task_mode: bool | None = None
         self.message_to_save: Message | None = None
         # Set when the producer failed, so a request that failed before any
@@ -161,23 +188,147 @@ class EventConsumer:
                 'Consumer[%s]: Event queue shut down',
                 self.active_task._task_id,
             )
-        except Exception as e:
-            logger.exception('Consumer[%s]: Failed', self.active_task._task_id)
-
-            error: Exception = e
-            if isinstance(e, ConcurrentTaskModificationError):
-                # Other writers kept advancing the task; report a protocol error.
-                error = InternalError(message=str(e))
-
-            updated_task = None
             try:
-                updated_task = await self._write_failed_status()
-            finally:
-                # Subscribers must always hear about the failure, or the
-                # request waiting on them never returns.
-                await self._enqueue_to_subscribers(
-                    cast('Event', error), updated_task
+                # Pending writes land before the task counts as finished.
+                await self._drain_saves()
+            except Exception:
+                # No event is in hand and subscribers are gone: record only.
+                logger.exception(
+                    'Consumer[%s]: Failed', self.active_task._task_id
                 )
+                try:
+                    await self._write_failed_status()
+                except Exception:
+                    logger.exception(
+                        'Consumer[%s]: Could not record the failure',
+                        self.active_task._task_id,
+                    )
+        except Exception as e:  # noqa: BLE001
+            await self._handle_failure(e)
+        finally:
+            await self._finish_writer()
+
+    async def _finish_writer(self) -> None:
+        # Only still running when the consumer itself was cancelled: let the
+        # write of what subscribers already saw land, within a bound.
+        writer = self._writer
+        if writer is None or writer.done():
+            return
+        if self.active_task._push_queue is not None:
+            # Wakes a writer that is waiting for room in the queue.
+            self.active_task._push_queue.shutdown()
+        try:
+            await asyncio.wait([writer], timeout=_FINAL_SAVE_TIMEOUT_S)
+        finally:
+            if not writer.done():
+                logger.warning(
+                    'Consumer[%s]: Dropping a pending task write',
+                    self.active_task._task_id,
+                )
+                writer.cancel()
+        if self._save_error is not None:
+            logger.error(
+                'Consumer[%s]: Pending task write failed',
+                self.active_task._task_id,
+                exc_info=self._save_error,
+            )
+
+    async def _handle_failure(self, e: Exception) -> None:
+        logger.error(
+            'Consumer[%s]: Failed', self.active_task._task_id, exc_info=e
+        )
+
+        error: Exception = e
+        if isinstance(e, ConcurrentTaskModificationError):
+            # Other writers kept advancing the task; report a protocol error.
+            error = InternalError(message=str(e))
+
+        updated_task = None
+        try:
+            updated_task = await self._write_failed_status()
+        finally:
+            # Subscribers must always hear about the failure, or the
+            # request waiting on them never returns.
+            await self._enqueue_to_subscribers(
+                cast('Event', error), updated_task
+            )
+
+    def _save_behind(self) -> None:
+        """Schedules a write of the cached task behind subscriber delivery."""
+        self._save_pending = True
+        if self._writer is None or self._writer.done():
+            self._writer = asyncio.create_task(
+                self._write_pending(),
+                name=f'task-writer:{self.active_task._task_id}',
+            )
+
+    async def _write_pending(self) -> None:
+        # One write in flight at a time; events applied meanwhile share the
+        # next write.
+        push_queue = self.active_task._push_queue
+        pushes: list[PushNotificationEvent] = []
+        while self._save_due() or pushes:
+            if self._save_due():
+                self._save_pending = False
+                covered, self._pending_pushes = self._pending_pushes, []
+                try:
+                    await self.active_task._task_manager._save_current()
+                    pushes += covered
+                except Exception as e:  # noqa: BLE001
+                    # Raised by the consumer at its next event or flush.
+                    self._save_error = e
+            # A full push queue must not hold back the save of a newer
+            # snapshot.
+            while pushes and not (
+                self._save_due()
+                and push_queue is not None
+                and push_queue.full()
+            ):
+                # After teardown nothing delivers notifications.
+                with contextlib.suppress(QueueShutDown):
+                    await self._queue_push(pushes.pop(0))
+
+    def _save_due(self) -> bool:
+        return self._save_pending and self._save_error is None
+
+    async def wait_for_pending_write(self) -> None:
+        """Waits, within a bound, for the write behind delivered events."""
+        writer = self._writer
+        if writer is None or writer.done():
+            return
+        # asyncio.wait leaves the writer running if this waiter is cancelled.
+        _done, pending = await asyncio.wait(
+            [writer], timeout=_FINAL_SAVE_TIMEOUT_S
+        )
+        if pending:
+            logger.warning(
+                'Consumer[%s]: Pending task write still running',
+                self.active_task._task_id,
+            )
+
+    async def wait_for_writer(self) -> None:
+        """Waits until no write is in flight, once the task is finished.
+
+        Needs no bound of its own: `_finish_writer` cancels a stuck writer.
+        """
+        if self._writer is not None:
+            await asyncio.wait([self._writer])
+
+    def _raise_save_error(self) -> None:
+        if self._save_error is not None:
+            error, self._save_error = self._save_error, None
+            # The cache is ahead of the store; the handler reads afresh.
+            self._save_pending = False
+            self._pending_pushes = []
+            self.active_task._task_manager.invalidate()
+            raise error
+
+    async def _drain_saves(self) -> None:
+        """Waits for pending writes, then raises the first one that failed."""
+        if self._writer is not None:
+            # Shielded so a cancelled consumer can still finish the write.
+            await asyncio.shield(self._writer)
+        self._raise_save_error()
 
     async def _write_failed_status(self) -> Task | None:
         """Records FAILED once a failure ends the event stream.
@@ -192,6 +343,14 @@ class EventConsumer:
         - Otherwise: the existing task is marked FAILED.
         """
         task_manager = self.active_task._task_manager
+        try:
+            await self._drain_saves()
+        except Exception:
+            # The FAILED write below supersedes the lost snapshot.
+            logger.exception(
+                'Consumer[%s]: Write before failure did not land',
+                self.active_task._task_id,
+            )
         task = await task_manager.get_task()
         if task is None and self.producer_failed:
             task = await task_manager.ensure_task_id(
@@ -261,6 +420,8 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
+            # The next request reloads the task from the store.
+            await self._drain_saves()
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -341,16 +502,62 @@ class EventConsumer:
                 f'Received {type(event).__name__} in message mode. Use Task with TaskStatusUpdateEvent and TaskArtifactUpdateEvent instead.'
             )
 
-        if isinstance(event, Task):
-            await self._handle_initial_task(event)
+        self._raise_save_error()
+        if self._can_save_behind(event):
+            await self._apply_and_save_behind(
+                cast('TaskStatusUpdateEvent | TaskArtifactUpdateEvent', event)
+            )
         else:
-            await self._handle_task_modification_event(event)
+            self._saved_behind = None
+            await self._drain_saves()
+            if isinstance(event, Task):
+                await self._handle_initial_task(event)
+            else:
+                await self._handle_task_modification_event(event)
 
         self.task_mode = True
         task = await self.active_task._task_manager.get_task()
         if task is None:
             raise RuntimeError(f'Task {self.active_task.task_id} not found')
         return task
+
+    def _can_save_behind(self, event: Event) -> bool:
+        # Creation, the request's message and every state change other than
+        # to WORKING are written before delivery.
+        if not (
+            self._coalesce_saves
+            and self.task_mode is True
+            and self.message_to_save is None
+            and self.active_task._task_created.is_set()
+        ):
+            return False
+        if isinstance(event, TaskArtifactUpdateEvent):
+            return True
+        return (
+            isinstance(event, TaskStatusUpdateEvent)
+            and event.status.state == TaskState.TASK_STATE_WORKING
+        )
+
+    async def _apply_and_save_behind(
+        self, event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+    ) -> None:
+        push_queue = self.active_task._push_queue
+        if push_queue is not None and (
+            push_queue.full()
+            or len(self._pending_pushes) >= DEFAULT_MAX_QUEUE_SIZE
+        ):
+            # A stuck webhook must not grow the backlog without limit.
+            await self._drain_saves()
+        task_manager = self.active_task._task_manager
+        task = await task_manager.get_task()
+        if task is None:
+            raise RuntimeError(f'Task {self.active_task.task_id} not found')
+        task_manager.context_id = event.context_id
+        task_manager._apply_unsaved(task, event)
+        if push_queue is not None:
+            self._pending_pushes.append(self._snapshot(event))
+        self._saved_behind = event
+        self._save_behind()
 
     async def _handle_initial_task(self, event: Task) -> None:
         existing_task = await self.active_task._task_manager.get_task()
@@ -421,15 +628,25 @@ class EventConsumer:
             self.active_task._push_queue is not None
             and self.active_task._task_id
             and isinstance(event, PushNotificationEvent)
+            # Queued by the writer once the save covering it lands.
+            and event is not self._saved_behind
         ):
+            await self._queue_push(self._snapshot(event))
+
+    @staticmethod
+    def _snapshot(event: PushNotificationEvent) -> PushNotificationEvent:
+        # The task may change before the notification is delivered.
+        snapshot = type(event)()
+        snapshot.CopyFrom(event)
+        return snapshot
+
+    async def _queue_push(self, event: PushNotificationEvent) -> None:
+        if self.active_task._push_queue is not None:
             logger.debug(
                 'Consumer[%s]: Queueing push notification',
                 self.active_task._task_id,
             )
-            # The task may change before the notification is delivered.
-            snapshot = type(event)()
-            snapshot.CopyFrom(event)
-            await self.active_task._push_queue.put(snapshot)
+            await self.active_task._push_queue.put(event)
 
     async def _handle_terminal_state(self, updated_task: Task) -> None:
         logger.debug(
@@ -557,6 +774,7 @@ class ActiveTask:
         self._producer_task: asyncio.Task[None] | None = None
         # The background task reading from _event_queue and updating the DB.
         self._consumer_task: asyncio.Task[None] | None = None
+        self._consumer: EventConsumer | None = None
 
         # The background task delivering push notifications.
         self._push_task: asyncio.Task[None] | None = None
@@ -763,7 +981,12 @@ class ActiveTask:
         finally:
             self._request_queue.shutdown(immediate=True)
             await self._event_queue_agent.close(immediate=False)
-            await self._event_queue_subscribers.close(immediate=False)
+            try:
+                # Subscribers end only once what they received is stored.
+                if self._consumer is not None:
+                    await self._consumer.wait_for_pending_write()
+            finally:
+                await self._event_queue_subscribers.close(immediate=False)
             logger.debug('Producer[%s]: Completed', self._task_id)
 
     async def _run_push_sender(
@@ -796,7 +1019,8 @@ class ActiveTask:
     async def _run_consumer(self) -> None:
         """Consumes events from the agent and updates system state."""
         try:
-            await EventConsumer(self).run()
+            self._consumer = EventConsumer(self)
+            await self._consumer.run()
         finally:
             self._is_finished.set()
             self.cancel_idle_release()
@@ -1022,6 +1246,10 @@ class ActiveTask:
                 )
 
         await self._is_finished.wait()
+        if self._consumer is not None:
+            # aclose() finishes the task while a write may be in flight, and
+            # that older snapshot must not land on top of the one below.
+            await self._consumer.wait_for_writer()
         self._task_manager.invalidate()
         task = await self._task_manager.get_task()
         if not task:

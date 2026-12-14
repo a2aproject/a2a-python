@@ -746,7 +746,8 @@ async def test_push_skip_and_rejection():
         await handler.on_message_send(
             push_request('http://hook/x'), ServerCallContext()
         )
-        await wait_for(lambda: len(seen) >= 1)
+        # One push per event, so none is left to land in the next round.
+        await wait_for(lambda: len(seen) >= 4)
         assert received == []
         assert all(check(r) for r in seen)
 
