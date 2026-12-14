@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from datetime import datetime, timezone
 from typing import Any
@@ -22,6 +23,9 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+
+
+logger = logging.getLogger(__name__)
 
 
 class TaskUpdater:
@@ -117,6 +121,12 @@ class TaskUpdater:
     ) -> None:
         """Adds an artifact chunk to the task and publishes a `TaskArtifactUpdateEvent`.
 
+        If a terminal status was already published through this updater, the
+        server drops the artifact because the task is final. The call still
+        returns normally, as before, and logs a warning so the lost artifact
+        is not silent. Add artifacts before calling `complete()`, `failed()`,
+        `reject()` or `cancel()`.
+
         Args:
             parts: A list of `Part` objects forming the artifact chunk.
             artifact_id: The ID of the artifact. A new UUID is generated if not provided.
@@ -126,6 +136,15 @@ class TaskUpdater:
             last_chunk: Optional boolean indicating if this is the last chunk.
             extensions: Optional list of extensions for the artifact.
         """
+        if self._terminal_state_reached:
+            logger.warning(
+                'Task %s: add_artifact() called after a terminal status; '
+                'the server drops artifacts for a terminal task, so this '
+                'artifact will not be delivered. Add artifacts before '
+                'complete(), failed(), reject() or cancel().',
+                self.task_id,
+            )
+
         if not artifact_id:
             artifact_id = self._artifact_id_generator.generate(
                 IDGeneratorContext(
