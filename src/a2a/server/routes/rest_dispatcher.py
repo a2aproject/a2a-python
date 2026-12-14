@@ -1,7 +1,8 @@
 import logging
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from google.protobuf.json_format import MessageToDict
 
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import JSONResponse as A2AJSONResponse
     from starlette.responses import Response
+    from starlette.types import Receive, Scope, Send
 
     _package_starlette_installed = True
 else:
@@ -62,6 +64,29 @@ else:
         Response = Any
 
         _package_starlette_installed = False
+
+
+if _package_starlette_installed:
+
+    class _RestEventSourceResponse(EventSourceResponse):
+        """Close the owned stream even when a disconnect interrupts ASGI send."""
+
+        close_producer: Callable[[], Awaitable[None]] | None = None
+
+        async def __call__(
+            self, scope: 'Scope', receive: 'Receive', send: 'Send'
+        ) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    close_body = getattr(self.body_iterator, 'aclose', None)
+                    if close_body is not None:
+                        await close_body()
+                finally:
+                    if self.close_producer is not None:
+                        await self.close_producer()
+
 
 logger = logging.getLogger(__name__)
 
@@ -146,30 +171,57 @@ class RestDispatcher:
         # Without this, the error would be raised after SSE headers are
         # already sent, and the client would see a broken stream instead
         stream = aiter(handler_func(context))
+        stream_closed = False
+
+        async def close_stream() -> None:
+            nonlocal stream_closed
+            if not stream_closed:
+                stream_closed = True
+                close = getattr(stream, 'aclose', None)
+                if close is not None:
+                    await close()
+
         try:
             first_item = await anext(stream)
         except StopAsyncIteration:
+            await close_stream()
             return create_event_source_response(
                 iter([]),
                 shutdown_grace_period=self._shutdown_grace_period,
             )
+        except BaseException:
+            await close_stream()
+            raise
 
         async def event_generator() -> AsyncIterator[ServerSentEvent]:
-            yield ServerSentEvent(data=json_utils.dumps(first_item))
             try:
-                async for item in stream:
-                    yield ServerSentEvent(data=json_utils.dumps(item))
-            except Exception as e:
-                logger.exception('Error during REST SSE stream')
-                yield ServerSentEvent(
-                    data=json_utils.dumps(build_rest_error_payload(e)),
-                    event='error',
-                )
+                yield ServerSentEvent(data=json_utils.dumps(first_item))
+                try:
+                    async for item in stream:
+                        yield ServerSentEvent(data=json_utils.dumps(item))
+                except Exception as e:
+                    logger.exception('Error during REST SSE stream')
+                    yield ServerSentEvent(
+                        data=json_utils.dumps(build_rest_error_payload(e)),
+                        event='error',
+                    )
+            finally:
+                await close_stream()
 
-        return create_event_source_response(
-            event_generator(),
-            shutdown_grace_period=self._shutdown_grace_period,
-        )
+        try:
+            response = cast(
+                '_RestEventSourceResponse',
+                create_event_source_response(
+                    event_generator(),
+                    shutdown_grace_period=self._shutdown_grace_period,
+                    response_class=_RestEventSourceResponse,
+                ),
+            )
+        except BaseException:
+            await close_stream()
+            raise
+        response.close_producer = close_stream
+        return response
 
     @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_message_send(self, request: Request) -> Response:
@@ -205,11 +257,12 @@ class RestDispatcher:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
             proto_utils.parse_lenient(body, params)
-            async for event in self.request_handler.on_message_send_stream(
-                params, context
-            ):
-                response = proto_utils.to_stream_response(event)
-                yield MessageToDict(response)
+            async with aclosing(
+                self.request_handler.on_message_send_stream(params, context)
+            ) as events:
+                async for event in events:
+                    response = proto_utils.to_stream_response(event)
+                    yield MessageToDict(response)
 
         return await self._handle_streaming(request, _handler)
 
@@ -243,11 +296,14 @@ class RestDispatcher:
         async def _handler(
             context: ServerCallContext,
         ) -> AsyncIterator[dict[str, Any]]:
-            async for event in self.request_handler.on_subscribe_to_task(
-                SubscribeToTaskRequest(id=task_id), context
-            ):
-                response = proto_utils.to_stream_response(event)
-                yield MessageToDict(response)
+            async with aclosing(
+                self.request_handler.on_subscribe_to_task(
+                    SubscribeToTaskRequest(id=task_id), context
+                )
+            ) as events:
+                async for event in events:
+                    response = proto_utils.to_stream_response(event)
+                    yield MessageToDict(response)
 
         return await self._handle_streaming(request, _handler)
 
