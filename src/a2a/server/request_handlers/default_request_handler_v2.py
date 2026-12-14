@@ -13,6 +13,7 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -83,7 +84,6 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     SubscribeToTaskRequest,
     Task,
-    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -91,6 +91,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.constants import (
     INTERRUPTED_TASK_STATES,
+    PROTOCOL_VERSION_0_3,
     TERMINAL_TASK_STATES,
 )
 from a2a.utils.errors import (
@@ -104,6 +105,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -114,7 +116,6 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -1801,19 +1802,18 @@ class DefaultRequestHandlerV2(RequestHandler):
         replay and does not end it.
         """
         clear_generation = not self._versioned_store.tracks_generations
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
+        feature_guard = FeatureGuard(
+            context.protocol_version
+            if context is not None
+            else PROTOCOL_VERSION_0_3,
+            SERVER_RULES,
         )
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
                 event = versioned.event
-                if (
-                    isinstance(event, TaskMessageUpdateEvent)
-                    and not supports_message_updates
-                ):
+                if not feature_guard.allows(MESSAGE_UPDATE, event):
                     continue
                 if clear_generation and not isinstance(event, Message):
                     event.generation = 0
@@ -1995,9 +1995,11 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
     turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
     on only to clients on A2A 1.1 or later, read from `context`.
     """
-    supports_message_updates = (
-        context is not None
-        and version_supports_message_updates(context.protocol_version)
+    feature_guard = FeatureGuard(
+        context.protocol_version
+        if context is not None
+        else PROTOCOL_VERSION_0_3,
+        SERVER_RULES,
     )
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
@@ -2038,10 +2040,8 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
             if not live and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if (
-                not live
-                and not supports_message_updates
-                and isinstance(versioned.event, TaskMessageUpdateEvent)
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
             ):
                 # Client message updates are not sent on 1.0 streams.
                 if _reached_end(outcome, last):
