@@ -6,7 +6,19 @@ from typing import Any, cast
 
 
 try:
-    from sqlalchemy import Table, and_, case, delete, func, or_, select
+    from sqlalchemy import (
+        Integer,
+        Table,
+        and_,
+        case,
+        delete,
+        func,
+        literal,
+        or_,
+        select,
+        tuple_,
+    )
+    from sqlalchemy.dialects.mysql import DATETIME
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -251,7 +263,17 @@ class DatabaseTaskStore(TaskStore):
         logger.debug('Listing tasks for owner %s with params %s', owner, params)
 
         async with self.async_session_maker() as session:
-            timestamp_col = self.task_model.last_updated
+            cursor = (
+                decode_list_tasks_cursor(params.page_token)
+                if params.page_token
+                else None
+            )
+            # Finish in-flight listings in their original order, including
+            # those using legacy task IDs. Switching precision can skip rows.
+            legacy = bool(params.page_token) and (
+                cursor is None or cursor.version == 1
+            )
+            timestamp_col, remainder = self._timestamp_parts(legacy)
             base_stmt = select(self.task_model).where(
                 self.task_model.owner == owner
             )
@@ -275,8 +297,16 @@ class DatabaseTaskStore(TaskStore):
                     )
                 )
             if params.HasField('status_timestamp_after'):
-                last_updated_after = params.status_timestamp_after.ToDatetime()
-                base_stmt = base_stmt.where(timestamp_col >= last_updated_after)
+                cutoff = params.status_timestamp_after
+                if legacy or cutoff.nanos % 1000 == 0:
+                    base_stmt = base_stmt.where(
+                        timestamp_col >= cutoff.ToDatetime()
+                    )
+                else:
+                    base_stmt = base_stmt.where(
+                        tuple_(timestamp_col, remainder)
+                        >= (cutoff.ToDatetime(), cutoff.nanos % 1000)
+                    )
 
             # Get total count
             count_stmt = select(func.count()).select_from(base_stmt.alias())
@@ -284,9 +314,10 @@ class DatabaseTaskStore(TaskStore):
 
             # Sort NULL timestamps last without binding a sentinel value, which
             # may fall outside a database's supported datetime range.
-            stmt = base_stmt.order_by(
+            stmt = base_stmt.add_columns(timestamp_col, remainder).order_by(
                 case((timestamp_col.is_(None), 1), else_=0).asc(),
                 timestamp_col.desc(),
+                *([] if legacy else [remainder.desc()]),
                 self.task_model.id.desc(),
             )
 
@@ -295,7 +326,6 @@ class DatabaseTaskStore(TaskStore):
             # deleted. A task updated mid-listing can move above the cursor and
             # be skipped.
             if params.page_token:
-                cursor = decode_list_tasks_cursor(params.page_token)
                 if cursor is None:
                     stmt = stmt.where(
                         await self._legacy_page_clause(
@@ -303,45 +333,84 @@ class DatabaseTaskStore(TaskStore):
                         )
                     )
                 else:
-                    stmt = stmt.where(self._after_cursor(cursor))
+                    stmt = stmt.where(
+                        self._after_cursor(cursor, timestamp_col, remainder)
+                    )
 
             page_size = params.page_size or DEFAULT_LIST_TASKS_PAGE_SIZE
             stmt = stmt.limit(page_size + 1)  # Add 1 for next page token
 
             result = await session.execute(stmt)
-            tasks_models = result.scalars().all()
-            page_models = tasks_models[:page_size]
+            rows = result.all()
+            page = rows[:page_size]
 
             next_page_token = (
-                encode_list_tasks_cursor(self._cursor_for(page_models[-1]))
-                if len(tasks_models) == page_size + 1
+                encode_list_tasks_cursor(
+                    self._cursor_for(*page[-1], legacy=legacy)
+                )
+                if len(rows) == page_size + 1
                 else None
             )
 
             return a2a_pb2.ListTasksResponse(
-                tasks=[
-                    self._from_orm(task_model) for task_model in page_models
-                ],
+                tasks=[self._from_orm(model) for model, _, _ in page],
                 total_size=total_count,
                 next_page_token=next_page_token,
                 page_size=page_size,
             )
 
+    def _timestamp_parts(self, legacy: bool) -> tuple[Any, Any]:
+        """Return the SQL datetime and its sub-microsecond remainder."""
+        updated = self.task_model.last_updated
+        if legacy:
+            return updated, literal(0)
+
+        # ProtoJSON uses 0, 3, 6 or 9 fractional digits. Only the last
+        # form (YYYY-MM-DDTHH:MM:SS.fffffffffZ) has a nonzero remainder.
+        stamp = self.task_model.status['timestamp'].as_string()
+        remainder = case(
+            (
+                and_(updated.is_not(None), func.substr(stamp, 30, 1) == 'Z'),
+                func.substr(stamp, 27, 3).cast(Integer),
+            ),
+            else_=0,
+        ).label('submicrosecond_ns')
+        if self.engine.dialect.name == 'mysql':
+            # Existing DATETIME(0) tables may have rounded to the next
+            # second. Recover the first six digits before comparing the rest.
+            precise = case(
+                (
+                    and_(updated.is_not(None), stamp.like('%Z')),
+                    func.substr(func.replace(stamp, 'Z', ''), 1, 26).cast(
+                        DATETIME(fsp=6)
+                    ),
+                ),
+                else_=updated,
+            ).label('precise_updated')
+            return precise, remainder
+        return updated, remainder
+
     @staticmethod
-    def _cursor_for(task_model: TaskModel) -> ListTasksCursor:
-        # From the stored column, not the proto, so the cursor compares equal
-        # at the database's own timestamp precision.
-        last_updated = task_model.last_updated
+    def _cursor_for(
+        task_model: TaskModel,
+        updated: datetime | None,
+        remainder: int,
+        *,
+        legacy: bool,
+    ) -> ListTasksCursor:
+        """Use the same values for the cursor as for the SQL ordering."""
         return ListTasksCursor(
-            timestamp_ns=_datetime_to_ns(last_updated)
-            if last_updated is not None
+            timestamp_ns=_datetime_to_ns(updated) + remainder
+            if updated is not None
             else None,
             task_id=task_model.id,
+            version=1 if legacy else 2,
         )
 
-    def _after_cursor(self, cursor: ListTasksCursor) -> Any:
+    def _after_cursor(
+        self, cursor: ListTasksCursor, timestamp_col: Any, remainder: Any
+    ) -> Any:
         """Rows strictly after `cursor` in the `ListTasks` sort order."""
-        timestamp_col = self.task_model.last_updated
         if cursor.timestamp_ns is None:
             return and_(
                 timestamp_col.is_(None), self.task_model.id < cursor.task_id
@@ -351,11 +420,8 @@ class DatabaseTaskStore(TaskStore):
         except (OverflowError, ValueError) as e:
             raise InvalidParamsError('Invalid page token') from e
         return or_(
-            timestamp_col < cursor_timestamp,
-            and_(
-                timestamp_col == cursor_timestamp,
-                self.task_model.id < cursor.task_id,
-            ),
+            tuple_(timestamp_col, remainder, self.task_model.id)
+            < (cursor_timestamp, cursor.timestamp_ns % 1000, cursor.task_id),
             timestamp_col.is_(None),
         )
 
