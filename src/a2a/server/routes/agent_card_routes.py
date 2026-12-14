@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,10 @@ from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 
 
+# Match an entire entity-tag list member and capture its quoted opaque value.
+_ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[^"]*")[ \t]*(?=,|$)')
+
+
 def _etag_for(card_dict: dict[str, Any]) -> str:
     """A weak ETag derived from the card being served.
 
@@ -61,15 +66,14 @@ def _etag_for(card_dict: dict[str, Any]) -> str:
 
 
 def _if_none_match_hits(header: str, etag: str) -> bool:
-    """Whether an If-None-Match header selects this entity (RFC 9110 8.2.2)."""
-    candidates = [candidate.strip() for candidate in header.split(',')]
-    if '*' in candidates:
+    """Whether an If-None-Match header selects this entity (RFC 9110 13.1.2)."""
+    if header.strip() == '*':
         return True
     # If-None-Match uses the weak comparison function, so W/"x" and "x" are
     # the same entity on both sides of the comparison.
+    opaque_tag = etag.removeprefix('W/')
     return any(
-        candidate.removeprefix('W/') == etag.removeprefix('W/')
-        for candidate in candidates
+        match.group(1) == opaque_tag for match in _ENTITY_TAG.finditer(header)
     )
 
 
@@ -116,7 +120,7 @@ def create_agent_card_routes(
         if cache_control:
             headers['Cache-Control'] = cache_control
 
-        if_none_match = request.headers.get('if-none-match')
+        if_none_match = ', '.join(request.headers.getlist('if-none-match'))
         if if_none_match and _if_none_match_hits(
             if_none_match, headers['ETag']
         ):
