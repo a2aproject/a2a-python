@@ -6,7 +6,6 @@ import logging
 import uuid
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from a2a.server.cluster.event_stream import (
@@ -14,6 +13,7 @@ from a2a.server.cluster.event_stream import (
     _stream_accepts_context,
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import _record_status_change
 from a2a.types.a2a_pb2 import (
     Message,
     Part,
@@ -93,17 +93,15 @@ async def fail_task(  # noqa: PLR0913
                 parts=[Part(text=reason)],
             ),
         )
-        status.timestamp.FromDatetime(datetime.now(timezone.utc))
-        current.status.CopyFrom(status)
-        if task_store.tracks_generations:
-            current.generation += 1
-        else:
-            current.generation = 0
+        generation, ts = _record_status_change(
+            current, status, tracks_generations=task_store.tracks_generations
+        )
         event = TaskStatusUpdateEvent(
             task_id=task_id,
             context_id=current.context_id,
             status=status,
-            generation=current.generation,
+            generation=generation,
+            timestamp=ts,
         )
         written.append((previous_state, event))
         return event

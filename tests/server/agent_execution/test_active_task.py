@@ -1872,7 +1872,32 @@ async def test_cancel_fallback_stamps_timestamp_and_preserves_status_message() -
     assert result.status.HasField('timestamp')
     assert not result.status.HasField('message')
     assert [m.message_id for m in result.history] == ['agent-prompt']
+    # The cancel is a timeline write like any other.
+    assert result.updated_at == result.status.timestamp
+    assert result.timeline[-1].status.state == TaskState.TASK_STATE_CANCELED
+    assert result.timeline[-1].generation == result.generation
+    assert result.timeline[-1].timestamp == result.updated_at
     await active.aclose()
+
+
+def test_terminal_status_event_carries_the_last_write_time() -> None:
+    from a2a.server.agent_execution.active_task import _terminal_status_event
+    from google.protobuf.timestamp_pb2 import Timestamp
+
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED,
+            timestamp=Timestamp(seconds=100),
+        ),
+        generation=4,
+        updated_at=Timestamp(seconds=200),
+    )
+    assert _terminal_status_event(task).timestamp == Timestamp(seconds=200)
+
+    task.ClearField('updated_at')
+    assert _terminal_status_event(task).timestamp == Timestamp(seconds=100)
 
 
 @pytest.mark.asyncio
