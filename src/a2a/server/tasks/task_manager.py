@@ -75,6 +75,31 @@ def _timeline_entry(
     return entry
 
 
+def _record_status_change(
+    task: Task, status: TaskStatus, *, tracks_generations: bool
+) -> tuple[int, Timestamp]:
+    """Applies a server-written `status` to `task` outside `TaskManager`.
+
+    Used by the writes that go through `VersionedTaskStore.update` (cancel,
+    failure recovery). Sets the status, `updated_at` and the next
+    `generation`, and appends the timeline entry when generations are
+    tracked. Returns the generation and the write time, which the caller puts
+    on the status event.
+    """
+    ts = _mutation_time(task)
+    status.timestamp.CopyFrom(ts)
+    task.status.CopyFrom(status)
+    task.updated_at.CopyFrom(ts)
+    if tracks_generations:
+        task.generation = _next_generation(task)
+        task.timeline.append(
+            _timeline_entry(task.generation, ts, status=status)
+        )
+    else:
+        task.generation = 0
+    return task.generation, ts
+
+
 def _set_generation_bounds(
     new_artifact: Artifact,
     existing_artifact: Artifact | None,

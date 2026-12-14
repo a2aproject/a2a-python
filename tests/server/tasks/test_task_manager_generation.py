@@ -14,6 +14,7 @@ from a2a.server.cluster.recovery import fail_task
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskManager
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import _record_status_change
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
@@ -606,3 +607,40 @@ async def test_fail_task_appends_entry_with_event_timestamp() -> None:
     assert entry.timestamp == failed.event.timestamp
     assert failed.event.status.timestamp == failed.event.timestamp
     assert failed.task.updated_at == failed.event.timestamp
+
+
+def test_record_status_change_sets_timeline_fields() -> None:
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=3,
+        updated_at=_ts(FUTURE),
+    )
+    status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+
+    generation, ts = _record_status_change(
+        task, status, tracks_generations=True
+    )
+
+    assert generation == task.generation == 4
+    assert ts == _ts(FUTURE)
+    assert task.status.state == TaskState.TASK_STATE_CANCELED
+    assert task.status.timestamp == ts
+    assert task.updated_at == ts
+    assert task.timeline[-1].generation == 4
+    assert task.timeline[-1].timestamp == ts
+
+
+def test_record_status_change_without_generations() -> None:
+    task = Task(id='t-1', generation=5)
+
+    generation, ts = _record_status_change(
+        task,
+        TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        tracks_generations=False,
+    )
+
+    assert generation == task.generation == 0
+    assert not task.timeline
+    assert task.updated_at == ts

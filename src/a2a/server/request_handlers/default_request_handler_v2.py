@@ -7,7 +7,6 @@ import warnings
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from google.protobuf.json_format import MessageToDict
@@ -66,6 +65,7 @@ from a2a.server.tasks.push_notification_config_store import (
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import _record_status_change
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -861,17 +861,17 @@ class DefaultRequestHandlerV2(RequestHandler):
             if current.status.HasField('message'):
                 current.history.append(current.status.message)
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            current.status.CopyFrom(status)
-            if self._versioned_store.tracks_generations:
-                current.generation += 1
-            else:
-                current.generation = 0
+            generation, ts = _record_status_change(
+                current,
+                status,
+                tracks_generations=self._versioned_store.tracks_generations,
+            )
             event = TaskStatusUpdateEvent(
                 task_id=task_id,
                 context_id=current.context_id,
                 status=current.status,
-                generation=current.generation,
+                generation=generation,
+                timestamp=ts,
             )
             written.append((from_state, event))
             return event

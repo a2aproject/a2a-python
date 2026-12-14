@@ -88,6 +88,7 @@ from a2a.server.events.event_queue_v2 import (
 )
 from a2a.server.tasks import PushNotificationEvent
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import _record_status_change
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
@@ -218,12 +219,18 @@ class ActiveTaskReleasedError(UnsupportedOperationError):
 
 def _terminal_status_event(task: Task) -> TaskStatusUpdateEvent:
     """The status event a live stream gets for a task that already ended."""
-    return TaskStatusUpdateEvent(
+    event = TaskStatusUpdateEvent(
         task_id=task.id,
         context_id=task.context_id,
         status=task.status,
         generation=task.generation,
     )
+    # The time of the write that ended the task; the spec requires it set.
+    if task.HasField('updated_at'):
+        event.timestamp.CopyFrom(task.updated_at)
+    elif task.status.HasField('timestamp'):
+        event.timestamp.CopyFrom(task.status.timestamp)
+    return event
 
 
 def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
@@ -2194,17 +2201,15 @@ class ActiveTask:
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
             if status_message is not None:
                 status.message.CopyFrom(status_message)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            current.status.CopyFrom(status)
-            if store.tracks_generations:
-                current.generation += 1
-            else:
-                current.generation = 0
+            generation, ts = _record_status_change(
+                current, status, tracks_generations=store.tracks_generations
+            )
             event = TaskStatusUpdateEvent(
                 task_id=self._task_id,
                 context_id=current.context_id,
                 status=current.status,
-                generation=current.generation,
+                generation=generation,
+                timestamp=ts,
             )
             written.append((from_state, event))
             return event
