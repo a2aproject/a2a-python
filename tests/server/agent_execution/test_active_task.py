@@ -23,7 +23,11 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils._async_queue_compat import QueueShutDown, create_async_queue
-from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
+from a2a.utils.errors import (
+    TaskNotCancelableError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -360,6 +364,69 @@ class TestActiveTask:
         ]
         assert len(failed_writes) == expected_failed_count
         assert all(write.task_id == 'test-task-id' for write in failed_writes)
+
+        stop_event.set()
+        await active_task.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'declined_error',
+        [
+            UnsupportedOperationError(message='cancel is not supported'),
+            TaskNotCancelableError(message='cannot cancel now'),
+        ],
+        ids=['unsupported-operation', 'task-not-cancelable'],
+    )
+    async def test_active_task_cancel_declined_by_executor_keeps_task_running(
+        self,
+        active_task: ActiveTask,
+        agent_executor: Mock,
+        request_context: Mock,
+        task_manager: Mock,
+        declined_error: Exception,
+    ) -> None:
+        """An executor that declines cancel() must not have its task failed or stopped."""
+        stop_event = asyncio.Event()
+
+        async def execute_mock(req: RequestContext, q: EventQueue) -> None:
+            await stop_event.wait()
+
+        agent_executor.execute = AsyncMock(side_effect=execute_mock)
+        agent_executor.cancel = AsyncMock(side_effect=declined_error)
+        task_manager.get_task = AsyncMock(
+            return_value=Task(
+                id='test-task-id',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+
+        await active_task.enqueue_request(request_context)
+        await active_task.start(
+            call_context=ServerCallContext(), create_task_if_missing=True
+        )
+        await asyncio.sleep(0.1)
+
+        with (
+            patch.object(
+                active_task._event_queue_agent,
+                'enqueue_event',
+                wraps=active_task._event_queue_agent.enqueue_event,
+            ) as enqueue_spy,
+            pytest.raises(type(declined_error)),
+        ):
+            await active_task.cancel(request_context)
+
+        failed_writes = [
+            call.args[0]
+            for call in enqueue_spy.await_args_list
+            if isinstance(call.args[0], TaskStatusUpdateEvent)
+            and call.args[0].status.state == TaskState.TASK_STATE_FAILED
+        ]
+        assert failed_writes == []
+        await asyncio.sleep(0.05)
+        assert active_task._producer_task is not None
+        assert not active_task._producer_task.done()
+        assert not active_task.is_finished
 
         stop_event.set()
         await active_task.aclose()
