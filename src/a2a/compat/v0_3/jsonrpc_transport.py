@@ -2,6 +2,7 @@ import json
 import logging
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any, NoReturn
 from uuid import uuid4
 
@@ -147,11 +148,14 @@ class CompatJsonRpcTransport(ClientTransport):
             ),
             _id=str(uuid4()),
         )
-        async for event in self._send_stream_request(
-            dict(rpc_request.data),
-            context,
-        ):
-            yield event
+        async with aclosing(
+            self._send_stream_request(
+                dict(rpc_request.data),
+                context,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def get_task(
         self,
@@ -345,11 +349,14 @@ class CompatJsonRpcTransport(ClientTransport):
             ),
             _id=str(uuid4()),
         )
-        async for event in self._send_stream_request(
-            dict(rpc_request.data),
-            context,
-        ):
-            yield event
+        async with aclosing(
+            self._send_stream_request(
+                dict(rpc_request.data),
+                context,
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def get_extended_agent_card(
         self,
@@ -465,50 +472,53 @@ class CompatJsonRpcTransport(ClientTransport):
         http_kwargs['headers'][VERSION_HEADER.lower()] = PROTOCOL_VERSION_0_3
         add_legacy_extension_header(http_kwargs['headers'])
 
-        async for sse_data in send_http_stream_request(
-            self.httpx_client,
-            'POST',
-            self.url,
-            self._handle_http_error,
-            json=json_data,
-            **http_kwargs,
-        ):
-            data = json.loads(sse_data)
-            if 'error' in data:
-                raise self._create_jsonrpc_error(data['error'])
-
-            result_dict = data.get('result', {})
-            if not isinstance(result_dict, dict):
-                continue
-
-            kind = result_dict.get('kind') or _infer_stream_event_kind(
-                result_dict
+        async with aclosing(
+            send_http_stream_request(
+                self.httpx_client,
+                'POST',
+                self.url,
+                self._handle_http_error,
+                json=json_data,
+                **http_kwargs,
             )
+        ) as stream:
+            async for sse_data in stream:
+                data = json.loads(sse_data)
+                if 'error' in data:
+                    raise self._create_jsonrpc_error(data['error'])
 
-            result: (
-                types_v03.Task
-                | types_v03.Message
-                | types_v03.TaskStatusUpdateEvent
-                | types_v03.TaskArtifactUpdateEvent
-            )
-            if kind == 'task':
-                result = types_v03.Task.model_validate(result_dict)
-            elif kind == 'message':
-                result = types_v03.Message.model_validate(result_dict)
-            elif kind == 'status-update':
-                result = types_v03.TaskStatusUpdateEvent.model_validate(
+                result_dict = data.get('result', {})
+                if not isinstance(result_dict, dict):
+                    continue
+
+                kind = result_dict.get('kind') or _infer_stream_event_kind(
                     result_dict
                 )
-            elif kind == 'artifact-update':
-                result = types_v03.TaskArtifactUpdateEvent.model_validate(
-                    result_dict
-                )
-            else:
-                continue
 
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(result=result)
-            )
+                result: (
+                    types_v03.Task
+                    | types_v03.Message
+                    | types_v03.TaskStatusUpdateEvent
+                    | types_v03.TaskArtifactUpdateEvent
+                )
+                if kind == 'task':
+                    result = types_v03.Task.model_validate(result_dict)
+                elif kind == 'message':
+                    result = types_v03.Message.model_validate(result_dict)
+                elif kind == 'status-update':
+                    result = types_v03.TaskStatusUpdateEvent.model_validate(
+                        result_dict
+                    )
+                elif kind == 'artifact-update':
+                    result = types_v03.TaskArtifactUpdateEvent.model_validate(
+                        result_dict
+                    )
+                else:
+                    continue
+
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(result=result)
+                )
 
     async def _send_request(
         self,
