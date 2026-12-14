@@ -612,7 +612,8 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         # Read before `_activate`: building a `RequestContext` for a forwarded
         # new task populates `item.request.message.task_id` in place.
-        is_followup = bool(item.request.message.task_id)
+        task_id, _ = get_task_context_id(item.request)
+        is_followup = bool(task_id)
         try:
             active_task, request_context = await self._activate(item, claim)
         except ClaimLostError as e:
@@ -634,7 +635,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         try:
             saved = await self._save_followup(
-                item, active_task, guard, is_followup=is_followup
+                item,
+                active_task,
+                request_context,
+                guard,
+                is_followup=is_followup,
             )
         except ClaimLostError as e:
             raise InternalError(
@@ -1311,6 +1316,7 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
+        _, context_id = get_task_context_id(params)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1320,7 +1326,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request_context = await self._request_context_builder.build(
                 params=params,
                 task_id=item.task_id,
-                context_id=params.message.context_id or None,
+                context_id=context_id or None,
                 # We will get the task when we have to process the request to avoid concurrent read/write issues.
                 task=None,
                 context=item.call_context,
@@ -1342,6 +1348,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         item: WorkItem,
         active_task: ActiveTask,
+        request_context: RequestContext,
         guard: _UseGuard,
         *,
         is_followup: bool,
@@ -1365,11 +1372,12 @@ class DefaultRequestHandlerV2(RequestHandler):
                 saved = Task()
                 saved.CopyFrom(
                     await active_task.append_client_message(
-                        params.message,
+                        request_context.message,
                         config.if_generation_match
                         if config.HasField('if_generation_match')
                         else None,
                         item.call_context,
+                        artifact_updates=params.artifact_updates,
                     )
                 )
 

@@ -64,7 +64,7 @@ from a2a.server.agent_execution.context import RequestContext
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
@@ -96,6 +96,7 @@ from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
+    Role,
     Task,
     TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
@@ -2810,13 +2811,15 @@ class ActiveTask:
 
     async def append_client_message(
         self,
-        message: Message,
+        message: Message | None,
         if_generation_match: int | None,
         call_context: ServerCallContext,
+        artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
     ) -> Task:
-        """Adds a follow-up client message to the task as one change.
+        """Adds follow-up client input to the task before its turn starts.
 
-        The message is saved before its turn starts. Raises
+        `message` (if any) is saved first, then each artifact update in
+        order, one change and one event each (A2A 1.1 section 3.2.1). Raises
         `TaskGenerationMismatchError` if `if_generation_match` is set and
         differs from the task's generation, and `UnsupportedOperationError`
         if the task is terminal; in both cases nothing is saved.
@@ -2846,36 +2849,47 @@ class ActiveTask:
                                     if_generation_match,
                                     task.generation,
                                 )
-                        prev_gen = task.generation
-                        prev_version = self._task_manager.current_version
-                        prev_epoch = self._task_manager._cache_epoch
-                        update = TaskMessageUpdateEvent(
-                            task_id=task.id,
-                            context_id=task.context_id,
-                            message=message,
-                        )
-                        try:
-                            saved = (
-                                await self._task_manager.append_client_message(
+                        saved = task
+                        if message is not None:
+                            prev_gen = task.generation
+                            prev_version = self._task_manager.current_version
+                            prev_epoch = self._task_manager._cache_epoch
+                            update = TaskMessageUpdateEvent(
+                                task_id=task.id,
+                                context_id=task.context_id,
+                                message=message,
+                            )
+                            try:
+                                saved = await self._task_manager.append_client_message(
                                     message, event=update
                                 )
+                            except ConcurrentTaskModificationError:
+                                # Another replica wrote in between; re-check.
+                                continue
+                            saved_change = saved is not task and (
+                                saved.generation != prev_gen
+                                or self._task_manager.current_version
+                                != prev_version
+                                or self._task_manager._cache_epoch != prev_epoch
                             )
-                        except ConcurrentTaskModificationError:
-                            # Another replica wrote in between; re-check.
-                            continue
-                        saved_change = saved is not task and (
-                            saved.generation != prev_gen
-                            or self._task_manager.current_version
-                            != prev_version
-                            or self._task_manager._cache_epoch != prev_epoch
-                        )
-                        if saved_change:
-                            saved_copy = Task()
-                            saved_copy.CopyFrom(saved)
-                            await self._event_queue_subscribers.enqueue_event(
-                                cast('Event', (update, saved_copy, None))
+                            if not saved_change:
+                                # A retried request: its message and
+                                # artifacts are already saved.
+                                return saved
+                            await self._fan_out(update, saved)
+                        for client_update in artifact_updates:
+                            event = TaskArtifactUpdateEvent()
+                            event.CopyFrom(client_update)
+                            # The server sets the artifact's timestamps and
+                            # generation.
+                            event.artifact.ClearField('updated_at')
+                            saved = cast(
+                                'Task',
+                                await self._task_manager.save_task_event(
+                                    event, sender_role=Role.ROLE_USER
+                                ),
                             )
-                            await self._publish(update)
+                            await self._fan_out(event, saved)
                         return saved
                 finally:
                     self._task_manager._call_context = request_context
@@ -2888,6 +2902,15 @@ class ActiveTask:
         raise InternalError(
             message=f'Task {self._task_id} kept changing; message not saved'
         )
+
+    async def _fan_out(self, event: TaskEvent, saved: Task) -> None:
+        """Sends a saved client change to subscribers and other replicas."""
+        saved_copy = Task()
+        saved_copy.CopyFrom(saved)
+        await self._event_queue_subscribers.enqueue_event(
+            cast('Event', (event, saved_copy, None))
+        )
+        await self._publish(event)
 
     async def _publish(self, event: TaskEvent) -> None:
         """Sends a saved event to other replicas."""
