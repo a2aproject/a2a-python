@@ -346,6 +346,65 @@ async def test_create_push_config_success(
 
 
 @pytest.mark.asyncio
+async def test_create_push_config_preserves_request_config_id(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    request = a2a_v0_3_pb2.CreateTaskPushNotificationConfigRequest(
+        parent='tasks/task-1',
+        config_id='cfg-A',
+        config=a2a_v0_3_pb2.TaskPushNotificationConfig(
+            push_notification_config=a2a_v0_3_pb2.PushNotificationConfig(
+                url='https://callback.example/notify'
+            )
+        ),
+    )
+    original = request.SerializeToString()
+    create = mock_request_handler.on_create_task_push_notification_config
+    create.return_value = a2a_pb2.TaskPushNotificationConfig(
+        task_id='task-1', id='cfg-A', url='https://callback.example/notify'
+    )
+
+    await handler.CreateTaskPushNotificationConfig(request, mock_grpc_context)
+
+    create.assert_awaited_once()
+    forwarded = create.await_args.args[0]
+    assert forwarded.id == 'cfg-A'
+    assert forwarded.task_id == 'task-1'
+    assert forwarded.url == 'https://callback.example/notify'
+    assert request.SerializeToString() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('config_id', ['', 'nested-B', 'other-A'])
+async def test_create_push_config_keeps_nested_id(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    config_id: str,
+) -> None:
+    request = a2a_v0_3_pb2.CreateTaskPushNotificationConfigRequest(
+        parent='tasks/task-1',
+        config_id=config_id,
+        config=a2a_v0_3_pb2.TaskPushNotificationConfig(
+            push_notification_config=a2a_v0_3_pb2.PushNotificationConfig(
+                id='nested-B', url='https://callback.example/notify'
+            )
+        ),
+    )
+    create = mock_request_handler.on_create_task_push_notification_config
+    expected = a2a_pb2.TaskPushNotificationConfig(
+        task_id='task-1', id='nested-B', url='https://callback.example/notify'
+    )
+    create.return_value = expected
+
+    await handler.CreateTaskPushNotificationConfig(request, mock_grpc_context)
+
+    create.assert_awaited_once_with(expected, ANY)
+
+
+@pytest.mark.asyncio
 async def test_get_push_config_success(
     handler: compat_grpc_handler.CompatGrpcHandler,
     mock_request_handler: AsyncMock,
