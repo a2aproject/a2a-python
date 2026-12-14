@@ -150,7 +150,9 @@ class LangGraphAgentExecutor(AgentExecutor):
                     _agent_message(
                         updater,
                         'This task is waiting for input. Reply with an answer '
-                        'to the pending question.',
+                        'to the pending question, or with a {"resume": '
+                        '{"<interrupt id>": <answer>, ...}} data part when '
+                        'several questions are pending.',
                     )
                 )
                 return
@@ -206,11 +208,14 @@ class LangGraphAgentExecutor(AgentExecutor):
             snapshot = await self._graph.aget_state(run_config)
             if snapshot.interrupts:
                 value = resume_value(message)
-                if value is None:
-                    return None
-                return Command(
-                    resume=_resume_payload(value, snapshot.interrupts)
+                payload = (
+                    None
+                    if value is None
+                    else _resume_payload(value, snapshot.interrupts)
                 )
+                if payload is None:
+                    return None
+                return Command(resume=payload)
         return {'messages': [to_human_message(message)]}
 
     async def _run(
@@ -312,7 +317,7 @@ class LangGraphAgentExecutor(AgentExecutor):
             name=artifact.name,
             last_chunk=True,
         )
-        question = _progress_text(interrupts[0].value) or 'Input required.'
+        question = _questions_text(interrupts)
         await updater.requires_input(_agent_message(updater, question))
 
 
@@ -321,19 +326,38 @@ def _agent_message(updater: TaskUpdater, text: str) -> Message:
 
 
 def _resume_payload(value: Any, interrupts: tuple[Interrupt, ...]) -> Any:
-    """Builds the `Command(resume=...)` value.
+    """Builds the `Command(resume=...)` value, or None if it's ambiguous.
 
     One pending interrupt takes the value as is. Several pending interrupts
-    need `{interrupt_id: value}`, as in LangGraph Server: a map keyed by
-    pending ids is passed through, and any other value answers every pending
-    interrupt.
+    need `{interrupt_id: value}`, as in LangGraph: it may answer only some of
+    them, and the rest stay pending. A plain value is refused, because
+    copying it to all of them could answer questions the caller never saw.
     """
     if len(interrupts) == 1:
         return value
     pending = {i.id for i in interrupts}
     if isinstance(value, dict) and value and set(value) <= pending:
         return value
-    return dict.fromkeys(pending, value)
+    return None
+
+
+def _questions_text(interrupts: tuple[Interrupt, ...]) -> str:
+    """The status message for pending interrupts.
+
+    Lists every question, not just the first, so the caller sees everything
+    an answer would cover.
+    """
+    questions = [
+        _progress_text(i.value) or 'Input required.' for i in interrupts
+    ]
+    if len(questions) == 1:
+        return questions[0]
+    listed = '\n'.join(f'- {q}' for q in questions)
+    return (
+        f'{listed}\nAnswer each question by id with a data part '
+        '{"resume": {"<interrupt id>": <answer>, ...}}; the ids are in the '
+        'Interrupt artifact.'
+    )
 
 
 def _progress_text(value: Any) -> str:

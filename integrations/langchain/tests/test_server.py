@@ -19,7 +19,7 @@ from langgraph.types import interrupt
 
 from a2a.client import ClientConfig, create_client
 from a2a.helpers import get_artifact_text, get_message_text, new_data_part
-from a2a.types import CancelTaskRequest, TaskState
+from a2a.types import CancelTaskRequest, Task, TaskState
 from a2a_sdk_langchain import A2AServerConfig
 from a2a_sdk_langchain.server.executor import LangGraphAgentExecutor
 from tests.conftest import (
@@ -37,6 +37,44 @@ from tests.conftest import (
     stream_artifact_updates,
     text,
 )
+
+
+def build_two_question_graph() -> Any:
+    """Asks two questions at once, from two nodes running in parallel."""
+
+    def approve_payment(state: MessagesState) -> dict[str, Any]:
+        answer = interrupt('Approve the $500 payment?')
+        return {'messages': [AIMessage(f'payment={answer}')]}
+
+    def delete_account(state: MessagesState) -> dict[str, Any]:
+        answer = interrupt('Delete the old account?')
+        return {'messages': [AIMessage(f'delete={answer}')]}
+
+    def summary(state: MessagesState) -> dict[str, Any]:
+        answers = sorted(m.text for m in state['messages'] if m.type == 'ai')
+        return {'messages': [AIMessage(', '.join(answers))]}
+
+    return (
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
+        .add_node('pay', approve_payment)
+        .add_node('delete', delete_account)
+        .add_node('summary', summary)
+        .add_edge(START, 'pay')
+        .add_edge(START, 'delete')
+        .add_edge(['pay', 'delete'], 'summary')
+        .add_edge('summary', END)
+        .compile(name='billing')
+    )
+
+
+def interrupt_ids(task: Task) -> dict[str, str]:
+    """Maps each pending question to its interrupt id."""
+    artifact = next(a for a in task.artifacts if a.name == 'Interrupt')
+    ids = {}
+    for part in artifact.parts:
+        fields = part.data.struct_value.fields
+        ids[fields['value'].string_value] = fields['id'].string_value
+    return ids
 
 
 @pytest.mark.parametrize('streaming', [True, False])
@@ -142,6 +180,100 @@ async def test_two_pending_interrupts_resume_by_id(make_client: Any) -> None:
 
     assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
     assert reply_text(resumed) == 'dates=May 1-2, seat=12A'
+
+
+async def test_two_pending_interrupts_are_both_shown(make_client: Any) -> None:
+    http = make_client(build_two_question_graph())
+
+    task, _ = await send(http, text('Clean up my billing'))
+
+    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    status = get_message_text(task.status.message)
+    assert 'Approve the $500 payment?' in status
+    assert 'Delete the old account?' in status
+
+
+async def test_plain_answer_to_two_pending_interrupts_is_refused(
+    make_client: Any,
+) -> None:
+    http = make_client(build_two_question_graph())
+    task, _ = await send(http, text('Clean up my billing'))
+
+    resumed, _ = await send(
+        http, text('yes'), context_id=task.context_id, task_id=task.id
+    )
+
+    assert resumed.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    # The agent's message tells the user how to answer properly, by question id.
+    # That text is only sent when an answer is refused.
+    assert '<interrupt id>' in get_message_text(resumed.status.message)
+
+    # The "yes" was not used for either question: answering both with "no"
+    # now gives "no" for both.
+    ids = interrupt_ids(task)
+    answer = {
+        ids['Approve the $500 payment?']: 'no',
+        ids['Delete the old account?']: 'no',
+    }
+    final, _ = await send(
+        http,
+        [new_data_part({'resume': answer})],
+        context_id=task.context_id,
+        task_id=task.id,
+    )
+    assert reply_text(final) == 'delete=no, payment=no'
+
+
+async def test_partial_answer_leaves_the_other_interrupt_pending(
+    make_client: Any,
+) -> None:
+    # As in LangGraph, a map may answer only some questions; the rest are
+    # answered in a later message.
+    http = make_client(build_two_question_graph())
+    task, _ = await send(http, text('Clean up my billing'))
+    ids = interrupt_ids(task)
+
+    partial, _ = await send(
+        http,
+        [new_data_part({'resume': {ids['Approve the $500 payment?']: 'yes'}})],
+        context_id=task.context_id,
+        task_id=task.id,
+    )
+
+    assert partial.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert get_message_text(partial.status.message) == 'Delete the old account?'
+
+    resumed, _ = await send(
+        http,
+        [new_data_part({'resume': {ids['Delete the old account?']: 'no'}})],
+        context_id=task.context_id,
+        task_id=task.id,
+    )
+
+    assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
+    assert reply_text(resumed) == 'delete=no, payment=yes'
+
+
+async def test_answering_each_pending_interrupt_by_id_completes(
+    make_client: Any,
+) -> None:
+    http = make_client(build_two_question_graph())
+    task, _ = await send(http, text('Clean up my billing'))
+    ids = interrupt_ids(task)
+    answer = {
+        ids['Approve the $500 payment?']: 'yes',
+        ids['Delete the old account?']: 'no',
+    }
+
+    resumed, _ = await send(
+        http,
+        [new_data_part({'resume': answer})],
+        context_id=task.context_id,
+        task_id=task.id,
+    )
+
+    assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
+    assert reply_text(resumed) == 'delete=no, payment=yes'
 
 
 async def test_waiting_task_without_answer_stays_input_required(
