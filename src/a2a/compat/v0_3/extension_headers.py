@@ -18,10 +18,13 @@ def add_legacy_extension_header(parameters: ServiceParameters) -> None:
     Used by v0.3 compat client transports so that requests can be understood
     by older v0.3 servers that only recognize ``X-A2A-Extensions``.
     """
-    if (
-        HTTP_EXTENSION_HEADER in parameters
-        and LEGACY_HTTP_EXTENSION_HEADER not in parameters
-    ):
-        parameters[LEGACY_HTTP_EXTENSION_HEADER] = parameters[
-            HTTP_EXTENSION_HEADER
-        ]
+    values = []
+    for name, value in parameters.items():
+        key = name.lower()
+        if key == LEGACY_HTTP_EXTENSION_HEADER.lower():
+            return
+        if key == HTTP_EXTENSION_HEADER.lower():
+            values.append(value)
+
+    if values:
+        parameters[LEGACY_HTTP_EXTENSION_HEADER] = ','.join(values)

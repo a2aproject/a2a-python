@@ -37,3 +37,22 @@ def test_does_not_overwrite_existing_legacy_header():
     add_legacy_extension_header(params)
 
     assert params[LEGACY_HTTP_EXTENSION_HEADER] == 'legacy-original'
+
+
+def test_mirrors_all_spec_header_values_regardless_of_case() -> None:
+    params = {'a2a-extensions': 'foo', 'A2A-Extensions': 'bar,baz'}
+
+    add_legacy_extension_header(params)
+
+    assert params[LEGACY_HTTP_EXTENSION_HEADER] == 'foo,bar,baz'
+
+
+def test_respects_explicit_lowercase_legacy_header() -> None:
+    params = {HTTP_EXTENSION_HEADER: 'spec', 'x-a2a-extensions': 'legacy'}
+
+    add_legacy_extension_header(params)
+
+    assert params == {
+        HTTP_EXTENSION_HEADER: 'spec',
+        'x-a2a-extensions': 'legacy',
+    }
