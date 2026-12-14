@@ -3,6 +3,8 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 
 import pytest
@@ -43,16 +45,48 @@ def get_env(script: str) -> dict[str, str]:
     new_env['PYTHONUNBUFFERED'] = '1'
     if '_1_0.py' in script:
         new_env['PYTHONPATH'] = (
-            os.path.abspath('src') + ':' + new_env.get('PYTHONPATH', '')
+            os.path.abspath('src') + os.pathsep + new_env.get('PYTHONPATH', '')
         )
     return new_env
+
+
+def start_process(cmd: list[str], script: str) -> subprocess.Popen:
+    """Starts a script with its output going to a temporary file.
+
+    A pipe that is only read at the end blocks the child once it is full, and
+    Windows pipe buffers are small enough for these scripts to fill them.
+    """
+    log = tempfile.TemporaryFile('w+', errors='replace')
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        env=get_env(script),
+        start_new_session=True,
+    )
+    proc.log = log
+    return proc
+
+
+def stop_process_tree(proc: subprocess.Popen, force: bool = False) -> None:
+    """Stops a process and its children (`uv run` starts Python as a child)."""
+    if sys.platform == 'win32':
+        # Windows has no process groups to signal; taskkill walks the tree.
+        subprocess.run(
+            ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        os.killpg(os.getpgid(proc.pid), sig)
 
 
 def finalize_process(
     proc: subprocess.Popen,
     name: str,
     expected_return_code=None,
-    timeout: float = 5.0,
+    timeout: float = 10.0,
 ):
     failure = False
     if expected_return_code is not None:
@@ -65,11 +99,11 @@ def finalize_process(
                 failure = True
         except subprocess.TimeoutExpired:
             print(f'Process {name} timed out after {timeout} seconds')
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            stop_process_tree(proc)
             failure = True
     else:
         if proc.poll() is None:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            stop_process_tree(proc)
         else:
             print(f'Process {name} already terminated!')
             failure = True
@@ -77,16 +111,16 @@ def finalize_process(
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        stop_process_tree(proc, force=True)
 
     print(f'Process {name} finished with code {proc.wait()}')
 
-    stdout_text, stderr_text = proc.communicate(timeout=3.0)
+    with proc.log as log:
+        log.seek(0)
+        output = log.read()
 
     print('-' * 80)
-    print(f'Process {name} STDOUT:\n{stdout_text}')
-    print('-' * 80)
-    print(f'Process {name} STDERR:\n{stderr_text}')
+    print(f'Process {name} output:\n{output}')
     print('-' * 80)
     if failure:
         pytest.fail(f'Process {name} failed.')
@@ -114,14 +148,7 @@ def running_servers():
             str(s10_grpc_port),
         ]
     )
-    s10_proc = subprocess.Popen(
-        s10_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=get_env('server_1_0.py'),
-        text=True,
-        start_new_session=True,
-    )
+    s10_proc = start_process(s10_cmd, 'server_1_0.py')
 
     # Server 0.3 setup
     s03_http_port = get_free_port()
@@ -147,28 +174,21 @@ def running_servers():
             str(s03_grpc_port),
         ]
     )
-    s03_proc = subprocess.Popen(
-        s03_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=get_env('server_0_3.py'),
-        text=True,
-        start_new_session=True,
-    )
+    s03_proc = start_process(s03_cmd, 'server_0_3.py')
 
     try:
         # Wait for ports
         assert wait_for_port(
-            s10_proc, 'server_1_0.py', s10_http_port, timeout=3.0
+            s10_proc, 'server_1_0.py', s10_http_port, timeout=10.0
         ), 'Server 1.0 HTTP failed to start'
         assert wait_for_port(
-            s10_proc, 'server_1_0.py', s10_grpc_port, timeout=3.0
+            s10_proc, 'server_1_0.py', s10_grpc_port, timeout=10.0
         ), 'Server 1.0 GRPC failed to start'
         assert wait_for_port(
-            s03_proc, 'server_0_3.py', s03_http_port, timeout=3.0
+            s03_proc, 'server_0_3.py', s03_http_port, timeout=10.0
         ), 'Server 0.3 HTTP failed to start'
         assert wait_for_port(
-            s03_proc, 'server_0_3.py', s03_grpc_port, timeout=3.0
+            s03_proc, 'server_0_3.py', s03_grpc_port, timeout=10.0
         ), 'Server 0.3 GRPC failed to start'
 
         print('SERVER READY')
@@ -243,12 +263,5 @@ def test_cross_version(
         + protocols
     )
 
-    client_result = subprocess.Popen(
-        client_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=get_env(client_script),
-        text=True,
-        start_new_session=True,
-    )
+    client_result = start_process(client_cmd, client_script)
     finalize_process(client_result, client_script, 0)
