@@ -278,21 +278,29 @@ class CompatRestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> ListTaskPushNotificationConfigsResponse:
         """Lists push notification configurations for a specific task."""
+        params: dict[str, int | str] = {}
+        if request.page_size:
+            params['pageSize'] = request.page_size
+        if request.page_token:
+            params['pageToken'] = request.page_token
         response_data = await self._execute_request(
             'GET',
             f'/v1/tasks/{_quote_id(request.task_id)}/pushNotificationConfigs',
             context=context,
+            params=params or None,
         )
         resp_proto = ParseDict(
             response_data,
             a2a_v0_3_pb2.ListTaskPushNotificationConfigResponse(),
             ignore_unknown_fields=True,
         )
-        return conversions.to_core_list_task_push_notification_config_response(
+        response = conversions.to_core_list_task_push_notification_config_response(
             proto_utils.FromProto.list_task_push_notification_config_response(
                 resp_proto
             )
         )
+        response.next_page_token = resp_proto.next_page_token
+        return response
 
     async def delete_task_push_notification_config(
         self,

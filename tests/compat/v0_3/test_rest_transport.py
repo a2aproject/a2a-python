@@ -38,7 +38,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
-from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils._httpx_compat import Request, Response, httpx_lib
 from a2a.utils.errors import (
     InvalidParamsError,
     MethodNotFoundError,
@@ -577,38 +577,77 @@ async def test_compat_rest_transport_list_tasks(transport):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('page_size', 'page_token', 'expected_params', 'next_page_token'),
+    [
+        (0, '', {}, ''),
+        (2, '', {'pageSize': '2'}, 'next+/='),
+        (
+            2,
+            'next+/=',
+            {'pageSize': '2', 'pageToken': 'next+/='},
+            '',
+        ),
+    ],
+    ids=['unpaginated', 'first-page', 'last-page'],
+)
 async def test_compat_rest_transport_list_task_push_notification_configs(
-    transport,
-):
-    mock_execute_request = AsyncMock(
-        return_value={
-            'configs': [
-                {
-                    'name': 'tasks/task-123/pushNotificationConfigs/push-1',
-                    'pushNotificationConfig': {
-                        'url': 'http://push-1',
-                        'id': 'push-1',
-                    },
-                },
-                {
-                    'name': 'tasks/task-123/pushNotificationConfigs/push-2',
-                    'pushNotificationConfig': {
-                        'url': 'http://push-2',
-                        'id': 'push-2',
-                    },
-                },
-            ]
-        }
-    )
-    transport._execute_request = mock_execute_request
+    agent_card: AgentCard,
+    page_size: int,
+    page_token: str,
+    expected_params: dict[str, str],
+    next_page_token: str,
+) -> None:
+    received: list[Request] = []
 
-    response = await transport.list_task_push_notification_configs(
-        ListTaskPushNotificationConfigsRequest(task_id='task-123')
-    )
+    def handle_request(request: Request) -> Response:
+        received.append(request)
+        return httpx_lib.Response(
+            200,
+            json={
+                'configs': [
+                    {
+                        'name': 'tasks/task-123/pushNotificationConfigs/push-1',
+                        'pushNotificationConfig': {
+                            'url': 'http://push-1',
+                            'id': 'push-1',
+                        },
+                    },
+                    {
+                        'name': 'tasks/task-123/pushNotificationConfigs/push-2',
+                        'pushNotificationConfig': {
+                            'url': 'http://push-2',
+                            'id': 'push-2',
+                        },
+                    },
+                ],
+                **(
+                    {'nextPageToken': next_page_token}
+                    if next_page_token
+                    else {}
+                ),
+            },
+        )
 
-    mock_execute_request.assert_awaited_once_with(
-        'GET', '/v1/tasks/task-123/pushNotificationConfigs', context=None
-    )
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handle_request)
+    ) as httpx_client:
+        transport = CompatRestTransport(
+            httpx_client=httpx_client,
+            agent_card=agent_card,
+            url='http://example.com',
+        )
+        response = await transport.list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(
+                task_id='task-123', page_size=page_size, page_token=page_token
+            )
+        )
+
+    assert response.next_page_token == next_page_token
+    (request,) = received
+    assert request.method == 'GET'
+    assert request.url.path == '/v1/tasks/task-123/pushNotificationConfigs'
+    assert dict(request.url.params) == expected_params
     assert list(response.configs) == [
         TaskPushNotificationConfig(
             id='push-1', task_id='task-123', url='http://push-1'
