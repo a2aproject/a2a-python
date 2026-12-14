@@ -102,12 +102,17 @@ class _RequestStarted:
 
 class _RequestCompleted:
     def __init__(
-        self, request_id: uuid.UUID, error: Exception | None = None
+        self,
+        request_id: uuid.UUID,
+        error: Exception | None = None,
+        answered: int | None = None,
     ) -> None:
         self.request_id = request_id
         # Set when the request was refused without running the agent; only
         # the request's own subscriber raises it.
         self.error = error
+        # Number of the input request the request's message answered, if any.
+        self.answered = answered
 
     def raise_if_refused(self) -> None:
         """Raises the error the request was refused with, if any."""
@@ -251,6 +256,7 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
+            self.active_task._end_answer_turn(event.answered)
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -585,8 +591,13 @@ class ActiveTask:
         self._input_request_status: TaskStatus | None = None
         # Number of the last input request a message was queued to answer.
         self._answered_input_request_seq = 0
+        # Number of the input request whose answer's turn is running, until
+        # that turn reports an input request of its own.
+        self._answer_in_turn: int | None = None
         # State of the last status applied, None until the task has one.
         self._last_state: TaskState.ValueType | None = None
+        # Request the producer was handling when it failed, if it did.
+        self._failed_request_id: uuid.UUID | None = None
 
     @property
     def task_id(self) -> str:
@@ -603,16 +614,23 @@ class ActiveTask:
 
         A status that is not input-required closes the open request. An
         input-required status equal to the open request's (e.g. the agent
-        re-emitting the current task) does not open a new one.
+        re-emitting the current task) does not open a new one, unless the
+        open request's answer is being run: the agent then still waits for
+        input after that answer, so it waits for another one.
         """
         self._last_state = status.state
         if status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
             self._input_request_status = None
+            self._answer_in_turn = None
             return
-        if status != self._input_request_status:
+        if (
+            status != self._input_request_status
+            or self._answer_in_turn == self._input_request_seq
+        ):
             self._input_request_seq += 1
             self._input_request_status = TaskStatus()
             self._input_request_status.CopyFrom(status)
+            self._answer_in_turn = None
 
     def _refusal_at_turn(
         self, answers: int | None
@@ -645,6 +663,38 @@ class ActiveTask:
                 )
             )
         return None
+
+    def _end_answer_turn(self, answered: int | None) -> None:
+        """Reopens an input request its answer's turn left open.
+
+        The turn that ran an answer may end with the task still waiting for
+        the same input without reporting it again, e.g. when the agent emits
+        nothing. That request has had its answer, so the task is now waiting
+        for another one: count it as a new input request, or every later
+        message would be refused as a second answer.
+        """
+        self._answer_in_turn = None
+        if (
+            answered is not None
+            and self._input_request_status is not None
+            and answered == self._input_request_seq
+        ):
+            self._input_request_seq += 1
+
+    def _failed_other_request(
+        self, request_id: uuid.UUID | None, *, own_request_started: bool
+    ) -> bool:
+        """Whether a failure belongs to a request other than `request_id`.
+
+        The producer records the request it failed on. A failure it did not
+        record, such as the consumer rejecting an event, belongs to the turn
+        that is running, which is this request's only once it has started.
+        """
+        if request_id is None:
+            return False
+        if self._failed_request_id is not None:
+            return self._failed_request_id != request_id
+        return not own_request_started
 
     def _raise_if_dropped(self, *, taken_up: bool) -> None:
         """Refuses a request the task finished before taking up.
@@ -794,6 +844,7 @@ class ActiveTask:
         Runs as a detached asyncio.Task. Safe to cancel.
         """
         logger.debug('Producer[%s]: Started', self._task_id)
+        request_id: uuid.UUID | None = None
         try:
             while True:
                 (
@@ -838,6 +889,7 @@ class ActiveTask:
                             )
                         )
                         continue
+                    self._answer_in_turn = answers
                     await self._event_queue_agent.enqueue_event(
                         cast(
                             'Event',
@@ -856,7 +908,10 @@ class ActiveTask:
                         self._task_id,
                     )
                     await self._event_queue_agent.enqueue_event(
-                        cast('Event', _RequestCompleted(request_id))
+                        cast(
+                            'Event',
+                            _RequestCompleted(request_id, answered=answers),
+                        )
                     )
                 finally:
                     self._request_queue.task_done()
@@ -871,6 +926,9 @@ class ActiveTask:
                 'Producer[%s]: Execution failed',
                 self._task_id,
             )
+            # Only the request that failed raises the error; the senders of
+            # requests still queued are refused instead.
+            self._failed_request_id = request_id
             # The consumer writes FAILED: writing here would race its save of
             # an event the executor enqueued just before raising.
             await self._event_queue_agent.enqueue_event(cast('Event', e))
@@ -908,7 +966,7 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
@@ -978,12 +1036,22 @@ class ActiveTask:
                         updated_task,
                     )
                     if isinstance(event, BaseException):
+                        tapped_queue.task_done()
+                        if (
+                            own_request_events_only
+                            and self._failed_other_request(
+                                request_id,
+                                own_request_started=own_request_started,
+                            )
+                        ):
+                            # Another request's failure is not this one's
+                            # result: it ends with the refusal below.
+                            continue
                         logger.debug(
                             'Subscriber[%s]: Raising exception: %s',
                             self._task_id,
                             event,
                         )
-                        tapped_queue.task_done()
                         raise event
 
                     if replace_status_update_with_task and isinstance(

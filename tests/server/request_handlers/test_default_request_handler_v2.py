@@ -4365,3 +4365,186 @@ async def test_answer_to_a_question_asked_again_in_the_same_turn_is_refused(
     assert stored is not None
     assert stored.status.message.parts[0].text == 'question 2'
     await handler.aclose()
+
+
+class _AnswerTurnAgent(AgentExecutor):
+    """Asks for input, then handles each answer as `answer_turn` says.
+
+    `answer_turn` is 'reemit' (enqueue the current task unchanged), 'silent'
+    (emit nothing) or 'fail' (move to WORKING, wait on `release`, raise). With
+    `hold_first_turn`, the first turn asks, then waits on `release` before it
+    returns without asking again.
+    """
+
+    def __init__(self, answer_turn: str, hold_first_turn: bool = False):
+        self.answer_turn = answer_turn
+        self.hold_first_turn = hold_first_turn
+        self.answers: list[str] = []
+        self.task: Task | None = None
+        self.turn_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        if not context.current_task:
+            self.task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(self.task)
+            updater = TaskUpdater(
+                event_queue, self.task.id, self.task.context_id
+            )
+            await updater.update_status(
+                TaskState.TASK_STATE_INPUT_REQUIRED,
+                message=updater.new_agent_message([Part(text='question 1')]),
+            )
+            if self.hold_first_turn:
+                self.turn_started.set()
+                await self.release.wait()
+            return
+        assert context.message is not None
+        self.answers.append(context.message.parts[0].text)
+        if self.answer_turn == 'reemit':
+            await event_queue.enqueue_event(context.current_task)
+        elif self.answer_turn == 'fail':
+            updater = TaskUpdater(
+                event_queue, context.task_id, context.context_id
+            )
+            await updater.update_status(TaskState.TASK_STATE_WORKING)
+            self.turn_started.set()
+            await self.release.wait()
+            raise RuntimeError('answer turn failed')
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+async def _start_answer_turn_task(
+    handler: DefaultRequestHandlerV2, agent: _AnswerTurnAgent
+) -> Task:
+    await handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                message_id='msg-start',
+                role=Role.ROLE_USER,
+                parts=[Part(text='book a flight')],
+            )
+        ),
+        create_server_call_context(),
+    )
+    assert agent.task is not None
+    return agent.task
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('answer_turn', ['reemit', 'silent'])
+async def test_answer_turn_that_leaves_the_question_open_takes_another_answer(
+    answer_turn,
+):
+    """A question still open after its answer's turn takes a new answer.
+
+    The turn that ran the answer ended with the task still waiting for the
+    same input: the task waits for another answer, so the next message is
+    accepted rather than refused as a second answer to the same question.
+    """
+    agent = _AnswerTurnAgent(answer_turn)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        one_answer_per_input_request=True,
+    )
+    task = await _start_answer_turn_task(handler, agent)
+
+    first = await _send_answer(handler, _answer_request(task, 'Friday'), False)
+    assert isinstance(first, Task)
+    assert first.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    await _send_answer(handler, _answer_request(task, 'Saturday'), False)
+    assert agent.answers == ['Friday', 'Saturday']
+    await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_answer_queued_while_the_asking_turn_runs_is_run():
+    """An answer sent while the turn that asked is still running is run.
+
+    The asking turn ends without asking again, so the question the message
+    answers is still the open one and the message runs at its turn.
+    """
+    agent = _AnswerTurnAgent('silent', hold_first_turn=True)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        one_answer_per_input_request=True,
+    )
+    # The blocking start returns at the question while the turn waits.
+    task = await _start_answer_turn_task(handler, agent)
+    await agent.turn_started.wait()
+    answer = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), False)
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    agent.release.set()
+    await answer
+    assert agent.answers == ['Friday']
+    await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_message_queued_behind_a_failing_turn_is_refused(streaming):
+    """A message queued behind a turn whose agent raises is refused.
+
+    The failure is the earlier turn's: only its sender gets the agent's
+    error. The queued message never runs, and its sender gets an explicit
+    refusal rather than the other turn's error or result.
+    """
+    agent = _AnswerTurnAgent('fail')
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    task = await _start_answer_turn_task(handler, agent)
+    first = asyncio.create_task(
+        _send_answer(handler, _answer_request(task, 'Friday'), streaming)
+    )
+    await agent.turn_started.wait()
+    while True:
+        stored = await task_store.get(task.id, create_server_call_context())
+        assert stored is not None
+        if stored.status.state == TaskState.TASK_STATE_WORKING:
+            break
+        await asyncio.sleep(0)
+    second_streamed: list[Any] = []
+    second = asyncio.create_task(
+        _send_answer(
+            handler,
+            _answer_request(task, 'Saturday'),
+            streaming,
+            second_streamed,
+        )
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    agent.release.set()
+    with pytest.raises(RuntimeError, match='answer turn failed'):
+        await first
+    with pytest.raises(UnsupportedOperationError):
+        await asyncio.wait_for(second, 5)
+    assert second_streamed == []
+    assert agent.answers == ['Friday']
+    stored = await task_store.get(task.id, create_server_call_context())
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_FAILED
+    assert 'msg-Saturday' not in [m.message_id for m in stored.history]
+    await handler.aclose()
