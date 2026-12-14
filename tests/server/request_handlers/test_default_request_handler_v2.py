@@ -6628,6 +6628,66 @@ async def test_artifact_updates_mismatched_ids_rejected_when_user_artifacts_enab
         await handler.aclose()
 
 
+@pytest.mark.asyncio
+async def test_client_artifact_updates_on_existing_task() -> None:
+    """Artifacts-only requests are validated, saved as ROLE_USER, then run a turn."""
+    seen: list[tuple[bool, int]] = []
+
+    class _Agent(_InterruptingAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            seen.append(
+                (context.message is not None, len(context.artifact_updates))
+            )
+            await super().execute(context, event_queue)
+
+    card = create_default_agent_card()
+    card.capabilities.user_artifacts = True
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(complete_on_follow_up=False),
+        task_store=store,
+        agent_card=card,
+    )
+    task = await _send(handler, 'start')
+    context = create_server_call_context()
+
+    def update(artifact_id: str, *, append: bool = False, **ids: str):
+        event = TaskArtifactUpdateEvent(
+            task_id=ids.get('task_id', task.id),
+            context_id=ids.get('context_id', task.context_id),
+            artifact=Artifact(artifact_id=artifact_id, parts=[Part(text='x')]),
+            append=append,
+        )
+        return SendMessageRequest(artifact_updates=[event])
+
+    await handler.on_message_send(update('a1'), context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert [(a.artifact_id, a.role) for a in stored.artifacts] == [
+        ('a1', Role.ROLE_USER)
+    ]
+    assert seen[-1] == (False, 1)
+
+    with pytest.raises(InvalidParamsError, match='nonexistent artifact_id'):
+        await handler.on_message_send(update('nope', append=True), context)
+    mixed = update('a2')
+    mixed.artifact_updates.extend(
+        update('a2', context_id='other').artifact_updates
+    )
+    with pytest.raises(InvalidParamsError, match='task and context'):
+        await handler.on_message_send(mixed, context)
+    no_task = update('a3', task_id='')
+    with pytest.raises(InvalidParamsError):
+        await handler.on_message_send(no_task, context)
+
+    card.capabilities.user_artifacts = False
+    with pytest.raises(UnsupportedOperationError, match='client-written'):
+        await handler.on_message_send(update('a4'), context)
+    await handler.aclose()
+
+
 class _ScriptedLiveAgent(AgentExecutor):
     """Configurable live-input executor for joined-send tests."""
 
