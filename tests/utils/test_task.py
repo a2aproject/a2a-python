@@ -48,6 +48,7 @@ class TestTask(unittest.TestCase):
     'cursor',
     [
         ListTasksCursor(timestamp_ns=1_735_689_600_123_000_001, task_id='t-1'),
+        ListTasksCursor(timestamp_ns=1_000, task_id='v2', version=2),
         ListTasksCursor(timestamp_ns=-1, task_id='before-epoch'),
         ListTasksCursor(timestamp_ns=None, task_id='no-timestamp'),
         ListTasksCursor(timestamp_ns=0, task_id='ünïcode/+='),
@@ -73,6 +74,7 @@ def test_legacy_task_id_token_is_not_a_cursor() -> None:
     [
         b'{"ts":1}',
         b'{"id":"t"}',
+        b'{"ts":1,"id":"t","v":3}',
         b'{"ts":1,"id":"t","extra":0}',
         b'{"ts":1,"id":""}',
         b'{"ts":"1","id":"t"}',

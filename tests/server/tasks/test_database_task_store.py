@@ -40,6 +40,7 @@ from a2a.utils.task import (
     ListTasksCursor,
     decode_list_tasks_cursor,
     encode_list_tasks_cursor,
+    encode_page_token,
 )
 from google.protobuf.json_format import MessageToDict
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -1209,6 +1210,94 @@ async def test_list_tasks_pages_through_ties_and_missing_timestamps(
         'undated-b',
         'undated-a',
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_preserves_nanoseconds(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """Sort by the full timestamp before breaking ties by ID."""
+    store = db_store_parameterized
+    for task_id, nanos in [('z', 0), ('a', 1), ('b', 1), ('c', 999)]:
+        task = _task(task_id, 1_700_000_000)
+        task.status.timestamp.nanos = nanos
+        await store.save(task, TEST_CONTEXT)
+    await store.save(_task('undated', None), TEST_CONTEXT)
+
+    assert await _list_all(store, 1) == ['c', 'b', 'a', 'z', 'undated']
+    first = await store.list(ListTasksRequest(page_size=1), TEST_CONTEXT)
+    cursor = decode_list_tasks_cursor(first.next_page_token)
+    assert cursor is not None
+    assert (
+        cursor.timestamp_ns == first.tasks[0].status.timestamp.ToNanoseconds()
+    )
+
+    params = ListTasksRequest()
+    params.status_timestamp_after.FromSeconds(1_700_000_000)
+    params.status_timestamp_after.nanos = 1
+    page = await store.list(params, TEST_CONTEXT)
+    assert [task.id for task in page.tasks] == ['c', 'b', 'a']
+    assert page.total_size == 3
+
+    params.status_timestamp_after.nanos = 2
+    page = await store.list(params, TEST_CONTEXT)
+    assert [task.id for task in page.tasks] == ['c']
+    assert page.total_size == 1
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_preserves_fractional_seconds_across_pages(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    store = db_store_parameterized
+    for task_id, nanos in [
+        ('a', 999),
+        ('z', 1000),
+        ('c', 123_456_001),
+        ('b', 999_999_999),
+    ]:
+        task = _task(task_id, 1_700_000_000)
+        task.status.timestamp.nanos = nanos
+        await store.save(task, TEST_CONTEXT)
+    await store.save(_task('next', 1_700_000_001), TEST_CONTEXT)
+
+    assert await _list_all(store, 1) == ['next', 'b', 'c', 'z', 'a']
+    params = ListTasksRequest(page_size=2)
+    params.status_timestamp_after.FromSeconds(1_700_000_000)
+    params.status_timestamp_after.nanos = 1000
+    first = await store.list(params, TEST_CONTEXT)
+    assert first.total_size == 4
+    assert [task.id for task in first.tasks] == ['next', 'b']
+    params.page_token = first.next_page_token
+    second = await store.list(params, TEST_CONTEXT)
+    assert [task.id for task in second.tasks] == ['c', 'z']
+    assert second.total_size == 4
+    assert not second.next_page_token
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_finishes_existing_pages_in_the_original_order(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    store = db_store_parameterized
+    for task_id, nanos in [('z', 999), ('a', 2), ('b', 1)]:
+        task = _task(task_id, 1_700_000_000)
+        task.status.timestamp.nanos = nanos
+        await store.save(task, TEST_CONTEXT)
+
+    # Already returned z before the upgrade. The old order was z, b, a.
+    token = encode_list_tasks_cursor(
+        ListTasksCursor(1_700_000_000_000_000_000, 'z')
+    )
+    for start in (token, encode_page_token('b')):
+        params = ListTasksRequest(page_size=1, page_token=start)
+        first = await store.list(params, TEST_CONTEXT)
+        assert [task.id for task in first.tasks] == ['b']
+        params.page_token = first.next_page_token
+        last = await store.list(params, TEST_CONTEXT)
+        assert [task.id for task in last.tasks] == ['a']
+        assert not last.next_page_token
+    assert await _list_all(store, 1) == ['z', 'a', 'b']
 
 
 @pytest.mark.asyncio
