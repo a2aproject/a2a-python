@@ -1802,7 +1802,7 @@ class ActiveTask:
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
         queue_behind_turn: bool = False,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
 
         Used by the request handler, which must know a request is queued
@@ -1848,7 +1848,7 @@ class ActiveTask:
         except BaseException:
             await subscription.aclose()
             raise
-        return cast('AsyncGenerator[Event, None]', subscription)
+        return cast('AsyncGenerator[TaskEvent, None]', subscription)
 
     async def _subscription(  # noqa: PLR0912, PLR0913, PLR0915
         self,

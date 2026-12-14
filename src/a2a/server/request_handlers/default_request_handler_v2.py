@@ -138,7 +138,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.active_task import ActiveTask
     from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
-    from a2a.server.events import Event, TaskEvent
+    from a2a.server.events import TaskEvent
     from a2a.server.tasks import (
         PushNotificationConfigStore,
         PushNotificationSender,
@@ -1562,7 +1562,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         params: SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         (
             task_id,
             prepared,
@@ -1581,7 +1581,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
-                    yield cast('Event', event)
+                    yield event
             return
 
         async for event in self._forwarded_events(
@@ -1590,7 +1590,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             if isinstance(event, Task):
                 yield apply_history_length(event, params.configuration)
             else:
-                yield cast('Event', event)
+                yield event
 
     async def _send_events(  # noqa: PLR0913
         self,
@@ -1598,9 +1598,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         request_context: RequestContext,
         params: SendMessageRequest,
         guard: _UseGuard,
-        subscription: AsyncGenerator[Event, None],
+        subscription: AsyncGenerator[TaskEvent, None],
         started: list[TaskVersion],
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Streams the turn of `subscription`, attached by `_handle`."""
         task_id = cast('str', request_context.task_id)
 
@@ -1949,10 +1949,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     and not supports_message_updates
                 ):
                     continue
-                event = cast(
-                    'Event',
-                    cleaned_for(versioned.event, self._versioned_store),
-                )
+                event = cleaned_for(versioned.event, self._versioned_store)
                 yield event
                 if isinstance(event, Message):
                     return
