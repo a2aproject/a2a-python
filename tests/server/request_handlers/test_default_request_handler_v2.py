@@ -7,6 +7,7 @@ import warnings
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -2206,7 +2207,11 @@ async def test_on_message_send_stream_task_id_mismatch():
 
     mismatched_task = create_sample_task(task_id=result_task_id)
 
-    async def mock_subscribe(request=None, include_initial_task=False):
+    async def mock_subscribe(
+        request=None,
+        include_initial_task=False,
+        own_request_events_only=False,
+    ):
         yield mismatched_task
 
     mock_active_task = MagicMock()
@@ -4023,12 +4028,14 @@ async def _send_answer(
     handler: DefaultRequestHandlerV2,
     params: SendMessageRequest,
     streaming: bool,
+    streamed: list[Any] | None = None,
 ) -> Task | Message | None:
     if streaming:
-        async for _ in handler.on_message_send_stream(
+        async for event in handler.on_message_send_stream(
             params, create_server_call_context()
         ):
-            pass
+            if streamed is not None:
+                streamed.append(event)
         return None
     return await handler.on_message_send(params, create_server_call_context())
 
@@ -4137,6 +4144,7 @@ async def _queue_second_answer(
     agent: _AskAgainAgent,
     task: Task,
     streaming: bool,
+    second_streamed: list[Any] | None = None,
 ) -> tuple[asyncio.Task, asyncio.Task]:
     """Sends 'Friday', then queues 'Saturday' behind its turn.
 
@@ -4154,7 +4162,12 @@ async def _queue_second_answer(
             break
         await asyncio.sleep(0)
     second = asyncio.create_task(
-        _send_answer(handler, _answer_request(task, 'Saturday'), streaming)
+        _send_answer(
+            handler,
+            _answer_request(task, 'Saturday'),
+            streaming,
+            second_streamed,
+        )
     )
     for _ in range(20):
         await asyncio.sleep(0)
@@ -4235,7 +4248,8 @@ async def test_message_queued_behind_a_completing_turn_is_refused(
 
     Whether the earlier turn returns at once or only after the task has
     finished, the queued message must not reach the agent, and its sender
-    must get an explicit refusal rather than the earlier turn's result.
+    must get an explicit refusal rather than the earlier turn's result: a
+    streaming sender receives none of the earlier turn's events.
     """
     task_store = InMemoryTaskStore()
     handler: DefaultRequestHandlerV2
@@ -4257,14 +4271,16 @@ async def test_message_queued_behind_a_completing_turn_is_refused(
         one_answer_per_input_request=one_answer,
     )
     task = await _start_input_required_task(handler, agent)
+    second_streamed: list[Any] = []
     first, second = await _queue_second_answer(
-        handler, task_store, agent, task, streaming
+        handler, task_store, agent, task, streaming, second_streamed
     )
 
     agent.release.set()
     await first
     with pytest.raises(UnsupportedOperationError):
         await asyncio.wait_for(second, 5)
+    assert second_streamed == []
     assert agent.answers == ['Friday']
     stored = await task_store.get(task.id, create_server_call_context())
     assert stored is not None

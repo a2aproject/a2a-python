@@ -584,6 +584,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         async for event in active_task.subscribe(
             request=request_context,
             include_initial_task=False,
+            # Events of an earlier request still running when this one was
+            # queued are not this request's result.
+            own_request_events_only=True,
         ):
             produced_event = True
             # Do NOT break here as we rely on AgentExecutor to yield control.
