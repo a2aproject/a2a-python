@@ -1140,7 +1140,10 @@ class TestActiveTask:
         await asyncio.wait_for(asyncio.shield(producer), timeout=2)
 
         reader.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        # The subscriber's own request never ran, so it may be told so.
+        with contextlib.suppress(
+            asyncio.CancelledError, UnsupportedOperationError
+        ):
             await reader
         hang.set()
         await active_task.aclose()
