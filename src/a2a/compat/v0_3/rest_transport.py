@@ -4,7 +4,7 @@ import logging
 
 from collections.abc import AsyncGenerator
 from typing import Any, NoReturn
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -86,13 +86,40 @@ class CompatRestTransport(ClientTransport):
         *,
         is_shared_httpx: bool = False,
     ):
-        """Initializes the CompatRestTransport."""
-        self.url = url.removesuffix('/')
+        """Initializes the CompatRestTransport.
+
+        A query string on `url` (e.g. a gateway key such as ``?code=...``) is
+        kept apart from the path, so the method paths are appended to the
+        path and the query is sent with every request.
+        """
+        parts = urlsplit(url)
+        self._base_query: list[tuple[str, str]] = parse_qsl(
+            parts.query, keep_blank_values=True
+        )
+        self.url = urlunsplit(parts._replace(query='', fragment='')).rstrip('/')
         self.httpx_client = httpx_client
         self.agent_card = agent_card
         self.is_shared_httpx = is_shared_httpx
         self._subscribe_method_override = subscribe_method_override
         self._subscribe_auto_method_override = subscribe_method_override is None
+
+    def _with_base_query(
+        self, params: dict[str, Any] | None
+    ) -> dict[str, Any] | list[tuple[str, Any]] | None:
+        """Adds the interface URL's own query parameters to a request's.
+
+        httpx replaces a URL's query string when `params` is given, so the
+        query from the interface URL has to travel in `params` instead.
+        """
+        if not self._base_query:
+            return params
+        merged: list[tuple[str, Any]] = list(self._base_query)
+        for key, value in (params or {}).items():
+            if isinstance(value, list | tuple):
+                merged.extend((key, item) for item in value)
+            else:
+                merged.append((key, value))
+        return merged
 
     async def send_message(
         self,
@@ -442,6 +469,8 @@ class CompatRestTransport(ClientTransport):
         http_kwargs.setdefault('headers', {})
         http_kwargs['headers'][VERSION_HEADER.lower()] = PROTOCOL_VERSION_0_3
         add_legacy_extension_header(http_kwargs['headers'])
+        if self._base_query:
+            http_kwargs['params'] = self._with_base_query(None)
 
         async for sse_data in send_http_stream_request(
             self.httpx_client,
@@ -482,7 +511,7 @@ class CompatRestTransport(ClientTransport):
             method,
             f'{self.url}{path}',
             json=json,
-            params=params,
+            params=self._with_base_query(params),
             **http_kwargs,
         )
 
