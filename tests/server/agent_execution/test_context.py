@@ -7,7 +7,7 @@ import pytest
 
 from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
-from a2a.server.id_generator import IDGenerator
+from a2a.server.id_generator import IDGenerator, IDGeneratorContext
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
@@ -179,6 +179,30 @@ class TestRequestContext:
         # The method is called during initialization
 
         assert context.task_id == 'custom-task-id'
+
+    @pytest.mark.parametrize('explicit_context_id', [None, 'explicit-context'])
+    def test_task_id_generator_receives_existing_context(
+        self, explicit_context_id: str | None
+    ) -> None:
+        generator = Mock(spec=IDGenerator)
+        generator.generate.return_value = 'generated-task'
+        request = SendMessageRequest(
+            message=Message(context_id='message-context')
+        )
+
+        context = RequestContext(
+            ServerCallContext(),
+            request=request,
+            context_id=explicit_context_id,
+            task_id_generator=generator,
+        )
+
+        expected_context_id = explicit_context_id or 'message-context'
+        generator.generate.assert_called_once_with(
+            IDGeneratorContext(context_id=expected_context_id)
+        )
+        assert context.context_id == expected_context_id
+        assert request.message.task_id == 'generated-task'
 
     def test_check_or_generate_context_id_no_params(self) -> None:
         """Test _check_or_generate_context_id with no params does nothing."""
