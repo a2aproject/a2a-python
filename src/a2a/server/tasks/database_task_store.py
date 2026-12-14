@@ -1,5 +1,6 @@
 import logging
 
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, cast
@@ -35,7 +36,10 @@ from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import Task
-from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
+from a2a.utils.constants import (
+    DEFAULT_LIST_TASKS_PAGE_SIZE,
+    TERMINAL_TASK_STATES,
+)
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
@@ -46,6 +50,9 @@ from a2a.utils.task import (
 
 
 logger = logging.getLogger(__name__)
+
+_HISTORY_CACHE_TASKS = 64
+"""Tasks whose serialized history is kept between saves."""
 
 
 def _datetime_to_ns(value: datetime) -> int:
@@ -116,6 +123,9 @@ class DatabaseTaskStore(TaskStore):
             if table_name == 'tasks'
             else create_task_model(table_name)
         )
+        self._history_cache: OrderedDict[
+            str, tuple[list[bytes], list[dict[str, Any]]]
+        ] = OrderedDict()
 
     async def initialize(self) -> None:
         """Initialize the database and create the table if needed."""
@@ -140,6 +150,32 @@ class DatabaseTaskStore(TaskStore):
         if not self._initialized:
             await self.initialize()
 
+    def _history_to_dicts(self, task: Task) -> list[dict[str, Any]]:
+        """Serializes `task.history`, converting only messages not seen on the last save.
+
+        A streaming task appends a message per event and is saved after every
+        event, so converting the whole history each time costs O(n^2) over the
+        stream. The previous save's messages are matched by their serialized
+        bytes, so a changed message is always converted again.
+        """
+        keys = [m.SerializeToString(deterministic=True) for m in task.history]
+        cached_keys, cached_dicts = self._history_cache.pop(task.id, ([], []))
+        reusable = 0
+        limit = min(len(keys), len(cached_keys))
+        while reusable < limit and keys[reusable] == cached_keys[reusable]:
+            reusable += 1
+        dicts = cached_dicts[:reusable] + [
+            MessageToDict(m) for m in task.history[reusable:]
+        ]
+        if task.status.state in TERMINAL_TASK_STATES:
+            # A finished task is not expected to be saved again; keeping it would evict
+            # tasks that are still streaming.
+            return dicts
+        self._history_cache[task.id] = (keys, dicts)
+        while len(self._history_cache) > _HISTORY_CACHE_TASKS:
+            self._history_cache.popitem(last=False)
+        return list(dicts)
+
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
@@ -160,7 +196,7 @@ class DatabaseTaskStore(TaskStore):
             ),
             status=MessageToDict(task.status),
             artifacts=[MessageToDict(artifact) for artifact in task.artifacts],
-            history=[MessageToDict(history) for history in task.history],
+            history=self._history_to_dicts(task),
             task_metadata=(
                 MessageToDict(task.metadata) if task.metadata.fields else None
             ),
@@ -397,6 +433,7 @@ class DatabaseTaskStore(TaskStore):
         """Deletes a task from the database by ID, for the given owner."""
         await self._ensure_initialized()
         owner = self.owner_resolver(context)
+        self._history_cache.pop(task_id, None)
 
         async with self.async_session_maker.begin() as session:
             stmt = delete(self.task_model).where(
