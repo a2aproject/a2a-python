@@ -17,6 +17,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     Message,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SendMessageResponse,
     StreamResponse,
@@ -439,6 +440,91 @@ async def test_compat_jsonrpc_transport_subscribe(transport):
     expected_task = Task(id='task-123', context_id='ctx')
     expected_task.status.message.role = Role.ROLE_AGENT
     assert events[0] == StreamResponse(task=expected_task)
+
+
+# v0.3 reads history_length=0 as unlimited, so the agent sends the whole
+# history back. A v1.0 caller asking for 0 still has to get none.
+_HISTORY_CASES = [
+    (None, ['m0', 'm1', 'm2']),
+    (0, []),
+    (1, ['m2']),
+    (3, ['m0', 'm1', 'm2']),
+    (5, ['m0', 'm1', 'm2']),
+]
+
+_V03_TASK_WITH_HISTORY = {
+    'kind': 'task',
+    'id': 'task-123',
+    'contextId': 'ctx-456',
+    'status': {'state': 'working'},
+    'history': [
+        {'messageId': f'm{i}', 'role': 'user', 'parts': []} for i in range(3)
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_get_task_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_send_request(rpc_request, context=None):
+        assert rpc_request['params'].get('historyLength') == history_length
+        return {'result': _V03_TASK_WITH_HISTORY}
+
+    transport._send_request = mock_send_request
+
+    req = GetTaskRequest(id='task-123', history_length=history_length)
+    response = await transport.get_task(req)
+
+    assert [m.message_id for m in response.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_send_message_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_send_request(*args, **kwargs):
+        return {'result': _V03_TASK_WITH_HISTORY}
+
+    transport._send_request = mock_send_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    response = await transport.send_message(req)
+
+    assert [m.message_id for m in response.task.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_send_message_streaming_history_length(
+    transport, history_length, expected_ids
+):
+    reply = StreamResponse(
+        message=Message(message_id='reply', role=Role.ROLE_AGENT)
+    )
+
+    async def mock_send_stream_request(*args, **kwargs):
+        task = Task(id='task-123', context_id='ctx')
+        for i in range(3):
+            task.history.add(message_id=f'm{i}', role=Role.ROLE_USER)
+        yield StreamResponse(task=task)
+        yield reply
+
+    transport._send_stream_request = mock_send_stream_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    events = [event async for event in transport.send_message_streaming(req)]
+
+    assert [m.message_id for m in events[0].task.history] == expected_ids
+    assert events[1] == reply
 
 
 def test_compat_jsonrpc_transport_handle_http_error(transport):

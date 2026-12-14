@@ -18,6 +18,7 @@ from a2a.types.a2a_pb2 import (
     ListTaskPushNotificationConfigsRequest,
     Message,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SendMessageResponse,
     SubscribeToTaskRequest,
@@ -278,3 +279,104 @@ async def test_compat_grpc_transport_passes_context_timeout(
 
     stub_mock.assert_called_once()
     assert stub_mock.call_args.kwargs['timeout'] == 12.5
+
+
+# v0.3 reads history_length=0 as unlimited, so the agent sends the whole
+# history back. A v1.0 caller asking for 0 still has to get none.
+_HISTORY_CASES = [
+    (None, ['m0', 'm1', 'm2']),
+    (0, []),
+    (1, ['m2']),
+    (3, ['m0', 'm1', 'm2']),
+    (5, ['m0', 'm1', 'm2']),
+]
+
+
+def _v03_task_with_history() -> a2a_v0_3_pb2.Task:
+    task = a2a_v0_3_pb2.Task(id='t1', context_id='ctx-1')
+    for i in range(3):
+        task.history.add(message_id=f'm{i}', role=a2a_v0_3_pb2.ROLE_USER)
+    return task
+
+
+def _grpc_transport() -> CompatGrpcTransport:
+    transport = CompatGrpcTransport(
+        channel=AsyncMock(spec=Channel), agent_card=None
+    )
+    transport.stub = MagicMock()
+    return transport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_grpc_transport_get_task_history_length(
+    history_length: int | None, expected_ids: list[str]
+) -> None:
+    transport = _grpc_transport()
+    transport.stub.GetTask = _unary(_v03_task_with_history())
+
+    response = await transport.get_task(
+        GetTaskRequest(id='t1', history_length=history_length)
+    )
+
+    sent = transport.stub.GetTask.call_args.args[0]
+    assert sent.history_length == (history_length or 0)
+    assert [m.message_id for m in response.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_grpc_transport_send_message_history_length(
+    history_length: int | None, expected_ids: list[str]
+) -> None:
+    transport = _grpc_transport()
+    transport.stub.SendMessage = _unary(
+        a2a_v0_3_pb2.SendMessageResponse(task=_v03_task_with_history())
+    )
+
+    response = await transport.send_message(
+        SendMessageRequest(
+            message=Message(message_id='m1', role=Role.ROLE_USER),
+            configuration=SendMessageConfiguration(
+                history_length=history_length
+            ),
+        )
+    )
+
+    assert [m.message_id for m in response.task.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_grpc_transport_send_message_streaming_history_length(
+    history_length: int | None, expected_ids: list[str]
+) -> None:
+    transport = _grpc_transport()
+    call = MagicMock()
+    call.read = AsyncMock(
+        side_effect=[
+            a2a_v0_3_pb2.StreamResponse(task=_v03_task_with_history()),
+            a2a_v0_3_pb2.StreamResponse(
+                msg=a2a_v0_3_pb2.Message(
+                    message_id='reply', role=a2a_v0_3_pb2.ROLE_AGENT
+                )
+            ),
+            grpc.aio.EOF,
+        ]
+    )
+    transport.stub.SendStreamingMessage = MagicMock(return_value=call)
+
+    events = [
+        event
+        async for event in transport.send_message_streaming(
+            SendMessageRequest(
+                message=Message(message_id='m1', role=Role.ROLE_USER),
+                configuration=SendMessageConfiguration(
+                    history_length=history_length
+                ),
+            )
+        )
+    ]
+
+    assert [m.message_id for m in events[0].task.history] == expected_ids
+    assert events[1].message.message_id == 'reply'
