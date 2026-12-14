@@ -144,3 +144,35 @@ class TestTenantTransportDecorator:
                 pass
             assert request.SerializeToString() == original
         assert tenants == [tenant_id, 'other-tenant', tenant_id, 'other-tenant']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('method', 'request_obj'),
+        [
+            ('subscribe', SubscribeToTaskRequest(id='t1')),
+            ('send_message_streaming', SendMessageRequest()),
+        ],
+    )
+    async def test_closing_stream_closes_base_stream(
+        self, mock_transport: AsyncMock, method: str, request_obj: Any
+    ) -> None:
+        closed = False
+
+        async def base_stream(
+            request: Any, **kwargs: Any
+        ) -> AsyncGenerator[StreamResponse]:
+            nonlocal closed
+            try:
+                while True:
+                    yield StreamResponse()
+            finally:
+                closed = True
+
+        getattr(mock_transport, method).side_effect = base_stream
+        decorator = TenantTransportDecorator(mock_transport, 'test-tenant')
+
+        stream = getattr(decorator, method)(request_obj)
+        await anext(stream)
+        await stream.aclose()
+
+        assert closed
