@@ -119,6 +119,44 @@ def test_cache_is_bounded() -> None:
     assert len(store._history_cache) == _HISTORY_CACHE_TASKS
 
 
+def test_terminal_task_is_not_cached() -> None:
+    store = _store()
+    task = _task('t1', 3)
+    store._history_to_dicts(task)
+
+    task.history.append(_message(3))
+    task.status.state = TaskState.TASK_STATE_COMPLETED
+
+    assert store._history_to_dicts(task) == _expected(task)
+    assert 't1' not in store._history_cache
+
+
+def test_finished_tasks_do_not_evict_a_streaming_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store()
+    long_task = _task('long', 8)
+    store._history_to_dicts(long_task)
+    for i in range(_HISTORY_CACHE_TASKS):
+        short = _task(f's{i}', 1)
+        store._history_to_dicts(short)
+        short.history.append(_message(1))
+        short.status.state = TaskState.TASK_STATE_COMPLETED
+        store._history_to_dicts(short)
+
+    converted = []
+
+    def counting(message):
+        converted.append(message.message_id)
+        return MessageToDict(message)
+
+    monkeypatch.setattr(database_task_store, 'MessageToDict', counting)
+    long_task.history.append(_message(8))
+    store._history_to_dicts(long_task)
+
+    assert converted == ['m8']
+
+
 @pytest.mark.asyncio
 async def test_save_and_get_round_trip_with_growing_history() -> None:
     store = _store()

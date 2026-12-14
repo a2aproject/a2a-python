@@ -36,7 +36,10 @@ from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import Task
-from a2a.utils.constants import DEFAULT_LIST_TASKS_PAGE_SIZE
+from a2a.utils.constants import (
+    DEFAULT_LIST_TASKS_PAGE_SIZE,
+    TERMINAL_TASK_STATES,
+)
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
@@ -164,6 +167,10 @@ class DatabaseTaskStore(TaskStore):
         dicts = cached_dicts[:reusable] + [
             MessageToDict(m) for m in task.history[reusable:]
         ]
+        if task.status.state in TERMINAL_TASK_STATES:
+            # A finished task is not expected to be saved again; keeping it would evict
+            # tasks that are still streaming.
+            return dicts
         self._history_cache[task.id] = (keys, dicts)
         while len(self._history_cache) > _HISTORY_CACHE_TASKS:
             self._history_cache.popitem(last=False)
