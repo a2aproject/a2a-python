@@ -144,21 +144,8 @@ class LangGraphAgentExecutor(AgentExecutor):
         self._busy_threads.add(thread)
         try:
             run_config = RunnableConfig(configurable={'thread_id': thread})
-            graph_input = await self._build_input(context, run_config)
-            if graph_input is None:
-                await updater.requires_input(
-                    _agent_message(
-                        updater,
-                        'This task is waiting for input. Reply with an answer '
-                        'to the pending question, or with a {"resume": '
-                        '{"<interrupt id>": <answer>, ...}} data part when '
-                        'several questions are pending.',
-                    )
-                )
-                return
-
             run = asyncio.create_task(
-                self._run(graph_input, run_config, updater),
+                self._run(context, run_config, updater),
                 name=f'langgraph:{task_id}',
             )
             self._runs_by_task[task_id] = _ActiveRun(run, thread)
@@ -220,13 +207,26 @@ class LangGraphAgentExecutor(AgentExecutor):
 
     async def _run(
         self,
-        graph_input: dict[str, Any] | Command,
+        context: RequestContext,
         run_config: RunnableConfig,
         updater: TaskUpdater,
     ) -> None:
-        await updater.start_work()
         token_artifact_id: str | None = None
         try:
+            graph_input = await self._build_input(context, run_config)
+            if graph_input is None:
+                await updater.requires_input(
+                    _agent_message(
+                        updater,
+                        'This task is waiting for input. Reply with an answer '
+                        'to the pending question, or with a {"resume": '
+                        '{"<interrupt id>": <answer>, ...}} data part when '
+                        'several questions are pending.',
+                    )
+                )
+                return
+
+            await updater.start_work()
             before = await self._graph.aget_state(run_config)
             seen = {m.id for m in before.values.get('messages', [])}
             async for part in self._graph.astream(

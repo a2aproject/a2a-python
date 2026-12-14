@@ -14,6 +14,7 @@ from langchain_core.language_models.fake_chat_models import (
     GenericFakeChatModel,
 )
 from langchain_core.messages import AIMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
@@ -75,6 +76,19 @@ def interrupt_ids(task: Task) -> dict[str, str]:
         fields = part.data.struct_value.fields
         ids[fields['value'].string_value] = fields['id'].string_value
     return ids
+
+
+class FailingSaver(InMemorySaver):
+    """A checkpointer whose database can be made unreachable mid-test."""
+
+    unreachable = False
+
+    async def aget_tuple(self, config: Any) -> Any:
+        if self.unreachable:
+            raise ConnectionError(
+                'could not connect to postgres://admin:s3cret@db.internal/agents'
+            )
+        return await super().aget_tuple(config)
 
 
 @pytest.mark.parametrize('streaming', [True, False])
@@ -541,3 +555,25 @@ async def test_busy_thread_is_claimed_before_any_await(
         TaskState.TASK_STATE_COMPLETED,
         TaskState.TASK_STATE_REJECTED,
     ]
+
+
+async def test_checkpointer_failure_on_resume_fails_the_task_safely(
+    make_client: Any,
+) -> None:
+    # Resuming reads the saved conversation first. If that read fails, the
+    # caller gets a FAILED task with an error id, not the raw error, which
+    # can contain internal details such as a database password.
+    saver = FailingSaver()
+    http = make_client(build_booking_graph(), checkpointer=saver)
+    task, _ = await send(http, text('Paris'))
+    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    saver.unreachable = True
+
+    resumed, _ = await send(
+        http, text('Dec 3-7'), context_id=task.context_id, task_id=task.id
+    )
+
+    assert resumed.status.state == TaskState.TASK_STATE_FAILED
+    message = get_message_text(resumed.status.message)
+    assert 'error id' in message
+    assert 's3cret' not in message
