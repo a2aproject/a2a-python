@@ -86,7 +86,7 @@ class FailingSaver(InMemorySaver):
     async def aget_tuple(self, config: Any) -> Any:
         if self.unreachable:
             raise ConnectionError(
-                'could not connect to postgres://admin:s3cret@db.internal/agents'
+                'could not connect to postgres://admin:hunter2@db.internal/agents'
             )
         return await super().aget_tuple(config)
 
@@ -576,4 +576,4 @@ async def test_checkpointer_failure_on_resume_fails_the_task_safely(
     assert resumed.status.state == TaskState.TASK_STATE_FAILED
     message = get_message_text(resumed.status.message)
     assert 'error id' in message
-    assert 's3cret' not in message
+    assert 'hunter2' not in message
