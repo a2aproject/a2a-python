@@ -17,12 +17,14 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fastapi import FastAPI
+    from fastapi.dependencies.utils import get_flat_dependant
     from fastapi.routing import APIRoute as _A2ARoute
     from starlette.routing import BaseRoute, Route
 
     _package_fastapi_installed = True
 else:
     try:
+        from fastapi.dependencies.utils import get_flat_dependant
         from fastapi.routing import APIRoute
         from starlette.routing import Route, request_response
 
@@ -93,19 +95,37 @@ def _attach_route(
         return
     # Drop HEAD: Starlette adds it alongside GET, but FastAPI registers duplicate operation IDs.
     methods = sorted(m for m in route.methods if m != 'HEAD')
-    if require_version_header:
-        extra = dict(openapi_extra or {})
-        extra.setdefault('parameters', [_A2A_VERSION_HEADER])
-        openapi_extra = extra
-    app.routes.append(
-        _A2ARoute(
-            path=route.path,
-            endpoint=route.endpoint,
-            methods=methods,
-            tags=[tag],
-            openapi_extra=openapi_extra,
-        )
+    api_route = _A2ARoute(
+        path=route.path,
+        endpoint=route.endpoint,
+        methods=methods,
+        tags=[tag],
+        openapi_extra=openapi_extra,
     )
+    # A2A handlers read request.path_params, so FastAPI cannot infer the
+    # template parameters from their signatures.
+    parameters = list((openapi_extra or {}).get('parameters', []))
+    declared = {(p.get('in'), p.get('name')) for p in parameters}
+    flat_dependant = get_flat_dependant(api_route.dependant, skip_repeats=True)
+    declared.update(('path', p.alias) for p in flat_dependant.path_params)
+    if require_version_header and ('header', VERSION_HEADER) not in declared:
+        parameters.append(_A2A_VERSION_HEADER)
+    parameters.extend(
+        {
+            'in': 'path',
+            'name': name,
+            'required': True,
+            'schema': {'type': 'string'},
+        }
+        for name in route.param_convertors
+        if ('path', name) not in declared
+    )
+    if parameters:
+        api_route.openapi_extra = {
+            **(openapi_extra or {}),
+            'parameters': parameters,
+        }
+    app.routes.append(api_route)
 
 
 def add_a2a_routes_to_fastapi(
