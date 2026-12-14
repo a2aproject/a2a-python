@@ -1039,7 +1039,15 @@ def to_core_send_message_request(
     """Convert send message request to v1.0 core type."""
     core_req = pb2_v10.SendMessageRequest()
     if compat_req.params.message:
-        core_req.message.CopyFrom(to_core_message(compat_req.params.message))
+        try:
+            core_msg = to_core_message(compat_req.params.message)
+        except ValueError as e:
+            # Raised by base64 decoding of file bytes, which v0.3 model
+            # validation does not check.
+            raise errors.InvalidParamsError(
+                message=f'Failed to parse message field: {e}.'
+            ) from e
+        core_req.message.CopyFrom(core_msg)
     if compat_req.params.configuration:
         core_req.configuration.CopyFrom(
             to_core_send_message_configuration(compat_req.params.configuration)
