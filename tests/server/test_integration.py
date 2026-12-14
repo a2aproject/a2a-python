@@ -911,7 +911,8 @@ def test_unhandled_exception(client: TestClient, handler: mock.AsyncMock):
     data = response.json()
     assert 'error' in data
     assert data['error']['code'] == InternalError().code
-    assert 'Unexpected error' in data['error']['message']
+    assert data['error']['message'] == 'Internal error'
+    assert 'Unexpected error' not in response.text
 
 
 def test_get_method_to_rpc_endpoint(client: TestClient):

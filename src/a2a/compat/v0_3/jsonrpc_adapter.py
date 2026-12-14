@@ -103,7 +103,12 @@ class JSONRPC03Adapter:
                 {'jsonrpc': '2.0', 'id': request_id, 'error': err_dict}
             )
 
-        internal_error = CoreInternalError(message=str(error))
+        logger.error(
+            'Unhandled exception in v0.3 JSONRPCAdapter (ID: %s)',
+            request_id,
+            exc_info=error,
+        )
+        internal_error = CoreInternalError()
         return JSONResponse(
             {
                 'jsonrpc': '2.0',
@@ -152,13 +157,8 @@ class JSONRPC03Adapter:
             return await self._process_non_streaming_request(
                 request_id, specific_request, call_context
             )
-        except A2AError as e:
+        except Exception as e:  # noqa: BLE001
             return self._generate_error_response(request_id, e)
-        except Exception as e:
-            logger.exception('Unhandled exception in v0.3 JSONRPCAdapter')
-            return self._generate_error_response(
-                request_id, CoreInternalError(message=str(e))
-            )
 
     @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def _process_non_streaming_request(
@@ -290,11 +290,11 @@ class JSONRPC03Adapter:
                         by_alias=True, exclude_none=True
                     )
                 }
-            except Exception as e:
+            except Exception:
                 logger.exception(
                     'Error during stream generation in v0.3 JSONRPCAdapter'
                 )
-                err = types_v03.InternalError(message=str(e))
+                err = types_v03.InternalError()
                 err_resp = types_v03.SendStreamingMessageResponse(
                     root=types_v03.JSONRPCErrorResponse(
                         id=request_id, error=err

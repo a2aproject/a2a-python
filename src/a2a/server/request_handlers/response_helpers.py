@@ -1,5 +1,7 @@
 """Helper functions for building A2A JSON-RPC responses."""
 
+import logging
+
 from typing import Any
 
 from google.protobuf.json_format import MessageToDict
@@ -45,6 +47,9 @@ from a2a.utils.errors import (
     VersionNotSupportedError,
 )
 from a2a.utils.proto_utils import warn_on_missing_required_fields
+
+
+logger = logging.getLogger(__name__)
 
 
 EXCEPTION_MAP: dict[type[A2AError], type[JSONRPCError]] = {
@@ -119,13 +124,15 @@ def agent_card_to_dict(card: AgentCard) -> dict[str, Any]:
 
 def build_error_response(
     request_id: str | int | None,
-    error: A2AError | JSONRPCError,
+    error: Exception | JSONRPCError,
 ) -> dict[str, Any]:
     """Build a JSON-RPC error response dict.
 
     Args:
         request_id: The ID of the request that caused the error.
-        error: The A2AError or JSONRPCError object.
+        error: The error to serialize. `A2AError` and `JSONRPCError`
+            instances preserve their message; other exceptions are logged
+            and mapped to a generic `InternalError`.
 
     Returns:
         A dict representing the JSON-RPC error response.
@@ -143,7 +150,12 @@ def build_error_response(
             data=build_error_details(error),
         )
     else:
-        jsonrpc_error = JSONRPCInternalError(message=str(error))
+        logger.error(
+            'Unhandled error (ID: %s)',
+            request_id,
+            exc_info=error,
+        )
+        jsonrpc_error = JSONRPCInternalError()
 
     error_dict = jsonrpc_error.model_dump(exclude_none=True)
     return JSONRPC20Response(error=error_dict, _id=request_id).data
