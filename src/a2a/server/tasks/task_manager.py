@@ -294,6 +294,19 @@ class TaskManager:
             self._pending_event = None
         return task
 
+    async def save_task(self, task: Task) -> None:
+        """Persists `task` as an SDK write that no agent event caused.
+
+        Unlike `save_task_event`, no event is passed to the task store, so a
+        `VersionedTaskStore` records nothing in its event log and
+        cross-replica subscribers do not see the write. Plugins receive the
+        write with `event=None`.
+
+        Args:
+            task: The task to persist. It becomes the current snapshot.
+        """
+        await self._save_task(task)
+
     async def ensure_task_id(self, task_id: str, context_id: str) -> Task:
         """Ensures a Task object exists in memory, loading from store or creating new if needed.
 
