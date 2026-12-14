@@ -257,12 +257,18 @@ class ActiveTaskReleasedError(UnsupportedOperationError):
 
 def _terminal_status_event(task: Task) -> TaskStatusUpdateEvent:
     """The status event a live stream gets for a task that already ended."""
-    return TaskStatusUpdateEvent(
+    event = TaskStatusUpdateEvent(
         task_id=task.id,
         context_id=task.context_id,
         status=task.status,
         generation=task.generation,
     )
+    # The time of the write that ended the task; the spec requires it set.
+    if task.HasField('updated_at'):
+        event.timestamp.CopyFrom(task.updated_at)
+    elif task.status.HasField('timestamp'):
+        event.timestamp.CopyFrom(task.status.timestamp)
+    return event
 
 
 def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
