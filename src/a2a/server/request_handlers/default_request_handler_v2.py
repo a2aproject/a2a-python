@@ -1165,7 +1165,8 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
-        is_followup = bool(params.message.task_id)
+        task_id, context_id = get_task_context_id(params)
+        is_followup = bool(task_id)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1175,7 +1176,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request_context = await self._request_context_builder.build(
                 params=params,
                 task_id=item.task_id,
-                context_id=params.message.context_id or None,
+                context_id=context_id or None,
                 # We will get the task when we have to process the request to avoid concurrent read/write issues.
                 task=None,
                 context=item.call_context,
@@ -1201,11 +1202,12 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # inputs never mutate task history or generation).
                 config = params.configuration
                 await active_task.append_client_message(
-                    params.message,
+                    request_context.message,
                     config.if_generation_match
                     if config.HasField('if_generation_match')
                     else None,
                     item.call_context,
+                    artifact_updates=params.artifact_updates,
                 )
 
             if (
