@@ -1161,3 +1161,70 @@ class TestRestStreamErrors:
 
         assert len(events) == 1
         assert events[0].WhichOneof('payload') is None
+
+
+@pytest.mark.asyncio
+async def test_interface_url_query_string_is_kept_on_every_request() -> None:
+    """A query string on the interface URL (e.g. a gateway key) is kept.
+
+    The method path goes after the URL's path, not inside its query string,
+    and the query survives requests that add their own query parameters.
+    """
+    seen: list[tuple[str, str, list[tuple[str, str]]]] = []
+
+    def handler(request):  # noqa: ANN001, ANN202
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                sorted(request.url.params.multi_items()),
+            )
+        )
+        if request.method == 'DELETE':
+            return httpx_lib.Response(200, json={})
+        if request.url.path.endswith('/message:stream'):
+            return httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                content=b'data: {"task": {"id": "t1", "contextId": "c1"}}\n\n',
+            )
+        if request.url.path.endswith('/tasks'):
+            return httpx_lib.Response(200, json={'tasks': []})
+        return httpx_lib.Response(200, json={'id': 't1', 'contextId': 'c1'})
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handler)
+    ) as httpx_client:
+        transport = RestTransport(
+            httpx_client=httpx_client,
+            agent_card=AgentCard(),
+            url='https://gw.example/api/a2a/?code=KEY',
+        )
+        await transport.get_task(GetTaskRequest(id='t1', history_length=2))
+        await transport.cancel_task(CancelTaskRequest(id='t1'))
+        await transport.list_tasks(ListTasksRequest(context_id='c1'))
+        await transport.delete_task_push_notification_config(
+            DeleteTaskPushNotificationConfigRequest(task_id='t1', id='p1')
+        )
+        _ = [
+            event
+            async for event in transport.send_message_streaming(
+                SendMessageRequest(message=new_text_message(text='hi'))
+            )
+        ]
+
+    assert seen == [
+        (
+            'GET',
+            '/api/a2a/tasks/t1',
+            [('code', 'KEY'), ('historyLength', '2')],
+        ),
+        ('POST', '/api/a2a/tasks/t1:cancel', [('code', 'KEY')]),
+        ('GET', '/api/a2a/tasks', [('code', 'KEY'), ('contextId', 'c1')]),
+        (
+            'DELETE',
+            '/api/a2a/tasks/t1/pushNotificationConfigs/p1',
+            [('code', 'KEY')],
+        ),
+        ('POST', '/api/a2a/message:stream', [('code', 'KEY')]),
+    ]
