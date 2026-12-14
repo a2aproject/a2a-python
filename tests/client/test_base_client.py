@@ -372,6 +372,27 @@ class TestFeatureGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('streaming', [False, True])
+    async def test_rejects_artifact_updates_without_user_artifacts(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        streaming: bool,
+    ) -> None:
+        base_client._config.streaming = streaming
+        base_client._card.capabilities.user_artifacts = False
+
+        with pytest.raises(A2AClientError, match='userArtifacts'):
+            async for _ in base_client.send_message(
+                _request_with_artifact_updates(sample_message)
+            ):
+                pass
+
+        mock_transport.send_message.assert_not_called()
+        mock_transport.send_message_streaming.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('streaming', [False, True])
     async def test_1_0_client_sends_plain_message(
         self,
         v1_0_client: BaseClient,
