@@ -29,14 +29,15 @@ from a2a.extensions.common import (
 )
 from a2a.server.context import ServerCallContext
 from a2a.utils.errors import InvalidParamsError
+from a2a.utils.task import get_task_context_id
 
 
 def is_live_follow_up(request: StreamRequest) -> bool:
     """Whether an HTTP `SendLiveMessage` call is a follow-up call.
 
-    A follow-up is a `request` whose message has a task ID: it is answered
-    with the task. Every other call (a `subscribe`, or a `request` that
-    creates a task) opens a stream.
+    A follow-up is a `request` that names a task (in its message or artifact
+    updates): it is answered with the task. Every other call (a `subscribe`,
+    or a `request` that creates a task) opens a stream.
 
     Raises:
         InvalidParamsError: If the request has no recognized payload.
@@ -44,7 +45,7 @@ def is_live_follow_up(request: StreamRequest) -> bool:
     kind = request.WhichOneof('payload')
     if kind is None:
         raise InvalidParamsError(message='The request has no payload')
-    return kind == 'request' and bool(request.request.message.task_id)
+    return kind == 'request' and bool(get_task_context_id(request.request)[0])
 
 
 async def single_request(

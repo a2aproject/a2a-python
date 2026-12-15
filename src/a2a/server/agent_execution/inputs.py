@@ -20,18 +20,19 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.context import RequestContext
     from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
-    from a2a.types.a2a_pb2 import Message
+    from a2a.types.a2a_pb2 import Message, TaskArtifactUpdateEvent
 
 
 @dataclass(frozen=True, eq=False)
 class ClientInput:
-    """A message a client sent on a live stream."""
+    """A message and/or client-written artifact updates sent on a live stream."""
 
-    message: Message
+    message: Message | None
     # The identity of the request that sent it.
     call_context: ServerCallContext
     # Per-request metadata carried on the SendMessageRequest, if any.
     metadata: dict[str, Any] = field(default_factory=dict)
+    artifact_updates: tuple[TaskArtifactUpdateEvent, ...] = ()
 
 
 @dataclass

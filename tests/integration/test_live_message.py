@@ -46,6 +46,7 @@ from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    Artifact,
     CancelTaskRequest,
     GetTaskRequest,
     ListTasksRequest,
@@ -59,6 +60,7 @@ from a2a.types import (
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
@@ -151,12 +153,14 @@ class LiveAgent(AgentExecutor):
         await updater.cancel()
 
 
-def _card(streaming: bool = True) -> AgentCard:
+def _card(streaming: bool = True, user_artifacts: bool = False) -> AgentCard:
     return AgentCard(
         name='Live Agent',
         description='SendLiveMessage tests.',
         version='1.0.0',
-        capabilities=AgentCapabilities(streaming=streaming),
+        capabilities=AgentCapabilities(
+            streaming=streaming, user_artifacts=user_artifacts
+        ),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
@@ -185,10 +189,11 @@ async def _serve(
     live_input: bool,
     streaming: bool = True,
     plugin_manager: plugins.PluginManager | None = None,
+    user_artifacts: bool = False,
 ) -> AsyncGenerator[Server, None]:
     agent = LiveAgent()
     store = InMemoryTaskStore()
-    card = _card(streaming)
+    card = _card(streaming, user_artifacts)
     server = grpc.aio.server()
     port = server.add_insecure_port('[::]:0')
     card.supported_interfaces[0].url = f'localhost:{port}'
@@ -510,6 +515,68 @@ async def test_input_saved_but_unread_when_the_task_ends_is_not_an_error(
     )
     assert live.agent.seen == ['hold finish']
     assert await _history(live, task_id) == ['hold finish', 'late']
+
+
+@pytest.mark.asyncio
+async def test_client_artifact_updates_on_a_live_stream() -> None:
+    """Artifacts are saved on opening and on later uplinks; a bad one is declined."""
+
+    def update(
+        task_id: str, artifact_id: str, **kwargs: bool
+    ) -> SendMessageRequest:
+        return SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=task_id,
+                    context_id=context_id,
+                    artifact=Artifact(
+                        artifact_id=artifact_id, parts=[Part(text='x')]
+                    ),
+                    **kwargs,
+                )
+            ]
+        )
+
+    async for server in _serve(live_input=True, user_artifacts=True):
+        opening = _send('start')
+        opening.artifact_updates.add().artifact.CopyFrom(
+            Artifact(artifact_id='a0', parts=[Part(text='x')])
+        )
+        async with await server.client.send_live_message(opening) as session:
+            reader = Reader(session)
+            await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+            first = reader.events[0].task
+            task_id, context_id = first.id, first.context_id
+            # The opening snapshot already has the opening artifact.
+            assert [a.artifact_id for a in first.artifacts] == ['a0']
+            # An update without a task ID applies to the bound task.
+            await session.send(update('', 'a1'))
+            await reader.until(
+                lambda e: (
+                    e.HasField('artifact_update')
+                    and e.artifact_update.artifact.artifact_id == 'a1'
+                )
+            )
+            before = await server.client.get_task(GetTaskRequest(id=task_id))
+            # A declined request changes nothing, even its valid message.
+            rejected = update(task_id, 'nope', append=True)
+            rejected.message.CopyFrom(_message('ignored', task_id))
+            await session.send(rejected)
+            await reader.until(lambda e: e.HasField('error'))
+            after = await server.client.get_task(GetTaskRequest(id=task_id))
+            assert after.generation == before.generation
+            await session.send(_send('finish'))
+            await reader.end()
+
+        [error] = reader.errors()
+        assert error.error.code == 'INVALID_ARGUMENT'
+        assert error.error.reference_id == 'msg-ignored'
+        task = await server.client.get_task(GetTaskRequest(id=task_id))
+        assert [(a.artifact_id, a.role) for a in task.artifacts] == [
+            ('a0', Role.ROLE_USER),
+            ('a1', Role.ROLE_USER),
+        ]
+        assert 'ignored' not in await _history(server, task_id)
 
 
 @pytest.mark.asyncio
@@ -2653,9 +2720,12 @@ async def _serve_http(
     binding: str,
     live_input: bool,
     plugin_manager: plugins.PluginManager | None = None,
+    user_artifacts: bool = False,
 ) -> AsyncGenerator[HttpServer, None]:
     async for server in _serve(
-        live_input=live_input, plugin_manager=plugin_manager
+        live_input=live_input,
+        plugin_manager=plugin_manager,
+        user_artifacts=user_artifacts,
     ):
         async with _http(server, binding) as http:
             yield http
@@ -2774,6 +2844,32 @@ async def test_http_opening_message_for_a_task_is_one_follow_up(
         _text(m) for m in response.task.history if m.role == Role.ROLE_USER
     ] == ['start', 'next']
     await _until(lambda: http_live.agent.executions == ['start', 'next'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', HTTP_BINDINGS)
+async def test_http_artifacts_only_follow_up(binding: str) -> None:
+    async for http in _serve_http(
+        binding, live_input=True, user_artifacts=True
+    ):
+        client = http.client()
+        task_id = await _http_waiting_task(client)
+        task = await client.get_task(GetTaskRequest(id=task_id))
+        request = SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=task_id,
+                    context_id=task.context_id,
+                    artifact=Artifact(artifact_id='a1', parts=[Part(text='x')]),
+                )
+            ]
+        )
+
+        response = await _follow_up(client, request)
+
+        assert [(a.artifact_id, a.role) for a in response.task.artifacts] == [
+            ('a1', Role.ROLE_USER)
+        ]
 
 
 @pytest.mark.asyncio

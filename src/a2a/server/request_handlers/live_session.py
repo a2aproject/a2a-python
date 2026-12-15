@@ -32,8 +32,8 @@ from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.proto_utils import validate_proto_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    get_task_context_id,
     is_final_event,
-    validate_supported_send_fields,
 )
 
 
@@ -209,14 +209,13 @@ class LiveStreamHandler:
     def _bind_input(self, request: StreamRequest) -> None:
         """Binds a follow-up call to the task and tenant its request names."""
         params = request.request
-        if (
-            request.WhichOneof('payload') != 'request'
-            or not params.message.task_id
-        ):
+        task_id = get_task_context_id(params)[0]
+        if request.WhichOneof('payload') != 'request' or not task_id:
             raise InvalidParamsError(
-                message='A follow-up call needs a message with a task ID'
+                message='A follow-up call needs a message or artifact update '
+                'with a task ID'
             )
-        self._task_id = params.message.task_id
+        self._task_id = task_id
         tenant = _request_tenant(request, params.tenant)
         if tenant is None:
             raise InvalidParamsError(
@@ -434,11 +433,8 @@ class LiveStreamHandler:
             downlink, expects_opening = await self._open_subscribe(first)
             return downlink, None, expects_opening
         params = first.request
-        # Check unsupported 1.1 fields before required-field validation so
-        # artifact_updates-only requests return UnsupportedOperationError.
-        validate_supported_send_fields(params)
         validate_proto_required_fields(params)
-        new_task = not params.message.task_id
+        new_task = not get_task_context_id(params)[0]
         (
             self._task_id,
             prepared,
@@ -451,7 +447,7 @@ class LiveStreamHandler:
         config = params.configuration
         if new_task:
             return self._open_new_task(admission, params), config, True
-        reference = params.message.message_id
+        reference = _reference(params)
         if admission.events is not None:
             # This replica owns the task and opens the stream itself.
             self._opening_admission = (admission, reference)
@@ -554,7 +550,7 @@ class LiveStreamHandler:
             return self._error('INVALID_ARGUMENT', 'Unknown request payload')
         params = SendMessageRequest()
         params.CopyFrom(request.request)
-        reference = params.message.message_id
+        reference = _reference(params)
         error = self._check_followup_fields(request, params, reference)
         if error is not None:
             return error
@@ -580,17 +576,11 @@ class LiveStreamHandler:
                 f'This stream is bound to tenant {self._tenant!r}',
                 reference,
             )
-        if params.artifact_updates:
-            return self._error(
-                _grpc_code(UnsupportedOperationError()),
-                'Client-written artifact updates are not supported',
-                reference,
-            )
-        if not params.HasField('message'):
+        if not params.HasField('message') and not params.artifact_updates:
             return self._error(
                 'INVALID_ARGUMENT', 'Message is required', reference
             )
-        task_id = params.message.task_id
+        task_id = get_task_context_id(params)[0]
         if task_id and task_id != self._task_id:
             return self._error(
                 'INVALID_ARGUMENT',
@@ -614,8 +604,11 @@ class LiveStreamHandler:
 
     async def _submit_followup(self, params: SendMessageRequest) -> Admission:
         """Checks a validated later message for the task and submits it."""
-        params.message.task_id = self._task_id
-        validate_supported_send_fields(params)
+        if params.HasField('message'):
+            params.message.task_id = self._task_id
+        # Updates that omit the task ID apply to the bound task, like messages.
+        for update in params.artifact_updates:
+            update.task_id = update.task_id or self._task_id
         validate_proto_required_fields(params)
         await self._handler._validate_send_request(  # noqa: SLF001
             params, self._context, strict_push_config=True, live=True
@@ -760,6 +753,13 @@ def _request_tenant(request: StreamRequest, payload_tenant: str) -> str | None:
     if request.tenant and payload_tenant and request.tenant != payload_tenant:
         return None
     return request.tenant or payload_tenant
+
+
+def _reference(params: SendMessageRequest) -> str:
+    """The `StreamError.reference_id` for a request: its message, else its first artifact."""
+    if params.HasField('message') or not params.artifact_updates:
+        return params.message.message_id
+    return params.artifact_updates[0].artifact.artifact_id
 
 
 def _grpc_code(error: A2AError) -> str:

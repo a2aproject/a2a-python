@@ -1,10 +1,10 @@
 """`SendLiveMessage` over the HTTP bindings (REST and JSON-RPC).
 
 Each HTTP call carries one `StreamRequest`. A `subscribe`, or a `request`
-whose message has no task ID, opens an SSE stream of the task's events. A
-`request` whose message has a task ID is a follow-up call: the message is
-delivered to that task and the answer is one `StreamResponse` holding the
-task. A failed call answers with the binding's ordinary error response,
+that names no task, opens an SSE stream of the task's events. A `request`
+that names a task (in its message or artifact updates) is a follow-up call:
+it is delivered to that task and the answer is one `StreamResponse` holding
+the task. A failed call answers with the binding's ordinary error response,
 which the transport raises as its mapped error.
 """
 
@@ -17,6 +17,7 @@ from typing import Any
 from a2a.client.errors import A2AClientError
 from a2a.client.transports.base import LiveStream
 from a2a.types.a2a_pb2 import StreamRequest, StreamResponse
+from a2a.utils.task import get_task_context_id
 
 
 OpenStream = Callable[[StreamRequest], AsyncGenerator[StreamResponse]]
@@ -31,11 +32,11 @@ _END = object()
 def _is_follow_up(request: StreamRequest) -> bool:
     """Whether an HTTP call carrying `request` is a follow-up call.
 
-    A follow-up is a `request` whose message has a task ID. Every other call
-    is sent on the stream path.
+    A follow-up is a `request` that names a task. Every other call is sent on
+    the stream path.
     """
     return request.WhichOneof('payload') == 'request' and bool(
-        request.request.message.task_id
+        get_task_context_id(request.request)[0]
     )
 
 
@@ -142,20 +143,22 @@ class HttpLiveStream(LiveStream):
         return response
 
     def _for_task(self, request: StreamRequest) -> StreamRequest:
-        """Returns `request` with the stream's task ID if its message has none.
+        """Returns `request` with the stream's task ID where it names none.
 
-        Over HTTP a message without a task ID would create a new task.
+        Over HTTP a request without a task ID would create a new task.
         """
         if (
             request.WhichOneof('payload') != 'request'
-            or not request.request.HasField('message')
-            or request.request.message.task_id
+            or get_task_context_id(request.request)[0]
             or not self._task_id
         ):
             return request
         bound = StreamRequest()
         bound.CopyFrom(request)
-        bound.request.message.task_id = self._task_id
+        if bound.request.HasField('message'):
+            bound.request.message.task_id = self._task_id
+        for update in bound.request.artifact_updates:
+            update.task_id = update.task_id or self._task_id
         return bound
 
     async def done_sending(self) -> None:
