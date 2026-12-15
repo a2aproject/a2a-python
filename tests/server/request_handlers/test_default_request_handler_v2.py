@@ -4114,6 +4114,551 @@ async def test_streams_carry_message_updates_only_for_a_declared_1_1(
     assert events[-1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
 
+class _OpenStreamAgent(AgentExecutor):
+    """Acts on the message text: `input`, `auth` and `work` end the turn in
+    that state, `finish` completes, `fail` raises, `reply` answers with a
+    Message, `silent` enqueues nothing, `flood` writes `flood_count`
+    artifacts, then completes."""
+
+    def __init__(self) -> None:
+        self.flood_count = 0
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        text = context.get_user_input()
+        if text == 'silent':
+            return
+        if text == 'reply':
+            await event_queue.enqueue_event(new_text_message('hello'))
+            return
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        if text == 'fail':
+            raise ValueError('turn failed')
+        if text == 'flood':
+            for i in range(self.flood_count):
+                await updater.add_artifact(
+                    [Part(text=f'chunk {i}')], artifact_id=f'a-{i}'
+                )
+        if text == 'auth':
+            await updater.requires_auth()
+        elif text in ('finish', 'flood'):
+            await updater.complete()
+        elif text != 'work':
+            await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+_V1_1 = pytest.param(
+    lambda: ServerCallContext(protocol_version='1.1'), id='1.1'
+)
+_NOT_V1_1 = [
+    pytest.param(ServerCallContext, id='undeclared'),
+    pytest.param(lambda: ServerCallContext(protocol_version='1.0'), id='1.0'),
+]
+_TURN_ENDS = [
+    pytest.param('input', TaskState.TASK_STATE_INPUT_REQUIRED, id='input'),
+    pytest.param('auth', TaskState.TASK_STATE_AUTH_REQUIRED, id='auth'),
+    pytest.param('work', TaskState.TASK_STATE_WORKING, id='working'),
+]
+
+
+def _state_of(event: object) -> TaskState.ValueType | None:
+    if isinstance(event, Task | TaskStatusUpdateEvent):
+        return event.status.state
+    return None
+
+
+class _StreamReader:
+    """Reads a stream in the background so a test can wait on its events."""
+
+    def __init__(self, stream: AsyncIterator) -> None:
+        self.events: list = []
+        self._changed = asyncio.Event()
+        self.task = asyncio.create_task(self._read(stream))
+
+    async def _read(self, stream: AsyncIterator) -> None:
+        try:
+            async for event in stream:
+                self.events.append(event)
+                self._changed.set()
+        finally:
+            self._changed.set()
+
+    async def until_state(self, state: TaskState.ValueType) -> None:
+        seen = 0
+        while True:
+            if any(_state_of(e) == state for e in self.events[seen:]):
+                return
+            seen = len(self.events)
+            if self.task.done():
+                self.task.result()
+                raise AssertionError(f'ended before {state}: {self.events}')
+            self._changed.clear()
+            await asyncio.wait_for(self._changed.wait(), timeout=5)
+
+    async def stays_open(self) -> bool:
+        """Whether the stream yields nothing more for a short while."""
+        count = len(self.events)
+        await asyncio.wait({self.task}, timeout=0.2)
+        return not self.task.done() and len(self.events) == count
+
+    async def end(self) -> list:
+        await asyncio.wait_for(self.task, timeout=5)
+        return self.events
+
+    async def close(self) -> None:
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+async def _eventually(check) -> None:  # noqa: ANN001
+    """Waits, bounded, until `check()` is true."""
+    for _ in range(500):
+        if check():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError('condition not met in time')
+
+
+async def _open_at(
+    handler: DefaultRequestHandlerV2, text: str, state: TaskState.ValueType
+) -> tuple[_StreamReader, ActiveTask]:
+    """Opens a 1.1 stream whose first turn ends in `state`, once that turn
+    has ended."""
+    reader = _StreamReader(
+        handler.on_message_send_stream(
+            _text_request(text), ServerCallContext(protocol_version='1.1')
+        )
+    )
+    await reader.until_state(state)
+    active = await handler._active_task_registry.get(reader.events[0].id)
+    assert active is not None
+    await _eventually(lambda: not active.has_active_turn)
+    return reader, active
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(('text', 'state'), _TURN_ENDS)
+async def test_1_1_stream_stays_open_until_the_task_ends(
+    text: str, state: TaskState.ValueType
+) -> None:
+    """A 1.1 stream outlives a turn that ends in a non-terminal state and
+    carries the next request's message update and turn to COMPLETED."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        reader, _ = await _open_at(handler, text, state)
+        assert await reader.stays_open()
+        first_turn = len(reader.events)
+        answered = await handler.on_message_send(
+            _text_request('finish', reader.events[0]), ServerCallContext()
+        )
+        assert isinstance(answered, Task)
+        rest = (await reader.end())[first_turn:]
+    finally:
+        await handler.aclose()
+
+    assert [type(e) for e in rest] == [
+        TaskMessageUpdateEvent,
+        TaskStatusUpdateEvent,
+        TaskStatusUpdateEvent,
+    ]
+    assert rest[0].message.parts[0].text == 'finish'
+    assert [_state_of(e) for e in rest[1:]] == [
+        TaskState.TASK_STATE_WORKING,
+        TaskState.TASK_STATE_COMPLETED,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('make_context', _NOT_V1_1)
+@pytest.mark.parametrize(('text', 'state'), _TURN_ENDS)
+async def test_stream_of_a_1_0_caller_ends_with_its_turn(
+    make_context, text: str, state: TaskState.ValueType
+) -> None:
+    """A 1.0 or undeclared caller's stream ends where the turn ends."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        events = await asyncio.wait_for(
+            _collect(
+                handler.on_message_send_stream(
+                    _text_request(text), make_context()
+                )
+            ),
+            timeout=5,
+        )
+    finally:
+        await handler.aclose()
+
+    assert [_state_of(e) for e in events] == [
+        TaskState.TASK_STATE_SUBMITTED,
+        TaskState.TASK_STATE_WORKING,
+        *([state] if state != TaskState.TASK_STATE_WORKING else []),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('make_context', [_V1_1, *_NOT_V1_1])
+async def test_open_stream_silent_executor_still_fails(make_context) -> None:
+    """A new task whose agent enqueues nothing ends the stream with an error,
+    and nothing stays attached to the task."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        with pytest.raises(InvalidAgentResponseError):
+            await asyncio.wait_for(
+                _collect(
+                    handler.on_message_send_stream(
+                        _text_request('silent'), make_context()
+                    )
+                ),
+                timeout=5,
+            )
+        registry = handler._active_task_registry
+        await _eventually(lambda: not registry._active_tasks)
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_open_stream_direct_message_reply_ends_the_stream() -> None:
+    """A 1.1 stream answered with a Message yields it and ends."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        events = await asyncio.wait_for(
+            _collect(
+                handler.on_message_send_stream(
+                    _text_request('reply'),
+                    ServerCallContext(protocol_version='1.1'),
+                )
+            ),
+            timeout=5,
+        )
+    finally:
+        await handler.aclose()
+
+    assert len(events) == 1
+    assert isinstance(events[0], Message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_open_stream_disconnect_releases_the_task() -> None:
+    """Closing a 1.1 stream open at INPUT_REQUIRED releases the task."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        reader, active = await _open_at(
+            handler, 'input', TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+        assert await reader.stays_open()
+        assert not active.is_finished
+        await reader.close()
+        await _eventually(lambda: active.is_finished)
+        registry = handler._active_task_registry
+        await _eventually(lambda: active.task_id not in registry._active_tasks)
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_open_stream_gets_a_later_turn_failure_as_status() -> None:
+    """A later turn's failure reaches the open stream as a FAILED status,
+    not as that turn's exception, and ends it."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        reader, _ = await _open_at(
+            handler, 'input', TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+        first_turn = len(reader.events)
+        with pytest.raises(ValueError, match='turn failed'):
+            await handler.on_message_send(
+                _text_request('fail', reader.events[0]), ServerCallContext()
+            )
+        rest = (await reader.end())[first_turn:]
+    finally:
+        await handler.aclose()
+
+    assert [_state_of(e) for e in rest if _state_of(e) is not None] == [
+        TaskState.TASK_STATE_WORKING,
+        TaskState.TASK_STATE_FAILED,
+    ]
+    assert isinstance(rest[-1], TaskStatusUpdateEvent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_open_stream_claim_loss_is_an_error() -> None:
+    """A 1.1 stream open at INPUT_REQUIRED fails when the claim is lost."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        reader, active = await _open_at(
+            handler, 'input', TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+        assert await reader.stays_open()
+        active._on_claim_lost()
+        await active._close_subscriber_queue()
+        with pytest.raises(InternalError, match='ownership was lost'):
+            await reader.end()
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_open_stream_slow_reader_is_evicted_without_blocking() -> None:
+    """A 1.1 stream that stops reading cannot block the task: the agent and
+    another subscriber go on, and the slow stream ends with an error."""
+    agent = _OpenStreamAgent()
+    agent.flood_count = 1100  # More than a subscriber queue holds.
+    handler = _interrupting_handler(agent)
+    try:
+        slow = handler.on_message_send_stream(
+            _text_request('input'), ServerCallContext(protocol_version='1.1')
+        )
+        events: list = []
+        async for event in slow:
+            events.append(event)
+            if _state_of(event) == TaskState.TASK_STATE_INPUT_REQUIRED:
+                break
+        task = events[0]
+        watcher = _StreamReader(
+            handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task.id),
+                ServerCallContext(protocol_version='1.1'),
+            )
+        )
+        await watcher.until_state(TaskState.TASK_STATE_INPUT_REQUIRED)
+        # `slow` is not read while the next turn runs.
+        done = await asyncio.wait_for(
+            handler.on_message_send(
+                _text_request('flood', task), ServerCallContext()
+            ),
+            timeout=15,
+        )
+        assert isinstance(done, Task)
+        assert done.status.state == TaskState.TASK_STATE_COMPLETED
+        watched = await watcher.end()
+        with pytest.raises(InternalError, match='fell too far behind'):
+            await asyncio.wait_for(_collect(slow), timeout=5)
+    finally:
+        await handler.aclose()
+
+    assert _state_of(watched[-1]) == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_unary_send_of_a_1_1_caller_returns_at_input_required() -> None:
+    """Unary SendMessage still returns at an interrupted state for 1.1."""
+    handler = _interrupting_handler(_OpenStreamAgent())
+    try:
+        task = await asyncio.wait_for(
+            handler.on_message_send(
+                _text_request('input'),
+                ServerCallContext(protocol_version='1.1'),
+            ),
+            timeout=5,
+        )
+    finally:
+        await handler.aclose()
+
+    assert isinstance(task, Task)
+    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'second_turn_ends',
+    [
+        pytest.param(TaskState.TASK_STATE_INPUT_REQUIRED, id='input_required'),
+        pytest.param(TaskState.TASK_STATE_COMPLETED, id='completed'),
+    ],
+)
+async def test_open_1_1_stream_with_return_immediately_queued_behind_second_turn(
+    second_turn_ends: TaskState.ValueType,
+) -> None:
+    """With a 1.1 stream open at INPUT_REQUIRED, a returnImmediately follow-up
+    queued behind a held second turn returns at once; the open stream then
+    carries the queued turn if turn 2 ends in INPUT_REQUIRED, or closes cleanly
+    at COMPLETED without calling the agent again if turn 2 completes."""
+    second_working = asyncio.Event()
+    second_gate = asyncio.Event()
+    executions: list[str] = []
+
+    class _MultiTurnGatedAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            text = context.get_user_input()
+            executions.append(text)
+            task = context.current_task
+            if task is None:
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).requires_input()
+                return
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            if text == 'second':
+                second_working.set()
+                await second_gate.wait()
+                if second_turn_ends == TaskState.TASK_STATE_COMPLETED:
+                    await updater.complete()
+                else:
+                    await updater.requires_input()
+                return
+            await updater.complete(message=new_text_message(f'done:{text}'))
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    handler = _interrupting_handler(_MultiTurnGatedAgent())
+    reader: _StreamReader | None = None
+    try:
+        reader, _ = await _open_at(
+            handler, 'start', TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+        assert await reader.stays_open()
+        task = reader.events[0]
+        first_turn = len(reader.events)
+
+        second = asyncio.create_task(
+            handler.on_message_send(
+                _text_request('second', task),
+                ServerCallContext(protocol_version='1.1'),
+            )
+        )
+        await asyncio.wait_for(second_working.wait(), timeout=5)
+
+        third_req = _text_request('third', task)
+        third_req.configuration.CopyFrom(
+            SendMessageConfiguration(return_immediately=True)
+        )
+        third = await asyncio.wait_for(
+            handler.on_message_send(
+                third_req, ServerCallContext(protocol_version='1.1')
+            ),
+            timeout=1,
+        )
+        assert not second.done()
+        assert isinstance(third, Task)
+        assert third.history[-1].parts[0].text == 'third'
+
+        second_gate.set()
+        second_result = await asyncio.wait_for(second, timeout=5)
+        assert isinstance(second_result, Task)
+        assert second_result.status.state == second_turn_ends
+
+        rest = (await reader.end())[first_turn:]
+        assert any(
+            isinstance(e, TaskMessageUpdateEvent)
+            and e.message.parts[0].text == 'third'
+            for e in rest
+        )
+        assert _state_of(rest[-1]) == TaskState.TASK_STATE_COMPLETED
+        if second_turn_ends == TaskState.TASK_STATE_INPUT_REQUIRED:
+            assert executions == ['start', 'second', 'third']
+            assert isinstance(rest[-1], TaskStatusUpdateEvent)
+            assert rest[-1].status.message.parts[0].text == 'done:third'
+        else:
+            assert executions == ['start', 'second']
+        assert await _wait_for_release(handler, task.id)
+    finally:
+        second_gate.set()
+        if reader is not None:
+            await reader.close()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_1_1_stream_queued_behind_a_turn_that_completes_the_task() -> (
+    None
+):
+    """A 1.1 SendStreamingMessage queued behind a turn that completes the task
+    gets the ended-before-processed error and never runs."""
+    working = asyncio.Event()
+    gate = asyncio.Event()
+    executions: list[str] = []
+
+    class _CompletingGateAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            executions.append(context.get_user_input())
+            task = context.current_task
+            if task is None:
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                updater = TaskUpdater(event_queue, task.id, task.context_id)
+                await updater.start_work()
+                working.set()
+                await gate.wait()
+                await updater.complete()
+                return
+            await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    handler = _interrupting_handler(_CompletingGateAgent())
+    try:
+        start_req = _text_request('first')
+        start_req.configuration.CopyFrom(
+            SendMessageConfiguration(return_immediately=True)
+        )
+        task = await handler.on_message_send(
+            start_req, ServerCallContext(protocol_version='1.1')
+        )
+        assert isinstance(task, Task)
+        await asyncio.wait_for(working.wait(), timeout=5)
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+
+        async def _consume() -> list:
+            return [
+                event
+                async for event in handler.on_message_send_stream(
+                    _text_request('queued', task),
+                    ServerCallContext(protocol_version='1.1'),
+                )
+            ]
+
+        streamed = asyncio.create_task(_consume())
+        await _eventually(lambda: active._unfinished_turns >= 2)
+        gate.set()
+
+        with pytest.raises(
+            UnsupportedOperationError,
+            match='ended before this message was processed',
+        ):
+            await asyncio.wait_for(streamed, timeout=5)
+        assert executions == ['first']
+    finally:
+        gate.set()
+        await handler.aclose()
+
+
 class _RebuildingContextBuilder(SimpleRequestContextBuilder):
     """Puts a new `ServerCallContext` into the `RequestContext`."""
 
@@ -6763,7 +7308,8 @@ async def test_turn_events_stops_at_message_update_at_end_version() -> None:
 async def test_turn_events_yields_message_update_at_end_version_for_1_1() -> (
     None
 ):
-    """For a 1.1 context, a TaskMessageUpdateEvent at end_version is yielded and ends the turn."""
+    """For a 1.1 context, a TaskMessageUpdateEvent at end_version is yielded,
+    and the stream reads on past the turn's end until a terminal state."""
     loop = asyncio.get_running_loop()
     turn_start: asyncio.Future[TaskVersion] = loop.create_future()
     outcome: asyncio.Future[Outcome] = loop.create_future()
@@ -6795,10 +7341,18 @@ async def test_turn_events_yields_message_update_at_end_version_for_1_1() -> (
                 context_id='c1',
                 status=TaskStatus(
                     state=TaskState.TASK_STATE_WORKING,
-                    message=new_text_message('turn 2 leaked'),
+                    message=new_text_message('turn 2'),
                 ),
             ),
             version=TaskVersion(4),
+        )
+        yield VersionedEvent(
+            event=TaskStatusUpdateEvent(
+                task_id='t1',
+                context_id='c1',
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            ),
+            version=TaskVersion(5),
         )
         all_buffered.set()
         await asyncio.Event().wait()
@@ -6829,9 +7383,13 @@ async def test_turn_events_yields_message_update_at_end_version_for_1_1() -> (
     assert [type(e) for e in events] == [
         TaskStatusUpdateEvent,
         TaskMessageUpdateEvent,
+        TaskStatusUpdateEvent,
+        TaskStatusUpdateEvent,
     ]
     assert events[0].status.message.parts[0].text == 'turn 1'
     assert events[1].message.parts[0].text == 'follow-up'
+    assert events[2].status.message.parts[0].text == 'turn 2'
+    assert events[3].status.state == TaskState.TASK_STATE_COMPLETED
 
 
 @pytest.mark.asyncio

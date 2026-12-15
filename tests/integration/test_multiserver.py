@@ -1520,7 +1520,8 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
 ) -> None:
     """SendStreamingMessage and SubscribeToTask never emit StreamError on
     owner or remote replicas, with or without a shared work queue, and emit
-    messageUpdate only to 1.1 clients."""
+    messageUpdate only to 1.1 clients. 1.0 streams end at INPUT_REQUIRED;
+    1.1 streams stay open there and end when the task completes."""
     from a2a.types.a2a_pb2 import StreamError, Task
 
     agent_a, agent_b = ReadingAgent(), ReadingAgent()
@@ -1538,6 +1539,8 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
     try:
         send_stream_a: list = []
         send_started = asyncio.Event()
+        send_a_input_required = asyncio.Event()
+        sub_b_input_required = asyncio.Event()
 
         async def _consume_send_a() -> None:
             async for ev in cluster.replica_a.on_message_send_stream(
@@ -1545,6 +1548,11 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
             ):
                 send_stream_a.append(ev)
                 send_started.set()
+                if (
+                    getattr(ev, 'status', None) is not None
+                    and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    send_a_input_required.set()
 
         send_task_a = asyncio.create_task(_consume_send_a())
         await asyncio.wait_for(send_started.wait(), 15)
@@ -1585,7 +1593,12 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
             )
         )
         sub_task_b = asyncio.create_task(
-            _consume_sub(cluster.replica_b, sub_b_events, sub_b_ready)
+            _consume_sub(
+                cluster.replica_b,
+                sub_b_events,
+                sub_b_ready,
+                sub_b_input_required,
+            )
         )
         await asyncio.wait_for(sub_a_ready.wait(), 15)
         await asyncio.wait_for(sub_b_ready.wait(), 15)
@@ -1605,18 +1618,31 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
 
         await asyncio.wait_for(
             asyncio.gather(
-                send_task_a, sub_task_b, sub_a_input_required.wait()
+                send_a_input_required.wait(),
+                sub_b_input_required.wait(),
+                sub_a_input_required.wait(),
             ),
             15,
         )
+        if protocol_version == '1.0':
+            await asyncio.wait_for(asyncio.gather(send_task_a, sub_task_b), 15)
+        else:
+            await asyncio.wait({send_task_a, sub_task_b}, timeout=0.2)
+            assert not send_task_a.done()
+            assert not sub_task_b.done()
 
         # Follow-up SendStreamingMessage on replica B (forwarded to A when
         # use_work_queue=True because owner_live holds ownership on A).
         if not use_work_queue:
+            # Without a shared work queue, B runs the next turn itself and
+            # local streams on A do not see it.
             sub_task_a.cancel()
             await asyncio.gather(sub_task_a, return_exceptions=True)
             await owner_live.close()
             owner_live = None
+            if protocol_version == '1.1':
+                send_task_a.cancel()
+                await asyncio.gather(send_task_a, return_exceptions=True)
         send_stream_b = await asyncio.wait_for(
             _events(
                 cluster.replica_b.on_message_send_stream(
@@ -1630,6 +1656,19 @@ async def test_ordinary_streams_never_deliver_message_update_or_error_across_rep
         )
         if use_work_queue:
             await asyncio.wait_for(sub_task_a, 15)
+        if protocol_version == '1.1':
+            open_streams = [
+                sub_task_b,
+                *([send_task_a] if use_work_queue else []),
+            ]
+            await asyncio.wait_for(asyncio.gather(*open_streams), 15)
+            for stream_events in (
+                sub_b_events,
+                *([send_stream_a] if use_work_queue else []),
+            ):
+                assert stream_events[-1].status.state == (
+                    TaskState.TASK_STATE_COMPLETED
+                )
 
         for stream_events in (
             send_stream_a,

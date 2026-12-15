@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from a2a.auth.user import User
-from a2a.client.client import Client, ClientConfig
+from a2a.client.client import Client, ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
 from a2a.client.errors import A2AClientError
 from a2a.helpers.proto_helpers import new_task_from_user_message
@@ -54,7 +54,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import httpx_lib
-from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.constants import TERMINAL_TASK_STATES, VERSION_HEADER
 from a2a.utils.errors import (
     InvalidAgentResponseError,
     TaskNotCancelableError,
@@ -117,6 +117,10 @@ class MockHttpCallContextBuilder(DefaultServerCallContextBuilder):
     def build_user(self, request: Request) -> User:
         """Uses the same test identity as the gRPC setup."""
         return MockUser()
+
+
+# A 1.0 stream ends at an interrupted state; a 1.1 stream stays open.
+V1_0 = ClientCallContext(service_parameters={VERSION_HEADER: '1.0'})
 
 
 class InputRequiredAgent(AgentExecutor):
@@ -1249,7 +1253,8 @@ async def test_scenario_resumption_from_interrupted(use_legacy, streaming):
         SendMessageRequest(
             message=msg1,
             configuration=SendMessageConfiguration(return_immediately=False),
-        )
+        ),
+        context=V1_0,
     )
 
     events1 = [event async for event in it]
@@ -1445,7 +1450,8 @@ async def test_scenario_auth_required_in_channel(use_legacy, streaming):
         SendMessageRequest(
             message=msg1,
             configuration=SendMessageConfiguration(return_immediately=False),
-        )
+        ),
+        context=V1_0,
     )
 
     events1 = [event async for event in it]
@@ -1996,7 +2002,8 @@ async def test_restore_task_input_required_state(
         SendMessageRequest(
             message=msg1,
             configuration=SendMessageConfiguration(return_immediately=False),
-        )
+        ),
+        context=V1_0,
     )
     events1 = [event async for event in it1]
 

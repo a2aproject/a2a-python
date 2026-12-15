@@ -299,6 +299,16 @@ class Reader:
         await asyncio.wait_for(self._task, TIMEOUT)
         return self.events
 
+    async def close(self) -> None:
+        """Stops reading, which closes the stream."""
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+    async def still_open(self) -> bool:
+        """Whether the stream is still open after a short wait."""
+        await asyncio.wait({self._task}, timeout=0.2)
+        return not self._task.done()
+
     def kinds(self) -> list[str]:
         return [str(e.WhichOneof('payload')) for e in self.events]
 
@@ -2255,9 +2265,14 @@ async def test_minimal_custom_request_handler_subclass_still_works() -> None:
 async def test_send_streaming_message_never_delivers_message_update_or_error(
     live: Server, context: ClientCallContext | None, sees_update: bool
 ) -> None:
-    """SendStreamingMessage on the running replica never delivers error payloads, and messageUpdate only to 1.1 clients."""
+    """SendStreamingMessage on the running replica never delivers error payloads, and messageUpdate only to 1.1 clients.
+
+    A 1.0 stream ends at INPUT_REQUIRED; a 1.1 stream stays open and ends
+    when the task completes.
+    """
     streaming_events: list[StreamResponse] = []
     working = asyncio.Event()
+    interrupted = asyncio.Event()
 
     async def run_plain_stream() -> None:
         async for resp in live.client.send_message(
@@ -2270,6 +2285,8 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
                 == TaskState.TASK_STATE_WORKING
             ):
                 working.set()
+            if _state(TaskState.TASK_STATE_INPUT_REQUIRED)(resp):
+                interrupted.set()
 
     stream_task = asyncio.create_task(run_plain_stream())
     await asyncio.wait_for(working.wait(), TIMEOUT)
@@ -2286,6 +2303,12 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
         await reader.until(_update_for('note'))
         await session.send(_send('done'))
         await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await asyncio.wait_for(interrupted.wait(), TIMEOUT)
+        if sees_update:
+            await asyncio.wait({stream_task}, timeout=0.2)
+            assert not stream_task.done()
+            await session.send(_send('finish'))
+            await reader.until(_state(TaskState.TASK_STATE_COMPLETED))
 
     await asyncio.wait_for(stream_task, TIMEOUT)
     assert streaming_events
@@ -2295,10 +2318,11 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
         for e in streaming_events
         if e.HasField('message_update')
     ]
-    assert updates == (['note', 'done'] if sees_update else [])
-    assert (
-        streaming_events[-1].status_update.status.state
-        == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert updates == (['note', 'done', 'finish'] if sees_update else [])
+    assert streaming_events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+        if sees_update
+        else TaskState.TASK_STATE_INPUT_REQUIRED
     )
 
 
@@ -2718,8 +2742,11 @@ async def _collect(
 
 
 async def _http_waiting_task(client: Client, text: str = 'start') -> str:
-    """Creates a task that waits for input, over `client`."""
-    async for response in client.send_message(_send(text)):
+    """Creates a task that waits for input, over `client`.
+
+    Declares 1.0, whose stream ends at INPUT_REQUIRED.
+    """
+    async for response in client.send_message(_send(text), context=_V1_0):
         if response.HasField('task'):
             task_id = response.task.id
     return task_id
@@ -2926,7 +2953,10 @@ async def test_live_input_reaches_a_task_started_by_streaming_send(
         await grpc_reader.until(_update_for('grpc'))
         agent.gate.set()
         await _follow_up(client, _send('done', task_id))
-        await reader.end()
+        await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        # A 1.1 stream stays open at INPUT_REQUIRED.
+        assert await reader.still_open()
+        await reader.close()
 
     assert response.task.id == task_id
     assert not grpc_reader.errors()
@@ -2958,7 +2988,9 @@ async def test_http_plain_streams_carry_message_update_only_for_1_1(
     binding: str, context: ClientCallContext | None, sees_update: bool
 ) -> None:
     """A follow-up stream and a subscription get messageUpdate over HTTP
-    only for 1.1, and the client and its plugins pass it through."""
+    only for 1.1, and the client and its plugins pass it through. The 1.0
+    follow-up stream ends at INPUT_REQUIRED; the 1.1 one follows the queued
+    turn to COMPLETED."""
     from a2a.helpers.proto_helpers import get_stream_response_text
 
     recorder = _ClientRecorder()
@@ -3007,7 +3039,9 @@ async def test_http_plain_streams_carry_message_update_only_for_1_1(
         assert not any(e.HasField('error') for e in events)
         assert any(_update_for('finish')(e) for e in events) is sees_update
     assert followed[-1].status_update.status.state == (
-        TaskState.TASK_STATE_INPUT_REQUIRED
+        TaskState.TASK_STATE_COMPLETED
+        if sees_update
+        else TaskState.TASK_STATE_INPUT_REQUIRED
     )
     assert subscribed[-1].status_update.status.state == (
         TaskState.TASK_STATE_COMPLETED
@@ -3018,3 +3052,61 @@ async def test_http_plain_streams_carry_message_update_only_for_1_1(
     assert len(updates) == (2 if sees_update else 0)
     # The text helper knows no messageUpdate payload and returns ''.
     assert all(get_stream_response_text(e) == '' for e in updates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', ['gRPC', *HTTP_BINDINGS])
+@pytest.mark.parametrize(
+    ('context', 'stays_open'),
+    [pytest.param(None, True, id='1.1'), pytest.param(_V1_0, False, id='1.0')],
+)
+async def test_streaming_send_follows_the_task_past_input_required(
+    binding: str, context: ClientCallContext | None, stays_open: bool
+) -> None:
+    """Over every transport, a 1.1 SendStreamingMessage stays open at
+    INPUT_REQUIRED and ends when another request completes the task; a 1.0
+    stream ends at INPUT_REQUIRED."""
+    async for server in _serve(live_input=False):
+        if binding == 'gRPC':
+            client = server.client
+            other = server.client
+            followed = await _follow_task(client, other, context, stays_open)
+        else:
+            async with _http(server, binding) as http:
+                followed = await _follow_task(
+                    http.client(),
+                    http.client(streaming=False),
+                    context,
+                    stays_open,
+                )
+
+    assert not any(e.HasField('error') for e in followed)
+    if stays_open:
+        assert [
+            _text(e.message_update.message)
+            for e in followed
+            if e.HasField('message_update')
+        ] == ['finish']
+        assert followed[-1].status_update.status.state == (
+            TaskState.TASK_STATE_COMPLETED
+        )
+    else:
+        assert followed[-1].status_update.status.state == (
+            TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+
+
+async def _follow_task(
+    client: Client,
+    other: Client,
+    context: ClientCallContext | None,
+    stays_open: bool,
+) -> list[StreamResponse]:
+    reader = Reader(client.send_message(_send('start'), context=context))
+    await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+    if not stays_open:
+        return await reader.end()
+    assert await reader.still_open()
+    task_id = reader.events[0].task.id
+    await _collect(other.send_message(_send('finish', task_id)))
+    return await reader.end()

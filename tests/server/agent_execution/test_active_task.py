@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 
+from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -3474,6 +3475,114 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
 
 async def _collect(stream) -> list:  # noqa: ANN001
     return [event async for event in stream]
+
+
+def _turns_task(store) -> ActiveTask:  # noqa: ANN001
+    return ActiveTask(
+        agent_executor=_GatedTurnsExecutor(),
+        task_id='t-turns',
+        task_manager=TaskManager(
+            task_id='t-turns',
+            context_id='c-turns',
+            task_store=store,
+            initial_message=None,
+            context=ServerCallContext(),
+        ),
+    )
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('context', 'open_stream'),
+    [
+        pytest.param(ServerCallContext(), False, id='undeclared'),
+        pytest.param(
+            ServerCallContext(protocol_version='1.0'), False, id='1.0'
+        ),
+        pytest.param(ServerCallContext(protocol_version='1.1'), True, id='1.1'),
+    ],
+)
+async def test_follow_task_opens_an_evictable_stream_only_for_1_1(
+    context: ServerCallContext, open_stream: bool
+) -> None:
+    """`follow_task` keeps a declared 1.1 caller's stream open past the turn,
+    on a sink that is evicted rather than blocking dispatch; for any other
+    caller the stream is turn-scoped, as without `follow_task`."""
+    from a2a.server.tasks import InMemoryTaskStore
+
+    active = _turns_task(InMemoryTaskStore())
+    executor = cast('_GatedTurnsExecutor', active._agent_executor)
+    executor.release.set()
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    try:
+        stream = await active.attach(
+            request=RequestContext(
+                call_context=context, task_id='t-turns', context_id='c-turns'
+            ),
+            context=context,
+            follow_task=True,
+        )
+        [sink] = active._event_queue_subscribers._sinks
+        assert sink._evict_on_full is open_stream
+        events: list = []
+        reader = asyncio.create_task(_collect_into(stream, events))
+        done, _ = await asyncio.wait({reader}, timeout=0.5)
+        assert [type(e) for e in events] == [Task, TaskStatusUpdateEvent]
+        assert bool(done) is not open_stream
+        if open_stream:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+    finally:
+        await active.aclose()
+
+
+async def _collect_into(stream, events: list) -> None:  # noqa: ANN001
+    async for event in stream:
+        events.append(event)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_open_stream_gets_a_remote_finish_as_a_status_event() -> None:
+    """A 1.1 stream that outlived its turn ends with a status event, never
+    a mid-stream `Task`, when the task is finished from another replica."""
+    from a2a.server.tasks import InMemoryTaskStore
+
+    store = InMemoryTaskStore()
+    active = _turns_task(store)
+    executor = cast('_GatedTurnsExecutor', active._agent_executor)
+    executor.release.set()
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        stream = await active.attach(
+            request=RequestContext(
+                call_context=context, task_id='t-turns', context_id='c-turns'
+            ),
+            context=context,
+            follow_task=True,
+        )
+        assert isinstance(await anext(stream), Task)
+        interrupted = await anext(stream)
+        assert interrupted.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        rest = asyncio.create_task(_collect(stream))
+        # The turn has ended, so the stream now follows the task.
+        while active.has_active_turn:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+        stored = await store.get('t-turns', ServerCallContext())
+        assert stored is not None
+        canceled = Task()
+        canceled.CopyFrom(stored)
+        canceled.status.state = TaskState.TASK_STATE_CANCELED
+        await active.finish_from_remote(canceled, canceled)
+        result = await asyncio.wait_for(rest, timeout=5)
+    finally:
+        await active.aclose()
+
+    assert len(result) == 1
+    assert isinstance(result[0], TaskStatusUpdateEvent)
+    assert result[0].status.state == TaskState.TASK_STATE_CANCELED
 
 
 @pytest.mark.timeout(5)
