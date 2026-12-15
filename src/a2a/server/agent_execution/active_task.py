@@ -190,7 +190,7 @@ class _Snapshot:
 
 
 class _RejectedMarker:
-    """Wakes an opening live stream whose opening input was declined in consumer."""
+    """Wakes an opening live stream once the consumer has declined or saved its input."""
 
     def __init__(self, target: TaskMessageUpdateEvent) -> None:
         self.target = target
