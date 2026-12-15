@@ -6433,10 +6433,12 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     card = create_default_agent_card()
     card.capabilities.user_artifacts = True
     store = InMemoryTaskStore()
+    push_sender = AsyncMock(spec=PushNotificationSender)
     handler = DefaultRequestHandlerV2(
         agent_executor=_Agent(complete_on_follow_up=False),
         task_store=store,
         agent_card=card,
+        push_sender=push_sender,
     )
     task = await _send(handler, 'start')
     context = create_server_call_context()
@@ -6457,6 +6459,10 @@ async def test_client_artifact_updates_on_existing_task() -> None:
         ('a1', Role.ROLE_USER)
     ]
     assert seen[-1] == (False, 1)
+    assert any(
+        isinstance(call.args[1], TaskArtifactUpdateEvent)
+        for call in push_sender.send_notification.call_args_list
+    )
 
     with pytest.raises(InvalidParamsError, match='nonexistent artifact_id'):
         await handler.on_message_send(update('nope', append=True), context)
@@ -6538,12 +6544,13 @@ async def test_client_artifact_updates_on_new_task(
         ],
     )
 
-    # A context the server would overwrite is rejected.
-    bad = SendMessageRequest()
-    bad.CopyFrom(request)
-    bad.artifact_updates[0].context_id = 'other'
-    with pytest.raises(InvalidParamsError, match='task and context'):
-        await handler.on_message_send(bad, context)
+    # IDs the server would overwrite are rejected.
+    for field in ('task_id', 'context_id'):
+        bad = SendMessageRequest()
+        bad.CopyFrom(request)
+        setattr(bad.artifact_updates[0], field, 'other')
+        with pytest.raises(InvalidParamsError, match='task and context'):
+            await handler.on_message_send(bad, context)
 
     result = await handler.on_message_send(request, context)
 
