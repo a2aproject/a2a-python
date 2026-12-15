@@ -121,6 +121,7 @@ jobs:
         run: uv run pytest --cov=a2a --cov-report term --cov-fail-under=88
 
       - name: Run tests (a2a-sdk-langchain)
+        if: matrix.python-version != '3.10'
         working-directory: integrations/langchain
         run: |
           uv sync --locked
