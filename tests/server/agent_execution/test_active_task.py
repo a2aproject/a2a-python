@@ -3167,3 +3167,69 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
 
 async def _collect(stream) -> list:  # noqa: ANN001
     return [event async for event in stream]
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_attach_queue_behind_turn_rechecks_after_tap_for_live_turn() -> (
+    None
+):
+    """A live turn queued while _attach awaits tap() still causes a
+    returnImmediately follow-up to take the queue-behind path and release its
+    tap and reference."""
+    from a2a.server.agent_execution.active_task import QueuedBehindTurnError
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+
+    store = InMemoryTaskStore()
+    active = ActiveTask(
+        agent_executor=Mock(),
+        task_id='t-live-race',
+        task_manager=TaskManager(
+            task_id='t-live-race',
+            context_id='c-live-race',
+            task_store=store,
+            initial_message=None,
+            context=ServerCallContext(),
+        ),
+        live_input=True,
+    )
+    try:
+        assert not active.has_active_turn
+        assert active._reference_count == 0
+
+        entering_tap = asyncio.Event()
+        allow_tap = asyncio.Event()
+        real_tap = active._event_queue_subscribers.tap
+
+        async def _gated_tap(*args, **kwargs):  # noqa: ANN002, ANN003
+            entering_tap.set()
+            await allow_tap.wait()
+            return await real_tap(*args, **kwargs)
+
+        active._event_queue_subscribers.tap = _gated_tap  # type: ignore[method-assign]
+        request = RequestContext(
+            call_context=ServerCallContext(),
+            task_id='t-live-race',
+            context_id='c-live-race',
+        )
+        attaching = asyncio.create_task(
+            active.attach(request=request, queue_behind_turn=True)
+        )
+        await asyncio.wait_for(entering_tap.wait(), timeout=5)
+        assert active._reference_count == 1
+
+        # A live-input turn slips into _request_queue while _attach awaits tap().
+        assert active._enqueue_live_turn() is True
+        allow_tap.set()
+
+        with pytest.raises(QueuedBehindTurnError):
+            stream = await asyncio.wait_for(attaching, timeout=5)
+            await stream.aclose()
+
+        assert active._reference_count == 0
+        assert len(active._event_queue_subscribers._sinks) == 0
+        assert active._unfinished_turns == 2
+        assert active._request_queue.qsize() == 2
+    finally:
+        allow_tap.set()
+        await active.aclose()

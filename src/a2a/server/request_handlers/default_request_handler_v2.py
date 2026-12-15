@@ -19,6 +19,7 @@ from a2a.server.agent_execution import (
 )
 from a2a.server.agent_execution.active_task import (
     ActiveTaskReleasedError,
+    QueuedBehindTurnError,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.plugin_agent_executor import (
@@ -573,7 +574,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             )
         try:
-            active_task, request_context = await self._activate(item, claim)
+            active_task, request_context, saved = await self._activate(
+                item, claim
+            )
         except ClaimLostError as e:
             raise InternalError(
                 message='Task ownership was lost during execution'
@@ -614,7 +617,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             return Admission(
                 outcome=await self._admit(
                     self._send_outcome(
-                        active_task, request_context, item, guard, queued
+                        active_task, request_context, item, guard, queued, saved
                     ),
                     guard,
                     queued,
@@ -900,8 +903,12 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim
-    ) -> tuple[ActiveTask, RequestContext]:
-        """Builds the turn's request context and the task's `ActiveTask`."""
+    ) -> tuple[ActiveTask, RequestContext, Task | None]:
+        """Builds the turn's request context and the task's `ActiveTask`.
+
+        Also returns a copy of the task as saved with a follow-up message,
+        or None when no message was saved here.
+        """
         params = cast('SendMessageRequest', item.request)
         is_followup = bool(params.message.task_id)
         request_context = (
@@ -929,6 +936,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             in_use=True,
         )
 
+        saved: Task | None = None
         try:
             if is_followup:
                 # A follow-up is saved before its turn starts, so the
@@ -936,12 +944,15 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # and a rejected message changes nothing. ifGenerationMatch is
                 # ignored for a new task.
                 config = params.configuration
-                await active_task.append_client_message(
-                    params.message,
-                    config.if_generation_match
-                    if config.HasField('if_generation_match')
-                    else None,
-                    item.call_context,
+                saved = Task()
+                saved.CopyFrom(
+                    await active_task.append_client_message(
+                        params.message,
+                        config.if_generation_match
+                        if config.HasField('if_generation_match')
+                        else None,
+                        item.call_context,
+                    )
                 )
 
             if (
@@ -965,7 +976,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             await active_task.release_if_idle()
             raise
 
-        return active_task, request_context
+        return active_task, request_context, saved
 
     @server_plugin_hooks('send_message')
     @_refuse_unsupported_send_fields
@@ -994,15 +1005,20 @@ class DefaultRequestHandlerV2(RequestHandler):
         outcome = await cast('Awaitable[Outcome]', admission.outcome)
         return cast('Message | Task', outcome.result)
 
-    async def _send_outcome(
+    async def _send_outcome(  # noqa: PLR0912, PLR0913
         self,
         active_task: ActiveTask,
         request_context: RequestContext,
         item: WorkItem,
         guard: _UseGuard,
         queued: asyncio.Future[None],
+        saved: Task | None = None,
     ) -> Outcome:
-        """Runs a unary send on the owner and returns its result."""
+        """Runs a unary send on the owner and returns its result.
+
+        With `returnImmediately`, a follow-up whose turn waits behind another
+        turn returns `saved`, the task as saved with its message.
+        """
         params = cast('SendMessageRequest', item.request)
         task_id = item.task_id
         result: Message | Task | None = None
@@ -1017,6 +1033,10 @@ class DefaultRequestHandlerV2(RequestHandler):
                 in_use=guard.take(),
                 on_turn_start=started.append,
                 on_turn_end=ended.append,
+                queue_behind_turn=(
+                    saved is not None
+                    and params.configuration.return_immediately
+                ),
             )
             queued.set_result(None)
             async with aclosing(events):
@@ -1051,6 +1071,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                             # AgentExecutor will continue to run in the background
                             # when return_immediately is set.
                             break
+        except QueuedBehindTurnError:
+            queued.set_result(None)
+            return Outcome(
+                result=apply_history_length(
+                    cast('Task', saved), params.configuration
+                )
+            )
         except ClaimLostError as e:
             raise InternalError(
                 message='Task ownership was lost during execution'
