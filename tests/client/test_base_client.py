@@ -563,3 +563,143 @@ class TestFeatureGuard:
             )
 
         mock_transport.create_task_push_notification_config.assert_not_called()
+
+
+class _InterruptedStream:
+    """A transport stream that pauses at INPUT_REQUIRED, then completes.
+
+    Records whether it was closed and how far it was read.
+    """
+
+    def __init__(self, state: TaskState.ValueType) -> None:
+        self.closed = False
+        self.read_past_interrupt = False
+        self._state = state
+
+    async def stream(self, *args, **kwargs):
+        try:
+            yield StreamResponse(
+                task=Task(
+                    id='task-1',
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                )
+            )
+            yield StreamResponse(
+                status_update=TaskStatusUpdateEvent(
+                    task_id='task-1', status=TaskStatus(state=self._state)
+                )
+            )
+            self.read_past_interrupt = True
+            yield StreamResponse(
+                status_update=TaskStatusUpdateEvent(
+                    task_id='task-1',
+                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                )
+            )
+        finally:
+            self.closed = True
+
+
+def _states(events: list[StreamResponse]) -> list[TaskState.ValueType]:
+    return [
+        e.task.status.state
+        if e.HasField('task')
+        else e.status_update.status.state
+        for e in events
+    ]
+
+
+class TestStopOnInterrupted:
+    def _client(
+        self, card: AgentCard, transport: AsyncMock, *, stop: bool
+    ) -> BaseClient:
+        return BaseClient(
+            card=card,
+            config=ClientConfig(streaming=True, stop_on_interrupted=stop),
+            transport=transport,
+            interceptors=[],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+    @pytest.mark.parametrize(
+        'state',
+        [
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_AUTH_REQUIRED,
+        ],
+    )
+    async def test_stream_ends_after_the_interrupted_event(
+        self,
+        sample_agent_card: AgentCard,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+        method: str,
+        state: TaskState.ValueType,
+    ) -> None:
+        source = _InterruptedStream(state)
+        client = self._client(sample_agent_card, mock_transport, stop=True)
+        if method == 'send_message':
+            mock_transport.send_message_streaming.return_value = source.stream()
+            stream = client.send_message(
+                SendMessageRequest(message=sample_message)
+            )
+        else:
+            mock_transport.subscribe.return_value = source.stream()
+            stream = client.subscribe(SubscribeToTaskRequest(id='task-1'))
+
+        events = [event async for event in stream]
+
+        assert _states(events) == [TaskState.TASK_STATE_SUBMITTED, state]
+        assert source.closed
+        assert not source.read_past_interrupt
+
+    @pytest.mark.asyncio
+    async def test_stream_goes_on_by_default(
+        self,
+        sample_agent_card: AgentCard,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+    ) -> None:
+        source = _InterruptedStream(TaskState.TASK_STATE_INPUT_REQUIRED)
+        client = self._client(sample_agent_card, mock_transport, stop=False)
+        mock_transport.send_message_streaming.return_value = source.stream()
+
+        events = [
+            event
+            async for event in client.send_message(
+                SendMessageRequest(message=sample_message)
+            )
+        ]
+
+        assert _states(events) == [
+            TaskState.TASK_STATE_SUBMITTED,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+    async def test_closing_stream_early_closes_transport_stream(
+        self,
+        sample_agent_card: AgentCard,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+        method: str,
+    ) -> None:
+        source = _InterruptedStream(TaskState.TASK_STATE_INPUT_REQUIRED)
+        client = self._client(sample_agent_card, mock_transport, stop=False)
+        if method == 'send_message':
+            mock_transport.send_message_streaming.return_value = source.stream()
+            stream = client.send_message(
+                SendMessageRequest(message=sample_message)
+            )
+        else:
+            mock_transport.subscribe.return_value = source.stream()
+            stream = client.subscribe(SubscribeToTaskRequest(id='task-1'))
+
+        await anext(stream)
+        assert not source.closed
+        await stream.aclose()  # type: ignore[attr-defined]
+        assert source.closed
+        assert not source.read_past_interrupt

@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing
 from functools import wraps
 from typing import Any, NoReturn, cast
 
@@ -117,8 +118,9 @@ def _handle_grpc_stream_exception(
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
-            async for item in func(*args, **kwargs):
-                yield item
+            async with aclosing(func(*args, **kwargs)) as stream:
+                async for item in stream:
+                    yield item
         except grpc.aio.AioRpcError as e:
             _map_grpc_error(e)
 
@@ -176,12 +178,15 @@ class GrpcTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> AsyncGenerator[StreamResponse]:
         """Sends a streaming message request to the agent and yields responses as they arrive."""
-        async for response in self._call_grpc_stream(
-            self.stub.SendStreamingMessage,
-            request,
-            context,
-        ):
-            yield response
+        async with aclosing(
+            self._call_grpc_stream(
+                self.stub.SendStreamingMessage,
+                request,
+                context,
+            )
+        ) as stream:
+            async for response in stream:
+                yield response
 
     @_handle_grpc_stream_exception
     async def subscribe(
@@ -191,12 +196,15 @@ class GrpcTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> AsyncGenerator[StreamResponse]:
         """Reconnects to get task updates."""
-        async for response in self._call_grpc_stream(
-            self.stub.SubscribeToTask,
-            request,
-            context,
-        ):
-            yield response
+        async with aclosing(
+            self._call_grpc_stream(
+                self.stub.SubscribeToTask,
+                request,
+                context,
+            )
+        ) as stream:
+            async for response in stream:
+                yield response
 
     async def send_live_message(
         self,
@@ -380,11 +388,17 @@ class GrpcTransport(ClientTransport):
             timeout=self._get_grpc_timeout(context),
             **kwargs,
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # pyright: ignore[reportAttributeAccessIssue]
-                break
-            yield response
+        completed = False
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # pyright: ignore[reportAttributeAccessIssue]
+                    completed = True
+                    break
+                yield response
+        finally:
+            if not completed:
+                stream.cancel()
 
 
 def _is_task_cancelled() -> bool:

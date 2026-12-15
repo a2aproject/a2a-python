@@ -2,6 +2,7 @@ import json
 import logging
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any, NoReturn
 from urllib.parse import quote
 
@@ -161,14 +162,17 @@ class RestTransport(ClientTransport):
         """Sends a streaming message request to the agent and yields responses as they arrive."""
         payload = MessageToDict(request)
 
-        async for event in self._send_stream_request(
-            'POST',
-            '/message:stream',
-            request.tenant,
-            context=context,
-            json=payload,
-        ):
-            yield event
+        async with aclosing(
+            self._send_stream_request(
+                'POST',
+                '/message:stream',
+                request.tenant,
+                context=context,
+                json=payload,
+            )
+        ) as stream:
+            async for event in stream:
+                yield event
 
     async def send_live_message(
         self,
@@ -400,18 +404,32 @@ class RestTransport(ClientTransport):
         target = f'/tasks/{_quote_id(request.id)}:subscribe'
         started = False
         try:
-            async for event in self._send_stream_request(
-                'GET', target, request.tenant, context=context, params=params
-            ):
-                started = True
-                yield event
+            async with aclosing(
+                self._send_stream_request(
+                    'GET',
+                    target,
+                    request.tenant,
+                    context=context,
+                    params=params,
+                )
+            ) as stream:
+                async for event in stream:
+                    started = True
+                    yield event
         except A2AClientError as e:
             if started or not _is_method_not_allowed(e):
                 raise
-            async for event in self._send_stream_request(
-                'POST', target, request.tenant, context=context, params=params
-            ):
-                yield event
+            async with aclosing(
+                self._send_stream_request(
+                    'POST',
+                    target,
+                    request.tenant,
+                    context=context,
+                    params=params,
+                )
+            ) as stream:
+                async for event in stream:
+                    yield event
 
     async def get_extended_agent_card(
         self,
@@ -490,17 +508,20 @@ class RestTransport(ClientTransport):
             context, self.protocol_version, self.httpx_client.headers
         )
 
-        async for sse_data in send_http_stream_request(
-            self.httpx_client,
-            method,
-            f'{self.url}{path}',
-            self._handle_http_error,
-            self._handle_sse_error,
-            json=json,
-            params=params,
-            **http_kwargs,
-        ):
-            yield self._parse_stream_event(sse_data)
+        async with aclosing(
+            send_http_stream_request(
+                self.httpx_client,
+                method,
+                f'{self.url}{path}',
+                self._handle_http_error,
+                self._handle_sse_error,
+                json=json,
+                params=params,
+                **http_kwargs,
+            )
+        ) as sse_events:
+            async for sse_data in sse_events:
+                yield self._parse_stream_event(sse_data)
 
     def _parse_stream_event(self, sse_data: str) -> StreamResponse:
         """Parses a data event, raising the error it carries if any.

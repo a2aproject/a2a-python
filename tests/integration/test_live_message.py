@@ -3110,3 +3110,82 @@ async def _follow_task(
     task_id = reader.events[0].task.id
     await _collect(other.send_message(_send('finish', task_id)))
     return await reader.end()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', ['gRPC', *HTTP_BINDINGS])
+async def test_stop_on_interrupted_ends_client_streams(binding: str) -> None:
+    """With `stop_on_interrupted`, a 1.1 client's streams end after the
+    INPUT_REQUIRED event, on every transport, and the task stays usable."""
+    async for server in _serve(live_input=False):
+        if binding == 'gRPC':
+            card = server.agent_handler.agent_card
+            config = ClientConfig(
+                grpc_channel_factory=grpc.aio.insecure_channel,
+                supported_protocol_bindings=[TransportProtocol.GRPC],
+                stop_on_interrupted=True,
+            )
+            client = ClientFactory(config=config).create(card)
+            try:
+                sent, subscribed = await _stop_at_input_required(
+                    client, server.agent_handler
+                )
+            finally:
+                await client.close()
+        else:
+            async with _http(server, binding) as http:
+                card = AgentCard()
+                card.CopyFrom(server.agent_handler.agent_card)
+                del card.supported_interfaces[:]
+                card.supported_interfaces.append(
+                    AgentInterface(protocol_binding=binding, url=http.url)
+                )
+                async with httpx_lib.AsyncClient(timeout=TIMEOUT) as httpx:
+                    config = ClientConfig(
+                        httpx_client=httpx,
+                        supported_protocol_bindings=[binding],
+                        stop_on_interrupted=True,
+                    )
+                    client = ClientFactory(config=config).create(card)
+                    sent, subscribed = await _stop_at_input_required(
+                        client, server.agent_handler
+                    )
+
+    assert sent[-1].status_update.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+    assert len(subscribed) == 1
+    assert subscribed[0].task.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+
+
+async def _wait_until_task_released(
+    handler: DefaultRequestHandlerV2, task_id: str
+) -> None:
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    while True:
+        if await handler._active_task_registry.get(task_id) is None:  # noqa: SLF001
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(
+                f'ActiveTask {task_id} still pinned after stream ended'
+            )
+        await asyncio.sleep(0.02)
+
+
+async def _stop_at_input_required(
+    client: Client,
+    handler: DefaultRequestHandlerV2,
+) -> tuple[list[StreamResponse], list[StreamResponse]]:
+    sent = await asyncio.wait_for(
+        _collect(client.send_message(_send('start'))), TIMEOUT
+    )
+    task_id = sent[0].task.id
+    await _wait_until_task_released(handler, task_id)
+    subscribed = await asyncio.wait_for(
+        _collect(client.subscribe(SubscribeToTaskRequest(id=task_id))),
+        TIMEOUT,
+    )
+    await _wait_until_task_released(handler, task_id)
+    return sent, subscribed

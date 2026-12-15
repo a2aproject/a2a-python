@@ -742,3 +742,67 @@ async def test_get_task_bare_unimplemented_raises_client_error(
 
     assert not isinstance(excinfo.value, UnsupportedOperationError)
     assert str(excinfo.value) == 'gRPC Error UNIMPLEMENTED: Method not found'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+async def test_closing_grpc_stream_early_cancels_call(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    sample_message_send_params: SendMessageRequest,
+    sample_task: Task,
+    method: str,
+) -> None:
+    """Closing a gRPC stream generator early cancels the RPC before aclose returns."""
+    call = MagicMock()
+    call.read = AsyncMock(
+        side_effect=[
+            a2a_pb2.StreamResponse(task=sample_task),
+            a2a_pb2.StreamResponse(task=sample_task),
+        ]
+    )
+    if method == 'send_message_streaming':
+        mock_grpc_stub.SendStreamingMessage.return_value = call
+        stream = grpc_transport.send_message_streaming(
+            sample_message_send_params
+        )
+    else:
+        mock_grpc_stub.SubscribeToTask = MagicMock(return_value=call)
+        stream = grpc_transport.subscribe(
+            a2a_pb2.SubscribeToTaskRequest(id=sample_task.id)
+        )
+
+    event = await anext(stream)
+    assert event.task.id == sample_task.id
+    call.cancel.assert_not_called()
+
+    await stream.aclose()
+    call.cancel.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_completed_grpc_stream_does_not_cancel_call(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    sample_message_send_params: SendMessageRequest,
+    sample_task: Task,
+) -> None:
+    """A gRPC stream read to EOF completes normally without cancelling."""
+    call = MagicMock()
+    call.read = AsyncMock(
+        side_effect=[
+            a2a_pb2.StreamResponse(task=sample_task),
+            grpc.aio.EOF,  # type: ignore[attr-defined]
+        ]
+    )
+    mock_grpc_stub.SendStreamingMessage.return_value = call
+
+    events = [
+        e
+        async for e in grpc_transport.send_message_streaming(
+            sample_message_send_params
+        )
+    ]
+
+    assert len(events) == 1
+    call.cancel.assert_not_called()

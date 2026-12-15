@@ -76,6 +76,12 @@ class ClientConfig:
     push_notification_config: TaskPushNotificationConfig | None = None
     """Push notification configuration to use for every request."""
 
+    stop_on_interrupted: bool = False
+    """Whether `send_message()` and `subscribe()` streams end after an event
+    whose state is INPUT_REQUIRED or AUTH_REQUIRED. A server on protocol 1.1
+    keeps a stream open at those states until the task reaches a terminal
+    state; this restores the 1.0 stream end for callers that wait for it."""
+
 
 class ClientCallContext(BaseModel):
     """A context passed with each client call, allowing for call-specific.
