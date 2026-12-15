@@ -11,6 +11,7 @@ from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
+    get_task_request_from_subscribe,
     serialize_list_tasks_response,
 )
 from a2a.types import a2a_pb2
@@ -235,22 +236,11 @@ class RestDispatcher:
     @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
     async def on_subscribe_to_task(self, request: Request) -> Response:
         """Handles the 'SubscribeToTask' REST method."""
+        get_task = get_task_request_from_subscribe(request)
+        if get_task is not None:
+            return await self.on_get_task(get_task)
+
         task_id = request.path_params['id']
-        # Starlette matched a decoded :subscribe suffix. If its final
-        # colon was percent-encoded, the suffix belongs to the GetTask ID.
-        raw_path = request.scope.get('raw_path')
-        if (
-            request.method == 'GET'
-            and raw_path
-            and raw_path.lower().rfind(b'%3a') > raw_path.rfind(b':')
-        ):
-            path_params = {**request.path_params, 'id': task_id + ':subscribe'}
-            return await self.on_get_task(
-                Request(
-                    {**request.scope, 'path_params': path_params},
-                    receive=request.receive,
-                )
-            )
 
         @validate_version(constants.PROTOCOL_VERSION_1_0)
         async def _handler(
