@@ -32,7 +32,7 @@ from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
@@ -330,6 +330,7 @@ class TaskManager:
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
         allow_artifact_collaboration: bool = True,
+        initial_artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
         *,
         record_timeline: bool = True,
     ):
@@ -348,6 +349,8 @@ class TaskManager:
             change_notifier: Signaled after every successful task write.
             allow_artifact_collaboration: Whether an artifact update may
                 target an artifact created with a different `role`.
+            initial_artifact_updates: Client artifact updates saved once the
+                agent creates the task.
             record_timeline: Whether to populate timeline and write-time
                 fields: `timeline`, `created_at`, and `updated_at` on the
                 task; `start_generation`, `end_generation`, `updated_at`, and
@@ -379,6 +382,7 @@ class TaskManager:
         self.task_id = task_id
         self.context_id = context_id
         self._initial_message = initial_message
+        self._initial_artifact_updates = list(initial_artifact_updates)
         self._current_task: Task | None = None
         # Version of `_current_task` as last read/written. MISSING until a
         # versioned store reports a real version.
@@ -695,6 +699,31 @@ class TaskManager:
             sender_role=sender_role,
             allow_collaboration=self._allow_artifact_collaboration,
         )
+
+    async def save_initial_artifacts(
+        self,
+    ) -> list[tuple[TaskArtifactUpdateEvent, Task]]:
+        """Saves the held client artifact updates, one change each."""
+        saved: list[tuple[TaskArtifactUpdateEvent, Task]] = []
+        updates, self._initial_artifact_updates = (
+            self._initial_artifact_updates,
+            [],
+        )
+        task = await self.get_task()
+        if task is None:
+            return saved
+        for update in updates:
+            event = TaskArtifactUpdateEvent()
+            event.CopyFrom(update)
+            event.task_id = task.id
+            event.context_id = task.context_id
+            event.artifact.ClearField('updated_at')
+            saved_task = await self.save_task_event(
+                event, sender_role=Role.ROLE_USER
+            )
+            if saved_task is not None:
+                saved.append((event, saved_task))
+        return saved
 
     async def append_client_message(
         self,

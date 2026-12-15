@@ -1303,8 +1303,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='message is required to create a task'
             )
         for update in req.artifact_updates:
-            if update.task_id != task_id or (
-                context_id and update.context_id != context_id
+            if task_id:
+                valid = update.task_id == task_id and bool(update.context_id)
+            else:
+                # Updates for a new task may omit the IDs the server assigns.
+                valid = not update.task_id
+            if not valid or (
+                context_id and update.context_id not in ('', context_id)
             ):
                 raise InvalidParamsError(
                     message='Every artifact update must name the task and '
@@ -1316,7 +1321,8 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
-        _, context_id = get_task_context_id(params)
+        task_id, context_id = get_task_context_id(params)
+        is_followup = bool(task_id)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1340,6 +1346,9 @@ class DefaultRequestHandlerV2(RequestHandler):
             initial_message=request_context.message,
             claim=claim,
             in_use=True,
+            initial_artifact_updates=(
+                () if is_followup else params.artifact_updates
+            ),
         )
 
         return active_task, request_context

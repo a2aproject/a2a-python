@@ -337,14 +337,22 @@ def _recurse_validation(
                 sub_errs = _validate_proto_required_fields_internal(v)
                 _append_nested_errors(errors, f'{field.name}[{k}]', sub_errs)
     else:
+        # The request handler checks client update IDs (spec section 3.2.1).
+        skip = (
+            frozenset({'task_id', 'context_id'})
+            if isinstance(msg, SendMessageRequest)
+            and field.name == 'artifact_updates'
+            else frozenset()
+        )
         for i, item in enumerate(val):
-            sub_errs = _validate_proto_required_fields_internal(item)
+            sub_errs = _validate_proto_required_fields_internal(item, skip)
             _append_nested_errors(errors, f'{field.name}[{i}]', sub_errs)
     return errors
 
 
 def _validate_proto_required_fields_internal(
     msg: ProtobufMessage,
+    skip: frozenset[str] = frozenset(),
 ) -> list[ValidationDetail]:
     """Internal validation that returns a list of error dictionaries."""
     desc = msg.DESCRIPTOR
@@ -355,7 +363,10 @@ def _validate_proto_required_fields_internal(
         # FieldDescriptor; narrow to the canonical one for the helpers below.
         field = cast('FieldDescriptor', raw_field)
         options = field.GetOptions()
-        if FieldBehavior.REQUIRED in options.Extensions[field_behavior]:  # type: ignore[index]  # ty: ignore[invalid-argument-type]
+        if (
+            FieldBehavior.REQUIRED in options.Extensions[field_behavior]  # type: ignore[index]  # ty: ignore[invalid-argument-type]
+            and field.name not in skip
+        ):
             violation = _check_required_field_violation(msg, field)
             if violation:
                 errors.append(violation)
