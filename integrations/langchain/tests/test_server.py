@@ -583,8 +583,7 @@ async def test_new_task_is_rejected_while_another_waits_for_an_answer(
     make_client: Any,
 ) -> None:
     # Task A ("Paris") asks "Which dates?" and waits for an answer. A new
-    # task B ("Rome") in the same conversation is rejected, so task A's
-    # answer still books Paris, not Rome.
+    # task B ("Rome") in the same conversation is rejected.
     http = make_client(build_booking_graph())
     task_a, _ = await send(http, text('Paris'))
     assert task_a.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
