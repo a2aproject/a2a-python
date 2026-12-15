@@ -6464,8 +6464,21 @@ async def test_client_artifact_updates_on_existing_task() -> None:
         for call in push_sender.send_notification.call_args_list
     )
 
+    # A bad update rejects the whole request, so its message isn't saved.
+    bad = update('nope', append=True)
+    bad.message.CopyFrom(
+        Message(
+            message_id='m-bad',
+            role=Role.ROLE_USER,
+            parts=[Part(text='x')],
+            task_id=task.id,
+        )
+    )
     with pytest.raises(InvalidParamsError, match='nonexistent artifact_id'):
-        await handler.on_message_send(update('nope', append=True), context)
+        await handler.on_message_send(bad, context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert 'm-bad' not in [m.message_id for m in stored.history]
     mixed = update('a2')
     mixed.artifact_updates.extend(
         update('a2', context_id='other').artifact_updates

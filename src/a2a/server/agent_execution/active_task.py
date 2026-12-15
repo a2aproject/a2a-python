@@ -2323,42 +2323,52 @@ class ActiveTask:
                                     if_generation_match,
                                     task.generation,
                                 )
-                        saved = task
-                        if message is not None:
-                            prev_gen = task.generation
-                            prev_version = self._task_manager.current_version
-                            prev_epoch = self._task_manager._cache_epoch
-                            update = TaskMessageUpdateEvent(
-                                task_id=task.id,
-                                context_id=task.context_id,
-                                message=message,
-                            )
-                            try:
-                                saved = await self._task_manager.append_client_message(
-                                    message, event=update
+                        # Rejects a bad update before anything is saved.
+                        self._task_manager.check_client_artifacts(
+                            task, artifact_updates
+                        )
+                        prev_gen = task.generation
+                        prev_version = self._task_manager.current_version
+                        prev_epoch = self._task_manager._cache_epoch
+                        update = TaskMessageUpdateEvent(
+                            task_id=task.id,
+                            context_id=task.context_id,
+                            message=message,
+                        )
+                        try:
+                            saved = (
+                                await self._task_manager.append_client_message(
+                                    message, event=update, deduplicate=True
                                 )
-                            except ConcurrentTaskModificationError:
-                                # Another replica wrote in between; re-check.
-                                continue
-                            saved_change = saved is not task and (
-                                saved.generation != prev_gen
-                                or self._task_manager.current_version
-                                != prev_version
-                                or self._task_manager._cache_epoch != prev_epoch
+                                if message is not None
+                                else task
                             )
-                            if not saved_change:
-                                # A retried request: its message and
-                                # artifacts are already saved.
-                                return saved
+                        except ConcurrentTaskModificationError:
+                            # Another replica wrote in between; re-check.
+                            continue
+                        saved_change = saved is not task and (
+                            saved.generation != prev_gen
+                            or self._task_manager.current_version
+                            != prev_version
+                            or self._task_manager._cache_epoch != prev_epoch
+                        )
+                        if saved_change:
                             await self._fan_out(update, saved)
-                        for client_update in artifact_updates:
-                            (
-                                event,
-                                saved,
-                            ) = await self._task_manager.save_client_artifact(
-                                client_update
-                            )
-                            await self._fan_out(event, saved)
+                        elif message is not None:
+                            # A retried request: its artifacts are saved too.
+                            return saved
+                        try:
+                            for client_update in artifact_updates:
+                                (
+                                    event,
+                                    saved,
+                                ) = await self._task_manager.save_client_artifact(
+                                    client_update
+                                )
+                                await self._fan_out(event, saved)
+                        except ConcurrentTaskModificationError:
+                            # Retried; the saved message is skipped as a duplicate.
+                            continue
                         return saved
                 finally:
                     self._task_manager._call_context = request_context
