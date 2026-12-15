@@ -126,7 +126,7 @@ class RequestContext:
 
     @property
     def artifact_updates(self) -> list[TaskArtifactUpdateEvent]:
-        """Client-written artifact updates sent with the request."""
+        """Client-written artifact updates as sent; the task holds the saved ones."""
         if self._params is None:
             return []
         return list(self._params.artifact_updates)

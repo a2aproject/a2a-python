@@ -1194,8 +1194,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                         f'context {task.context_id} of task {task_id}'
                     )
                 )
+            # A missing update context is inferred from the task, like a message's.
             if any(
-                update.context_id != task.context_id
+                (update.context_id or task.context_id) != task.context_id
                 for update in params.artifact_updates
             ):
                 raise InvalidParamsError(
@@ -1305,18 +1306,23 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise InvalidParamsError(
                 message='message is required to create a task'
             )
+        created: set[str] = set()
         for update in req.artifact_updates:
             if task_id:
                 # The context is checked against the stored task later.
-                valid = update.task_id == task_id and bool(update.context_id)
+                valid = update.task_id == task_id
             else:
                 # Updates for a new task may omit the IDs the server assigns,
-                # and cannot append: the task has no artifacts yet.
+                # and can only append to an artifact created earlier in it.
                 valid = (
                     not update.task_id
-                    and not update.append
                     and update.context_id in ('', context_id)
+                    and (
+                        not update.append
+                        or update.artifact.artifact_id in created
+                    )
                 )
+                created.add(update.artifact.artifact_id)
             if not valid:
                 raise InvalidParamsError(
                     message='Artifact updates must name the task and context '

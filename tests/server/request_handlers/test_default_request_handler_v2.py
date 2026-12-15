@@ -6711,8 +6711,8 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     no_task = update('a3', task_id='')
     with pytest.raises(InvalidParamsError):
         await handler.on_message_send(no_task, context)
-    with pytest.raises(InvalidParamsError, match='task and context'):
-        await handler.on_message_send(update('a3', context_id=''), context)
+    # A missing context is inferred from the task.
+    await handler.on_message_send(update('a3', context_id=''), context)
 
     card.capabilities.user_artifacts = False
     with pytest.raises(UnsupportedOperationError, match='client-written'):
@@ -6781,6 +6781,11 @@ async def test_client_artifact_updates_on_new_task(
         setattr(bad.artifact_updates[0], field, value)
         with pytest.raises(InvalidParamsError, match='task and context'):
             await handler.on_message_send(bad, context)
+    # Appending to an artifact created earlier in the same request is fine.
+    request.artifact_updates.add(
+        artifact=Artifact(artifact_id='a1', parts=[Part(text='y')]),
+        append=True,
+    )
 
     result = await handler.on_message_send(request, context)
 
@@ -6800,6 +6805,7 @@ async def test_client_artifact_updates_on_new_task(
     assert stored.timeline[0].HasField('message')
     [artifact] = stored.artifacts
     assert (artifact.artifact_id, artifact.role) == ('a1', Role.ROLE_USER)
+    assert [p.text for p in artifact.parts] == ['x', 'y']
     assert artifact.start_generation == 2
     await handler.aclose()
 

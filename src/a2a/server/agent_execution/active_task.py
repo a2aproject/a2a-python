@@ -2869,7 +2869,7 @@ class ActiveTask:
                         try:
                             saved = (
                                 await self._task_manager.append_client_message(
-                                    message, event=update, deduplicate=True
+                                    message, event=update
                                 )
                                 if message is not None
                                 else task
@@ -2885,21 +2885,14 @@ class ActiveTask:
                         )
                         if saved_change:
                             await self._fan_out(update, saved)
-                        elif message is not None:
-                            # A retried request: its artifacts are saved too.
-                            return saved
-                        try:
-                            for client_update in artifact_updates:
-                                (
-                                    event,
-                                    saved,
-                                ) = await self._task_manager.save_client_artifact(
-                                    client_update
-                                )
-                                await self._fan_out(event, saved)
-                        except ConcurrentTaskModificationError:
-                            # Retried; the saved message is skipped as a duplicate.
-                            continue
+                        for client_update in artifact_updates:
+                            (
+                                event,
+                                saved,
+                            ) = await self._task_manager.save_client_artifact(
+                                client_update
+                            )
+                            await self._fan_out(event, saved)
                         return saved
                 finally:
                     self._task_manager._call_context = request_context
