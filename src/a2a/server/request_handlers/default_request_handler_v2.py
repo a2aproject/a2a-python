@@ -47,6 +47,7 @@ from a2a.server.cluster.work_queue import (
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
+    _refuse_unsupported_send_fields,
     validate,
     validate_request_params,
 )
@@ -944,6 +945,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         return active_task, request_context
 
     @server_plugin_hooks('send_message')
+    @_refuse_unsupported_send_fields
     @validate_request_params
     async def on_message_send(  # noqa: D102
         self,
@@ -1130,6 +1132,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
     @server_plugin_hooks('send_message_streaming')
+    @_refuse_unsupported_send_fields
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,

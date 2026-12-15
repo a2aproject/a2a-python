@@ -33,7 +33,9 @@ from a2a.server.events import (
     QueueManager,
 )
 from a2a.server.request_handlers import (
+    DefaultRequestHandlerV2,
     LegacyRequestHandler as DefaultRequestHandler,
+    validate_request_params,
 )
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
@@ -3747,6 +3749,142 @@ async def test_on_message_send_stream_rejects_artifact_updates(
     with pytest.raises(UnsupportedOperationError):
         async for _ in handler.on_message_send_stream(
             params, create_server_call_context()
+        ):
+            pass
+
+    assert agent.executions == 0
+
+
+def _task_creating_request(
+    *, update_ids: bool, include_message: bool = True
+) -> SendMessageRequest:
+    update = TaskArtifactUpdateEvent(
+        artifact=Artifact(artifact_id='a1', parts=[Part(text='draft')]),
+    )
+    if update_ids:
+        update.task_id = 'task-artifacts'
+        update.context_id = 'ctx-artifacts'
+    if not include_message:
+        return SendMessageRequest(artifact_updates=[update])
+    return SendMessageRequest(
+        message=Message(
+            message_id='msg-creates-task',
+            role=Role.ROLE_USER,
+            parts=[Part(text='hello')],
+        ),
+        artifact_updates=[update],
+    )
+
+
+_BOTH_HANDLERS = pytest.mark.parametrize(
+    'handler_cls',
+    [DefaultRequestHandler, DefaultRequestHandlerV2],
+    ids=['legacy', 'v2'],
+)
+
+
+@pytest.mark.asyncio
+@_BOTH_HANDLERS
+@pytest.mark.parametrize('update_ids', [False, True])
+@pytest.mark.parametrize('include_message', [True, False])
+async def test_on_message_send_artifact_updates_unsupported_before_required_fields(
+    agent_card, handler_cls, update_ids, include_message
+):
+    agent = _RecordingAgent()
+    handler = handler_cls(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    params = _task_creating_request(
+        update_ids=update_ids, include_message=include_message
+    )
+
+    with pytest.raises(UnsupportedOperationError):
+        await handler.on_message_send(params, create_server_call_context())
+
+    assert agent.executions == 0
+
+
+@pytest.mark.asyncio
+@_BOTH_HANDLERS
+@pytest.mark.parametrize('update_ids', [False, True])
+@pytest.mark.parametrize('include_message', [True, False])
+async def test_on_message_send_stream_artifact_updates_unsupported_before_required_fields(
+    agent_card, handler_cls, update_ids, include_message
+):
+    agent = _RecordingAgent()
+    handler = handler_cls(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    params = _task_creating_request(
+        update_ids=update_ids, include_message=include_message
+    )
+
+    with pytest.raises(UnsupportedOperationError):
+        async for _ in handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+
+    assert agent.executions == 0
+
+
+class _CustomSendHandler:
+    """A custom handler that uses only the public validation decorator."""
+
+    def __init__(self) -> None:
+        self.received: list[SendMessageRequest] = []
+
+    @validate_request_params
+    async def on_message_send(self, params, context):
+        self.received.append(params)
+        return Message(message_id='reply', role=Role.ROLE_AGENT)
+
+    @validate_request_params
+    async def on_message_send_stream(self, params, context):
+        self.received.append(params)
+        yield Message(message_id='reply', role=Role.ROLE_AGENT)
+
+
+@pytest.mark.asyncio
+async def test_validate_request_params_lets_artifact_updates_through() -> None:
+    handler = _CustomSendHandler()
+    params = _task_creating_request(update_ids=True)
+
+    await handler.on_message_send(params, create_server_call_context())
+    events = [
+        e
+        async for e in handler.on_message_send_stream(
+            params, create_server_call_context()
+        )
+    ]
+
+    assert len(events) == 1
+    assert handler.received == [params, params]
+
+
+@pytest.mark.asyncio
+@_BOTH_HANDLERS
+async def test_send_without_message_or_artifact_updates_is_invalid_params(
+    agent_card, handler_cls
+):
+    agent = _RecordingAgent()
+    handler = handler_cls(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+
+    with pytest.raises(InvalidParamsError):
+        await handler.on_message_send(
+            SendMessageRequest(), create_server_call_context()
+        )
+    with pytest.raises(InvalidParamsError):
+        async for _ in handler.on_message_send_stream(
+            SendMessageRequest(), create_server_call_context()
         ):
             pass
 

@@ -21,6 +21,7 @@ from a2a.server.events import (
 )
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
+    _refuse_unsupported_send_fields,
     validate,
     validate_request_params,
 )
@@ -404,6 +405,7 @@ class LegacyRequestHandler(RequestHandler):
                     task_id,
                 )
 
+    @_refuse_unsupported_send_fields
     @validate_request_params
     async def on_message_send(
         self,
@@ -475,6 +477,7 @@ class LegacyRequestHandler(RequestHandler):
 
         return result
 
+    @_refuse_unsupported_send_fields
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,

@@ -29,6 +29,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.errors import UnsupportedOperationError
 from a2a.utils.proto_utils import validate_proto_required_fields
+from a2a.utils.task import validate_supported_send_fields
 
 
 class RequestHandler(ABC):
@@ -242,6 +243,52 @@ class RequestHandler(ABC):
             The `AgentCard` object representing the extended properties of the agent.
 
         """
+
+
+def _refuse_unsupported_send_fields(method: Callable) -> Callable:
+    """Refuses send fields this SDK's handlers do not support.
+
+    For the SDK's own handlers only; apply outside `validate_request_params`
+    so that a request with `artifact_updates` gets UnsupportedOperationError
+    even when an update omits the ids the required-field check asks for.
+    Custom handlers that use `validate_request_params` are not affected.
+    """
+    if inspect.isasyncgenfunction(method):
+
+        @functools.wraps(method)
+        async def async_gen_wrapper(
+            self: RequestHandler,
+            params: SendMessageRequest,
+            context: ServerCallContext,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            if params is not None:
+                validate_supported_send_fields(params)
+            # Close the inner generator explicitly, as validate_request_params
+            # does.
+            inner = method(self, params, context, *args, **kwargs)
+            try:
+                async for item in inner:
+                    yield item
+            finally:
+                await inner.aclose()
+
+        return async_gen_wrapper
+
+    @functools.wraps(method)
+    async def async_wrapper(
+        self: RequestHandler,
+        params: SendMessageRequest,
+        context: ServerCallContext,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        if params is not None:
+            validate_supported_send_fields(params)
+        return await method(self, params, context, *args, **kwargs)
+
+    return async_wrapper
 
 
 def validate_request_params(method: Callable) -> Callable:
