@@ -3016,6 +3016,14 @@ class _InvalidFirstEventThenWorkExecutor(AgentExecutor):
         pass
 
 
+class _LiveInvalidFirstEventThenWorkExecutor(
+    _InvalidFirstEventThenWorkExecutor
+):
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('live_input', [False, True])
 async def test_consumer_failure_cancels_the_executor_only_with_live_input(
@@ -3033,7 +3041,11 @@ async def test_consumer_failure_cancels_the_executor_only_with_live_input(
     )
     from a2a.utils.errors import InvalidAgentResponseError
 
-    executor = _InvalidFirstEventThenWorkExecutor()
+    executor = (
+        _LiveInvalidFirstEventThenWorkExecutor()
+        if live_input
+        else _InvalidFirstEventThenWorkExecutor()
+    )
     # Once the subscriber queue is closed, the failed consumer decides
     # whether to cancel the executor and then waits for it.
     consumer_closed = asyncio.Event()
@@ -3047,7 +3059,6 @@ async def test_consumer_failure_cancels_the_executor_only_with_live_input(
         agent_executor=executor,
         task_store=InMemoryTaskStore(),
         agent_card=AgentCard(name='t', description='t', version='1.0'),
-        live_input=live_input,
     )
     try:
         with patch.object(

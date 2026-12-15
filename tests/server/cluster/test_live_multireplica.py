@@ -112,6 +112,10 @@ class _GenerationStampingStream(DatabaseTaskEventStream):
 class _AskThenFinishAgent(AgentExecutor):
     """Asks for input, and completes the task on 'finish'."""
 
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
     def __init__(self) -> None:
         self.seen: list[str] = []
 
@@ -192,7 +196,6 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
                 engine=engine_a, create_table=False, poll_interval_s=0.02
             ),
             work_queue=queue_a,
-            live_input=True,
         )
         replica_b = DefaultRequestHandlerV2(
             agent_executor=agent_b,
@@ -205,7 +208,6 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
             request_context_builder=SimpleRequestContextBuilder(
                 task_id_generator=_FixedTaskId(task_id)
             ),
-            live_input=True,
         )
         # Detects the missing column, as a server does at startup.
         await store_b.initialize()
@@ -260,6 +262,10 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
 
 class _HoldingAgent(AgentExecutor):
     """Works until `gate` opens, then completes the task."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.seen: list[str] = []
@@ -339,7 +345,6 @@ async def _replicas(
                         else None
                     ),
                     work_queue=queue,
-                    live_input=True,
                 )
             replicas.append(replica)
             if isinstance(queue, DatabaseWorkQueue):
@@ -468,6 +473,10 @@ async def test_forwarded_live_opening_declined_by_a_task_ending_fails_the_call(
 
 class _ReadingAgent(AgentExecutor):
     """'ask' asks for input, 'finish' completes, 'read' reads until 'done'."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.seen: list[str] = []

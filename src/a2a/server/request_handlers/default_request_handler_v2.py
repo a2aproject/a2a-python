@@ -210,7 +210,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_required_extensions: bool = False,
         long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
         work_queue: WorkQueue | None = None,
-        live_input: bool = False,
     ) -> None:
         if (
             interrupted_task_timeout is not None
@@ -299,6 +298,10 @@ class DefaultRequestHandlerV2(RequestHandler):
                 should_populate_referred_tasks=False,
                 task_store=None,
             )
+        )
+        # Require exact True (keeps mocks off); default False for duck-typed/stub executors.
+        live_input = (
+            getattr(agent_executor, 'supports_live_input', False) is True
         )
         self._active_task_registry = ActiveTaskRegistry(
             agent_executor=(

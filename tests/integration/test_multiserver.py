@@ -15,10 +15,12 @@ pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution.agent_executor import AgentExecutor
+from a2a.server.agent_execution.context import RequestContext
 from a2a.server.cluster import DatabaseWorkQueue
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
 from a2a.server.models import Base
 from a2a.server.request_handlers.default_request_handler_v2 import (
     DefaultRequestHandlerV2,
@@ -257,6 +259,27 @@ class InputRequiredThenCompleteAgent(AgentExecutor):
 # --- simulate multi-replica deployment with 2 DefaultRequestHandlerV2 instances over shared DB
 
 
+class _LiveInputExecutor(AgentExecutor):
+    """Wraps an executor to declare `supports_live_input = True`."""
+
+    def __init__(self, inner: AgentExecutor) -> None:
+        self._inner = inner
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.execute(context, event_queue)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.cancel(context, event_queue)
+
+
 class Cluster:
     """A pair of replicas over one shared database."""
 
@@ -290,13 +313,13 @@ class Cluster:
                 engine, poll_interval=0.02, create_table=False
             )
             self._queues.append(queue)
+        executor = _LiveInputExecutor(agent) if self._live_input else agent
         return DefaultRequestHandlerV2(
-            agent_executor=agent,
+            agent_executor=executor,
             task_store=store,
             agent_card=streaming_agent_card(),
             event_stream=stream,
             work_queue=queue,
-            live_input=self._live_input,
         )
 
     async def start(self) -> 'Cluster':

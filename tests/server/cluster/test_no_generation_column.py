@@ -2971,6 +2971,10 @@ async def test_work_queue_shutdown_recovery_stamps_generation_zero_without_colum
 class _LiveReadingAgent(AgentExecutor):
     """Agent that accepts live inputs while working and emits an artifact on finish."""
 
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
     def __init__(self) -> None:
         self.seen: list[str] = []
         self.reading = asyncio.Event()
@@ -3146,7 +3150,6 @@ async def test_live_stream_stamps_generation_zero_without_column(
             agent_card=_agent_card(),
             event_stream=stream_a,
             work_queue=queue_a,
-            live_input=True,
         )
         replica_b = DefaultRequestHandlerV2(
             agent_executor=_LiveReadingAgent(),
@@ -3154,7 +3157,6 @@ async def test_live_stream_stamps_generation_zero_without_column(
             agent_card=_agent_card(),
             event_stream=stream_b,
             work_queue=queue_b,
-            live_input=True,
         )
         await queue_a.start()
         await queue_b.start()
@@ -3257,7 +3259,6 @@ async def test_live_subscribe_with_last_seen_generation_opens_with_snapshot_with
                 task_store=store,
                 agent_card=_agent_card(),
                 event_stream=stream,
-                live_input=True,
             )
             ctx = ServerCallContext()
             driver = None
@@ -3331,7 +3332,6 @@ async def test_live_if_generation_match_rejected_without_column(
             task_store=store,
             agent_card=_agent_card(),
             event_stream=stream,
-            live_input=True,
         )
         server = grpc.aio.server()
         port = server.add_insecure_port('[::]:0')
