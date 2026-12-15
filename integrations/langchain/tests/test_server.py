@@ -582,9 +582,9 @@ async def test_checkpointer_failure_on_resume_fails_the_task_safely(
 async def test_new_task_is_rejected_while_another_waits_for_an_answer(
     make_client: Any,
 ) -> None:
-    # Task A waits for "Which dates?". A new task B in the same conversation
-    # would otherwise append to the paused thread, and answering A would
-    # finish it with B's message ("Booked Rome" instead of Paris).
+    # Task A ("Paris") asks "Which dates?" and waits for an answer. A new
+    # task B ("Rome") in the same conversation is rejected, so task A's
+    # answer still books Paris, not Rome.
     http = make_client(build_booking_graph())
     task_a, _ = await send(http, text('Paris'))
     assert task_a.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
