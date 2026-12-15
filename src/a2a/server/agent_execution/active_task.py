@@ -585,7 +585,51 @@ class EventConsumer:
             )
         self.active_task._event_queue_agent.task_done()
 
-    async def _process_event_inner(self, event: Event) -> None:  # noqa: PLR0912
+    async def _complete_request(self, event: _RequestCompleted) -> None:
+        logger.debug(
+            'Consumer[%s]: Request completed', self.active_task._task_id
+        )
+        # The agent queue is FIFO, so every event of the turn is saved.
+        event.version = self.active_task._task_manager.current_version
+        # Keep turn_running set while another turn is queued (saved inputs
+        # this turn did not read, or a request whose message is saved), so a
+        # shutdown or crash before that turn starts still recovers the task
+        # instead of stranding a saved message.
+        hand_off = (
+            self.active_task._unfinished_turns > 1
+            and not self.active_task._is_finished.is_set()
+        )
+        restarted = False
+        try:
+            if not hand_off:
+                self.active_task._ending_turn = True
+                await self.active_task._claim.turn_ended()
+                if (
+                    self.active_task._unfinished_turns > 1
+                    and not self.active_task._is_finished.is_set()
+                ):
+                    await self.active_task._claim.turn_started()
+                    restarted = True
+        except ClaimLostError:
+            raise
+        except Exception:
+            # Every event of the turn is already persisted; do not mark a
+            # healthy task FAILED because clearing turn_running blipped.
+            logger.warning(
+                'Consumer[%s]: Recording turn_ended failed',
+                self.active_task._task_id,
+                exc_info=True,
+            )
+        finally:
+            self.active_task._ending_turn = False
+            if not hand_off and not restarted:
+                self.active_task._turn_running = False
+            self.active_task._request_lock.release()
+            self.active_task._unfinished_turns = max(
+                0, self.active_task._unfinished_turns - 1
+            )
+
+    async def _process_event_inner(self, event: Event) -> None:
         updated_task = None
         handled_event: (
             Task
@@ -596,39 +640,7 @@ class EventConsumer:
         ) = None
 
         if isinstance(event, _RequestCompleted):
-            logger.debug(
-                'Consumer[%s]: Request completed', self.active_task._task_id
-            )
-            # The agent queue is FIFO, so every event of the turn is saved.
-            event.version = self.active_task._task_manager.current_version
-            # With live input, keep turn_running set while another turn is
-            # queued (saved inputs this turn did not read, or a request), so a
-            # shutdown or crash before that turn starts still recovers the
-            # task instead of stranding a saved message.
-            hand_off = (
-                self.active_task._live_input
-                and self.active_task._unfinished_turns > 1
-            )
-            try:
-                if not hand_off:
-                    await self.active_task._claim.turn_ended()
-            except ClaimLostError:
-                raise
-            except Exception:
-                # Every event of the turn is already persisted; do not mark a
-                # healthy task FAILED because clearing turn_running blipped.
-                logger.warning(
-                    'Consumer[%s]: Recording turn_ended failed',
-                    self.active_task._task_id,
-                    exc_info=True,
-                )
-            finally:
-                if not hand_off:
-                    self.active_task._turn_running = False
-                self.active_task._request_lock.release()
-                self.active_task._unfinished_turns = max(
-                    0, self.active_task._unfinished_turns - 1
-                )
+            await self._complete_request(event)
         elif isinstance(event, _RequestStarted):
             logger.debug(
                 'Consumer[%s]: Request started', self.active_task._task_id
@@ -1067,6 +1079,7 @@ class ActiveTask:
         # Set once a terminal or interrupted state is persisted (no recovery needed).
         self._state_settled = False
         self._turn_running = False
+        self._ending_turn = False
         self._consumer_failed = False
         self._live_input = live_input
         # Set when the task is released while idle; see release_if_idle().
@@ -1951,6 +1964,7 @@ class ActiveTask:
                 queue_behind_turn
                 and request is not None
                 and self.has_active_turn
+                and not self._ending_turn
             ):
                 # Decided under `_lock` and queued without awaiting, so no
                 # turn can slip in between.
@@ -1976,7 +1990,11 @@ class ActiveTask:
                 if request is not None:
                     # A live-input turn can be queued without `_lock` while
                     # awaiting `tap()`; re-check and queue without awaiting.
-                    behind = queue_behind_turn and self.has_active_turn
+                    behind = (
+                        queue_behind_turn
+                        and self.has_active_turn
+                        and not self._ending_turn
+                    )
                     request_id = self._enqueue_request_nowait(request)
                     self._unfinished_turns += 1
                     if behind:
@@ -2390,6 +2408,7 @@ class ActiveTask:
     async def _finish_stale(self) -> None:
         """Stops a copy whose task reached a terminal state elsewhere."""
         async with self._lock:
+            self._state_settled = True
             self._is_finished.set()
             self._request_queue.shutdown(immediate=True)
 
