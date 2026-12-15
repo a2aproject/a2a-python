@@ -577,3 +577,49 @@ async def test_checkpointer_failure_on_resume_fails_the_task_safely(
     message = get_message_text(resumed.status.message)
     assert 'error id' in message
     assert 'hunter2' not in message
+
+
+async def test_new_task_is_rejected_while_another_waits_for_an_answer(
+    make_client: Any,
+) -> None:
+    # Task A waits for "Which dates?". A new task B in the same conversation
+    # would otherwise append to the paused thread, and answering A would
+    # finish it with B's message ("Booked Rome" instead of Paris).
+    http = make_client(build_booking_graph())
+    task_a, _ = await send(http, text('Paris'))
+    assert task_a.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+    task_b, _ = await send(http, text('Rome'), context_id=task_a.context_id)
+
+    assert task_b.status.state == TaskState.TASK_STATE_REJECTED
+    assert 'waiting for an answer' in get_message_text(task_b.status.message)
+    resumed_a, _ = await send(
+        http,
+        text('Dec 3-7'),
+        context_id=task_a.context_id,
+        task_id=task_a.id,
+    )
+    assert reply_text(resumed_a) == 'Booked Paris for Dec 3-7'
+
+
+async def test_canceling_a_waiting_task_lets_a_new_task_start(
+    make_client: Any,
+) -> None:
+    http = make_client(build_booking_graph())
+    client = await create_client(
+        AGENT_URL, client_config=ClientConfig(httpx_client=http)
+    )
+    task_a, _ = await send(http, text('Paris'))
+    canceled = await client.cancel_task(CancelTaskRequest(id=task_a.id))
+    assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+
+    task_b, _ = await send(http, text('Rome'), context_id=task_a.context_id)
+
+    assert task_b.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    resumed_b, _ = await send(
+        http,
+        text('May 1-2'),
+        context_id=task_b.context_id,
+        task_id=task_b.id,
+    )
+    assert reply_text(resumed_b) == 'Booked Rome for May 1-2'

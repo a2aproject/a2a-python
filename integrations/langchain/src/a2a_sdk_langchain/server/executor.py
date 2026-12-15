@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import AIMessageChunk
 from langchain_core.runnables import RunnableConfig
-from langgraph.types import Command, Interrupt, StreamPart
+from langgraph.types import Command, Interrupt, StateUpdate, StreamPart
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
@@ -165,7 +165,8 @@ class LangGraphAgentExecutor(AgentExecutor):
         """Stops the run for the task and marks it CANCELED.
 
         LangGraph keeps the checkpoints of steps that finished before the
-        cancel; the next turn in the conversation sees them.
+        cancel; the next turn in the conversation sees them. Canceling a task
+        that waits for an answer also drops its pending questions.
         """
         task_id, context_id = context.task_id, context.context_id
         if not task_id or not context_id:
@@ -174,7 +175,26 @@ class LangGraphAgentExecutor(AgentExecutor):
         if active is not None:
             active.task.cancel()
             await asyncio.gather(active.task, return_exceptions=True)
+        if _is_waiting(context):
+            thread = thread_id(context, self._config.owner_resolver)
+            await self._drop_pending_interrupts(
+                RunnableConfig(configurable={'thread_id': thread})
+            )
         await TaskUpdater(event_queue, task_id, context_id).cancel()
+
+    async def _drop_pending_interrupts(
+        self, run_config: RunnableConfig
+    ) -> None:
+        """Clears the thread's pending interrupts.
+
+        The paused nodes end without running, as if they returned no update.
+        """
+        snapshot = await self._graph.aget_state(run_config)
+        paused = [t.name for t in snapshot.tasks if t.interrupts]
+        if paused:
+            await self._graph.abulk_update_state(
+                run_config, [[StateUpdate(None, name) for name in paused]]
+            )
 
     async def _build_input(
         self, context: RequestContext, run_config: RunnableConfig
@@ -187,11 +207,7 @@ class LangGraphAgentExecutor(AgentExecutor):
         message = context.message
         if message is None:
             return None
-        task = context.current_task
-        if (
-            task is not None
-            and task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-        ):
+        if _is_waiting(context):
             snapshot = await self._graph.aget_state(run_config)
             if snapshot.interrupts:
                 value = resume_value(message)
@@ -213,6 +229,16 @@ class LangGraphAgentExecutor(AgentExecutor):
     ) -> None:
         token_artifact_id: str | None = None
         try:
+            before = await self._graph.aget_state(run_config)
+            if before.interrupts and not _is_waiting(context):
+                await updater.reject(
+                    _agent_message(
+                        updater,
+                        'Another task in this conversation is waiting for an '
+                        'answer. Reply to it, or cancel it, first.',
+                    )
+                )
+                return
             graph_input = await self._build_input(context, run_config)
             if graph_input is None:
                 await updater.requires_input(
@@ -227,7 +253,6 @@ class LangGraphAgentExecutor(AgentExecutor):
                 return
 
             await updater.start_work()
-            before = await self._graph.aget_state(run_config)
             seen = {m.id for m in before.values.get('messages', [])}
             async for part in self._graph.astream(
                 graph_input,
@@ -323,6 +348,15 @@ class LangGraphAgentExecutor(AgentExecutor):
 
 def _agent_message(updater: TaskUpdater, text: str) -> Message:
     return updater.new_agent_message(parts=[Part(text=text)])
+
+
+def _is_waiting(context: RequestContext) -> bool:
+    """Whether the request's task is waiting for an answer to an interrupt."""
+    task = context.current_task
+    return (
+        task is not None
+        and task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    )
 
 
 def _resume_payload(value: Any, interrupts: tuple[Interrupt, ...]) -> Any:
