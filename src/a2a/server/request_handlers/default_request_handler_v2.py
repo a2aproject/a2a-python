@@ -1296,12 +1296,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
-        """Checks `artifact_updates`.
-
-        They need `capabilities.user_artifacts` on the agent card, a request
-        that creates a task needs a `message`, and every update names the
-        request's task and context.
-        """
+        """Checks `artifact_updates` against the agent card and the request's task and context."""
         if not req.artifact_updates:
             return
         self._check_user_artifacts_supported(req)
@@ -1312,16 +1307,18 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         for update in req.artifact_updates:
             if task_id:
+                # The context is checked against the stored task later.
                 valid = update.task_id == task_id and bool(update.context_id)
             else:
                 # Updates for a new task may omit the IDs the server assigns.
-                valid = not update.task_id
-            if not valid or (
-                context_id and update.context_id not in ('', context_id)
-            ):
+                valid = not update.task_id and update.context_id in (
+                    '',
+                    context_id,
+                )
+            if not valid:
                 raise InvalidParamsError(
-                    message='Every artifact update must name the task and '
-                    'context of the request'
+                    message='Artifact updates must name the task and context '
+                    'of an existing task, or omit them for a new task'
                 )
 
     async def _activate(

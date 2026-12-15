@@ -126,10 +126,7 @@ class RequestContext:
 
     @property
     def artifact_updates(self) -> list[TaskArtifactUpdateEvent]:
-        """Client-written artifact updates sent with the request.
-
-        They are saved to the task before the turn starts.
-        """
+        """Client-written artifact updates sent with the request."""
         if self._params is None:
             return []
         return list(self._params.artifact_updates)
