@@ -3733,7 +3733,7 @@ async def test_interrupted_task_released_immediately_and_follow_up_resumes_and_c
 
 def test_constructor_accepts_all_arguments_positionally() -> None:
     """DefaultRequestHandlerV2.__init__ keeps its 1.x positional argument order
-    with work_queue and live_input appended at the end."""
+    with work_queue appended at the end."""
     import warnings
 
     from a2a.plugins.manager import SequentialPluginManager
@@ -3765,7 +3765,6 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
     validate_required_extensions = True
     long_poll_timeout = 42.0
     work_queue = InMemoryWorkQueue()
-    live_input = True
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
@@ -3787,7 +3786,6 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
             validate_required_extensions,
             long_poll_timeout,
             work_queue,
-            live_input,
         )
 
     assert handler.agent_executor is agent_executor
@@ -3805,11 +3803,82 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
     assert handler._validate_required_extensions is True
     assert handler._long_poll_timeout == 42.0
     assert handler._work_queue is work_queue
-    assert handler._active_task_registry._live_input is True
+    assert handler._active_task_registry._live_input is False
 
     messages = [str(w.message) for w in caught]
     assert any('queue_manager' in m for m in messages)
     assert any('interrupted_task_timeout' in m for m in messages)
+
+
+def test_agent_executor_supports_live_input_defaults_to_false() -> None:
+    """AgentExecutor.supports_live_input is a non-abstract property returning False."""
+    assert _InterruptingAgent().supports_live_input is False
+
+
+def test_handler_enables_live_input_from_executor_property_only_for_true() -> (
+    None
+):
+    """DefaultRequestHandlerV2 enables live input only when supports_live_input is True."""
+
+    class _LiveExecutor(_InterruptingAgent):
+        @property
+        def supports_live_input(self) -> bool:
+            return True
+
+    class _TruthyNonBoolExecutor(_InterruptingAgent):
+        @property
+        def supports_live_input(self) -> bool:
+            return 1  # type: ignore[return-value]
+
+    card = create_default_agent_card()
+    default_handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    live_handler = DefaultRequestHandlerV2(
+        agent_executor=_LiveExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    truthy_handler = DefaultRequestHandlerV2(
+        agent_executor=_TruthyNonBoolExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    magic_mock_handler = DefaultRequestHandlerV2(
+        agent_executor=MagicMock(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    async_mock_handler = DefaultRequestHandlerV2(
+        agent_executor=AsyncMock(),
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+    missing_attr_handler = DefaultRequestHandlerV2(
+        agent_executor=object(),  # type: ignore[arg-type]
+        task_store=InMemoryTaskStore(),
+        agent_card=card,
+    )
+
+    assert default_handler._active_task_registry._live_input is False
+    assert live_handler._active_task_registry._live_input is True
+    assert truthy_handler._active_task_registry._live_input is False
+    assert magic_mock_handler._active_task_registry._live_input is False
+    assert async_mock_handler._active_task_registry._live_input is False
+    assert missing_attr_handler._active_task_registry._live_input is False
+
+
+def test_handler_rejects_live_input_keyword_argument() -> None:
+    """DefaultRequestHandlerV2 no longer accepts a live_input keyword argument."""
+    with pytest.raises(TypeError, match='live_input'):
+        DefaultRequestHandlerV2(  # type: ignore[call-arg]
+            agent_executor=_InterruptingAgent(),
+            task_store=InMemoryTaskStore(),
+            agent_card=create_default_agent_card(),
+            live_input=True,
+        )
 
 
 @pytest.mark.asyncio

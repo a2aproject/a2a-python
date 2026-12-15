@@ -93,7 +93,7 @@ Requires the `signing`, `encryption` and `fastapi` extras (`pip install 'a2a-sdk
 A chat agent served over gRPC with `SendLiveMessage`, the bidirectional stream from A2A 1.1. The agent streams each reply word by word. Type while it talks and it stops mid-sentence to answer what you typed. Type `bye` to end the chat.
 
 Demonstrates:
-- Creating `DefaultRequestHandlerV2` with `live_input=True`, so input sent while a turn runs reaches the agent
+- Overriding `AgentExecutor.supports_live_input` to return `True`, so input sent while a turn runs reaches the agent
 - Cutting a reply short with `context.inputs.interrupt_on_input()` and reading the new input with `context.inputs.pending()`
 - Closing the cut-off reply artifact so clients do not wait for more chunks
 - Keeping one stream open across turns: the task asks for input after each reply, and the next message starts a turn on the same stream

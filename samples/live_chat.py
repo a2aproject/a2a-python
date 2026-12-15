@@ -77,6 +77,11 @@ def agent_card(address: str) -> AgentCard:
 class ChatAgent(AgentExecutor):
     """Streams a long reply; new input cuts it off and gets answered."""
 
+    @property
+    def supports_live_input(self) -> bool:
+        """Accepts client input while a reply streams."""
+        return True
+
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
@@ -161,7 +166,6 @@ async def serve(address: str) -> None:
         agent_executor=ChatAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=agent_card(address),
-        live_input=True,
     )
     server = grpc.aio.server()
     a2a_pb2_grpc.add_A2AServiceServicer_to_server(GrpcHandler(handler), server)

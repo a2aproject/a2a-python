@@ -142,6 +142,27 @@ class LiveAgent(AgentExecutor):
         await updater.cancel()
 
 
+class _LiveInputExecutor(AgentExecutor):
+    """Wraps an executor to declare `supports_live_input = True`."""
+
+    def __init__(self, inner: AgentExecutor) -> None:
+        self._inner = inner
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.execute(context, event_queue)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.cancel(context, event_queue)
+
+
 def _card(streaming: bool = True) -> AgentCard:
     return AgentCard(
         name='Live Agent',
@@ -183,11 +204,11 @@ async def _serve(
     server = grpc.aio.server()
     port = server.add_insecure_port('[::]:0')
     card.supported_interfaces[0].url = f'localhost:{port}'
+    executor: AgentExecutor = _LiveInputExecutor(agent) if live_input else agent
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=executor,
         task_store=store,
         agent_card=card,
-        live_input=live_input,
         plugins=plugin_manager,
     )
     a2a_pb2_grpc.add_A2AServiceServicer_to_server(GrpcHandler(handler), server)
@@ -729,10 +750,9 @@ async def test_unread_input_without_a_stream_attached_still_runs() -> None:
     """Nothing follows the task, so only the waiting input keeps it alive."""
     agent = LiveAgent()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     request = _send('hold')
@@ -809,10 +829,9 @@ async def test_agent_never_gets_input_that_was_not_saved() -> None:
     agent = _FinishThenRead()
     store = _SlowCompleteStore()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=store,
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -865,10 +884,9 @@ class _FailingSaveStore(InMemoryTaskStore):
 async def test_input_whose_save_fails_runs_no_turn() -> None:
     agent = LiveAgent()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=_FailingSaveStore(),
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -968,10 +986,9 @@ class _FailingAgent(LiveAgent):
 @pytest.mark.asyncio
 async def test_agent_failure_ends_the_stream_with_failed() -> None:
     handler = DefaultRequestHandlerV2(
-        agent_executor=_FailingAgent(),
+        agent_executor=_LiveInputExecutor(_FailingAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -1084,10 +1101,9 @@ async def test_admissions_do_not_deadlock_with_a_full_agent_queue(
     agent = _FloodAgent(flood)
     store = _SlowWorkingStore()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=store,
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
 
@@ -1165,10 +1181,9 @@ async def test_input_queued_when_the_claim_is_lost_is_declined() -> None:
     agent = LiveAgent()
     store = _SlowFirstWorkingStore()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=store,
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -1248,10 +1263,9 @@ async def test_consumer_failure_during_live_turn_does_not_deadlock() -> None:
             pass
 
     handler = DefaultRequestHandlerV2(
-        agent_executor=WaitingInputsAgent(),
+        agent_executor=_LiveInputExecutor(WaitingInputsAgent()),
         task_store=_FailingSaveStore(),
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -1319,10 +1333,9 @@ async def test_live_input_before_regular_turn_first_event_preserves_causal_order
 
     store = InMemoryTaskStore()
     handler = DefaultRequestHandlerV2(
-        agent_executor=DeferredFirstEventAgent(),
+        agent_executor=_LiveInputExecutor(DeferredFirstEventAgent()),
         task_store=store,
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -1556,10 +1569,9 @@ async def test_client_input_carries_request_metadata_and_tenant_inheritance() ->
             pass
 
     handler = DefaultRequestHandlerV2(
-        agent_executor=MetaAgent(),
+        agent_executor=_LiveInputExecutor(MetaAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
     uplink.put_nowait(StreamRequest(tenant='acme', request=_send('open')))
@@ -1632,10 +1644,9 @@ async def test_local_live_stream_ends_immediately_on_terminal_event() -> None:
             pass
 
     handler = DefaultRequestHandlerV2(
-        agent_executor=LingeringAgent(),
+        agent_executor=_LiveInputExecutor(LingeringAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
 
     async def requests() -> AsyncIterator[StreamRequest]:
@@ -1677,10 +1688,9 @@ async def test_unread_live_inputs_capped_with_resource_exhausted() -> None:
             pass
 
     handler = DefaultRequestHandlerV2(
-        agent_executor=SlowAgent(),
+        agent_executor=_LiveInputExecutor(SlowAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
     uplink.put_nowait(StreamRequest(request=_send('open')))
@@ -1733,10 +1743,9 @@ async def test_opening_tenant_preserves_context_tenant_and_rejects_mismatch() ->
             pass
 
     handler = DefaultRequestHandlerV2(
-        agent_executor=TenantAgent(),
+        agent_executor=_LiveInputExecutor(TenantAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
 
     async def one(req: StreamRequest) -> AsyncIterator[StreamRequest]:
@@ -1768,10 +1777,9 @@ async def test_opening_tenant_preserves_context_tenant_and_rejects_mismatch() ->
 async def test_declined_aborted_live_input_releases_idle_active_task() -> None:
     """A declined ABORTED live input on an idle task releases ActiveTask cleanly."""
     handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     ctx = ServerCallContext()
     try:
@@ -1819,11 +1827,10 @@ async def test_live_input_save_attributes_sender_call_context() -> None:
 
     plugins = sequential(RecordingTaskPlugin())
     handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
         plugins=plugins,
-        live_input=True,
     )
     try:
         task = await handler.on_message_send(
@@ -1918,11 +1925,10 @@ async def test_live_message_enforces_required_extensions_after_streaming_check()
         AgentExtension(uri=req_ext, required=True)
     )
     handler_no_stream = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=no_stream_card,
         validate_required_extensions=True,
-        live_input=True,
     )
     try:
         with pytest.raises(UnsupportedOperationError):
@@ -1939,10 +1945,9 @@ async def test_live_message_enforces_required_extensions_after_streaming_check()
         AgentExtension(uri=req_ext, required=True)
     )
     handler_default = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=stream_card,
-        live_input=True,
     )
     try:
         events = [
@@ -1957,11 +1962,10 @@ async def test_live_message_enforces_required_extensions_after_streaming_check()
 
     # Streaming enabled with validate_required_extensions=True rejects missing extension.
     handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=stream_card,
         validate_required_extensions=True,
-        live_input=True,
     )
     try:
         with pytest.raises(ExtensionSupportRequiredError):
@@ -1995,12 +1999,11 @@ async def test_live_message_rejects_unsafe_push_notification_url() -> None:
     card = _card(streaming=True)
     card.capabilities.push_notifications = True
     handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
+        agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=card,
         push_config_store=InMemoryPushNotificationConfigStore(),
         push_url_validator=validate_push_notification_url,
-        live_input=True,
     )
 
     async def opening_unsafe_push() -> AsyncIterator[StreamRequest]:
@@ -2046,10 +2049,9 @@ async def test_grpc_send_live_message_validates_version_metadata() -> None:
     port = server.add_insecure_port('[::]:0')
     card.supported_interfaces[0].url = f'localhost:{port}'
     handler = DefaultRequestHandlerV2(
-        agent_executor=VersionAgent(),
+        agent_executor=_LiveInputExecutor(VersionAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=card,
-        live_input=True,
     )
     a2a_pb2_grpc.add_A2AServiceServicer_to_server(GrpcHandler(handler), server)
     await server.start()
@@ -2341,11 +2343,10 @@ async def test_live_requests_build_their_request_context_once() -> None:
     agent = _ContextRecordingAgent()
     builder = _CountingContextBuilder()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
         request_context_builder=builder,
-        live_input=True,
     )
     requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
     requests.put_nowait(StreamRequest(request=_send('start')))
@@ -2384,11 +2385,10 @@ async def test_live_opening_for_an_existing_task_builds_one_context() -> None:
     agent = _ContextRecordingAgent()
     builder = _CountingContextBuilder()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
         request_context_builder=builder,
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -2419,11 +2419,10 @@ async def test_validated_requests_never_submitted_leave_nothing_behind() -> (
 ):
     builder = _CountingContextBuilder()
     handler = DefaultRequestHandlerV2(
-        agent_executor=_ContextRecordingAgent(),
+        agent_executor=_LiveInputExecutor(_ContextRecordingAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
         request_context_builder=builder,
-        live_input=True,
     )
     try:
         for text in ('one', 'two', 'three'):
@@ -2454,10 +2453,9 @@ async def test_live_opening_declined_by_a_task_ending_in_flight_fails_the_call()
     """An opening message the task ended before taking fails the call."""
     agent = LiveAgent()
     handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
+        agent_executor=_LiveInputExecutor(agent),
         task_store=InMemoryTaskStore(),
         agent_card=_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     first: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
