@@ -1018,7 +1018,14 @@ class ActiveTask:
                     sender_context,
                 ) = await self._request_queue.get()
                 await self._request_lock.acquire()
-                if self._released or self._claim_lost:
+                # A turn queued behind one that finished the task never runs:
+                # the previous turn's events are all saved once the lock is
+                # free, so `_is_finished` is already set then.
+                if (
+                    self._released
+                    or self._claim_lost
+                    or self._is_finished.is_set()
+                ):
                     self._request_lock.release()
                     self._request_queue.task_done()
                     break
