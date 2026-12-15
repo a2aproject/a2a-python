@@ -145,11 +145,13 @@ class TurnAgent(AgentExecutor):
         try:
             await updater.start_work()
             await self.state['gate'].wait()
-            await updater.requires_input(
-                message=updater.new_agent_message(
-                    [Part(text=f'{self.name}:{context.message.message_id}')]
-                )
+            reply = updater.new_agent_message(
+                [Part(text=f'{self.name}:{context.message.message_id}')]
             )
+            if context.message.message_id in self.state['complete']:
+                await updater.complete(message=reply)
+            else:
+                await updater.requires_input(message=reply)
         finally:
             self.state['running'] -= 1
 
@@ -167,6 +169,8 @@ def _agent_state() -> dict:
         'cancels': [],
         'gate': gate,
         'started': asyncio.Event(),
+        # Message ids whose turn completes the task instead of asking for input.
+        'complete': set(),
     }
 
 
@@ -934,6 +938,52 @@ async def test_stream_queued_behind_a_turn_that_ends_the_task(cluster) -> None: 
     ):
         await asyncio.wait_for(streamed, 10)
     state['gate'].set()
+
+
+async def _queued_turns(replica: Replica, task_id: str, count: int) -> bool:
+    active_task = await replica.handler._active_task_registry.get(task_id)  # noqa: SLF001
+    return active_task is not None and active_task._unfinished_turns >= count  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_send_queued_behind_a_turn_that_completes_the_task(
+    cluster,  # noqa: ANN001
+) -> None:
+    """The queued turn never runs, its caller gets the completed task, and a
+    subscriber on the owner ends cleanly at the completion."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    state['complete'].add('m2')
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    subscription = a.handler.on_subscribe_to_task(_subscribe(r1.id), _ctx())
+    first = await anext(subscription)
+    assert first.status.state == TaskState.TASK_STATE_WORKING
+
+    async def rest() -> list:
+        return [event async for event in subscription]
+
+    subscribed = asyncio.create_task(rest())
+    # Sent to the other replica, so it is forwarded to A and queued there.
+    queued = asyncio.create_task(
+        b.handler.on_message_send(_send('m3', r1), _ctx())
+    )
+    await _wait_for(lambda: _queued_turns(a, r1.id, 2))
+    state['gate'].set()
+
+    assert (await running).status.state == TaskState.TASK_STATE_COMPLETED
+    result = await asyncio.wait_for(queued, 10)
+    events = await asyncio.wait_for(subscribed, 10)
+
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    assert 'm3' in [message.message_id for message in result.history]
+    assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    assert [turn for _, turn in state['turns']] == ['m1', 'm2']
 
 
 @pytest.mark.asyncio

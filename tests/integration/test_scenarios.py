@@ -1130,6 +1130,23 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
     else:
         await task1
 
+    if not use_legacy:
+        # The first turn ended the task, so the queued turn never runs: a
+        # finished task takes no further messages and emits no further
+        # updates (spec 4.1.3).
+        if streaming:
+            with pytest.raises(UnsupportedOperationError, match='ended before'):
+                await task2
+        else:
+            second = await task2
+            assert second.task.status.state == TaskState.TASK_STATE_COMPLETED
+        assert executions_count == 1
+        final_task = await client1.get_task(GetTaskRequest(id=task_id))
+        assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
+        # The message was saved before the task ended.
+        assert 'test-msg-2' in [m.message_id for m in final_task.history]
+        return
+
     try:
         await task2
     except StopAsyncIteration:

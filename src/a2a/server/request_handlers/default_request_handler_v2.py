@@ -1058,8 +1058,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 await active_task.release_if_idle()
 
         if not started:
-            raise _ended_before_turn(task_id)
-        if result is None:
+            result = await self._ended_task(task_id, item.call_context)
+        elif result is None:
             if not active_task.task_created:
                 # A silent executor means get_task() would block forever.
                 raise InvalidAgentResponseError(
@@ -1080,6 +1080,22 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         logger.debug('Returning result for task %s: %s', task_id, result)
         return Outcome(result=result)
+
+    async def _ended_task(
+        self, task_id: str, call_context: ServerCallContext
+    ) -> Task:
+        """Returns the task that ended before a unary send's turn ran.
+
+        The message was saved before the task ended, so the caller gets the
+        task in its final state.
+        """
+        stored = await self._versioned_store.get(task_id, call_context)
+        if (
+            stored is None
+            or stored.task.status.state not in TERMINAL_TASK_STATES
+        ):
+            raise _ended_before_turn(task_id)
+        return stored.task
 
     async def _stream_bounds(
         self,

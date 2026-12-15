@@ -3968,6 +3968,141 @@ async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
     await handler.aclose()
 
 
+class _HeldThenCompletingAgent(AgentExecutor):
+    """Its first turn works until `gate` opens, then completes the task.
+
+    A later turn records its call and completes the task again.
+    """
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.working = asyncio.Event()
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        task = context.current_task
+        self.calls.append(
+            (
+                context.message.message_id,
+                None if task is None else task.status.state,
+            )
+        )
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            self.working.set()
+            await self.gate.wait()
+            await updater.complete()
+            return
+        await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+async def _start_completing_task(
+    handler: DefaultRequestHandlerV2, agent: _HeldThenCompletingAgent
+) -> Task:
+    task = await handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
+            ),
+            configuration=SendMessageConfiguration(return_immediately=True),
+        ),
+        create_server_call_context(),
+    )
+    await asyncio.wait_for(agent.working.wait(), timeout=5)
+    return task
+
+
+def _follow_up(task: Task, message_id: str) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            message_id=message_id,
+            role=Role.ROLE_USER,
+            parts=[Part(text='more')],
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+    )
+
+
+async def _wait_for_queued_turns(
+    handler: DefaultRequestHandlerV2, task_id: str, count: int
+) -> None:
+    active_task = await handler._active_task_registry.get(task_id)
+    assert active_task is not None
+    for _ in range(500):
+        if active_task._unfinished_turns >= count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError('the follow-up was not queued')
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_send_queued_behind_a_turn_that_completes_the_task() -> None:
+    """The queued turn never runs; its caller gets the completed task, and a
+    subscriber ends cleanly at the completion."""
+    agent = _HeldThenCompletingAgent()
+    handler = _interrupting_handler(agent)
+    task = await _start_completing_task(handler, agent)
+    ctx = create_server_call_context()
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), ctx
+    )
+    assert isinstance(await anext(subscription), Task)
+
+    async def rest() -> list:
+        return [event async for event in subscription]
+
+    subscribed = asyncio.create_task(rest())
+    queued = asyncio.create_task(
+        handler.on_message_send(_follow_up(task, 'm2'), ctx)
+    )
+    await _wait_for_queued_turns(handler, task.id, 2)
+    agent.gate.set()
+
+    result = await asyncio.wait_for(queued, 5)
+    events = await asyncio.wait_for(subscribed, 5)
+
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    assert 'm2' in [message.message_id for message in result.history]
+    assert agent.calls == [('m1', None)]
+    assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_queued_behind_a_turn_that_completes_the_task() -> None:
+    """A streaming caller whose turn never ran gets an error, not the
+    other turn's events."""
+    agent = _HeldThenCompletingAgent()
+    handler = _interrupting_handler(agent)
+    task = await _start_completing_task(handler, agent)
+
+    async def stream() -> list:
+        return [
+            event
+            async for event in handler.on_message_send_stream(
+                _follow_up(task, 'm2'), create_server_call_context()
+            )
+        ]
+
+    streamed = asyncio.create_task(stream())
+    await _wait_for_queued_turns(handler, task.id, 2)
+    agent.gate.set()
+
+    with pytest.raises(UnsupportedOperationError, match='ended before'):
+        await asyncio.wait_for(streamed, 5)
+    assert agent.calls == [('m1', None)]
+    await handler.aclose()
+
+
 class SilentExecutor(AgentExecutor):
     """Returns normally without producing any event (issue #1330)."""
 
