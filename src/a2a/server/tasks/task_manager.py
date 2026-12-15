@@ -711,6 +711,24 @@ class TaskManager:
             self._initial_artifact_updates.pop(0)
         return task
 
+    def check_client_artifacts(
+        self, task: Task, updates: Sequence[TaskArtifactUpdateEvent]
+    ) -> None:
+        """Raises `InvalidParamsError` unless all `updates` apply to `task`, without saving."""
+        if not updates:
+            return
+        probe = Task()
+        probe.CopyFrom(task)
+        for update in updates:
+            event = TaskArtifactUpdateEvent()
+            event.CopyFrom(update)
+            append_artifact_to_task(
+                probe,
+                event,
+                sender_role=Role.ROLE_USER,
+                allow_collaboration=self._allow_artifact_collaboration,
+            )
+
     async def save_client_artifact(
         self, update: TaskArtifactUpdateEvent
     ) -> tuple[TaskArtifactUpdateEvent, Task]:
