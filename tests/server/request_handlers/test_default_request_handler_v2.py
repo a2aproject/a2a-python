@@ -3978,6 +3978,181 @@ async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
     await handler.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('version', ['1.0', '1.1'])
+async def test_return_immediately_follow_up_behind_a_running_turn_returns_at_once(
+    version: str,
+) -> None:
+    """A follow-up with returnImmediately queued behind a silent running turn
+    returns the task as saved with its message; its turn runs afterwards."""
+    agent = _GatedAgent()
+    handler = _interrupting_handler(agent)
+    first = await _send(handler, 'm1')
+    agent.gate.clear()
+    agent.waiting.clear()
+    running = asyncio.create_task(_send(handler, 'm2', first))
+    await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    agent.waiting.clear()
+    await _wait_for_task_state(
+        handler,
+        first.id,
+        create_server_call_context(),
+        TaskState.TASK_STATE_WORKING,
+    )
+    before = await handler.on_get_task(
+        GetTaskRequest(id=first.id), create_server_call_context()
+    )
+    request = _follow_up(first, 'm3')
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True, history_length=1)
+    )
+
+    result = await asyncio.wait_for(
+        handler.on_message_send(
+            request,
+            ServerCallContext(
+                user=UnauthenticatedUser(), protocol_version=version
+            ),
+        ),
+        timeout=1,
+    )
+
+    assert not running.done()
+    assert result.id == first.id
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+    assert result.generation == before.generation + 1
+    assert [message.message_id for message in result.history] == ['m3']
+    agent.gate.set()
+    await asyncio.wait_for(running, 5)
+    await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    for _ in range(500):
+        stored = await handler.on_get_task(
+            GetTaskRequest(id=first.id), create_server_call_context()
+        )
+        if stored.status.message.parts[:1] and (
+            stored.status.message.parts[0].text == 'reply:m3'
+        ):
+            break
+        await asyncio.sleep(0.01)
+    assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert stored.status.message.parts[0].text == 'reply:m3'
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_return_immediately_follow_up_during_failure_shutdown_raises_unsupported() -> (
+    None
+):
+    """A returnImmediately follow-up entering _attach after the producer shut
+    down the request queue (before the consumer marks the task finished) gets
+    UnsupportedOperationError, not raw QueueShutDown."""
+    saving_failed = asyncio.Event()
+    allow_save = asyncio.Event()
+
+    class _SlowFailStore(InMemoryTaskStore):
+        async def save(self, task: Task, context: ServerCallContext) -> None:
+            if task.status.state == TaskState.TASK_STATE_FAILED:
+                saving_failed.set()
+                await allow_save.wait()
+            await super().save(task, context)
+
+    working = asyncio.Event()
+    fail_now = asyncio.Event()
+
+    class _GatedFailingAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            task = context.current_task
+            if task is None:
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).requires_input()
+                return
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).start_work()
+            working.set()
+            await fail_now.wait()
+            raise RuntimeError('boom')
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_GatedFailingAgent(),
+        task_store=_SlowFailStore(),
+        agent_card=create_default_agent_card(),
+    )
+    try:
+        first = await _send(handler, 'm1')
+        failing = asyncio.create_task(_send(handler, 'm2', first))
+        await asyncio.wait_for(working.wait(), timeout=5)
+        active = await handler._active_task_registry.get(first.id)
+        assert active is not None
+
+        ready_to_attach = asyncio.Event()
+        enter_attach = asyncio.Event()
+        real_attach = active.attach
+
+        async def _gated_attach(*args, **kwargs):  # noqa: ANN002, ANN003
+            ready_to_attach.set()
+            await enter_attach.wait()
+            return await real_attach(*args, **kwargs)
+
+        active.attach = _gated_attach  # type: ignore[method-assign]
+        request = _follow_up(first, 'm3')
+        request.configuration.CopyFrom(
+            SendMessageConfiguration(return_immediately=True)
+        )
+        follow_up = asyncio.create_task(
+            handler.on_message_send(request, create_server_call_context())
+        )
+        await asyncio.wait_for(ready_to_attach.wait(), timeout=5)
+
+        queue_shut_down = asyncio.Event()
+        real_close_producer_queues = active._close_producer_queues
+
+        async def _notify_shutdown() -> None:
+            # Set before awaiting: _close_producer_queues shuts down
+            # _request_queue synchronously before its first await (closing
+            # _event_queue_agent), so by the time waiters wake up the request
+            # queue is already shut down.
+            queue_shut_down.set()
+            await real_close_producer_queues()
+
+        active._close_producer_queues = _notify_shutdown  # type: ignore[method-assign]
+
+        # Let Turn 2 fail so the producer shuts down _request_queue while the
+        # consumer is still paused saving FAILED (before _is_finished is set).
+        fail_now.set()
+        await asyncio.wait_for(saving_failed.wait(), timeout=5)
+        await asyncio.wait_for(queue_shut_down.wait(), timeout=5)
+        assert not active.is_finished
+        assert active.has_active_turn
+
+        enter_attach.set()
+        with pytest.raises(
+            UnsupportedOperationError, match='already completed'
+        ):
+            await asyncio.wait_for(follow_up, timeout=5)
+
+        allow_save.set()
+        with pytest.raises(RuntimeError, match='boom'):
+            await asyncio.wait_for(failing, timeout=5)
+    finally:
+        fail_now.set()
+        enter_attach.set()
+        allow_save.set()
+        await handler.aclose()
+
+
 class _HeldThenCompletingAgent(AgentExecutor):
     """Its first turn works until `gate` opens, then completes the task.
 
