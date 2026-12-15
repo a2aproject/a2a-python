@@ -169,6 +169,9 @@ class BaseClient(Client):
         before_args: BeforeArgs,
     ) -> AsyncGenerator[StreamResponse, None]:
         async for stream_response in stream:
+            if stream_response.WhichOneof('payload') is None:
+                # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
+                continue
             after_args = AfterArgs(
                 result=stream_response,
                 method=before_args.method,
