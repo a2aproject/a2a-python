@@ -45,7 +45,7 @@ def sample_agent_card() -> AgentCard:
             AgentInterface(url='http://test.com', protocol_binding='HTTP+JSON')
         ],
         version='1.0',
-        capabilities=AgentCapabilities(streaming=True, user_artifacts=True),
+        capabilities=AgentCapabilities(streaming=True),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         skills=[],
@@ -353,7 +353,6 @@ class TestFeatureGuard:
         streaming: bool,
     ) -> None:
         base_client._config.streaming = streaming
-        base_client._card.capabilities.user_artifacts = False
 
         with pytest.raises(A2AClientError, match='userArtifacts'):
             async for _ in base_client.send_message(
@@ -405,6 +404,7 @@ class TestFeatureGuard:
         streaming: bool,
     ) -> None:
         base_client._config.streaming = streaming
+        base_client._card.capabilities.user_artifacts = True
         mock_transport.send_message.return_value = SendMessageResponse(
             task=Task(id='task-1')
         )

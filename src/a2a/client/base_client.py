@@ -106,6 +106,8 @@ class BaseClient(Client):
             An async iterator of `StreamResponse`
         """
         self._apply_client_config(request)
+        # Version first, so a 1.0 agent reports the version error.
+        self._feature_guard.check('send_message', request)
         self._check_user_artifacts(request)
         if not self._config.streaming or not self._card.capabilities.streaming:
             response = await self._execute_with_interceptors(

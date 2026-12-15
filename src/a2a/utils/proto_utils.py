@@ -379,7 +379,7 @@ def _validate_proto_required_fields_internal(
     # A2A 1.1 lets a request carry only `artifact_updates`, so `message` is
     # no longer marked REQUIRED in the proto. Reject empty SendMessageRequests
     # here (including nested inside StreamRequest) while letting
-    # artifact_updates-only requests reach validate_supported_send_fields().
+    # artifact_updates-only requests reach the request handler's checks.
     if (
         isinstance(msg, SendMessageRequest)
         and not msg.HasField('message')
