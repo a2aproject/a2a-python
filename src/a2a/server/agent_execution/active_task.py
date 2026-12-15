@@ -96,7 +96,6 @@ from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
-    Role,
     Task,
     TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
@@ -2883,16 +2882,11 @@ class ActiveTask:
                                 return saved
                             await self._fan_out(update, saved)
                         for client_update in artifact_updates:
-                            event = TaskArtifactUpdateEvent()
-                            event.CopyFrom(client_update)
-                            # The server sets the artifact's timestamps and
-                            # generation.
-                            event.artifact.ClearField('updated_at')
-                            saved = cast(
-                                'Task',
-                                await self._task_manager.save_task_event(
-                                    event, sender_role=Role.ROLE_USER
-                                ),
+                            (
+                                event,
+                                saved,
+                            ) = await self._task_manager.save_client_artifact(
+                                client_update
                             )
                             await self._fan_out(event, saved)
                         return saved

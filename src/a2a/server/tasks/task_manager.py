@@ -5,7 +5,7 @@ import contextvars
 import logging
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from a2a.plugins.types import TaskEventInfo
 from a2a.server.tasks._timeline import (
@@ -704,15 +704,27 @@ class TaskManager:
         """Saves the held client artifact updates, one change each."""
         task = await self.get_task()
         while task is not None and self._initial_artifact_updates:
-            event = TaskArtifactUpdateEvent()
-            event.CopyFrom(self._initial_artifact_updates[0])
-            event.task_id = task.id
-            event.context_id = task.context_id
-            event.artifact.ClearField('updated_at')
-            task = await self.save_task_event(event, sender_role=Role.ROLE_USER)
+            _, task = await self.save_client_artifact(
+                self._initial_artifact_updates[0]
+            )
             # Dropped only once saved, so a retried save keeps the rest.
             self._initial_artifact_updates.pop(0)
         return task
+
+    async def save_client_artifact(
+        self, update: TaskArtifactUpdateEvent
+    ) -> tuple[TaskArtifactUpdateEvent, Task]:
+        """Saves one client-written artifact update as one change."""
+        task = await self.get_task()
+        if task is None:
+            raise InvalidParamsError(message=f'Task {self.task_id} not found')
+        event = TaskArtifactUpdateEvent()
+        event.CopyFrom(update)
+        event.task_id = task.id
+        event.context_id = task.context_id
+        event.artifact.ClearField('updated_at')
+        saved = await self.save_task_event(event, sender_role=Role.ROLE_USER)
+        return event, cast('Task', saved)
 
     async def append_client_message(
         self,
