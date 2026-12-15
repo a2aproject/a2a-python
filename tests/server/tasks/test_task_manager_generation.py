@@ -556,10 +556,10 @@ async def test_status_timestamps_match_and_never_go_back() -> None:
     assert task is not None
     entry = task.timeline[-1]
     assert early.timestamp == _ts(FUTURE)
-    # The agent's status time is kept; the times the server records do not
-    # go back.
-    assert early.status.timestamp == _ts(1_000)
-    assert task.status.timestamp == _ts(1_000)
+    # The agent's earlier status time is raised: the times the server
+    # records do not go back, and `status.timestamp` equals them.
+    assert early.status.timestamp == early.timestamp
+    assert task.status.timestamp == early.timestamp
     assert entry.timestamp == early.timestamp
     assert entry.status.timestamp == early.timestamp
     assert task.updated_at == early.timestamp
@@ -753,7 +753,7 @@ async def test_untracked_timeline_keeps_first_event_agent_timestamps() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unset_status_timestamp_is_stamped_and_set_one_kept() -> None:
+async def test_status_timestamp_is_the_event_timestamp() -> None:
     tm = _manager()
     unset = _status(TaskState.TASK_STATE_WORKING)
     task = await tm.save_task_event(unset)
@@ -765,13 +765,40 @@ async def test_unset_status_timestamp_is_stamped_and_set_one_kept() -> None:
     supplied.status.timestamp.CopyFrom(_ts(1_000))
     task = await tm.save_task_event(supplied)
     assert task is not None
-    assert task.status.timestamp == _ts(1_000)
-    assert supplied.timestamp == task.updated_at
     assert supplied.timestamp.seconds > 1_000
+    assert supplied.timestamp == task.updated_at
+    assert supplied.status.timestamp == supplied.timestamp
+    assert task.status.timestamp == supplied.timestamp
+    assert task.timeline[-1].timestamp == supplied.timestamp
+    assert task.timeline[-1].status.timestamp == supplied.timestamp
 
 
 @pytest.mark.asyncio
-async def test_record_status_change_keeps_a_supplied_status_timestamp() -> None:
+async def test_replacement_task_status_timestamp_is_the_write_time() -> None:
+    tm = _manager()
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    current = await tm.get_task()
+    assert current is not None
+
+    replacement = Task()
+    replacement.CopyFrom(current)
+    replacement.status.CopyFrom(
+        TaskStatus(state=TaskState.TASK_STATE_COMPLETED, timestamp=_ts(1_000))
+    )
+    await tm.save_task_event(replacement)
+
+    assert replacement.updated_at.seconds > 1_000
+    assert replacement.status.timestamp == replacement.updated_at
+    assert replacement.timeline[-1].timestamp == replacement.updated_at
+    stored = await tm.task_store.get('t-1', ServerCallContext())
+    assert stored is not None
+    assert stored.status.timestamp == replacement.updated_at
+
+
+@pytest.mark.asyncio
+async def test_record_status_change_sets_status_timestamp_to_write_time() -> (
+    None
+):
     task = Task(
         id='t-1',
         status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
@@ -785,9 +812,10 @@ async def test_record_status_change_keeps_a_supplied_status_timestamp() -> None:
     )
 
     assert generation == 3
-    assert task.status.timestamp == _ts(5)
     assert ts == task.updated_at == _ts(FUTURE)
+    assert status.timestamp == task.status.timestamp == ts
     assert task.timeline[-1].timestamp == ts
+    assert task.timeline[-1].status.timestamp == ts
 
 
 @pytest.mark.asyncio

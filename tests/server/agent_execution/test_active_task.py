@@ -3370,11 +3370,17 @@ def test_terminal_status_event_carries_timestamp() -> None:
     task.updated_at.CopyFrom(updated)
     event = _terminal_status_event(task)
     assert event.timestamp == updated
-    assert event.status.timestamp == status_time
+    assert event.status.timestamp == updated
+    assert task.status.timestamp == status_time
     assert event.generation == 3
 
-    task.ClearField('updated_at')
     task.status.ClearField('timestamp')
+    event = _terminal_status_event(task)
+    assert event.timestamp == updated
+    assert event.status.timestamp == updated
+    assert not task.status.HasField('timestamp')
+
+    task.ClearField('updated_at')
     assert not _terminal_status_event(task).HasField('timestamp')
 
 

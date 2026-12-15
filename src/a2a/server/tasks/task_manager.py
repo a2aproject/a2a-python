@@ -198,15 +198,15 @@ def _record_status_change(
 ) -> tuple[int, Timestamp]:
     """Applies `status` to `task` for a write made outside `TaskManager`.
 
-    Sets `status.timestamp` when it is unset, sets the task's status and its
-    next `generation` (0 when untracked), and, when the store tracks
-    timelines, sets `updated_at` and appends the timeline entry. Returns the
-    generation and the event timestamp, which never precedes the task's
-    `updated_at`.
+    Sets `status.timestamp` to the write time (the supplied
+    `status.timestamp` if set, else now, raised to the task's `updated_at`
+    when earlier), sets the task's status and its next `generation` (0 when
+    untracked), and, when the store tracks timelines, sets `updated_at` and
+    appends the timeline entry. Returns the generation and the write time,
+    which is the event timestamp.
     """
     ts = _mutation_time(task, status.timestamp)
-    if not status.HasField('timestamp'):
-        status.timestamp.CopyFrom(ts)
+    status.timestamp.CopyFrom(ts)
     task.status.CopyFrom(status)
     task.generation = _next_generation(task) if tracks_generations else 0
     if tracks_generations and tracks_timeline:
@@ -361,8 +361,10 @@ class TaskManager:
             record_timeline: Whether to record the task timeline and the
                 write times: `timeline`, `created_at` and `updated_at` on the
                 task, generation bounds and `updated_at` on artifacts, event
-                timestamps, and `status.timestamp` when the agent leaves it
-                unset. With ``False`` none of them is set.
+                timestamps, and `status.timestamp` of a status update or a
+                replacement `Task` (set to the write time), or of a new task
+                when the agent leaves it unset. With ``False`` none of them
+                is set.
         """
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')
@@ -606,9 +608,10 @@ class TaskManager:
     ) -> None:
         """Applies a status update to `task`, a copy of the current task.
 
-        An agent-supplied `status.timestamp` is kept; the event timestamp,
-        `updated_at` and the timeline entry use the write time, which never
-        precedes the task's `updated_at`.
+        `status.timestamp`, the event timestamp, `updated_at` and the
+        timeline entry all use the write time: the agent-supplied
+        `status.timestamp` if set, else now, raised to the task's
+        `updated_at` when earlier.
         """
         logger.debug(
             'Updating task %s status to: %s', task.id, event.status.state
@@ -620,8 +623,7 @@ class TaskManager:
         if self._record_timeline:
             ts = _mutation_time(task, event.status.timestamp)
             event.timestamp.CopyFrom(ts)
-            if not event.status.HasField('timestamp'):
-                event.status.timestamp.CopyFrom(ts)
+            event.status.timestamp.CopyFrom(ts)
             if self._timeline_tracked():
                 task.timeline.append(
                     _timeline_entry(
@@ -856,8 +858,7 @@ class TaskManager:
         """
         starts = {a.artifact_id: a.start_generation for a in prev.artifacts}
         ts = _mutation_time(prev, task.status.timestamp)
-        if not task.status.HasField('timestamp'):
-            task.status.timestamp.CopyFrom(ts)
+        task.status.timestamp.CopyFrom(ts)
         if not self._timeline_tracked():
             self._clear_untracked(task)
             return

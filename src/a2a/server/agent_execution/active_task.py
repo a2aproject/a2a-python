@@ -232,6 +232,7 @@ def _terminal_status_event(task: Task) -> TaskStatusUpdateEvent:
     )
     if task.HasField('updated_at'):
         event.timestamp.CopyFrom(task.updated_at)
+        event.status.timestamp.CopyFrom(task.updated_at)
     elif task.status.HasField('timestamp'):
         event.timestamp.CopyFrom(task.status.timestamp)
     return event
