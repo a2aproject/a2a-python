@@ -1044,6 +1044,14 @@ class DefaultRequestHandlerV2(RequestHandler):
                         f'context {task.context_id} of task {task_id}'
                     )
                 )
+            if any(
+                update.context_id != task.context_id
+                for update in params.artifact_updates
+            ):
+                raise InvalidParamsError(
+                    message=f'Artifact updates must name context '
+                    f'{task.context_id} of task {task_id}'
+                )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
             if params.HasField('message'):
@@ -1133,12 +1141,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
-        """Checks `artifact_updates`.
-
-        They need `capabilities.user_artifacts` on the agent card, a request
-        that creates a task needs a `message`, and every update names the
-        request's task and context.
-        """
+        """Checks `artifact_updates` against the agent card and the request's task and context."""
         if not req.artifact_updates:
             return
         if not self._agent_card.capabilities.user_artifacts:
@@ -1152,12 +1155,19 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='message is required to create a task'
             )
         for update in req.artifact_updates:
-            if update.task_id != task_id or (
-                context_id and update.context_id != context_id
-            ):
+            if task_id:
+                # The context is checked against the stored task later.
+                valid = update.task_id == task_id and bool(update.context_id)
+            else:
+                # Updates for a new task may omit the IDs the server assigns.
+                valid = not update.task_id and update.context_id in (
+                    '',
+                    context_id,
+                )
+            if not valid:
                 raise InvalidParamsError(
-                    message='Every artifact update must name the task and '
-                    'context of the request'
+                    message='Artifact updates must name the task and context '
+                    'of an existing task, or omit them for a new task'
                 )
 
     async def _activate(
@@ -1165,7 +1175,8 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
-        is_followup = bool(params.message.task_id)
+        task_id, context_id = get_task_context_id(params)
+        is_followup = bool(task_id)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1175,7 +1186,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request_context = await self._request_context_builder.build(
                 params=params,
                 task_id=item.task_id,
-                context_id=params.message.context_id or None,
+                context_id=context_id or None,
                 # We will get the task when we have to process the request to avoid concurrent read/write issues.
                 task=None,
                 context=item.call_context,
@@ -1189,6 +1200,9 @@ class DefaultRequestHandlerV2(RequestHandler):
             initial_message=request_context.message,
             claim=claim,
             in_use=True,
+            initial_artifact_updates=(
+                () if is_followup else params.artifact_updates
+            ),
         )
 
         try:
@@ -1201,11 +1215,12 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # inputs never mutate task history or generation).
                 config = params.configuration
                 await active_task.append_client_message(
-                    params.message,
+                    request_context.message,
                     config.if_generation_match
                     if config.HasField('if_generation_match')
                     else None,
                     item.call_context,
+                    artifact_updates=params.artifact_updates,
                 )
 
             if (
