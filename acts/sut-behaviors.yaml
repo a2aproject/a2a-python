@@ -104,3 +104,35 @@ behaviors:
     streaming: true
     artifacts:
       - text: "chunk one chunk two chunk three"
+
+  # A2A 1.1. The three behaviours that need client-written artifacts
+  # (`tck-user-artifact-echo`, `tck-artifact-owned`, `tck-artifact-shared`) are
+  # not implemented, and the card does not advertise `userArtifacts`.
+
+  - prefix: "tck-progress-update"
+    description: "Report progress twice in WORKING with a new status message, then complete"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-hold-working"
+    description: "Stay in WORKING for the given milliseconds (2000 by default) without updates, then complete"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-stream-input-required"
+    description: "Stream WORKING -> INPUT_REQUIRED; the next client message gives WORKING -> COMPLETED"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true
+
+  - prefix: "tck-live-echo"
+    description: "On a live exchange answer each later message with live-echo:<n> until 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true
+
+  - prefix: "tck-live-reject"
+    description: "As tck-live-echo, but decline messages starting with 'reject' with a StreamError"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+    streaming: true

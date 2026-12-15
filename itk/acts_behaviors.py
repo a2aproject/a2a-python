@@ -161,6 +161,13 @@ async def run(
 
     updater = TaskUpdater(event_queue, context.task_id, context.context_id)
 
+    # `tck-hold-working` does not answer a client message. The SDK runs each
+    # message sent to a task as a turn of its own, after the turn before it,
+    # so this turn has nothing to do: the message is already in the task.
+    if behavior == 'tck-hold-working' and _is_continuation(context):
+        logger.info('tck-hold-working: not answering %s', context.task_id)
+        return
+
     # A continuation turn already has a task; re-announcing it would emit a
     # second submitted event for the same id.
     if context.current_task is None:
@@ -199,6 +206,14 @@ async def _dispatch(
         await _stream(behavior, updater)
     elif behavior.startswith('tck-artifact-'):
         await _artifact(behavior, updater)
+    elif behavior == 'tck-progress-update':
+        await _progress_update(updater)
+    elif behavior == 'tck-hold-working':
+        await _hold_working(context, updater)
+    elif behavior == 'tck-stream-input-required':
+        await _stream_input_required(context, updater)
+    elif behavior in ('tck-live-echo', 'tck-live-reject'):
+        await _live_echo(behavior, context, updater)
     else:
         await _terminal(behavior, updater)
 
@@ -365,3 +380,141 @@ async def _stream(behavior: str, updater: TaskUpdater) -> None:
     await updater.complete(
         updater.new_agent_message([Part(text=f'{behavior} ok')])
     )
+
+
+#: How long `tck-hold-working` holds when the message gives no argument.
+HOLD_WORKING_DEFAULT_MS = 2000
+
+#: The word a live exchange ends on, as for a multi-turn conversation.
+LIVE_DONE = 'done'
+
+#: A message `tck-live-reject` declines starts with this.
+LIVE_REJECT = 'reject'
+
+
+def _argument(context: RequestContext) -> str:
+    """The word after the behaviour name in the message that named it."""
+    text = _first_text(context.message)
+    if behavior_in(text) is None and context.current_task is not None:
+        text = next(
+            (
+                _first_text(m)
+                for m in context.current_task.history
+                if behavior_in(_first_text(m)) is not None
+            ),
+            '',
+        )
+    words = text.split()
+    return words[1] if len(words) > 1 else ''
+
+
+def _is_continuation(context: RequestContext) -> bool:
+    """Is this turn a later message of a task, not the one naming it?"""
+    return behavior_in(_first_text(context.message)) is None
+
+
+async def _progress_update(updater: TaskUpdater) -> None:
+    """Two status updates that stay in WORKING with a new message, then done."""
+    for step in (1, 2):
+        await asyncio.sleep(0.1)
+        await updater.update_status(
+            TaskState.TASK_STATE_WORKING,
+            message=updater.new_agent_message(
+                [Part(text=f'progress {step} of 2')]
+            ),
+        )
+    await asyncio.sleep(0.1)
+    await updater.complete(
+        updater.new_agent_message([Part(text='progress complete')])
+    )
+
+
+async def _hold_working(context: RequestContext, updater: TaskUpdater) -> None:
+    """Stay in WORKING, saying nothing, for the given time; then complete.
+
+    A client message sent meanwhile is the SDK's to add to the task; the
+    agent does not answer it, so nothing here reads `context.inputs`.
+    """
+    try:
+        hold_ms = int(_argument(context))
+    except ValueError:
+        hold_ms = HOLD_WORKING_DEFAULT_MS
+    await asyncio.sleep(hold_ms / 1000)
+    await updater.complete(
+        updater.new_agent_message([Part(text='held, then completed')])
+    )
+
+
+async def _stream_input_required(
+    context: RequestContext, updater: TaskUpdater
+) -> None:
+    """WORKING, INPUT_REQUIRED; the client's next message completes it.
+
+    The wait is the SDK's: the turn ends in INPUT_REQUIRED and the next
+    message starts a new one, whose WORKING `run` has already reported.
+    """
+    if _is_continuation(context):
+        await updater.complete(
+            updater.new_agent_message([Part(text='input received, completed')])
+        )
+        return
+    await updater.requires_input(
+        updater.new_agent_message([Part(text='input is required to continue')])
+    )
+
+
+async def _live_echo(
+    behavior: str, context: RequestContext, updater: TaskUpdater
+) -> None:
+    """Answer each later client message with `live-echo:<n>` until `done`.
+
+    The messages arrive through `context.inputs`, the SDK's live input, which
+    the agent executor turns on with `supports_live_input`. The opening message is
+    the one that started the turn and is not answered.
+
+    `tck-live-reject` declines a message starting with `reject` before it
+    is admitted; see :func:`declines`. One that arrives anyway is not
+    answered or counted.
+    """
+    answered = 0
+    async for item in context.inputs:
+        said = _first_text(item.message).strip().lower()
+        if said == LIVE_DONE:
+            await updater.complete(
+                updater.new_agent_message([Part(text='live exchange complete')])
+            )
+            return
+        if behavior == 'tck-live-reject' and said.startswith(LIVE_REJECT):
+            logger.warning(
+                'tck-live-reject: message %s reached the agent undeclined',
+                item.message.message_id,
+            )
+            continue
+        answered += 1
+        await updater.update_status(
+            TaskState.TASK_STATE_WORKING,
+            message=updater.new_agent_message(
+                [Part(text=f'live-echo:{answered}')]
+            ),
+        )
+
+
+def declines(task: Task, message: Message) -> bool:
+    """Does this task's behaviour decline ``message`` before it is admitted?
+
+    `tck-live-reject` declines a client message starting with `reject`. The
+    agent says so by raising from its `RequestContextBuilder` (`main.py`),
+    which runs before the SDK saves the message; the SDK turns the error into
+    the `StreamError` the client sees. Nothing here shapes that error.
+    """
+    behavior = next(
+        (
+            found
+            for found in (behavior_in(_first_text(m)) for m in task.history)
+            if found is not None
+        ),
+        None,
+    )
+    return behavior == 'tck-live-reject' and _first_text(
+        message
+    ).strip().lower().startswith(LIVE_REJECT)

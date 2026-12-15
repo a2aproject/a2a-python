@@ -29,7 +29,12 @@ from a2a.client.errors import A2AClientError
 from a2a.compat.v0_3 import a2a_v0_3_pb2_grpc
 from a2a.compat.v0_3.grpc_handler import CompatGrpcHandler
 from a2a.compat.v0_3.types import Role as LegacyRole
-from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.routes import (
     create_agent_card_routes,
@@ -65,6 +70,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
 )
 from a2a.utils import TransportProtocol
+from a2a.utils.errors import InvalidParamsError
 
 log_level_str = os.environ.get('ITK_LOG_LEVEL', 'INFO').upper()
 log_level = getattr(logging, log_level_str, logging.INFO)
@@ -361,6 +367,15 @@ async def handle_instruction(
 class V10AgentExecutor(AgentExecutor):
     """Executor for ITK v10 agent tasks."""
 
+    @property
+    def supports_live_input(self) -> bool:
+        """A2A 1.1 SendLiveMessage: read client messages sent during a turn.
+
+        They reach the agent through `context.inputs`, which `tck-live-echo`
+        and `tck-live-reject` read. Without it the SDK declines such input.
+        """
+        return True
+
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
@@ -470,6 +485,45 @@ class V10AgentExecutor(AgentExecutor):
             context.context_id,
         )
         await task_updater.update_status(TaskState.TASK_STATE_CANCELED)
+
+
+class ActsRequestContextBuilder(SimpleRequestContextBuilder):
+    """Declines client messages a task's ACTS behaviour does not take.
+
+    A2A 1.1 §3.1.12 lets an agent decline one request of a live exchange. The
+    SDK builds a request's context before it saves the message, and an error
+    raised here refuses the request; on a live stream the SDK reports it as a
+    `StreamError` naming the message, and keeps the stream open.
+    """
+
+    def __init__(self, task_store: InMemoryTaskStore) -> None:
+        super().__init__()
+        self._task_store = task_store
+
+    async def build(
+        self,
+        context: ServerCallContext,
+        params: SendMessageRequest | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        task: Task | None = None,
+    ) -> RequestContext:
+        """Refuses a declined message, else builds the context as usual."""
+        if params is not None and params.message.task_id:
+            stored = await self._task_store.get(params.message.task_id, context)
+            if stored is not None and acts_behaviors.declines(
+                stored, params.message
+            ):
+                raise InvalidParamsError(
+                    message='the agent declined this message, as asked'
+                )
+        return await super().build(
+            context=context,
+            params=params,
+            task_id=task_id,
+            context_id=context_id,
+            task=task,
+        )
 
 
 #: Credentials the ACTS runner presents. Not secrets: the runner attaches the
@@ -703,6 +757,20 @@ async def main_async(http_port: int, grpc_port: int) -> None:
             protocol_version='0.3',
         )
     )
+    # A2A 1.1 on the same endpoints: the SDK serves every minor version up to
+    # its own on one URL. An entry serves only the version it names, so a
+    # client (and the ACTS runner) dialing 1.1 needs its own entry per binding.
+    # Appended after the existing entries so a client that takes the first
+    # match for a binding keeps getting the one it got before.
+    interfaces.extend(
+        AgentInterface(
+            protocol_binding=interface.protocol_binding,
+            url=interface.url,
+            protocol_version='1.1',
+        )
+        for interface in list(interfaces)
+        if interface.protocol_version == '1.0'
+    )
 
     agent_card = AgentCard(
         name='ITK v10 Agent',
@@ -757,6 +825,7 @@ async def main_async(http_port: int, grpc_port: int) -> None:
         queue_manager=InMemoryQueueManager(),
         push_config_store=push_config_store,
         push_sender=push_sender,
+        request_context_builder=ActsRequestContextBuilder(task_store),
         extended_agent_card=agent_card,
         # CORE-SEND-004 sends a part whose mediaType the card does not
         # declare and expects ContentTypeNotSupportedError. Off by default in
@@ -783,8 +852,14 @@ async def main_async(http_port: int, grpc_port: int) -> None:
     # Each binding is its own sub-app, so the credential guard goes on the
     # sub-app rather than on a path prefix of the parent: the public card is
     # served from the parent alone and must stay reachable without one.
-    jsonrpc_app = FastAPI(routes=jsonrpc_routes)
-    rest_app = FastAPI(routes=rest_routes)
+    # A2A 1.1 §8.1 recommends answering a GET on each interface URL with the
+    # public card, so a client that knows only that URL needs no well-known
+    # path. Served by the SDK's own card route, after the binding's routes.
+    def interface_card_routes() -> list[Any]:
+        return create_agent_card_routes(agent_card=agent_card, card_url='/')
+
+    jsonrpc_app = FastAPI(routes=jsonrpc_routes + interface_card_routes())
+    rest_app = FastAPI(routes=rest_routes + interface_card_routes())
     if _auth_enforced():
         logger.info('Requiring a bearer credential on /jsonrpc and /rest')
         jsonrpc_app.add_middleware(_ActsCredentialMiddleware, guard_all=True)

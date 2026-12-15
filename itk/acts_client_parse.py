@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 
+from contextlib import aclosing
 from typing import Any
 
 import httpx
@@ -47,6 +48,7 @@ from a2a.types.a2a_pb2 import (
     GetTaskRequest,
     Message,
     SendMessageRequest,
+    SubscribeToTaskRequest,
 )
 from a2a.utils import TransportProtocol
 
@@ -62,6 +64,12 @@ _BASE_URL = 'http://acts-client-parse.invalid'
 _CARD_PATH = '/.well-known/agent-card.json'
 _EXTENDED_CARD_PATH = '/extendedAgentCard'
 
+#: Operations whose response is an event stream. Their request carries
+#: `wire_stream`, the events in order, in place of `wire_payload`.
+STREAM_OPERATIONS = frozenset(
+    {'send_streaming_message', 'subscribe_to_task', 'send_live_message'}
+)
+
 
 def _is_enveloped(payload: Any) -> bool:
     """Is this payload a JSON-RPC envelope rather than a bare object?"""
@@ -70,33 +78,59 @@ def _is_enveloped(payload: Any) -> bool:
     )
 
 
-def _transport(payload: Any) -> httpx.MockTransport:
-    """An HTTP transport that answers every request with ``payload``.
+def _with_request_id(payload: Any, request: httpx.Request) -> Any:
+    """``payload`` with its JSON-RPC ``id`` set to the request's, if enveloped.
 
-    The response's JSON-RPC ``id`` is rewritten to echo the request's, which
-    is what a real server does. The corpus's canned payloads carry a fixed id
-    (``req-001``, ``1``, …) that cannot match one the client invented at call
-    time, so a client validating the correlation — as JSON-RPC 2.0 requires —
-    rejects the payload before parsing any of it. Echoing keeps the test about
-    parsing rather than about a correlation the canned-payload model cannot
-    express.
+    That is what a real server does. The corpus's canned payloads carry a
+    fixed id (``req-001``, ``1``, …) that cannot match one the client
+    invented at call time, so a client validating the correlation — as
+    JSON-RPC 2.0 requires — rejects the payload before parsing any of it.
+    Echoing keeps the test about parsing rather than about a correlation the
+    canned-payload model cannot express.
     """
+    if not _is_enveloped(payload):
+        return payload
+    try:
+        sent = json.loads(request.content)
+    except ValueError:
+        sent = None
+    if isinstance(sent, dict) and 'id' in sent:
+        return {**payload, 'id': sent['id']}
+    return payload
+
+
+def _transport(payload: Any) -> httpx.MockTransport:
+    """An HTTP transport that answers every request with ``payload``."""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = payload
-        if _is_enveloped(payload):
-            try:
-                sent = json.loads(request.content)
-            except ValueError:
-                sent = None
-            if isinstance(sent, dict) and 'id' in sent:
-                body = {**payload, 'id': sent['id']}
-        return httpx.Response(200, json=body)
+        return httpx.Response(200, json=_with_request_id(payload, request))
 
     return httpx.MockTransport(handler)
 
 
-def _scaffold_card() -> AgentCard:
+def _stream_transport(events: list[Any]) -> httpx.MockTransport:
+    """An HTTP transport that answers every request with ``events`` as SSE.
+
+    One `text/event-stream` response with a ``data:`` line per event, each
+    rewritten to echo the request's id as for a single payload. The
+    response ends after the last event, which ends the client's stream.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = ''.join(
+            f'data: {json.dumps(_with_request_id(event, request))}\n\n'
+            for event in events
+        )
+        return httpx.Response(
+            200,
+            headers={'content-type': 'text/event-stream'},
+            content=body.encode(),
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _scaffold_card(*, streaming: bool = False) -> AgentCard:
     """A minimal card advertising JSON-RPC, so `create_client` can bind.
 
     A client needs a card before it will talk to anything. Passing the card
@@ -106,18 +140,23 @@ def _scaffold_card() -> AgentCard:
 
     JSON-RPC because that is the binding every non-card `wire_payload` in the
     corpus is written in.
+
+    With ``streaming`` the card advertises streaming and A2A 1.1: the client
+    refuses a streaming call to an agent that does not stream, and
+    `SendLiveMessage` to an interface older than 1.1. Every `wire_stream` in
+    the corpus starts at 1.1.
     """
     return AgentCard(
         name='acts-client-parse',
         version='1.0.0',
         capabilities=AgentCapabilities(
-            streaming=False, extended_agent_card=True
+            streaming=streaming, extended_agent_card=True
         ),
         supported_interfaces=[
             AgentInterface(
                 url=_BASE_URL,
                 protocol_binding='JSONRPC',
-                protocol_version='1.0',
+                protocol_version='1.1' if streaming else '1.0',
             )
         ],
         default_input_modes=['text/plain'],
@@ -195,7 +234,49 @@ async def _parse_operation(operation: str, payload: Any) -> dict[str, Any]:
             return await _parse_extended_card_envelope(payload)
         return await _parse_card(payload, _EXTENDED_CARD_PATH)
 
+    if operation in STREAM_OPERATIONS:
+        return await _read_stream(operation, payload)
+
     return await _parse_via_rpc(operation, payload)
+
+
+async def _read_stream(operation: str, events: Any) -> dict[str, Any]:
+    """Run a canned event stream through the client and list what it surfaced.
+
+    Each surfaced event is written as a stream event is on the wire
+    (`{"statusUpdate": {...}}`), a `StreamError` included. An event the
+    client skipped is simply absent. A call the client failed raises, and
+    `parse` turns that into `{error: ...}` without the events read before it.
+    """
+    if not isinstance(events, list):
+        raise TypeError('wire_stream must be a list of events')
+    config = ClientConfig()
+    config.streaming = True
+    config.supported_protocol_bindings = [TransportProtocol.JSONRPC]
+    config.httpx_client = httpx.AsyncClient(transport=_stream_transport(events))
+    client = await create_client(
+        _scaffold_card(streaming=True), client_config=config
+    )
+    message = Message(role='ROLE_USER', message_id='acts', parts=[])
+    surfaced: list[dict[str, Any]] = []
+    try:
+        if operation == 'send_live_message':
+            # Opens the exchange with one message and sends nothing more.
+            async with await client.send_live_message(
+                SendMessageRequest(message=message)
+            ) as session:
+                surfaced.extend([MessageToDict(e) async for e in session])
+        else:
+            stream = (
+                client.send_message(SendMessageRequest(message=message))
+                if operation == 'send_streaming_message'
+                else client.subscribe(SubscribeToTaskRequest(id='acts'))
+            )
+            async with aclosing(stream) as responses:
+                surfaced.extend([MessageToDict(e) async for e in responses])
+    finally:
+        await client.close()
+    return {'events': surfaced}
 
 
 async def _parse_via_rpc(operation: str, payload: Any) -> dict[str, Any]:
@@ -236,12 +317,14 @@ def _as_error(exc: Exception, payload: Any) -> dict[str, Any]:
 
 
 def request_from(part_data: Any) -> tuple[str, Any] | None:
-    """Read `{operation, wire_payload}` out of the step's data part."""
+    """Read `{operation, wire_payload}` or `{operation, wire_stream}`."""
     if not isinstance(part_data, dict):
         return None
     operation = part_data.get('operation')
     if not isinstance(operation, str):
         return None
+    if 'wire_stream' in part_data:
+        return operation, part_data['wire_stream']
     return operation, part_data.get('wire_payload')
 
 
