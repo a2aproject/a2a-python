@@ -767,7 +767,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
         config = params.configuration
         return QueuedInput(
-            ClientInput(params.message, item.call_context, metadata=metadata),
+            ClientInput(
+                request_context.message,
+                item.call_context,
+                metadata=metadata,
+                artifact_updates=tuple(params.artifact_updates),
+            ),
             request_context,
             if_generation_match=(
                 config.if_generation_match

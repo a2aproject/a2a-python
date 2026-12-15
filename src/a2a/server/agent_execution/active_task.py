@@ -110,6 +110,7 @@ from a2a.utils.constants import (
 from a2a.utils.errors import (
     InternalError,
     InvalidAgentResponseError,
+    InvalidParamsError,
     TaskGenerationMismatchError,
     TaskNotFoundError,
     UnsupportedOperationError,
@@ -897,6 +898,16 @@ class EventConsumer:
         task = await self._check_live_message_preconditions(event)
         if task is None:
             return
+        try:
+            # A StreamError must not change the task, so check all updates first.
+            task_manager.check_client_artifacts(
+                task, event.queued.input.artifact_updates
+            )
+        except InvalidParamsError as e:
+            await self._reject_client_message(
+                event, task, 'INVALID_ARGUMENT', e.message
+            )
+            return
         prev_gen = task.generation
         prev_version = task_manager.current_version
         prev_epoch = task_manager._cache_epoch
@@ -913,10 +924,14 @@ class EventConsumer:
             await active_task._claim.turn_started()
             marked_turn = True
         try:
-            updated_task = await task_manager.append_client_message(
-                event.update.message,
-                event=event.update,
-                deduplicate=True,
+            updated_task = (
+                await task_manager.append_client_message(
+                    event.update.message,
+                    event=event.update,
+                    deduplicate=True,
+                )
+                if event.update.HasField('message')
+                else None
             )
         except ConcurrentTaskModificationError:
             if marked_turn:
@@ -931,10 +946,13 @@ class EventConsumer:
                 StreamErrorCode.INTERNAL, 'The message could not be saved'
             )
             raise
-        is_duplicate = updated_task is task or (
-            updated_task.generation == prev_gen
-            and task_manager.current_version == prev_version
-            and task_manager._cache_epoch == prev_epoch
+        is_duplicate = updated_task is not None and (
+            updated_task is task
+            or (
+                updated_task.generation == prev_gen
+                and task_manager.current_version == prev_version
+                and task_manager._cache_epoch == prev_epoch
+            )
         )
         if is_duplicate:
             # Duplicate message_id already in history: idempotent no-op.
@@ -949,6 +967,12 @@ class EventConsumer:
                 publish=False,
             )
             return
+        if updated_task is not None:
+            # A copy, so an opening stream waits for the marker sent below.
+            message_event = TaskMessageUpdateEvent()
+            message_event.CopyFrom(event.update)
+            await active_task._fan_out(message_event, updated_task)
+        await self._save_live_artifacts(event, marked_turn=marked_turn)
         event.queued.mark_saved(task_manager.current_version)
         if event.queued.on_saved is not None:
             try:
@@ -961,9 +985,32 @@ class EventConsumer:
         active_task._live.deliver(
             event.queued, finished=active_task._is_finished.is_set()
         )
+        # Wakes an opening live stream; each saved change was already sent.
         await self._enqueue_to_subscribers(
-            cast('Event', event.update), updated_task
+            cast('Event', _RejectedMarker(event.update)),
+            await task_manager.get_task(),
+            publish=False,
         )
+
+    async def _save_live_artifacts(
+        self, event: _ClientMessage, *, marked_turn: bool
+    ) -> None:
+        """Saves the input's artifact updates, already checked by the preconditions."""
+        active_task = self.active_task
+        task_manager = active_task._task_manager
+        try:
+            for client_update in event.queued.input.artifact_updates:
+                saved_event, saved = await task_manager.save_client_artifact(
+                    client_update
+                )
+                await active_task._fan_out(saved_event, saved)
+        except BaseException as e:
+            if marked_turn:
+                with contextlib.suppress(Exception):
+                    await active_task._claim.turn_ended()
+            if not isinstance(e, ConcurrentTaskModificationError):
+                event.queued.drop('INTERNAL', 'The input could not be saved')
+            raise
 
     def _handle_message_completion(self) -> None:
         # A direct Message has no task to continue, so finish like a terminal state.

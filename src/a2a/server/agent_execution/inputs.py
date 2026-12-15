@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from a2a.server.agent_execution._live_inbox import QueuedInput
     from a2a.server.context import ServerCallContext
-    from a2a.types.a2a_pb2 import Message
+    from a2a.types.a2a_pb2 import Message, TaskArtifactUpdateEvent
 
 
 __all__ = ['ClientInput', 'InputInterrupt', 'TaskInputs']
@@ -22,13 +22,14 @@ __all__ = ['ClientInput', 'InputInterrupt', 'TaskInputs']
 
 @dataclass(frozen=True, eq=False)
 class ClientInput:
-    """A message a client sent on a live stream."""
+    """A message and/or client-written artifact updates sent on a live stream."""
 
-    message: Message
+    message: Message | None
     # Call context (user, tenant, state, extensions) of the sending request.
     call_context: ServerCallContext
     # Per-request metadata carried on the SendMessageRequest, if any.
     metadata: dict[str, Any] = field(default_factory=dict)
+    artifact_updates: tuple[TaskArtifactUpdateEvent, ...] = ()
 
 
 @dataclass
