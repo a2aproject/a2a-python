@@ -1310,10 +1310,12 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # The context is checked against the stored task later.
                 valid = update.task_id == task_id and bool(update.context_id)
             else:
-                # Updates for a new task may omit the IDs the server assigns.
-                valid = not update.task_id and update.context_id in (
-                    '',
-                    context_id,
+                # Updates for a new task may omit the IDs the server assigns,
+                # and cannot append: the task has no artifacts yet.
+                valid = (
+                    not update.task_id
+                    and not update.append
+                    and update.context_id in ('', context_id)
                 )
             if not valid:
                 raise InvalidParamsError(

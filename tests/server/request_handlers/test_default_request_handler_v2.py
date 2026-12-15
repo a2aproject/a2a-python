@@ -6756,11 +6756,16 @@ async def test_client_artifact_updates_on_new_task(
         ],
     )
 
-    # IDs the server would overwrite are rejected.
-    for field in ('task_id', 'context_id'):
+    # IDs the server would overwrite, and appends with nothing to append
+    # to, are rejected.
+    for field, value in (
+        ('task_id', 'other'),
+        ('context_id', 'other'),
+        ('append', True),
+    ):
         bad = SendMessageRequest()
         bad.CopyFrom(request)
-        setattr(bad.artifact_updates[0], field, 'other')
+        setattr(bad.artifact_updates[0], field, value)
         with pytest.raises(InvalidParamsError, match='task and context'):
             await handler.on_message_send(bad, context)
 
