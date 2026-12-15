@@ -2909,13 +2909,15 @@ class ActiveTask:
         )
 
     async def _fan_out(self, event: TaskEvent, saved: Task) -> None:
-        """Sends a saved client change to subscribers and other replicas."""
+        """Sends a saved client change to subscribers, other replicas and push."""
         saved_copy = Task()
         saved_copy.CopyFrom(saved)
         await self._event_queue_subscribers.enqueue_event(
             cast('Event', (event, saved_copy, None))
         )
         await self._publish(event)
+        if isinstance(event, TaskArtifactUpdateEvent):
+            await send_push_notification(self._push_sender, saved.id, event)
 
     async def _publish(self, event: TaskEvent) -> None:
         """Sends a saved event to other replicas."""
