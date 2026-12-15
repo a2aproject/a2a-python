@@ -679,8 +679,17 @@ class EventConsumer:
 
         await self._enqueue_to_subscribers(event, updated_task)
 
+        if isinstance(event, Task) and updated_task is not None:
+            await self._save_initial_artifacts()
+
         if isinstance(event, Message):
             self._handle_message_completion()
+
+    async def _save_initial_artifacts(self) -> None:
+        """Saves and fans out client artifacts sent with the task-creating request."""
+        task_manager = self.active_task._task_manager
+        for event, saved in await task_manager.save_initial_artifacts():
+            await self.active_task._fan_out(event, saved)
 
     async def _load_turn(self, event: _LoadTurn) -> None:
         task_manager = self.active_task._task_manager

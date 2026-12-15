@@ -6469,8 +6469,76 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     no_task = update('a3', task_id='')
     with pytest.raises(InvalidParamsError):
         await handler.on_message_send(no_task, context)
+    with pytest.raises(InvalidParamsError, match='task and context'):
+        await handler.on_message_send(update('a3', context_id=''), context)
 
     card.capabilities.user_artifacts = False
     with pytest.raises(UnsupportedOperationError, match='client-written'):
         await handler.on_message_send(update('a4'), context)
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reply_with_task', [True, False])
+async def test_client_artifact_updates_on_new_task(
+    reply_with_task: bool,
+) -> None:
+    """New-task artifacts are saved after the agent's Task, and dropped for a Message reply."""
+
+    class _Agent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            if not reply_with_task:
+                await event_queue.enqueue_event(
+                    new_text_message('hi', role=Role.ROLE_AGENT)
+                )
+                return
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            await TaskUpdater(
+                event_queue, context.task_id, context.context_id
+            ).update_status(TaskState.TASK_STATE_INPUT_REQUIRED)
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    card = create_default_agent_card()
+    card.capabilities.user_artifacts = True
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(), task_store=store, agent_card=card
+    )
+    context = create_server_call_context()
+    request = SendMessageRequest(
+        message=Message(
+            message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
+        ),
+        artifact_updates=[
+            TaskArtifactUpdateEvent(
+                artifact=Artifact(artifact_id='a1', parts=[Part(text='x')])
+            )
+        ],
+    )
+
+    result = await handler.on_message_send(request, context)
+
+    if not reply_with_task:
+        assert isinstance(result, Message)
+        listed = await store.list(ListTasksRequest(), context)
+        assert not listed.tasks
+        await handler.aclose()
+        return
+    assert isinstance(result, Task)
+    stored = await store.get(result.id, context)
+    assert stored is not None
+    assert stored.timeline[0].generation == 1
+    assert stored.timeline[0].HasField('message')
+    [artifact] = stored.artifacts
+    assert (artifact.artifact_id, artifact.role) == ('a1', Role.ROLE_USER)
+    assert artifact.start_generation >= 2
     await handler.aclose()
