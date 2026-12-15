@@ -11,6 +11,7 @@ from a2a.plugins.types import TaskEventInfo
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
+    Role,
     Task,
     TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
@@ -114,7 +115,8 @@ def _clear_untracked(
 
     Without generation tracking, `generation` is 0. Without timeline tracking,
     a task has no `timeline`, `created_at` or `updated_at`, and artifacts have
-    no generation bounds and no `updated_at`. Event timestamps are kept.
+    no generation bounds, no `updated_at` and no `role`. Event timestamps are
+    kept.
     """
     if isinstance(item, Message):
         return
@@ -135,6 +137,7 @@ def _clear_untracked(
         artifact.ClearField('start_generation')
         artifact.ClearField('end_generation')
         artifact.ClearField('updated_at')
+        artifact.ClearField('role')
 
 
 def _has_untracked(
@@ -163,7 +166,10 @@ def _has_untracked(
     else:
         return False
     return any(
-        a.start_generation or a.end_generation or a.HasField('updated_at')
+        a.start_generation
+        or a.end_generation
+        or a.HasField('updated_at')
+        or a.role
         for a in artifacts
     )
 
@@ -245,13 +251,13 @@ def append_artifact_to_task(
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
-    Also sets the artifact's generation bounds and keeps its `updated_at`,
-    unless `record_timeline` is false.
+    Also sets the artifact's `role` (`ROLE_AGENT`) and generation bounds and
+    keeps its `updated_at`, unless `record_timeline` is false.
 
     Args:
         task: The `Task` object to modify.
         event: The `TaskArtifactUpdateEvent` containing the artifact data.
-        record_timeline: Whether to set `start_generation` and
+        record_timeline: Whether to set `role`, `start_generation` and
             `end_generation` and copy `updated_at` onto the artifact.
     """
     new_artifact_data: Artifact = event.artifact
@@ -269,7 +275,10 @@ def append_artifact_to_task(
             break
 
     # On the event first: a new or replaced artifact is copied from it below.
+    # Every artifact is written by the agent: the server refuses
+    # client-written artifact updates.
     if record_timeline:
+        new_artifact_data.role = Role.ROLE_AGENT
         _set_generation_bounds(
             new_artifact_data, existing_artifact, _next_generation(task)
         )
@@ -308,6 +317,7 @@ def append_artifact_to_task(
                 new_artifact_data.start_generation
             )
             existing_artifact.end_generation = new_artifact_data.end_generation
+            existing_artifact.role = new_artifact_data.role
             if new_artifact_data.HasField('updated_at'):
                 existing_artifact.updated_at.CopyFrom(
                     new_artifact_data.updated_at
@@ -360,7 +370,8 @@ class TaskManager:
             change_notifier: Signaled after every successful task write.
             record_timeline: Whether to record the task timeline and the
                 write times: `timeline`, `created_at` and `updated_at` on the
-                task, generation bounds and `updated_at` on artifacts, event
+                task, generation bounds, `updated_at` and `role` on artifacts,
+                event
                 timestamps, and `status.timestamp` of a status update or a
                 replacement `Task` (set to the write time), or of a new task
                 when the agent leaves it unset. With ``False`` none of them
@@ -847,6 +858,7 @@ class TaskManager:
         for artifact in task.artifacts:
             artifact.start_generation = artifact.end_generation = 1
             artifact.updated_at.CopyFrom(ts)
+            artifact.role = Role.ROLE_AGENT
 
     def _stamp_replacement_task(self, task: Task, prev: Task) -> None:
         """Sets the server-owned fields of a `Task` that replaces `prev`.
@@ -880,6 +892,7 @@ class TaskManager:
             )
             artifact.end_generation = generation
             artifact.updated_at.CopyFrom(ts)
+            artifact.role = Role.ROLE_AGENT
 
     def _init_task_obj(self, task_id: str, context_id: str) -> Task:
         """Initializes a new task object in memory.

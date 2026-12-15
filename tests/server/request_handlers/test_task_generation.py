@@ -21,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
     GetTaskRequest,
+    ListTasksRequest,
     Message,
     Part,
     Role,
@@ -141,6 +142,64 @@ async def test_streamed_events_carry_consecutive_generations() -> None:
             GetTaskRequest(id=first[0].id), ServerCallContext()
         )
         assert task.generation == 6
+    finally:
+        await handler.aclose()
+
+
+class _ArtifactAgent(AgentExecutor):
+    """Creates the task with an artifact, adds one, appends to it, completes."""
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = new_task_from_user_message(context.message)
+        task.artifacts.add(artifact_id='a-0', parts=[Part(text='0')])
+        await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.add_artifact([Part(text='x')], artifact_id='a-1')
+        await updater.add_artifact(
+            [Part(text='y')], artifact_id='a-1', append=True
+        )
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_agent_artifacts_carry_agent_role() -> None:
+    handler = _handler(_ArtifactAgent())
+    try:
+        events = [
+            e
+            async for e in handler.on_message_send_stream(
+                SendMessageRequest(message=_message('m-1')),
+                ServerCallContext(),
+            )
+        ]
+        updates = [e for e in events if isinstance(e, TaskArtifactUpdateEvent)]
+        assert len(updates) == 2
+        assert all(u.artifact.role == Role.ROLE_AGENT for u in updates)
+        assert isinstance(events[0], Task)
+        assert events[0].artifacts[0].role == Role.ROLE_AGENT
+
+        sent = await handler.on_message_send(
+            SendMessageRequest(message=_message('m-2')), ServerCallContext()
+        )
+        assert isinstance(sent, Task)
+        task = await handler.on_get_task(
+            GetTaskRequest(id=events[0].id), ServerCallContext()
+        )
+        listed = await handler.on_list_tasks(
+            ListTasksRequest(include_artifacts=True), ServerCallContext()
+        )
+        assert len(listed.tasks) == 2
+        for returned in (sent, task, *listed.tasks):
+            assert [a.artifact_id for a in returned.artifacts] == ['a-0', 'a-1']
+            assert all(a.role == Role.ROLE_AGENT for a in returned.artifacts)
     finally:
         await handler.aclose()
 

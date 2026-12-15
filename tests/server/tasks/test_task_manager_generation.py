@@ -464,6 +464,7 @@ async def test_agent_task_timeline_and_artifact_bounds_are_reset() -> None:
     ]
     assert task.artifacts[0].start_generation == 1
     assert task.artifacts[0].end_generation == 1
+    assert task.artifacts[0].role == Role.ROLE_AGENT
 
 
 @pytest.mark.asyncio
@@ -515,9 +516,13 @@ async def test_artifact_keeps_start_generation_on_append_and_overwrite() -> (
         for e in (created, chunk, overwrite)
     ]
     assert bounds == [(2, 2), (2, 3), (2, 4)]
+    assert [e.artifact.role for e in (created, chunk, overwrite)] == [
+        Role.ROLE_AGENT
+    ] * 3
     assert task is not None
     stored = task.artifacts[0]
     assert (stored.start_generation, stored.end_generation) == (2, 4)
+    assert stored.role == Role.ROLE_AGENT
     assert len(stored.parts) == 1
 
 
@@ -540,6 +545,7 @@ async def test_append_sets_start_generation_of_pre_1_1_artifact() -> None:
     assert task.artifacts[0].start_generation == 6
     assert task.artifacts[0].end_generation == 6
     assert chunk.artifact.start_generation == 6
+    assert task.artifacts[0].role == chunk.artifact.role == Role.ROLE_AGENT
 
 
 @pytest.mark.asyncio
@@ -675,6 +681,7 @@ async def test_untracked_timeline_leaves_timeline_fields_unset() -> None:
     for artifact in (task.artifacts[0], artifact_event.artifact):
         assert (artifact.start_generation, artifact.end_generation) == (0, 0)
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
     assert store.events[0].HasField('timestamp')
     assert store.events[1].HasField('timestamp')
 
@@ -699,6 +706,7 @@ async def test_untracked_generations_zero_artifact_bounds() -> None:
     ):
         assert (artifact.start_generation, artifact.end_generation) == (0, 0)
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio
@@ -729,6 +737,7 @@ def _assert_no_timeline_fields(task: Task) -> None:
     for artifact in task.artifacts:
         assert artifact.start_generation == artifact.end_generation == 0
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio
@@ -855,6 +864,7 @@ async def test_second_task_event_keeps_created_at_timeline_and_starts() -> None:
         (a.artifact_id, a.start_generation, a.end_generation)
         for a in task.artifacts
     ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+    assert [a.role for a in task.artifacts] == [Role.ROLE_AGENT] * 2
 
 
 @pytest.mark.asyncio
@@ -881,6 +891,7 @@ async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
     assert not artifact.artifact.HasField('updated_at')
     assert artifact.artifact.start_generation == 0
     assert artifact.artifact.end_generation == 0
+    assert artifact.artifact.role == Role.ROLE_UNSPECIFIED
     assert artifact.artifact.metadata['k'] == 'v'
     assert artifact.generation == 3
 
@@ -899,6 +910,7 @@ async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
     assert not task.HasField('updated_at')
     assert not task.artifacts[0].HasField('updated_at')
     assert task.artifacts[0].start_generation == 0
+    assert task.artifacts[0].role == Role.ROLE_UNSPECIFIED
     assert task.generation == 3
 
     saved = await tm.save_task_event(status)
@@ -1183,6 +1195,7 @@ async def test_saving_the_cached_task_back_keeps_its_timeline() -> None:
         (a.artifact_id, a.start_generation, a.end_generation)
         for a in task.artifacts
     ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+    assert [a.role for a in task.artifacts] == [Role.ROLE_AGENT] * 2
 
 
 class _SpyVersionedStore(_RecordingVersionedStore):
@@ -1281,6 +1294,9 @@ async def test_task_event_without_stored_task_creates_it() -> None:
         task.artifacts[0].start_generation,
         task.artifacts[0].end_generation,
     ) == (1, 1)
+    assert task.artifacts[0].role == Role.ROLE_AGENT
+    assert store.task is not None
+    assert store.task.artifacts[0].role == Role.ROLE_AGENT
 
 
 class _LearnsFlagsInSaveStore(_RecordingVersionedStore):
@@ -1316,6 +1332,7 @@ class _LearnsFlagsInSaveStore(_RecordingVersionedStore):
             artifact.ClearField('start_generation')
             artifact.ClearField('end_generation')
             artifact.ClearField('updated_at')
+            artifact.ClearField('role')
         return version
 
     async def get(self, task_id, context):
@@ -1503,6 +1520,8 @@ async def test_record_timeline_false_adds_nothing_of_the_timeline() -> None:
             assert not event.HasField('timestamp')
     assert not status.status.HasField('timestamp')
     assert not artifact.artifact.HasField('updated_at')
+    assert artifact.artifact.role == Role.ROLE_UNSPECIFIED
+    assert chunk.artifact.role == Role.ROLE_UNSPECIFIED
     assert artifact.generation == 3
 
 

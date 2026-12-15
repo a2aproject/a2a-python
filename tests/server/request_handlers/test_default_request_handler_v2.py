@@ -6774,7 +6774,12 @@ async def test_forwarded_events_clear_untracked_timeline_fields(
         created_at={'seconds': 1_000},
         timeline=[{'generation': 1}],
         artifacts=[
-            Artifact(artifact_id='a', start_generation=1, end_generation=2)
+            Artifact(
+                artifact_id='a',
+                start_generation=1,
+                end_generation=2,
+                role=Role.ROLE_AGENT,
+            )
         ],
     )
     logged_artifact = TaskArtifactUpdateEvent(
@@ -6786,6 +6791,7 @@ async def test_forwarded_events_clear_untracked_timeline_fields(
             start_generation=1,
             end_generation=3,
             updated_at={'seconds': 2_000},
+            role=Role.ROLE_AGENT,
         ),
     )
 
@@ -6831,6 +6837,8 @@ async def test_forwarded_events_clear_untracked_timeline_fields(
     assert not task.timeline
     assert not task.HasField('created_at')
     assert task.artifacts[0].start_generation == 0
+    assert task.artifacts[0].role == Role.ROLE_UNSPECIFIED
     assert artifact_event.generation == 3
     assert artifact_event.artifact.end_generation == 0
     assert not artifact_event.artifact.HasField('updated_at')
+    assert artifact_event.artifact.role == Role.ROLE_UNSPECIFIED

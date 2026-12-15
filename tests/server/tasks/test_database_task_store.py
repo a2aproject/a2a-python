@@ -616,6 +616,7 @@ async def test_save_and_get_detailed_task(
                 start_generation=1,
                 end_generation=2,
                 updated_at=test_timestamp,
+                role=Role.ROLE_AGENT,
             )
         ],
         history=[
