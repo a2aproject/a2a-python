@@ -116,6 +116,7 @@ __all__ = [
     'ActiveTask',
     'ActiveTaskReleasedError',
     'EventConsumer',
+    'QueuedBehindTurnError',
 ]
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,10 @@ _ATTACHED = object()
 
 class _CancelCloseOutFailedError(Exception):
     """Internal signal that locking cancel close-out failed in the consumer."""
+
+
+class QueuedBehindTurnError(Exception):
+    """Raised by `attach` when its request was queued behind another turn."""
 
 
 class _ClientMessage:
@@ -1155,6 +1160,15 @@ class ActiveTask:
             or not self._request_queue.empty()
         )
 
+    def _enqueue_request_nowait(
+        self, request_context: RequestContext
+    ) -> uuid.UUID:
+        request_id = uuid.uuid4()
+        self._request_queue.put_nowait(
+            (request_context, request_id, contextvars.copy_context())
+        )
+        return request_id
+
     async def enqueue_request(
         self, request_context: RequestContext
     ) -> uuid.UUID:
@@ -1641,6 +1655,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
+        queue_behind_turn: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Subscribes like `subscribe`, attaching before it returns.
 
@@ -1660,6 +1675,8 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
+            queue_behind_turn: Whether to queue `request` without a stream
+                when a turn is running or queued ahead of it.
 
         Returns:
             The event stream, as `subscribe` would yield it. It must be
@@ -1668,6 +1685,8 @@ class ActiveTask:
         Raises:
             ActiveTaskReleasedError: The task was released while idle.
             UnsupportedOperationError: The task is already finished.
+            QueuedBehindTurnError: With `queue_behind_turn`, `request` was
+                queued behind another turn; there is no stream to close.
         """
         subscription = self._subscription(
             request=request,
@@ -1676,6 +1695,7 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
+            queue_behind_turn=queue_behind_turn,
         )
         try:
             await anext(subscription)
@@ -1693,6 +1713,7 @@ class ActiveTask:
         in_use: bool,
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
+        queue_behind_turn: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
@@ -1701,7 +1722,10 @@ class ActiveTask:
         # behind so they cannot wedge dispatch. Request-driving subscriptions
         # must never be silently evicted mid-turn.
         tapped_queue, request_id = await self._attach(
-            request, in_use, evict_on_full=(request is None)
+            request,
+            in_use,
+            evict_on_full=(request is None),
+            queue_behind_turn=queue_behind_turn,
         )
 
         # The tap may still receive events the snapshot already includes.
@@ -1908,8 +1932,14 @@ class ActiveTask:
         in_use: bool,
         *,
         evict_on_full: bool,
+        queue_behind_turn: bool = False,
     ) -> tuple[EventQueueSink, uuid.UUID | None]:
-        """Taps the subscriber queue and queues `request`, if any."""
+        """Taps the subscriber queue and queues `request`, if any.
+
+        Raises:
+            QueuedBehindTurnError: With `queue_behind_turn`, a turn is running or
+                queued ahead of `request`, which was queued without a tap.
+        """
         async with self._lock_ending_use(in_use):
             if self._released:
                 raise ActiveTaskReleasedError(self._task_id)
@@ -1917,6 +1947,21 @@ class ActiveTask:
                 raise UnsupportedOperationError(
                     f'Task {self._task_id} is already completed.'
                 )
+            if (
+                queue_behind_turn
+                and request is not None
+                and self.has_active_turn
+            ):
+                # Decided under `_lock` and queued without awaiting, so no
+                # turn can slip in between.
+                try:
+                    self._enqueue_request_nowait(request)
+                except QueueShutDown:
+                    raise UnsupportedOperationError(
+                        f'Task {self._task_id} is already completed.'
+                    ) from None
+                self._unfinished_turns += 1
+                raise QueuedBehindTurnError
             self._reference_count += 1
             logger.debug(
                 'Subscribe[%s]: Subscribers count: %d',
@@ -1929,8 +1974,13 @@ class ActiveTask:
                     evict_on_full=evict_on_full
                 )
                 if request is not None:
-                    request_id = await self.enqueue_request(request)
+                    # A live-input turn can be queued without `_lock` while
+                    # awaiting `tap()`; re-check and queue without awaiting.
+                    behind = queue_behind_turn and self.has_active_turn
+                    request_id = self._enqueue_request_nowait(request)
                     self._unfinished_turns += 1
+                    if behind:
+                        raise QueuedBehindTurnError
                 else:
                     request_id = None
             except QueueShutDown:

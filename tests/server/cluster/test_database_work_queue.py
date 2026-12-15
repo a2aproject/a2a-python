@@ -832,6 +832,41 @@ async def test_forwarded_return_immediately_returns_when_its_turn_starts(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_forwarded_return_immediately_behind_a_running_turn_returns_at_once(
+    cluster,  # noqa: ANN001
+) -> None:
+    """The follow-up gets the task with its message while the turn ahead of
+    it still runs; its own turn runs afterwards on the owner."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    before = await a.store.get(r1.id, _ctx())
+    request = _send('m3', r1)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+
+    result = await asyncio.wait_for(
+        b.handler.on_message_send(request, _ctx()), 5
+    )
+
+    assert not running.done()
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+    assert result.generation == before.task.generation + 1
+    assert result.history[-1].message_id == 'm3'
+    state['gate'].set()
+    await running
+    await _wait_for(lambda: _turns(state, 3))
+    assert state['turns'][-1] == ('replica-a', 'm3')
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_caller_of_an_item_admitted_by_a_crashed_owner_gets_an_error(
     cluster,  # noqa: ANN001
 ) -> None:
