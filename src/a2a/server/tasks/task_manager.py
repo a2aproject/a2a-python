@@ -468,30 +468,19 @@ class TaskManager:
             self._pending_event = None
         return task
 
-    async def save_initial_artifacts(
-        self,
-    ) -> list[tuple[TaskArtifactUpdateEvent, Task]]:
+    async def save_initial_artifacts(self) -> Task | None:
         """Saves the held client artifact updates, one change each."""
-        saved: list[tuple[TaskArtifactUpdateEvent, Task]] = []
-        updates, self._initial_artifact_updates = (
-            self._initial_artifact_updates,
-            [],
-        )
         task = await self.get_task()
-        if task is None:
-            return saved
-        for update in updates:
+        while task is not None and self._initial_artifact_updates:
             event = TaskArtifactUpdateEvent()
-            event.CopyFrom(update)
+            event.CopyFrom(self._initial_artifact_updates[0])
             event.task_id = task.id
             event.context_id = task.context_id
             event.artifact.ClearField('updated_at')
-            saved_task = await self.save_task_event(
-                event, sender_role=Role.ROLE_USER
-            )
-            if saved_task is not None:
-                saved.append((event, saved_task))
-        return saved
+            task = await self.save_task_event(event, sender_role=Role.ROLE_USER)
+            # Dropped only once saved, so a retried save keeps the rest.
+            self._initial_artifact_updates.pop(0)
+        return task
 
     async def append_client_message(
         self,

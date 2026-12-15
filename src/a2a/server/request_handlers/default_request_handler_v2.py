@@ -1044,6 +1044,14 @@ class DefaultRequestHandlerV2(RequestHandler):
                         f'context {task.context_id} of task {task_id}'
                     )
                 )
+            if any(
+                update.context_id != task.context_id
+                for update in params.artifact_updates
+            ):
+                raise InvalidParamsError(
+                    message=f'Artifact updates must name context '
+                    f'{task.context_id} of task {task_id}'
+                )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
             if params.HasField('message'):
