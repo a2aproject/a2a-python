@@ -6428,6 +6428,12 @@ async def test_client_artifact_updates_on_existing_task() -> None:
             seen.append(
                 (context.message is not None, len(context.artifact_updates))
             )
+            if context.current_task is None:
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).add_artifact([Part(text='agent')], artifact_id='agent-a')
             await super().execute(context, event_queue)
 
     card = create_default_agent_card()
@@ -6456,9 +6462,25 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     stored = await store.get(task.id, context)
     assert stored is not None
     assert [(a.artifact_id, a.role) for a in stored.artifacts] == [
-        ('a1', Role.ROLE_USER)
+        ('agent-a', Role.ROLE_AGENT),
+        ('a1', Role.ROLE_USER),
     ]
     assert seen[-1] == (False, 1)
+    # Collaboration is on by default: the client may update an agent
+    # artifact, which keeps its role.
+    await handler.on_message_send(update('agent-a'), context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert stored.artifacts[0].role == Role.ROLE_AGENT
+    strict = DefaultRequestHandlerV2(
+        agent_executor=_Agent(complete_on_follow_up=False),
+        task_store=store,
+        agent_card=card,
+        allow_artifact_collaboration=False,
+    )
+    with pytest.raises(InvalidParamsError, match='collaboration is disabled'):
+        await strict.on_message_send(update('agent-a'), context)
+    await strict.aclose()
     assert any(
         isinstance(call.args[1], TaskArtifactUpdateEvent)
         for call in push_sender.send_notification.call_args_list
@@ -6509,9 +6531,11 @@ async def test_client_artifact_updates_on_existing_task() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('reply_with_task', [True, False])
 async def test_client_artifact_updates_on_new_task(
     reply_with_task: bool,
+    streaming: bool,
 ) -> None:
     """New-task artifacts are saved after the agent's Task, and dropped for a Message reply."""
 
@@ -6575,7 +6599,14 @@ async def test_client_artifact_updates_on_new_task(
         append=True,
     )
 
-    result = await handler.on_message_send(request, context)
+    if streaming:
+        events = [
+            event
+            async for event in handler.on_message_send_stream(request, context)
+        ]
+        result = events[0]
+    else:
+        result = await handler.on_message_send(request, context)
 
     if not reply_with_task:
         assert isinstance(result, Message)
