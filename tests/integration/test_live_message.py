@@ -580,6 +580,18 @@ async def test_client_artifact_updates_on_a_live_stream() -> None:
         ]
         assert 'ignored' not in await _history(server, task_id)
 
+        # An artifacts-only opening on an existing task: the first snapshot
+        # already has the artifact.
+        waiting = await _waiting_task(server)
+        task_id, context_id = waiting, ''
+        async with await server.client.send_live_message(
+            update(waiting, 'a2')
+        ) as session:
+            first = await Reader(session).until(lambda e: True)
+            await session.close()
+        assert first.task.id == waiting
+        assert [a.artifact_id for a in first.task.artifacts] == ['a2']
+
 
 @pytest.mark.asyncio
 async def test_invalid_requests_are_declined_and_the_stream_stays_open(
