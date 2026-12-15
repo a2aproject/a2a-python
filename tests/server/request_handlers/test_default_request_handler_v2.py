@@ -6678,6 +6678,17 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     )
     with pytest.raises(InvalidParamsError, match='task and context'):
         await handler.on_message_send(mixed, context)
+    follow_up = update('a2', context_id='other')
+    follow_up.message.CopyFrom(
+        Message(
+            message_id='m2',
+            role=Role.ROLE_USER,
+            parts=[Part(text='more')],
+            task_id=task.id,
+        )
+    )
+    with pytest.raises(InvalidParamsError, match='must name context'):
+        await handler.on_message_send(follow_up, context)
     no_task = update('a3', task_id='')
     with pytest.raises(InvalidParamsError):
         await handler.on_message_send(no_task, context)
@@ -6712,7 +6723,7 @@ async def test_client_artifact_updates_on_new_task(
             )
             await TaskUpdater(
                 event_queue, context.task_id, context.context_id
-            ).update_status(TaskState.TASK_STATE_INPUT_REQUIRED)
+            ).complete()
 
         async def cancel(
             self, context: RequestContext, event_queue: EventQueue
@@ -6727,6 +6738,8 @@ async def test_client_artifact_updates_on_new_task(
     )
     context = create_server_call_context()
     request = SendMessageRequest(
+        # The first Task returned must already carry the client artifacts.
+        configuration=SendMessageConfiguration(return_immediately=True),
         message=Message(
             message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
         ),
@@ -6746,13 +6759,16 @@ async def test_client_artifact_updates_on_new_task(
         await handler.aclose()
         return
     assert isinstance(result, Task)
+    assert [a.artifact_id for a in result.artifacts] == ['a1']
+    assert await _wait_for_release(handler, result.id)
     stored = await store.get(result.id, context)
     assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_COMPLETED
     assert stored.timeline[0].generation == 1
     assert stored.timeline[0].HasField('message')
     [artifact] = stored.artifacts
     assert (artifact.artifact_id, artifact.role) == ('a1', Role.ROLE_USER)
-    assert artifact.start_generation >= 2
+    assert artifact.start_generation == 2
     await handler.aclose()
 
 
