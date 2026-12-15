@@ -3020,18 +3020,9 @@ class _GatedTurnsExecutor(AgentExecutor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('live_input', 'expected'),
-    [
-        (
-            False,
-            ['turn_started', 'turn_ended', 'turn_started', 'turn_ended'],
-        ),
-        (True, ['turn_started', 'turn_started', 'turn_ended']),
-    ],
-)
-async def test_turn_running_is_kept_for_a_queued_turn_only_with_live_input(
-    live_input: bool, expected: list[str]
+@pytest.mark.parametrize('live_input', [False, True])
+async def test_turn_running_is_kept_for_a_queued_turn(
+    live_input: bool,
 ) -> None:
     from a2a.server.cluster.work_queue import TaskClaim
     from a2a.server.tasks import InMemoryTaskStore
@@ -3092,7 +3083,7 @@ async def test_turn_running_is_kept_for_a_queued_turn_only_with_live_input(
         executor.release.set()
         await active.aclose()
 
-    assert claim_events == expected
+    assert claim_events == ['turn_started', 'turn_started', 'turn_ended']
 
 
 @pytest.mark.asyncio
