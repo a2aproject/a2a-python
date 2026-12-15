@@ -549,8 +549,10 @@ async def test_client_artifact_updates_on_a_live_stream() -> None:
             task_id, context_id = first.id, first.context_id
             # The opening snapshot already has the opening artifact.
             assert [a.artifact_id for a in first.artifacts] == ['a0']
-            # An update without a task ID applies to the bound task.
-            await session.send(update('', 'a1'))
+            # An update without IDs applies to the bound task.
+            no_ids = update('', 'a1')
+            no_ids.artifact_updates[0].context_id = ''
+            await session.send(no_ids)
             await reader.until(
                 lambda e: (
                     e.HasField('artifact_update')
