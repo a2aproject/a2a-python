@@ -6464,7 +6464,7 @@ async def test_client_artifact_updates_on_existing_task() -> None:
     mixed.artifact_updates.extend(
         update('a2', context_id='other').artifact_updates
     )
-    with pytest.raises(InvalidParamsError, match='task and context'):
+    with pytest.raises(InvalidParamsError, match='must name context'):
         await handler.on_message_send(mixed, context)
     follow_up = update('a2', context_id='other')
     follow_up.message.CopyFrom(
@@ -6537,6 +6537,13 @@ async def test_client_artifact_updates_on_new_task(
             )
         ],
     )
+
+    # A context the server would overwrite is rejected.
+    bad = SendMessageRequest()
+    bad.CopyFrom(request)
+    bad.artifact_updates[0].context_id = 'other'
+    with pytest.raises(InvalidParamsError, match='task and context'):
+        await handler.on_message_send(bad, context)
 
     result = await handler.on_message_send(request, context)
 
