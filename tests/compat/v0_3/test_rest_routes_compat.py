@@ -15,6 +15,7 @@ from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.types.a2a_pb2 import (
     AgentCard,
     DeleteTaskPushNotificationConfigRequest,
+    GetTaskRequest,
     Message as Message10,
     Part as Part10,
     Role as Role10,
@@ -204,6 +205,47 @@ async def test_get_task_v03(
     actual_response = a2a_v0_3_pb2.Task()
     json_format.Parse(response.text, actual_response)
     assert expected_response == actual_response
+
+
+@pytest.mark.anyio
+async def test_compat_rest_client_gets_task_with_subscribe_suffix(
+    client: httpx_lib.AsyncClient, request_handler: MagicMock
+) -> None:
+    task_id = 'order:subscribe'
+    request_handler.on_get_task.return_value = Task10(
+        id=task_id,
+        context_id='ctx',
+        status=TaskStatus10(state=TaskState10.TASK_STATE_COMPLETED),
+    )
+    transport = CompatRestTransport(
+        httpx_client=client, agent_card=AgentCard(), url='http://testapp'
+    )
+
+    task = await transport.get_task(
+        GetTaskRequest(id=task_id, history_length=5)
+    )
+
+    assert task.id == task_id
+    params, _ = request_handler.on_get_task.call_args.args
+    assert params.id == task_id
+    assert params.history_length == 5
+    request_handler.on_subscribe_to_task.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('method', ['GET', 'POST'])
+async def test_v03_literal_subscribe_suffix_streams(
+    client: httpx_lib.AsyncClient, request_handler: MagicMock, method: str
+) -> None:
+    response = await client.request(
+        method, '/v1/tasks/order%3Asubscribe:subscribe'
+    )
+
+    assert response.status_code == 200
+    assert response.headers['content-type'].startswith('text/event-stream')
+    params, _ = request_handler.on_subscribe_to_task.call_args.args
+    assert params.id == 'order:subscribe'
+    request_handler.on_get_task.assert_not_called()
 
 
 @pytest.mark.anyio

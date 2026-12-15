@@ -274,6 +274,67 @@ class TestRestDispatcherEndpoints:
         response = await rest_dispatcher_instance.on_get_task(req)
         assert response.status_code == 404
 
+    @pytest.mark.parametrize(
+        ('encoded_id', 'task_id'),
+        [
+            ('order%3Asubscribe', 'order:subscribe'),
+            ('order%253Aitem%3asubscribe', 'order%3Aitem:subscribe'),
+            ('order%3A%73ubscribe', 'order:subscribe'),
+            ('%3Asubscribe', ':subscribe'),
+        ],
+    )
+    async def test_get_task_with_encoded_subscribe_suffix(
+        self, mock_handler: AsyncMock, encoded_id: str, task_id: str
+    ) -> None:
+        mock_handler.on_get_task.return_value = Task(id=task_id)
+        app = Starlette(
+            routes=create_rest_routes(mock_handler, path_prefix='/api')
+        )
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app),
+            base_url='http://test',
+        ) as client:
+            response = await client.get(
+                f'/tenant/api/tasks/{encoded_id}?historyLength=5',
+                headers={'A2A-Version': '1.0'},
+            )
+
+        assert response.status_code == 200
+        assert response.json()['id'] == task_id
+        params, context = mock_handler.on_get_task.call_args.args
+        assert params.id == task_id
+        assert params.history_length == 5
+        assert context.tenant == 'tenant'
+        mock_handler.on_subscribe_to_task.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('method', 'suffix'),
+        [
+            ('GET', ':subscribe'),
+            ('GET', ':%73ubscribe'),
+            ('POST', ':subscribe'),
+        ],
+    )
+    async def test_literal_subscribe_suffix_streams(
+        self, mock_handler: AsyncMock, method: str, suffix: str
+    ) -> None:
+        app = Starlette(routes=create_rest_routes(mock_handler))
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app),
+            base_url='http://test',
+        ) as client:
+            response = await client.request(
+                method,
+                f'/tasks/order%3Asubscribe{suffix}',
+                headers={'A2A-Version': '1.0'},
+            )
+
+        assert response.status_code == 200
+        assert response.headers['content-type'].startswith('text/event-stream')
+        params, _ = mock_handler.on_subscribe_to_task.call_args.args
+        assert params.id == 'order:subscribe'
+        mock_handler.on_get_task.assert_not_called()
+
     async def test_list_tasks(self, rest_dispatcher_instance, mock_handler):
         req = make_mock_request(method='GET')
         response = await rest_dispatcher_instance.list_tasks(req)

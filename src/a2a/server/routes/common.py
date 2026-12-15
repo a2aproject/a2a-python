@@ -62,6 +62,26 @@ def serialize_list_tasks_response(
     return result
 
 
+def get_task_request_from_subscribe(request: Request) -> 'Request | None':
+    """Recover a GetTask request matched by the decoded :subscribe route."""
+    raw_path = request.scope.get('raw_path')
+    if request.method != 'GET' or not raw_path:
+        return None
+
+    # Only the last colon matters. An encoded colon belongs to the ID,
+    # while a later literal colon starts a real subscription action.
+    if raw_path.lower().rfind(b'%3a') <= raw_path.rfind(b':'):
+        return None
+
+    path_params = {
+        **request.path_params,
+        'id': request.path_params['id'] + ':subscribe',
+    }
+    return Request(
+        {**request.scope, 'path_params': path_params}, receive=request.receive
+    )
+
+
 def create_event_source_response(
     content: Any,
     shutdown_grace_period: float = 0,
