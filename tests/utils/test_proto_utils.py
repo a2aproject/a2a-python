@@ -189,6 +189,23 @@ class TestDictSerialization:
         assert result['list'] == ['hello', 9999999999999999999, '123']
         assert result['nested']['inner_large_string'] == 9999999999999999999
 
+    @pytest.mark.parametrize(
+        'value',
+        [
+            '--1234567890123456',  # int() rejects a doubled sign
+            '\u00b2' * 16,  # superscript two: isdigit() but not int()-able
+            '\u0663' * 16,  # Arabic-Indic three: int() reads it as 3s
+            '0000000000000000042',  # leading zeros would be dropped
+        ],
+    )
+    def test_parse_string_integers_in_dict_keeps_non_canonical_strings(
+        self, value
+    ):
+        """Only strings normalize_large_integers_to_strings writes are parsed."""
+        result = proto_utils.parse_string_integers_in_dict({'key': value})
+
+        assert result == {'key': value}
+
 
 class TestFieldIsRepeatedFallback:
     """Test _field_is_repeated handles both old and new protobuf descriptor APIs."""
