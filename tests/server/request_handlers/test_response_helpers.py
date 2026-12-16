@@ -13,6 +13,7 @@ from a2a.types import (
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
     AgentInterface,
     AgentSkill,
     Task,
@@ -220,6 +221,44 @@ class TestResponseHelpers(unittest.TestCase):
         }
 
         self.assertEqual(result, expected)
+
+    def test_agent_card_to_dict_signed_card_has_no_compat_fields(self) -> None:
+        """A signed card is served exactly as its signature covers it.
+
+        The v0.3 projection is computed after signing, so merging it in
+        would add members no signature covers.
+        """
+        card = AgentCard(
+            name='Signed Agent',
+            description='Signed agent with a 0.3 interface',
+            version='1.0.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://jsonrpc.v10.com',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                ),
+                AgentInterface(
+                    url='http://jsonrpc.v03.com',
+                    protocol_binding='JSONRPC',
+                    protocol_version='0.3',
+                ),
+            ],
+            capabilities=AgentCapabilities(extended_agent_card=True),
+            signatures=[AgentCardSignature(protected='p', signature='s')],
+        )
+
+        result = agent_card_to_dict(card)
+
+        self.assertEqual(result, MessageToDict(card))
+        for compat_field in (
+            'url',
+            'preferredTransport',
+            'protocolVersion',
+            'additionalInterfaces',
+            'supportsAuthenticatedExtendedCard',
+        ):
+            self.assertNotIn(compat_field, result)
 
     def test_build_error_response_with_a2a_error(self) -> None:
         request_id = 'req1'
