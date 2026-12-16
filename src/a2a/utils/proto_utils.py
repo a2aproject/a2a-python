@@ -184,9 +184,16 @@ def parse_string_integers_in_dict(value: Any, max_safe_digits: int = 15) -> Any:
             for item in value
         ]
     if isinstance(value, str):
-        # Handle potential negative numbers.
-        stripped_value = value.lstrip('-')
-        if stripped_value.isdigit() and len(stripped_value) > max_safe_digits:
+        # Only the form normalize_large_integers_to_strings writes: an optional
+        # '-' and ASCII digits without a leading zero. str.isdigit() alone also
+        # accepts '²' and other digits int() rejects or reads differently.
+        digits = value.removeprefix('-')
+        if (
+            len(digits) > max_safe_digits
+            and digits.isascii()
+            and digits.isdigit()
+            and digits[0] != '0'
+        ):
             return int(value)
     return value
 
