@@ -45,6 +45,24 @@ class TestTask(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
+    'token',
+    ['!!!!', '====', 'YQ==!!', 'YQ!!==', 'ab-_', 'a b c d'],
+)
+def test_decode_page_token_rejects_non_base64_characters(token: str) -> None:
+    with pytest.raises(InvalidParamsError, match='not a valid base64'):
+        decode_page_token(token)
+
+
+@pytest.mark.parametrize('cursor', ['a', 'task-1', 'ünïcode-ïd', 'x' * 100])
+def test_decode_page_token_round_trips_encoded_tokens(cursor: str) -> None:
+    assert decode_page_token(encode_page_token(cursor)) == cursor
+
+
+def test_decode_page_token_accepts_unpadded_token() -> None:
+    assert decode_page_token(encode_page_token('a').rstrip('=')) == 'a'
+
+
+@pytest.mark.parametrize(
     'cursor',
     [
         ListTasksCursor(timestamp_ns=1_735_689_600_123_000_001, task_id='t-1'),
