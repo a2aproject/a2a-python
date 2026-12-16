@@ -3,7 +3,6 @@ import json
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 import pytest_asyncio
 
@@ -39,13 +38,21 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
-from a2a.utils.errors import InvalidParamsError, MethodNotFoundError
+from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.errors import (
+    InvalidParamsError,
+    MethodNotFoundError,
+    TaskNotFoundError,
+)
 from starlette.applications import Starlette
+
+
+pytestmark = pytest.mark.httpx2
 
 
 @pytest.fixture
 def mock_httpx_client():
-    client = AsyncMock(spec=httpx.AsyncClient)
+    client = AsyncMock(spec=httpx_lib.AsyncClient)
     client.is_closed = False
     return client
 
@@ -68,7 +75,7 @@ def transport(mock_httpx_client, agent_card):
 async def test_compat_rest_transport_send_message_response_msg_parsing(
     transport,
 ):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.json.return_value = {
         'msg': {'messageId': 'msg-123', 'role': 'agent'}
     }
@@ -92,7 +99,7 @@ async def test_compat_rest_transport_send_message_response_msg_parsing(
 
 @pytest.mark.asyncio
 async def test_compat_rest_transport_send_message_task(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.json.return_value = {'task': {'id': 'task-123'}}
 
     async def mock_send_request(*args, **kwargs):
@@ -296,31 +303,31 @@ async def test_compat_rest_transport_send_message_streaming(transport):
 
 
 def create_405_error():
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 405
     mock_response.json.return_value = {
         'type': 'MethodNotAllowed',
         'message': 'Method Not Allowed',
     }
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com/v1/tasks/task-123:subscribe'
 
-    status_error = httpx.HTTPStatusError(
+    status_error = httpx_lib.HTTPStatusError(
         '405 Method Not Allowed', request=mock_request, response=mock_response
     )
     raise A2AClientError('HTTP Error 405') from status_error
 
 
 def create_500_error():
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
     mock_response.json.return_value = {
         'type': 'InternalError',
         'message': 'Internal Error',
     }
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
 
-    status_error = httpx.HTTPStatusError(
+    status_error = httpx_lib.HTTPStatusError(
         '500 Internal Error', request=mock_request, response=mock_response
     )
     raise A2AClientError('HTTP Error 500') from status_error
@@ -511,17 +518,17 @@ async def test_compat_rest_transport_subscribe_method_override_avoids_retry_post
 
 
 def test_compat_rest_transport_handle_http_error(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 400
     mock_response.json.return_value = {
         'type': 'InvalidParamsError',
         'message': 'Invalid parameters',
     }
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -532,14 +539,14 @@ def test_compat_rest_transport_handle_http_error(transport):
 
 
 def test_compat_rest_transport_handle_http_error_not_found(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 404
     mock_response.json.side_effect = json.JSONDecodeError('msg', 'doc', 0)
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -548,14 +555,14 @@ def test_compat_rest_transport_handle_http_error_not_found(transport):
 
 
 def test_compat_rest_transport_handle_http_error_generic(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
     mock_response.json.side_effect = json.JSONDecodeError('msg', 'doc', 0)
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -613,24 +620,93 @@ async def test_compat_rest_transport_list_task_push_notification_configs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status_code', 'content'),
+    [(200, b'{}'), (204, b''), (200, b'')],
+    ids=['json_object', 'no_content', 'empty_200'],
+)
 async def test_compat_rest_transport_delete_task_push_notification_config(
-    transport,
+    agent_card, status_code, content
 ):
-    mock_execute_request = AsyncMock(return_value={})
-    transport._execute_request = mock_execute_request
+    """v0.3 servers confirm a deletion with `{}`, 204, or a 200 with no body."""
+    requests: list[httpx_lib.Request] = []
 
-    response = await transport.delete_task_push_notification_config(
-        DeleteTaskPushNotificationConfigRequest(
-            task_id='task-123', id='push-123'
+    def handler(request: httpx_lib.Request) -> httpx_lib.Response:
+        requests.append(request)
+        return httpx_lib.Response(status_code, content=content)
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handler)
+    ) as http_client:
+        transport = CompatRestTransport(
+            http_client, agent_card, 'http://example.com'
         )
-    )
+        response = await transport.delete_task_push_notification_config(
+            DeleteTaskPushNotificationConfigRequest(
+                task_id='task-123', id='push-123'
+            )
+        )
 
-    mock_execute_request.assert_awaited_once_with(
-        'DELETE',
-        '/v1/tasks/task-123/pushNotificationConfigs/push-123',
-        context=None,
-    )
     assert response is None
+    assert len(requests) == 1
+    assert requests[0].method == 'DELETE'
+    assert (
+        requests[0].url.raw_path
+        == b'/v1/tasks/task-123/pushNotificationConfigs/push-123'
+    )
+    assert requests[0].headers['a2a-version'] == '0.3'
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_delete_task_push_notification_config_error(
+    agent_card,
+):
+    """An error response still raises the mapped A2A error."""
+    body = {'type': 'TaskNotFoundError', 'message': 'Task not found'}
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(404, json=body)
+        )
+    ) as http_client:
+        transport = CompatRestTransport(
+            http_client, agent_card, 'http://example.com'
+        )
+        with pytest.raises(TaskNotFoundError, match='Task not found'):
+            await transport.delete_task_push_notification_config(
+                DeleteTaskPushNotificationConfigRequest(
+                    task_id='task-123', id='push-123'
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_delete_task_push_notification_config_closed_client(
+    agent_card,
+):
+    """A closed HTTP client raises an A2A error and sends nothing."""
+    requests: list[httpx_lib.Request] = []
+
+    def handler(request: httpx_lib.Request) -> httpx_lib.Response:
+        requests.append(request)
+        return httpx_lib.Response(204)
+
+    http_client = httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handler)
+    )
+    transport = CompatRestTransport(
+        http_client, agent_card, 'http://example.com'
+    )
+    await http_client.aclose()
+
+    with pytest.raises(A2AClientError, match='HTTP client is closed'):
+        await transport.delete_task_push_notification_config(
+            DeleteTaskPushNotificationConfigRequest(
+                task_id='task-123', id='push-123'
+            )
+        )
+
+    assert requests == []
 
 
 @pytest.mark.asyncio
@@ -801,17 +877,17 @@ async def test_compat_rest_transport_get_task_with_history(transport):
 
 
 def test_compat_rest_transport_handle_http_error_invalid_error_type(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
     mock_response.json.return_value = {
         'type': 123,
         'message': 'Invalid parameters',
     }
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -830,14 +906,14 @@ def test_compat_rest_transport_handle_http_error_invalid_error_type(transport):
 def test_compat_rest_transport_handle_http_error_non_object_body(
     transport, status_code, body, expected_error
 ):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = status_code
     mock_response.json.return_value = body
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -845,18 +921,35 @@ def test_compat_rest_transport_handle_http_error_non_object_body(
         transport._handle_http_error(error)
 
 
+def test_compat_rest_transport_handle_http_error_deeply_nested_body(transport):
+    # No fixed depth reaches the recursion limit on every Python version.
+    mock_response = MagicMock(spec=httpx_lib.Response)
+    mock_response.status_code = 500
+    mock_response.json.side_effect = RecursionError('maximum recursion depth')
+
+    mock_request = MagicMock(spec=httpx_lib.Request)
+    mock_request.url = 'http://example.com'
+
+    error = httpx_lib.HTTPStatusError(
+        'Error', request=mock_request, response=mock_response
+    )
+
+    with pytest.raises(A2AClientError, match='HTTP Error 500'):
+        transport._handle_http_error(error)
+
+
 def test_compat_rest_transport_handle_http_error_unknown_error_type(transport):
-    mock_response = MagicMock(spec=httpx.Response)
+    mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
     mock_response.json.return_value = {
         'type': 'SomeUnknownErrorClass',
         'message': 'Unknown',
     }
 
-    mock_request = MagicMock(spec=httpx.Request)
+    mock_request = MagicMock(spec=httpx_lib.Request)
     mock_request.url = 'http://example.com'
 
-    error = httpx.HTTPStatusError(
+    error = httpx_lib.HTTPStatusError(
         'Error', request=mock_request, response=mock_response
     )
 
@@ -898,7 +991,7 @@ async def test_compat_rest_transport_execute_request(
     mock_send_http_request, transport
 ):
     mock_send_http_request.return_value = {'ok': True}
-    mock_request = httpx.Request('POST', 'http://example.com')
+    mock_request = httpx_lib.Request('POST', 'http://example.com')
     transport.httpx_client.build_request.return_value = mock_request
 
     res = await transport._execute_request(
@@ -951,7 +1044,9 @@ class TestCompatRestTransportPathEncoding:
                 request_handler=request_handler, enable_v0_3_compat=True
             )
         )
-        httpx_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app))
+        httpx_client = httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app)
+        )
         transport = CompatRestTransport(
             httpx_client, agent_card, 'http://agent'
         )
@@ -985,3 +1080,27 @@ class TestCompatRestTransportPathEncoding:
         # MethodNotFoundError.
         with pytest.raises(MethodNotFoundError):
             await transport.get_task(GetTaskRequest(id='t1?x'))
+
+    @pytest.mark.asyncio
+    async def test_delete_push_config_does_not_delete_config_named_by_prefix(
+        self, transport: CompatRestTransport
+    ):
+        for config_id in ('alerts', 'alerts#ops'):
+            await transport.create_task_push_notification_config(
+                TaskPushNotificationConfig(
+                    task_id='t1',
+                    id=config_id,
+                    url='https://hooks.example.com/hook',
+                )
+            )
+
+        await transport.delete_task_push_notification_config(
+            DeleteTaskPushNotificationConfigRequest(
+                task_id='t1', id='alerts#ops'
+            )
+        )
+
+        response = await transport.list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(task_id='t1')
+        )
+        assert [config.id for config in response.configs] == ['alerts']

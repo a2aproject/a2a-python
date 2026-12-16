@@ -33,6 +33,7 @@ from a2a.utils.constants import (
 
 if TYPE_CHECKING:
     from a2a.client.interceptors import ClientCallInterceptor
+    from a2a.utils._httpx_compat import AsyncClient
 
 
 try:
@@ -96,7 +97,7 @@ class ClientFactory:
         self._registry: dict[str, TransportProducer] = {}
         self._register_defaults(config.supported_protocol_bindings)
 
-    def _resolve_http_client(self) -> tuple[httpx.AsyncClient, bool]:
+    def _resolve_http_client(self) -> tuple[AsyncClient, bool]:
         """Returns an HTTP client and whether it is shared across clients."""
         if self._config.httpx_client:
             return self._config.httpx_client, True
@@ -369,12 +370,15 @@ class ClientFactory:
                     break
         else:
             for supported_interface in card.supported_interfaces:
-                if supported_interface.protocol_binding in client_set:
-                    transport_protocol = supported_interface.protocol_binding
-                    selected_interface = ClientFactory._find_best_interface(
-                        list(card.supported_interfaces),
-                        protocol_bindings=[transport_protocol],
-                    )
+                protocol_binding = supported_interface.protocol_binding
+                if protocol_binding not in client_set:
+                    continue
+                selected_interface = ClientFactory._find_best_interface(
+                    list(card.supported_interfaces),
+                    protocol_bindings=[protocol_binding],
+                )
+                if selected_interface:
+                    transport_protocol = protocol_binding
                     break
         if not transport_protocol or not selected_interface:
             raise ValueError('no compatible transports found.')
@@ -395,6 +399,7 @@ class ClientFactory:
             self._config,
             transport,
             interceptors or [],
+            interface=selected_interface,
         )
 
 

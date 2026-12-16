@@ -7,7 +7,8 @@ from urllib.parse import quote
 
 import httpx
 
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
+from google.rpc import error_details_pb2
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
@@ -36,8 +37,12 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
+from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError, Request
 from a2a.utils.errors import A2A_REASON_TO_ERROR, MethodNotFoundError
-from a2a.utils.proto_utils import parse_lenient
+from a2a.utils.proto_utils import (
+    bad_request_to_validation_errors,
+    parse_lenient,
+)
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -69,6 +74,24 @@ def _parse_rest_error(
     if not isinstance(details, list):
         return None
 
+    validation_errors = None
+    for detail in details:
+        if (
+            not isinstance(detail, dict)
+            or detail.get('@type')
+            != 'type.googleapis.com/google.rpc.BadRequest'
+        ):
+            continue
+        try:
+            bad_request = ParseDict(
+                {'fieldViolations': detail.get('fieldViolations', [])},
+                error_details_pb2.BadRequest(),
+                ignore_unknown_fields=True,
+            )
+        except ParseError:
+            continue
+        validation_errors = bad_request_to_validation_errors(bad_request)
+
     # The `details` array can contain multiple different error objects.
     # We extract the first `ErrorInfo` object because it contains the
     # specific `reason` code needed to map this back to a Python A2AError.
@@ -85,6 +108,11 @@ def _parse_rest_error(
                     exc = exception_cls(message)
                     if metadata:
                         exc.data = metadata
+                    if validation_errors is not None:
+                        exc.data = {
+                            **(exc.data if isinstance(exc.data, dict) else {}),
+                            'errors': validation_errors,
+                        }
                     return exc
             break
 
@@ -102,7 +130,7 @@ class RestTransport(ClientTransport):
 
     def __init__(
         self,
-        httpx_client: httpx.AsyncClient,
+        httpx_client: AsyncClient,
         agent_card: AgentCard,
         url: str,
         is_shared_httpx: bool = False,
@@ -305,7 +333,7 @@ class RestTransport(ClientTransport):
             f'/pushNotificationConfigs/{_quote_id(request.id)}',
             request.tenant,
         )
-        http_request = self.httpx_client.build_request(
+        http_request: Request = self.httpx_client.build_request(
             'DELETE',
             f'{self.url}{path}',
             params=params,
@@ -370,14 +398,14 @@ class RestTransport(ClientTransport):
         """Returns the full path, prepending the tenant if provided."""
         return f'/{tenant}{base_path}' if tenant else base_path
 
-    def _handle_http_error(self, e: httpx.HTTPStatusError) -> NoReturn:
+    def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
         """Handles HTTP status errors and raises the appropriate A2AError."""
         try:
             error_payload = e.response.json()
             mapped = _parse_rest_error(error_payload, str(e))
             if mapped:
                 raise mapped from e
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
 
         status_code = e.response.status_code
@@ -390,7 +418,10 @@ class RestTransport(ClientTransport):
 
     def _handle_sse_error(self, sse_data: str) -> NoReturn:
         """Handles SSE error events by parsing the REST error payload and raising the appropriate A2AError."""
-        error_payload = json.loads(sse_data)
+        try:
+            error_payload = json.loads(sse_data)
+        except (json.JSONDecodeError, RecursionError) as e:
+            raise A2AClientError(sse_data) from e
         mapped = _parse_rest_error(error_payload, sse_data)
         if mapped:
             raise mapped
@@ -434,7 +465,7 @@ class RestTransport(ClientTransport):
         if isinstance(payload, dict) and 'error' in payload:
             self._handle_sse_error(sse_data)
 
-    async def _send_request(self, request: httpx.Request) -> dict[str, Any]:
+    async def _send_request(self, request: Request) -> dict[str, Any]:
         return await send_http_request(
             self.httpx_client, request, self._handle_http_error
         )

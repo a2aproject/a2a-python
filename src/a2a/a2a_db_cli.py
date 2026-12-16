@@ -135,18 +135,21 @@ def run_migrations() -> None:
     verbose = args.verbose or getattr(args, 'sub_verbose', False)
     sql = args.sql or getattr(args, 'sub_sql', False)
 
-    # Pass custom arguments to the migration context
+    # Pass custom arguments to the migration context. Alembic options go through
+    # ConfigParser interpolation, so a literal '%' has to be written as '%%'.
     if owner:
         cfg.set_main_option(
-            'add_columns_owner_last_updated_default_owner', owner
+            'add_columns_owner_last_updated_default_owner',
+            owner.replace('%', '%%'),
         )
     if db_url:
         os.environ['DATABASE_URL'] = db_url
     if task_table:
-        cfg.set_main_option('tasks_table', task_table)
+        cfg.set_main_option('tasks_table', task_table.replace('%', '%%'))
     if push_notification_configs_table:
         cfg.set_main_option(
-            'push_notification_configs_table', push_notification_configs_table
+            'push_notification_configs_table',
+            push_notification_configs_table.replace('%', '%%'),
         )
     if verbose:
         cfg.set_main_option('verbose', 'true')

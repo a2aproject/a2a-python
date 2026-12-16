@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
 
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from a2a.plugins.base import (
     ClientPlugin,
@@ -18,7 +20,7 @@ from a2a.plugins.types import ClientResponse, ServerResponse
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import Awaitable, Callable
 
     from a2a.plugins.types import (
         ClientRequest,
@@ -95,6 +97,12 @@ def _select(
     ]
 
 
+def _overriding(plugins: list[_P], base: type[_P], hook: str) -> list[_P]:
+    """Returns the plugins that override ``base.hook``."""
+    default = getattr(base, hook)
+    return [p for p in plugins if getattr(type(p), hook) is not default]
+
+
 class SequentialPluginManager(PluginManager):
     """Runs plugins one after another in registration order.
 
@@ -105,6 +113,8 @@ class SequentialPluginManager(PluginManager):
       swallowed.
     - Observer hooks (``on_*``) run in registration order. Their exceptions
       are logged and swallowed.
+    - ``wrap_*_call`` hooks nest: the first registered plugin is the
+      outermost. Their exceptions propagate.
     """
 
     name = 'sequential'
@@ -128,6 +138,13 @@ class SequentialPluginManager(PluginManager):
         )
         self._push: list[PushPlugin] = _select(
             plugins, PushPlugin, 'has_push_hooks'
+        )
+        # Only plugins that override the wrap hooks add a wrapping layer.
+        self._server_wraps = _overriding(
+            self._server, ServerPlugin, 'wrap_server_call'
+        )
+        self._client_wraps = _overriding(
+            self._client, ClientPlugin, 'wrap_client_call'
         )
 
     @property
@@ -162,7 +179,7 @@ class SequentialPluginManager(PluginManager):
         for plugin in self._server:
             try:
                 await plugin.before_handler_run(request)
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 response = ServerResponse(
                     request.method, None, request.context, error=e
                 )
@@ -181,6 +198,15 @@ class SequentialPluginManager(PluginManager):
                 plugin, 'after_handler_run', plugin.after_handler_run(response)
             )
 
+    async def wrap_server_call(  # noqa: D102
+        self,
+        request: ServerRequest,
+        call: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        for plugin in reversed(self._server_wraps):
+            call = functools.partial(plugin.wrap_server_call, request, call)
+        return await call()
+
     # --- client ---
 
     async def before_client_request(self, request: ClientRequest) -> None:  # noqa: D102
@@ -188,7 +214,7 @@ class SequentialPluginManager(PluginManager):
         for plugin in self._client:
             try:
                 await plugin.before_client_request(request)
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 response = ClientResponse(
                     request.method, None, request.context, error=e
                 )
@@ -209,6 +235,15 @@ class SequentialPluginManager(PluginManager):
                 plugin.after_client_request(response),
             )
 
+    async def wrap_client_call(  # noqa: D102
+        self,
+        request: ClientRequest,
+        call: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        for plugin in reversed(self._client_wraps):
+            call = functools.partial(plugin.wrap_client_call, request, call)
+        return await call()
+
     # --- execution ---
 
     async def before_execution(self, request_context: RequestContext) -> None:  # noqa: D102
@@ -216,7 +251,7 @@ class SequentialPluginManager(PluginManager):
         for plugin in self._execution:
             try:
                 await plugin.before_execution(request_context)
-            except Exception as e:
+            except (Exception, asyncio.CancelledError) as e:
                 for done in reversed(ran):
                     await _run_safely(
                         done,

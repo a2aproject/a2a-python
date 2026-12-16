@@ -3,7 +3,6 @@ import json
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 
 from a2a.server.context import ServerCallContext
@@ -25,6 +24,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
     TaskState,
 )
+from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.errors import (
     UnsupportedOperationError,
 )
@@ -80,6 +80,9 @@ def rest_dispatcher_instance(mock_handler):
 
 
 from starlette.datastructures import Headers, QueryParams
+
+
+pytestmark = pytest.mark.httpx2
 
 
 def make_mock_request(
@@ -327,6 +330,27 @@ class TestRestDispatcherEndpoints:
         if artifacts_expected:
             assert task['artifacts'][0]['artifactId'] == 'test-artifact'
 
+    async def test_list_tasks_omits_unset_task_fields(
+        self,
+        rest_dispatcher_instance: RestDispatcher,
+        mock_handler: AsyncMock,
+    ) -> None:
+        mock_handler.on_list_tasks.return_value = ListTasksResponse(
+            tasks=[Task(id='t1', context_id='c1')], page_size=1
+        )
+        req = make_mock_request(
+            method='GET', query_params=QueryParams({'historyLength': '0'})
+        )
+
+        response = await rest_dispatcher_instance.list_tasks(req)
+
+        assert json.loads(response.body) == {
+            'tasks': [{'id': 't1', 'contextId': 'c1'}],
+            'nextPageToken': '',
+            'pageSize': 1,
+            'totalSize': 0,
+        }
+
     @pytest.mark.parametrize(
         'value', ['garbage', '', '0', '1', ' ', ' true ', 'private-query-value']
     )
@@ -334,8 +358,8 @@ class TestRestDispatcherEndpoints:
         self, mock_handler: AsyncMock, value: str
     ) -> None:
         app = Starlette(routes=create_rest_routes(mock_handler))
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app),
             base_url='http://test',
             trust_env=False,
         ) as client:

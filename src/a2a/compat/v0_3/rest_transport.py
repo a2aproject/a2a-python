@@ -16,6 +16,7 @@ from a2a.client.errors import A2AClientError
 from a2a.client.transports.base import ClientTransport
 from a2a.client.transports.http_helpers import (
     get_http_args,
+    handle_http_exceptions,
     send_http_request,
     send_http_stream_request,
 )
@@ -46,6 +47,14 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
+from a2a.utils._httpx_compat import (
+    HTTP_STATUS_ERROR,
+    RESPONSE_NOT_READ,
+    STREAM_CLOSED,
+    AsyncClient,
+    HTTPStatusError,
+    Request,
+)
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, MethodNotFoundError
 from a2a.utils.proto_utils import warn_on_missing_required_fields
@@ -70,7 +79,7 @@ class CompatRestTransport(ClientTransport):
 
     def __init__(
         self,
-        httpx_client: httpx.AsyncClient,
+        httpx_client: AsyncClient,
         agent_card: AgentCard | None,
         url: str,
         subscribe_method_override: str | None = None,
@@ -292,11 +301,19 @@ class CompatRestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> None:
         """Deletes the push notification configuration for a specific task."""
-        await self._execute_request(
+        http_request = self._build_request(
             'DELETE',
-            f'/v1/tasks/{request.task_id}/pushNotificationConfigs/{request.id}',
+            f'/v1/tasks/{_quote_id(request.task_id)}'
+            f'/pushNotificationConfigs/{_quote_id(request.id)}',
             context=context,
         )
+        if self.httpx_client.is_closed:
+            raise A2AClientError('HTTP client is closed')
+        # The body is not read: v0.3 servers confirm the deletion with `{}`,
+        # with 204 No Content, or with a 200 that has no body.
+        with handle_http_exceptions(self._handle_http_error):
+            response = await self.httpx_client.send(http_request)
+            response.raise_for_status()
 
     async def subscribe(
         self,
@@ -322,10 +339,10 @@ class CompatRestTransport(ClientTransport):
             ):
                 yield event
         except A2AClientError as e:
-            # Check for 405 Method Not Allowed in the cause (httpx.HTTPStatusError)
+            # Check for 405 Method Not Allowed in the cause (an HTTP status error)
             cause = e.__cause__
             if (
-                isinstance(cause, httpx.HTTPStatusError)
+                isinstance(cause, HTTP_STATUS_ERROR)
                 and cause.response.status_code == httpx.codes.METHOD_NOT_ALLOWED
             ):
                 if self._subscribe_method_override:
@@ -377,15 +394,20 @@ class CompatRestTransport(ClientTransport):
         except Exception as e:
             raise A2AClientError(f'Failed to close HTTP client: {e}') from e
 
-    def _handle_http_error(self, e: httpx.HTTPStatusError) -> NoReturn:
+    def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
         """Handles HTTP status errors and raises the appropriate A2AError."""
         try:
-            with contextlib.suppress(httpx.StreamClosed):
+            with contextlib.suppress(*STREAM_CLOSED):
                 e.response.read()
 
             try:
                 error_data = e.response.json()
-            except (json.JSONDecodeError, ValueError, httpx.ResponseNotRead):
+            except (
+                json.JSONDecodeError,
+                ValueError,
+                RecursionError,
+                *RESPONSE_NOT_READ,
+            ):
                 error_data = {}
             if not isinstance(error_data, dict):
                 error_data = {}
@@ -437,9 +459,31 @@ class CompatRestTransport(ClientTransport):
                 )
             )
 
-    async def _send_request(self, request: httpx.Request) -> dict[str, Any]:
+    async def _send_request(self, request: Request) -> dict[str, Any]:
         return await send_http_request(
             self.httpx_client, request, self._handle_http_error
+        )
+
+    def _build_request(
+        self,
+        method: str,
+        path: str,
+        context: ClientCallContext | None = None,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> Request:
+        http_kwargs = get_http_args(context)
+        http_kwargs.setdefault('headers', {})
+        http_kwargs['headers'][VERSION_HEADER.lower()] = PROTOCOL_VERSION_0_3
+        add_legacy_extension_header(http_kwargs['headers'])
+
+        return self.httpx_client.build_request(
+            method,
+            f'{self.url}{path}',
+            json=json,
+            params=params,
+            **http_kwargs,
         )
 
     async def _execute_request(
@@ -451,16 +495,7 @@ class CompatRestTransport(ClientTransport):
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        http_kwargs = get_http_args(context)
-        http_kwargs.setdefault('headers', {})
-        http_kwargs['headers'][VERSION_HEADER.lower()] = PROTOCOL_VERSION_0_3
-        add_legacy_extension_header(http_kwargs['headers'])
-
-        request = self.httpx_client.build_request(
-            method,
-            f'{self.url}{path}',
-            json=json,
-            params=params,
-            **http_kwargs,
+        request = self._build_request(
+            method, path, context, json=json, params=params
         )
         return await self._send_request(request)

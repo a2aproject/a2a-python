@@ -1,7 +1,9 @@
+import asyncio
+
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 
 from a2a import plugins
@@ -35,6 +37,10 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils._httpx_compat import httpx_lib
+
+
+pytestmark = pytest.mark.httpx2
 
 
 class Recorder(plugins.ClientPlugin):
@@ -44,6 +50,9 @@ class Recorder(plugins.ClientPlugin):
     def hooks(self, name: str) -> list[Any]:
         return [arg for hook, arg in self.calls if hook == name]
 
+    def names(self) -> list[str]:
+        return [hook for hook, _ in self.calls]
+
     async def before_client_request(self, request: ClientRequest) -> None:
         params = dict(request.context.service_parameters or {})
         params['x-trace'] = 'abc'
@@ -52,6 +61,15 @@ class Recorder(plugins.ClientPlugin):
 
     async def after_client_request(self, response: ClientResponse) -> None:
         self.calls.append(('after_client_request', response))
+
+    async def wrap_client_call(
+        self, request: ClientRequest, call: Callable[[], Awaitable[Any]]
+    ) -> Any:
+        self.calls.append(('wrap_enter', request))
+        try:
+            return await call()
+        finally:
+            self.calls.append(('wrap_exit', request))
 
 
 def card(streaming: bool = True) -> AgentCard:
@@ -96,6 +114,18 @@ def status_event(state: TaskState) -> StreamResponse:
     )
 
 
+def wrapping(label: str, log: list[str]) -> plugins.ClientPlugin:
+    class Wrapping(plugins.ClientPlugin):
+        async def wrap_client_call(self, request, call):
+            log.append(f'{label}-enter')
+            try:
+                return await call()
+            finally:
+                log.append(f'{label}-exit')
+
+    return Wrapping()
+
+
 @pytest.fixture(autouse=True)
 def restore_global():
     previous = plugins.get_global()
@@ -117,6 +147,7 @@ async def test_unary_call_runs_hooks():
     (request,) = recorder.hooks('before_client_request')
     assert request.method == 'get_task'
     assert request.agent_card.name == 'Remote'
+    assert request.interface is None
     (response,) = recorder.hooks('after_client_request')
     assert response.payload is result
     assert response.is_final
@@ -124,6 +155,13 @@ async def test_unary_call_runs_hooks():
     # The header added by the plugin reaches the transport.
     sent_context = transport.get_task.call_args.kwargs['context']
     assert sent_context.service_parameters['x-trace'] == 'abc'
+    # One wrap around the call, inside the before and after hooks.
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
 
 
 @pytest.mark.asyncio
@@ -162,10 +200,10 @@ async def test_streaming_reports_events_and_final_call():
 
     transport.send_message_streaming = stream
 
-    events = [
-        e
-        async for e in client(recorder, transport).send_message(send_request())
-    ]
+    events = []
+    async for e in client(recorder, transport).send_message(send_request()):
+        events.append(e)
+        recorder.calls.append(('consumer', None))
 
     assert events == streamed
     (request,) = recorder.hooks('before_client_request')
@@ -176,6 +214,20 @@ async def test_streaming_reports_events_and_final_call():
     assert responses[-1].is_final
     assert responses[-1].payload is None
     assert responses[-1].error is None
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+        'consumer',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+        'consumer',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
 
 
 @pytest.mark.asyncio
@@ -192,33 +244,101 @@ async def test_stream_stopped_early_gets_final_call():
     await anext(events)
     await events.aclose()
 
-    assert recorder.hooks('after_client_request')[-1].is_final
+    final = recorder.hooks('after_client_request')[-1]
+    assert final.is_final
+    assert final.error is None
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+        'after_client_request',
+    ]
 
 
+@pytest.mark.parametrize(
+    'error_type', [ConnectionError, asyncio.CancelledError]
+)
 @pytest.mark.asyncio
-async def test_transport_errors_reach_after_client_request():
+async def test_transport_errors_reach_after_client_request(
+    error_type: type[BaseException],
+) -> None:
     recorder = Recorder()
     transport = AsyncMock(spec=ClientTransport)
-    transport.get_task.side_effect = ConnectionError('down')
+    error = error_type('down')
+    transport.get_task.side_effect = error
 
-    with pytest.raises(ConnectionError):
+    with pytest.raises(error_type) as raised:
         await client(recorder, transport).get_task(GetTaskRequest(id='t-1'))
 
+    (request,) = recorder.hooks('before_client_request')
     (response,) = recorder.hooks('after_client_request')
-    assert isinstance(response.error, ConnectionError)
+    assert raised.value is error
+    assert response.error is error
+    assert response.method == 'get_task'
+    assert response.is_final
+    assert response.payload is None
+    assert response.context is request.context
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
 
-    async def failing(request, *, context=None):
-        yield status_event(TaskState.TASK_STATE_WORKING)
-        raise ConnectionError('dropped')
 
-    transport.send_message_streaming = failing
-    recorder.calls.clear()
-    with pytest.raises(ConnectionError):
-        async for _ in client(recorder, transport).send_message(send_request()):
-            pass
-    assert isinstance(
-        recorder.hooks('after_client_request')[-1].error, ConnectionError
+@pytest.mark.parametrize(
+    'error_type', [ConnectionError, asyncio.CancelledError]
+)
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+@pytest.mark.asyncio
+async def test_stream_transport_errors_reach_after_client_request(
+    method: str, error_type: type[BaseException]
+) -> None:
+    recorder = Recorder()
+    transport = AsyncMock(spec=ClientTransport)
+    event = status_event(TaskState.TASK_STATE_WORKING)
+    error = error_type('dropped')
+
+    async def stream(
+        request: SendMessageRequest | SubscribeToTaskRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> AsyncIterator[StreamResponse]:
+        yield event
+        raise error
+
+    setattr(transport, method, stream)
+    a2a_client = client(recorder, transport)
+    events = (
+        a2a_client.subscribe(SubscribeToTaskRequest(id='t-1'))
+        if method == 'subscribe'
+        else a2a_client.send_message(send_request())
     )
+    assert await anext(events) is event
+    with pytest.raises(error_type) as raised:
+        await anext(events)
+
+    (request,) = recorder.hooks('before_client_request')
+    first, final = recorder.hooks('after_client_request')
+    assert raised.value is error
+    assert first.payload is event
+    assert first.is_stream_event
+    assert not first.is_final
+    assert final.is_final
+    assert final.method == method
+    assert final.payload is None
+    assert final.context is request.context
+    assert final.error is error
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
 
 
 @pytest.mark.asyncio
@@ -312,9 +432,9 @@ def test_factory_clients_use_the_global_manager():
     manager = plugins.sequential(Recorder())
     plugins.set_global(manager)
 
-    c = ClientFactory(ClientConfig(httpx_client=httpx.AsyncClient())).create(
-        card()
-    )
+    c = ClientFactory(
+        ClientConfig(httpx_client=httpx_lib.AsyncClient())
+    ).create(card())
 
     assert isinstance(c, BaseClient)
     assert c._plugins is manager
@@ -385,4 +505,74 @@ async def test_subscribe_reports_method_name():
     assert recorder.hooks('before_client_request')[0].method == 'subscribe'
     assert all(
         r.method == 'subscribe' for r in recorder.hooks('after_client_request')
+    )
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.asyncio
+async def test_wraps_nest_in_registration_order(streaming):
+    """Wraps nest in registration order; one without the hook adds no layer."""
+    log: list[str] = []
+    transport = AsyncMock(spec=ClientTransport)
+    transport.get_task.return_value = Task(id='t-1')
+
+    async def stream(request, *, context=None):
+        yield status_event(TaskState.TASK_STATE_WORKING)
+
+    transport.send_message_streaming = stream
+    c = BaseClient(
+        card(),
+        ClientConfig(streaming=True),
+        transport,
+        [],
+        plugins=plugins.sequential(
+            wrapping('a', log),
+            # A plugin that does not override the hook adds no layer.
+            plugins.ClientPlugin(),
+            wrapping('b', log),
+        ),
+    )
+
+    if streaming:
+        async for _ in c.send_message(send_request()):
+            pass
+    else:
+        await c.get_task(GetTaskRequest(id='t-1'))
+
+    step = ['a-enter', 'b-enter', 'b-exit', 'a-exit']
+    assert log[: len(step)] == step
+    # A one-event stream is two steps: the event and the end of the stream.
+    assert len(log) == len(step) * (2 if streaming else 1)
+
+
+@pytest.mark.asyncio
+async def test_error_raised_inside_the_wrap_reaches_the_caller():
+    """A plugin raising in its wrap skips the transport and fails the call."""
+
+    class Boom(plugins.ClientPlugin):
+        async def wrap_client_call(self, request, call):
+            raise RuntimeError('plugin bug')
+
+    recorder = Recorder()
+    transport = AsyncMock(spec=ClientTransport)
+    c = BaseClient(
+        card(),
+        ClientConfig(),
+        transport,
+        [],
+        plugins=plugins.sequential(recorder, Boom()),
+    )
+
+    with pytest.raises(RuntimeError):
+        await c.get_task(GetTaskRequest(id='t-1'))
+
+    transport.get_task.assert_not_called()
+    assert recorder.names() == [
+        'before_client_request',
+        'wrap_enter',
+        'wrap_exit',
+        'after_client_request',
+    ]
+    assert isinstance(
+        recorder.hooks('after_client_request')[-1].error, RuntimeError
     )

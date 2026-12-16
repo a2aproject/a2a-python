@@ -8,7 +8,6 @@ import warnings
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 
 from a2a.auth.user import UnauthenticatedUser, User
@@ -41,6 +40,7 @@ from a2a.server.tasks.base_push_notification_sender import (
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.types import (
     ContentTypeNotSupportedError,
+    ExtensionSupportRequiredError,
     InternalError,
     InvalidAgentResponseError,
     InvalidParamsError,
@@ -51,11 +51,14 @@ from a2a.types import (
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
+    AgentExtension,
     AgentInterface,
     AgentSkill,
     Artifact,
     CancelTaskRequest,
     DeleteTaskPushNotificationConfigRequest,
+    GetExtendedAgentCardRequest,
     GetTaskPushNotificationConfigRequest,
     GetTaskRequest,
     ListTaskPushNotificationConfigsRequest,
@@ -73,7 +76,12 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import A2AError
+
+
+pytestmark = pytest.mark.httpx2
 
 
 def create_default_agent_card():
@@ -1323,6 +1331,183 @@ async def test_on_message_send_stream_rejects_undeclared_media_type():
             create_server_call_context(),
         ):
             pass
+
+
+REQUIRED_EXTENSION = 'https://example.com/ext/required/v1'
+
+
+def create_required_extension_handler(*, validate_required_extensions: bool):
+    """A handler whose card marks one extension as required."""
+    return DefaultRequestHandlerV2(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='test_agent',
+            version='1.0',
+            capabilities=AgentCapabilities(
+                streaming=True,
+                push_notifications=True,
+                extended_agent_card=True,
+                extensions=[
+                    AgentExtension(uri=REQUIRED_EXTENSION, required=True)
+                ],
+            ),
+        ),
+        validate_required_extensions=validate_required_extensions,
+    )
+
+
+def create_hello_request():
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_hello',
+            parts=[Part(text='hello')],
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_rejects_missing_required_extension():
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+
+    with pytest.raises(ExtensionSupportRequiredError):
+        await handler.on_message_send(
+            create_hello_request(), create_server_call_context()
+        )
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_accepts_requested_required_extension():
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+    context = ServerCallContext(
+        user=UnauthenticatedUser(),
+        requested_extensions={REQUIRED_EXTENSION},
+    )
+
+    result = await handler.on_message_send(create_hello_request(), context)
+
+    assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_skips_required_extensions_by_default():
+    """The check is opt-in, so an unflagged handler keeps accepting it."""
+    handler = create_required_extension_handler(
+        validate_required_extensions=False
+    )
+
+    result = await handler.on_message_send(
+        create_hello_request(), create_server_call_context()
+    )
+
+    assert result is not None
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_rejects_missing_required_extension():
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+
+    with pytest.raises(ExtensionSupportRequiredError):
+        async for _ in handler.on_message_send_stream(
+            create_hello_request(), create_server_call_context()
+        ):
+            pass
+
+
+# Every other method, so a required extension guards the whole agent and not
+# only new messages (spec section 3.3.4).
+OTHER_METHOD_CALLS = [
+    ('on_get_task', GetTaskRequest(id='missing')),
+    ('on_list_tasks', ListTasksRequest()),
+    ('on_cancel_task', CancelTaskRequest(id='missing')),
+    (
+        'on_create_task_push_notification_config',
+        TaskPushNotificationConfig(task_id='missing', url='https://e.com/h'),
+    ),
+    (
+        'on_get_task_push_notification_config',
+        GetTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_subscribe_to_task', SubscribeToTaskRequest(id='missing')),
+    (
+        'on_list_task_push_notification_configs',
+        ListTaskPushNotificationConfigsRequest(task_id='missing'),
+    ),
+    (
+        'on_delete_task_push_notification_config',
+        DeleteTaskPushNotificationConfigRequest(task_id='missing', id='c'),
+    ),
+    ('on_get_extended_agent_card', GetExtendedAgentCardRequest()),
+]
+
+
+async def is_rejected_for_extensions(handler, method, params, context):
+    """Calls one handler method and reports whether the extension check fired.
+
+    Any other A2A error (TaskNotFoundError, an unsupported push store) is the
+    method's own outcome; anything else fails the test.
+    """
+    try:
+        result = getattr(handler, method)(params, context)
+        if hasattr(result, '__aiter__'):
+            async for _ in result:
+                pass
+        else:
+            await result
+    except ExtensionSupportRequiredError:
+        return True
+    except A2AError:
+        return False
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_reject_missing_required_extension(method, params):
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+
+    assert await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_pass_requested_required_extension(method, params):
+    handler = create_required_extension_handler(
+        validate_required_extensions=True
+    )
+    context = ServerCallContext(
+        user=UnauthenticatedUser(),
+        requested_extensions={REQUIRED_EXTENSION},
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, context
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('method', 'params'), OTHER_METHOD_CALLS)
+async def test_other_methods_skip_required_extensions_by_default(
+    method, params
+):
+    handler = create_required_extension_handler(
+        validate_required_extensions=False
+    )
+
+    assert not await is_rejected_for_extensions(
+        handler, method, params, create_server_call_context()
+    )
 
 
 @pytest.mark.asyncio
@@ -3243,7 +3428,7 @@ async def test_push_config_store_failure_does_not_fail_task():
         task_store=task_store,
         push_config_store=FlakyPushConfigStore(),
         push_sender=BasePushNotificationSender(
-            httpx_client=AsyncMock(spec=httpx.AsyncClient),
+            httpx_client=AsyncMock(spec=httpx_lib.AsyncClient),
             config_store=FlakyPushConfigStore(),
         ),
         agent_card=create_default_agent_card(),
@@ -3708,3 +3893,59 @@ async def test_on_message_send_raises_when_agent_produces_no_events():
         await request_handler.on_message_send(
             params, create_server_call_context()
         )
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_raises_when_agent_produces_no_events():
+    """A silent executor must not end the stream without any event."""
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=SilentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_silent_stream',
+            parts=[Part(text='Hi')],
+        ),
+        configuration=SendMessageConfiguration(
+            accepted_output_modes=['text/plain']
+        ),
+    )
+
+    with pytest.raises(InvalidAgentResponseError, match='no events'):
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
+    """In-place edits by the modifier must not accumulate on the stored card."""
+    agent_card = create_default_agent_card()
+    agent_card.capabilities.extended_agent_card = True
+    stored = AgentCard(name='Extended Agent')
+
+    async def modifier(
+        card: AgentCard, context: ServerCallContext
+    ) -> AgentCard:
+        card.signatures.append(AgentCardSignature(protected='p', signature='s'))
+        return card
+
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=AsyncMock(spec=TaskStore),
+        agent_card=agent_card,
+        extended_agent_card=stored,
+        extended_card_modifier=modifier,
+    )
+
+    for _ in range(2):
+        result = await request_handler.on_get_extended_agent_card(
+            GetExtendedAgentCardRequest(), create_server_call_context()
+        )
+        assert len(result.signatures) == 1
+
+    assert len(stored.signatures) == 0
