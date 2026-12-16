@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 try:
+    from opentelemetry import context as otel_context
     from opentelemetry import trace
     from opentelemetry.propagate import extract, inject
     from opentelemetry.trace import SpanKind, StatusCode
@@ -104,6 +105,7 @@ class _CallState:
 
     span: Span
     is_owned: bool = True
+    parent_context: Context | None = None
     task_id: _UniqueValue = field(default_factory=_UniqueValue)
     context_id: _UniqueValue = field(default_factory=_UniqueValue)
     task_state: _UniqueValue = field(default_factory=_UniqueValue)
@@ -245,12 +247,12 @@ class OpenTelemetryPlugin(CompletePlugin):
             if transport == 'http':
                 current.update_name(method)
         else:  # Standalone (creating new span)
+            parent_context = _parent_context(request)
             state = _CallState(
                 self._tracer.start_span(
-                    method,
-                    kind=SpanKind.SERVER,
-                    context=_parent_context(request),
-                )
+                    method, kind=SpanKind.SERVER, context=parent_context
+                ),
+                parent_context=parent_context,
             )
         request.context.state[_SPAN_KEY] = state
 
@@ -260,12 +262,22 @@ class OpenTelemetryPlugin(CompletePlugin):
     async def wrap_server_call(
         self, request: ServerRequest, call: Callable[[], Awaitable[Any]]
     ) -> Any:
-        """Runs the handler with the plugin's own span current."""
+        """Runs the handler with the caller's context and own span current."""
         state = request.context.state.get(_SPAN_KEY)
         if state is None or not state.is_owned:
             return await call()
-        with _current(state.span):
-            return await call()
+        # The span only carries the trace; baggage needs the context attached.
+        token = (
+            otel_context.attach(state.parent_context)
+            if state.parent_context is not None
+            else None
+        )
+        try:
+            with _current(state.span):
+                return await call()
+        finally:
+            if token is not None:
+                otel_context.detach(token)
 
     async def after_handler_run(self, response: ServerResponse) -> None:
         """Records what the handler returned, and ends the span when final."""
@@ -312,18 +324,20 @@ def _transport_kind(span: Span) -> str | None:
 
 
 def _parent_context(request: ServerRequest) -> Context | None:
-    """Returns the caller's trace context, read from the incoming request.
+    """Returns the current context plus the caller's trace and baggage.
 
     Returns None when a span is already current, so the new span nests under
-    it, or when the request carries no trace context.
+    it, or when the request has no headers or metadata to read.
     """
     if trace.get_current_span().get_span_context().is_valid:
         return None
     state = request.context.state
+    # Without a base, extract() starts empty and drops what the app attached.
+    base = otel_context.get_current()
     if headers := state.get('headers'):
-        return extract(headers)
+        return extract(headers, base)
     if grpc_context := state.get('grpc_context'):
-        return extract(_grpc_carrier(grpc_context.invocation_metadata()))
+        return extract(_grpc_carrier(grpc_context.invocation_metadata()), base)
     return None
 
 
