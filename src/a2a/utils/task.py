@@ -4,10 +4,11 @@ import binascii
 import json
 
 from base64 import b64decode, b64encode, urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from a2a.types.a2a_pb2 import Task
+from a2a.types.a2a_pb2 import Task, TaskPushNotificationConfig
 from a2a.utils.constants import MAX_LIST_TASKS_PAGE_SIZE
 from a2a.utils.errors import InvalidParamsError
 
@@ -121,6 +122,47 @@ def decode_page_token(page_token: str) -> str:
             'Token is not a valid base64-encoded cursor.'
         ) from e
     return decoded
+
+
+def paginate_push_notification_configs(
+    configs: Sequence[TaskPushNotificationConfig],
+    page_size: int,
+    page_token: str,
+) -> tuple[list[TaskPushNotificationConfig], str]:
+    """Applies `page_size` and `page_token` to the push configs of a task.
+
+    With neither set, the configs are returned as they are. Otherwise they are
+    ordered by `id` and the page starts strictly after the config whose `id`
+    the token carries, so a token stays valid when that config is deleted. A
+    token without a `page_size` returns every config after that position.
+
+    Args:
+        configs: All push configs of the task.
+        page_size: Maximum number of configs to return, or 0 for no limit.
+        page_token: Token from a previous page, or an empty string.
+
+    Returns:
+        The page of configs and the token for the next page, which is empty
+        when no configs remain.
+
+    Raises:
+        InvalidParamsError: If `page_size` is out of range or `page_token`
+            cannot be decoded.
+    """
+    if page_size:
+        validate_page_size(page_size)
+    if not page_size and not page_token:
+        return list(configs), ''
+
+    remaining = sorted(configs, key=lambda config: config.id)
+    if page_token:
+        cursor = decode_page_token(page_token)
+        remaining = [config for config in remaining if config.id > cursor]
+    if not page_size or len(remaining) <= page_size:
+        return remaining, ''
+
+    page = remaining[:page_size]
+    return page, encode_page_token(page[-1].id)
 
 
 @dataclass(frozen=True)

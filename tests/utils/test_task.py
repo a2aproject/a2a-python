@@ -12,6 +12,7 @@ from a2a.types.a2a_pb2 import (
     Part,
     Role,
     SendMessageConfiguration,
+    TaskPushNotificationConfig,
     TaskState,
 )
 from a2a.utils.errors import InvalidParamsError
@@ -22,6 +23,7 @@ from a2a.utils.task import (
     decode_page_token,
     encode_list_tasks_cursor,
     encode_page_token,
+    paginate_push_notification_configs,
 )
 
 
@@ -150,6 +152,95 @@ class TestApplyHistoryLength(unittest.TestCase):
             self.task, SendMessageConfiguration(history_length=0)
         )
         self.assertEqual(len(result.history), 0)
+
+
+def _configs(*ids: str) -> list[TaskPushNotificationConfig]:
+    return [
+        TaskPushNotificationConfig(task_id='t', id=i, url='http://x')
+        for i in ids
+    ]
+
+
+def _ids(configs: list[TaskPushNotificationConfig]) -> list[str]:
+    return [c.id for c in configs]
+
+
+def test_paginate_push_configs_without_paging_returns_everything() -> None:
+    page, next_token = paginate_push_notification_configs(
+        _configs('b', 'a', 'c'), page_size=0, page_token=''
+    )
+
+    assert _ids(page) == ['b', 'a', 'c']
+    assert next_token == ''
+
+
+def test_paginate_push_configs_walks_all_pages_in_id_order() -> None:
+    configs = _configs('e', 'b', 'd', 'a', 'c')
+    seen: list[str] = []
+    token = ''
+
+    for expected_size in (2, 2, 1):
+        page, token = paginate_push_notification_configs(
+            configs, page_size=2, page_token=token
+        )
+        assert len(page) == expected_size
+        seen.extend(_ids(page))
+
+    assert seen == ['a', 'b', 'c', 'd', 'e']
+    assert token == ''
+
+
+def test_paginate_push_configs_exact_multiple_has_no_empty_last_page() -> None:
+    configs = _configs('a', 'b', 'c', 'd')
+
+    page, token = paginate_push_notification_configs(configs, 2, '')
+    assert _ids(page) == ['a', 'b']
+    assert token != ''
+
+    page, token = paginate_push_notification_configs(configs, 2, token)
+    assert _ids(page) == ['c', 'd']
+    assert token == ''
+
+
+def test_paginate_push_configs_token_survives_deleting_its_config() -> None:
+    _, token = paginate_push_notification_configs(
+        _configs('a', 'b', 'c'), page_size=2, page_token=''
+    )
+
+    page, next_token = paginate_push_notification_configs(
+        _configs('a', 'c'), page_size=2, page_token=token
+    )
+
+    assert _ids(page) == ['c']
+    assert next_token == ''
+
+
+def test_paginate_push_configs_token_without_page_size_returns_rest() -> None:
+    token = encode_page_token('b')
+
+    page, next_token = paginate_push_notification_configs(
+        _configs('a', 'b', 'c', 'd'), page_size=0, page_token=token
+    )
+
+    assert _ids(page) == ['c', 'd']
+    assert next_token == ''
+
+
+def test_paginate_push_configs_rejects_an_undecodable_token() -> None:
+    with pytest.raises(InvalidParamsError):
+        paginate_push_notification_configs(
+            _configs('a'), page_size=1, page_token='!!not-base64!!'
+        )
+
+
+@pytest.mark.parametrize('page_size', [-1, 101])
+def test_paginate_push_configs_rejects_page_size_out_of_range(
+    page_size: int,
+) -> None:
+    with pytest.raises(InvalidParamsError):
+        paginate_push_notification_configs(
+            _configs('a'), page_size=page_size, page_token=''
+        )
 
 
 if __name__ == '__main__':

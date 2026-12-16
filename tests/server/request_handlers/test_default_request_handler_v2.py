@@ -3930,3 +3930,95 @@ async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
         assert len(result.signatures) == 1
 
     assert len(stored.signatures) == 0
+
+
+@pytest.mark.asyncio
+async def test_list_task_push_notification_configs_honors_paging() -> None:
+    """page_size caps the page and next_page_token continues the listing."""
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = create_sample_task(task_id='task_1')
+    push_store = InMemoryPushNotificationConfigStore()
+    context = create_server_call_context()
+    for config_id in ('c3', 'c1', 'c5', 'c2', 'c4'):
+        await push_store.set_info(
+            'task_1',
+            TaskPushNotificationConfig(
+                task_id='task_1', id=config_id, url='http://example.com'
+            ),
+            context,
+        )
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=MockAgentExecutor(),
+        task_store=mock_task_store,
+        push_config_store=push_store,
+        agent_card=create_default_agent_card(),
+    )
+
+    seen: list[str] = []
+    token = ''
+    for expected_size in (2, 2, 1):
+        result = await request_handler.on_list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(
+                task_id='task_1', page_size=2, page_token=token
+            ),
+            context,
+        )
+        assert len(result.configs) == expected_size
+        seen.extend(c.id for c in result.configs)
+        token = result.next_page_token
+
+    assert seen == ['c1', 'c2', 'c3', 'c4', 'c5']
+    assert token == ''
+
+
+@pytest.mark.asyncio
+async def test_list_task_push_notification_configs_rejects_bad_paging() -> None:
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = create_sample_task(task_id='task_1')
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=MockAgentExecutor(),
+        task_store=mock_task_store,
+        push_config_store=InMemoryPushNotificationConfigStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    with pytest.raises(InvalidParamsError, match='not a valid'):
+        await request_handler.on_list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(
+                task_id='task_1', page_size=2, page_token='!!not-base64!!'
+            ),
+            context,
+        )
+    with pytest.raises(InvalidParamsError, match='maximum page size'):
+        await request_handler.on_list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(
+                task_id='task_1', page_size=101
+            ),
+            context,
+        )
+
+
+@pytest.mark.asyncio
+async def test_list_task_push_notification_configs_store_returning_none() -> (
+    None
+):
+    """A store that has nothing for the task may return None, not a list."""
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = create_sample_task(task_id='task_1')
+    push_store = AsyncMock(spec=InMemoryPushNotificationConfigStore)
+    push_store.get_info.return_value = None
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=MockAgentExecutor(),
+        task_store=mock_task_store,
+        push_config_store=push_store,
+        agent_card=create_default_agent_card(),
+    )
+
+    result = await request_handler.on_list_task_push_notification_configs(
+        ListTaskPushNotificationConfigsRequest(task_id='task_1', page_size=2),
+        create_server_call_context(),
+    )
+
+    assert list(result.configs) == []
+    assert result.next_page_token == ''
