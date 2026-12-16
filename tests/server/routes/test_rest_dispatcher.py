@@ -391,8 +391,8 @@ class TestRestDispatcherEndpoints:
         self, mock_handler: AsyncMock, value: str
     ) -> None:
         app = Starlette(routes=create_rest_routes(mock_handler))
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app),
             base_url='http://test',
             trust_env=False,
         ) as client:
@@ -419,8 +419,8 @@ class TestRestDispatcherEndpoints:
         self, mock_handler: AsyncMock
     ) -> None:
         app = Starlette(routes=create_rest_routes(mock_handler))
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
+        async with httpx_lib.AsyncClient(
+            transport=httpx_lib.ASGITransport(app=app),
             base_url='http://test',
             trust_env=False,
         ) as client:
