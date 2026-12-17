@@ -76,10 +76,9 @@ from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
-    apply_history_length,
+    apply_get_task_view,
     apply_list_tasks_view,
     apply_send_configuration,
-    apply_task_view,
     validate_history_length,
     validate_page_size,
 )
@@ -247,7 +246,7 @@ class LegacyRequestHandler(RequestHandler):
         if not task:
             raise TaskNotFoundError
 
-        return apply_task_view(apply_history_length(task, params), params.view)
+        return apply_get_task_view(task, params)
 
     @validate_request_params
     async def on_list_tasks(
@@ -262,9 +261,7 @@ class LegacyRequestHandler(RequestHandler):
 
         page = await self.task_store.list(params, context)
         for task in page.tasks:
-            updated_task = apply_list_tasks_view(task, params)
-            if updated_task is not task:
-                task.CopyFrom(updated_task)
+            apply_list_tasks_view(task, params)
 
         return page
 
