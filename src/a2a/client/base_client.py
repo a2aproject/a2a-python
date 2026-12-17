@@ -39,7 +39,10 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
-from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
+from a2a.utils.constants import (
+    INTERRUPTED_TASK_STATES,
+    PROTOCOL_VERSION_CURRENT,
+)
 
 
 _LIVE = 'send_live_message'
@@ -732,9 +735,20 @@ class BaseClient(Client):
             return
 
         stream = transport_call(before_args.input, before_args.context)
-
-        async for client_event in self._process_stream(stream, before_args):
-            yield client_event
+        stop_on_interrupted = self._config.stop_on_interrupted
+        try:
+            async with aclosing(
+                self._process_stream(stream, before_args)
+            ) as events:
+                async for client_event in events:
+                    yield client_event
+                    if stop_on_interrupted and _is_interrupted(client_event):
+                        return
+        finally:
+            # Ends the call on the transport, not only this generator.
+            close = getattr(stream, 'aclose', None)
+            if close is not None:
+                await close()
 
     async def _intercept_before(
         self,
@@ -767,6 +781,17 @@ class BaseClient(Client):
             await interceptor.after(args)
             if args.early_return:
                 return
+
+
+def _is_interrupted(response: StreamResponse) -> bool:
+    """Whether `response` puts its task in an interrupted state."""
+    if response.HasField('task'):
+        state = response.task.status.state
+    elif response.HasField('status_update'):
+        state = response.status_update.status.state
+    else:
+        return False
+    return state in INTERRUPTED_TASK_STATES
 
 
 class _InterceptedLiveStream(LiveStream):

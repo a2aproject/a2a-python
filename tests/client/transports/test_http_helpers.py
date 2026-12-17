@@ -271,3 +271,54 @@ def test_get_http_args_keeps_client_protocol_version(key: str) -> None:
     http_kwargs = get_http_args(None, '1.0', client_headers)
 
     assert 'headers' not in http_kwargs
+
+
+class _TrackingSSEStream(httpx_lib.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_closing_send_http_stream_request_closes_response() -> None:
+    """Closing send_http_stream_request early closes nested generators and the response."""
+    byte_stream = _TrackingSSEStream([b'data: first\n\n', b'data: second\n\n'])
+    aiter_closed = False
+
+    async def tracked_aiter_bytes() -> AsyncIterator[bytes]:
+        nonlocal aiter_closed
+        try:
+            async for chunk in byte_stream:
+                yield chunk
+        finally:
+            aiter_closed = True
+
+    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+        response = httpx_lib.Response(
+            200,
+            headers={'Content-Type': 'text/event-stream'},
+            stream=byte_stream,
+            request=request,
+        )
+        response.aiter_bytes = tracked_aiter_bytes  # type: ignore[method-assign]
+        return response
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(respond)
+    ) as client:
+        stream = send_http_stream_request(
+            client, 'GET', 'https://agent.example'
+        )
+        assert await anext(stream) == 'first'
+        assert not byte_stream.closed
+        assert not aiter_closed
+        await stream.aclose()
+        assert byte_stream.closed
+        assert aiter_closed

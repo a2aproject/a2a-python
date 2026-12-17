@@ -181,3 +181,34 @@ class TestTenantTransportDecorator:
         await decorator.send_live_message(explicit)
         opened_explicit = mock_transport.send_live_message.await_args.args[0]
         assert opened_explicit.tenant == 'custom-tenant'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+    async def test_closing_stream_early_closes_base_stream(
+        self, mock_transport: AsyncMock, method: str
+    ) -> None:
+        closed = False
+
+        async def mock_stream(
+            request: Any, **kwargs: Any
+        ) -> AsyncGenerator[StreamResponse]:
+            nonlocal closed
+            try:
+                yield StreamResponse()
+                yield StreamResponse()
+            finally:
+                closed = True
+
+        getattr(mock_transport, method).side_effect = mock_stream
+        decorator = TenantTransportDecorator(mock_transport, 'test-tenant')
+        request: Any = (
+            SendMessageRequest()
+            if method == 'send_message_streaming'
+            else SubscribeToTaskRequest(id='t1')
+        )
+        stream = getattr(decorator, method)(request)
+
+        await anext(stream)
+        assert not closed
+        await stream.aclose()
+        assert closed
