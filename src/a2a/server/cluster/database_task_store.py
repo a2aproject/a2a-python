@@ -258,37 +258,22 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                 new_version = 1
                 await self._insert_version(session, task.id, owner, new_version)
             else:
-                new_version = _as_int(prev_version) + 1
-                result = await session.execute(
-                    update(self._version_model)
-                    .where(
-                        and_(
-                            self._version_model.task_id == task.id,
-                            self._version_model.owner == owner,
-                            self._version_model.version
-                            == _as_int(prev_version),
-                        )
-                    )
-                    .values(version=new_version)
+                expected_version = _as_int(prev_version)
+                new_version = expected_version + 1
+                await self._bump_version(
+                    session, task.id, owner, expected_version, new_version
                 )
-                if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
-                    raise ConcurrentTaskModificationError(task.id)
 
             await session.merge(model)
 
             if event is not None:
-                event_values: dict[str, Any] = {
-                    'task_id': task.id,
-                    'owner': owner,
-                    'task_version': new_version,
-                    'event_data': _serialize_event(
-                        event, clear_generation=not self._tracks_generations
-                    ),
-                }
-                if self._tracks_generations:
-                    event_values['generation'] = task.generation
-                await session.execute(
-                    insert(self._event_model).values(**event_values)
+                await self._insert_event(
+                    session,
+                    task.id,
+                    owner,
+                    version=new_version,
+                    generation=task.generation,
+                    event=event,
                 )
 
         return TaskVersion(new_version)
@@ -356,32 +341,17 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             if stored_version is None:
                 await self._insert_version(session, task_id, owner, new_version)
             else:
-                result = await session.execute(
-                    update(self._version_model)
-                    .where(
-                        and_(
-                            self._version_model.task_id == task_id,
-                            self._version_model.owner == owner,
-                            self._version_model.version == stored_version,
-                        )
-                    )
-                    .values(version=new_version)
+                await self._bump_version(
+                    session, task_id, owner, stored_version, new_version
                 )
-                if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
-                    raise ConcurrentTaskModificationError(task_id)
             await session.merge(self._db._to_orm(task, owner))  # noqa: SLF001
-            event_values: dict[str, Any] = {
-                'task_id': task_id,
-                'owner': owner,
-                'task_version': new_version,
-                'event_data': _serialize_event(
-                    event, clear_generation=not self._tracks_generations
-                ),
-            }
-            if self._tracks_generations:
-                event_values['generation'] = task.generation
-            await session.execute(
-                insert(self._event_model).values(**event_values)
+            await self._insert_event(
+                session,
+                task_id,
+                owner,
+                version=new_version,
+                generation=task.generation,
+                event=event,
             )
         return StoredTask(task, TaskVersion(new_version))
 
@@ -473,6 +443,50 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             )
         except IntegrityError as e:
             raise ConcurrentTaskModificationError(task_id) from e
+
+    async def _bump_version(
+        self,
+        session: AsyncSession,
+        task_id: str,
+        owner: str,
+        expected_version: int,
+        new_version: int,
+    ) -> None:
+        result = await session.execute(
+            update(self._version_model)
+            .where(
+                and_(
+                    self._version_model.task_id == task_id,
+                    self._version_model.owner == owner,
+                    self._version_model.version == expected_version,
+                )
+            )
+            .values(version=new_version)
+        )
+        if result.rowcount == 0:  # ty:ignore[unresolved-attribute]
+            raise ConcurrentTaskModificationError(task_id)
+
+    async def _insert_event(  # noqa: PLR0913
+        self,
+        session: AsyncSession,
+        task_id: str,
+        owner: str,
+        *,
+        version: int,
+        generation: int,
+        event: StoredEvent,
+    ) -> None:
+        event_values: dict[str, Any] = {
+            'task_id': task_id,
+            'owner': owner,
+            'task_version': version,
+            'event_data': _serialize_event(
+                event, clear_generation=not self._tracks_generations
+            ),
+        }
+        if self._tracks_generations:
+            event_values['generation'] = generation
+        await session.execute(insert(self._event_model).values(**event_values))
 
     async def list(
         self,
