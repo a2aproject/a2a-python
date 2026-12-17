@@ -310,6 +310,20 @@ class DefaultRequestHandlerV2(RequestHandler):
         """The agent card served by this handler."""
         return self._agent_card
 
+    async def _submit_work(
+        self,
+        item: WorkItem,
+        prepared: RequestContext | None = None,
+    ) -> Admission:
+        """Submits a work item, stashing `prepared` for local execution."""
+        if prepared is not None:
+            self._prepared_contexts[id(item.request)] = prepared
+        try:
+            return await self._work_queue.submit(item)
+        finally:
+            if prepared is not None:
+                self._prepared_contexts.pop(id(item.request), None)
+
     async def _reject_unsafe_push_url(self, url: str) -> None:
         """Apply the configured push-URL policy, if any."""
         if self._push_url_validator is None:
@@ -976,19 +990,14 @@ class DefaultRequestHandlerV2(RequestHandler):
         task_id, prepared, wire_request, _ = await self._validate_send(
             params, context
         )
-        if prepared is not None:
-            self._prepared_contexts[id(wire_request)] = prepared
-        try:
-            admission = await self._work_queue.submit(
-                WorkItem(
-                    task_id=task_id,
-                    request=wire_request,
-                    call_context=context,
-                )
-            )
-        finally:
-            if prepared is not None:
-                self._prepared_contexts.pop(id(wire_request), None)
+        admission = await self._submit_work(
+            WorkItem(
+                task_id=task_id,
+                request=wire_request,
+                call_context=context,
+            ),
+            prepared,
+        )
         outcome = await cast('Awaitable[Outcome]', admission.outcome)
         return cast('Message | Task', outcome.result)
 
@@ -1174,20 +1183,15 @@ class DefaultRequestHandlerV2(RequestHandler):
             wire_request,
             snapshot_version,
         ) = await self._validate_send(params, context)
-        if prepared is not None:
-            self._prepared_contexts[id(wire_request)] = prepared
-        try:
-            admission = await self._work_queue.submit(
-                WorkItem(
-                    task_id=task_id,
-                    request=wire_request,
-                    call_context=context,
-                    streaming=True,
-                )
-            )
-        finally:
-            if prepared is not None:
-                self._prepared_contexts.pop(id(wire_request), None)
+        admission = await self._submit_work(
+            WorkItem(
+                task_id=task_id,
+                request=wire_request,
+                call_context=context,
+                streaming=True,
+            ),
+            prepared,
+        )
         if admission.events is not None:
             async with aclosing(admission.events) as events:
                 async for event in events:
