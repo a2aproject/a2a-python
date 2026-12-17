@@ -29,6 +29,7 @@ from a2a.utils.constants import TERMINAL_TASK_STATES
 if TYPE_CHECKING:
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.cluster.task_store import VersionedTaskStore
+    from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationSender,
@@ -48,6 +49,7 @@ class FailedTask:
     task: Task
     event: TaskStatusUpdateEvent
     previous_state: TaskState
+    version: TaskVersion
 
 
 async def fail_task(  # noqa: PLR0913
@@ -124,4 +126,4 @@ async def fail_task(  # noqa: PLR0913
         else:
             await event_stream.publish(task_id, versioned)
     await send_push_notification(push_sender, task_id, event)
-    return FailedTask(stored.task, event, previous_state)
+    return FailedTask(stored.task, event, previous_state, stored.version)
