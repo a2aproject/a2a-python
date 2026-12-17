@@ -4590,3 +4590,132 @@ async def test_watch_others_retries_contention_and_checks_every_peer(
         assert attempts['peer-2'] == 2
     finally:
         await _stop_queue(watcher)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_start_after_start_and_aclose_raises_closed_error(
+    dsn: str,
+) -> None:
+    """start() after aclose() raises RuntimeError even if start() already ran."""
+    q_unstarted = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='u',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    q_started = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='s',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    q_concurrent = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='c',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    try:
+        await q_unstarted.aclose()
+        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
+            await q_unstarted.start()
+
+        await q_started.start()
+        await q_started.aclose()
+        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
+            await q_started.start()
+
+        # Concurrent start() waiting behind aclose() on _start_lock must also
+        # see the closed state inside _start_impl() instead of returning.
+        in_join = asyncio.Event()
+        release_join = asyncio.Event()
+        orig_join = q_concurrent._membership.join  # noqa: SLF001
+
+        async def _gated_join() -> None:
+            in_join.set()
+            await release_join.wait()
+            await orig_join()
+
+        q_concurrent._membership.join = _gated_join  # type: ignore[method-assign]  # noqa: SLF001
+        start_first = asyncio.create_task(q_concurrent.start())
+        await asyncio.wait_for(in_join.wait(), timeout=5.0)
+
+        start_lock = q_concurrent._start_lock  # noqa: SLF001
+        assert start_lock is not None
+        orig_acquire = start_lock.acquire
+        waiter_events = [asyncio.Event(), asyncio.Event()]
+        waiter_index = 0
+
+        async def _tracking_acquire() -> bool:
+            nonlocal waiter_index
+            idx = waiter_index
+            waiter_index += 1
+            if idx < len(waiter_events):
+                waiter_events[idx].set()
+            return await orig_acquire()
+
+        start_lock.acquire = _tracking_acquire  # type: ignore[method-assign]
+        try:
+            close_task = asyncio.create_task(q_concurrent.aclose())
+            await asyncio.wait_for(waiter_events[0].wait(), timeout=5.0)
+            start_second = asyncio.create_task(q_concurrent.start())
+            await asyncio.wait_for(waiter_events[1].wait(), timeout=5.0)
+            release_join.set()
+            await asyncio.wait_for(start_first, timeout=5.0)
+            await asyncio.wait_for(close_task, timeout=5.0)
+            with pytest.raises(
+                RuntimeError, match='DatabaseWorkQueue is closed'
+            ):
+                await asyncio.wait_for(start_second, timeout=5.0)
+        finally:
+            release_join.set()
+            start_lock.acquire = orig_acquire  # type: ignore[method-assign]
+    finally:
+        await _stop_queue(q_unstarted)
+        await _stop_queue(q_started)
+        await _stop_queue(q_concurrent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_submit_after_start_and_aclose_raises_closed_error(
+    dsn: str,
+) -> None:
+    """submit() on a closed queue raises RuntimeError, not a rejoining error."""
+    q_unstarted = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='su',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    q_unstarted.register(RecordingWorker())
+    q_started = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='ss',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    q_started.register(RecordingWorker())
+    try:
+        await q_unstarted.aclose()
+        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
+            await q_unstarted.submit(_item('t-closed-unstarted'))
+
+        await q_started.start()
+        await q_started.aclose()
+        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
+            await q_started.submit(_item('t-closed-started'))
+    finally:
+        await _stop_queue(q_unstarted)
+        await _stop_queue(q_started)
