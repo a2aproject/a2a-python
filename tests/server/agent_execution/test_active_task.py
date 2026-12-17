@@ -2983,3 +2983,180 @@ async def test_cancel_locking_close_out_returns_task_completed_meanwhile() -> (
 
     assert store.update_calls == 1
     assert result.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_claim_lost_immediately_after_start_unblocks_consumer() -> None:
+    """Losing the claim right after start() before the producer steps still
+    closes the agent queue, unblocks the consumer, and releases the claim."""
+    from collections.abc import Callable
+
+    from a2a.server.cluster.work_queue import TaskClaim
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+
+    class _LoseableClaim(TaskClaim):
+        def __init__(self) -> None:
+            self._holders: list[Callable[[], None]] = []
+            self.released = asyncio.Event()
+
+        def hold(self, on_lost: Callable[[], None]) -> None:
+            self._holders.append(on_lost)
+
+        async def release(self, on_lost: Callable[[], None]) -> None:
+            if on_lost in self._holders:
+                self._holders.remove(on_lost)
+            self.released.set()
+
+        async def turn_started(self) -> None:
+            pass
+
+        async def turn_ended(self) -> None:
+            pass
+
+        def lose(self) -> None:
+            for on_lost in list(self._holders):
+                on_lost()
+
+    class _NoopExecutor:
+        async def execute(self, ctx, q) -> None:
+            pass
+
+        async def cancel(self, ctx, q) -> None:
+            pass
+
+    claim = _LoseableClaim()
+    cleaned_up = asyncio.Event()
+    store = InMemoryTaskStore()
+    tm = TaskManager(
+        task_id='t-claim-lost-before-producer',
+        context_id='c-claim-lost-before-producer',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+    active = ActiveTask(
+        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-claim-lost-before-producer',
+        task_manager=tm,
+        on_cleanup=lambda _t: cleaned_up.set(),
+        claim=claim,
+    )
+    try:
+        await active.start(ServerCallContext(), create_task_if_missing=True)
+        assert active._producer_task is not None
+        assert active._consumer_task is not None
+        assert active._producer_started is False
+
+        # Claim loss arrives before _producer_task runs its first step.
+        claim.lose()
+
+        await asyncio.wait_for(
+            asyncio.shield(active._consumer_task), timeout=1.0
+        )
+        assert active._consumer_done is True
+        assert active._producer_task.done()
+        assert active._event_queue_agent.is_closed()
+        assert claim.released.is_set()
+        assert cleaned_up.is_set()
+    finally:
+        await active.aclose()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_claim_lost_via_ready_loop_callback_before_producer_steps() -> (
+    None
+):
+    """A claim-loss callback already queued on the event loop while start()
+    completes still unblocks the consumer and releases the claim."""
+    from collections.abc import Callable
+
+    from a2a.server.cluster.work_queue import TaskClaim
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+
+    gate = asyncio.Event()
+    in_get = asyncio.Event()
+
+    class _GatedStore(InMemoryTaskStore):
+        async def get(
+            self, task_id: str, context: ServerCallContext | None = None
+        ) -> Task | None:
+            in_get.set()
+            await gate.wait()
+            return await super().get(task_id, context)
+
+    class _LoseableClaim(TaskClaim):
+        def __init__(self) -> None:
+            self._holders: list[Callable[[], None]] = []
+            self.released = asyncio.Event()
+
+        def hold(self, on_lost: Callable[[], None]) -> None:
+            self._holders.append(on_lost)
+
+        async def release(self, on_lost: Callable[[], None]) -> None:
+            if on_lost in self._holders:
+                self._holders.remove(on_lost)
+            self.released.set()
+
+        async def turn_started(self) -> None:
+            pass
+
+        async def turn_ended(self) -> None:
+            pass
+
+        def lose(self) -> None:
+            for on_lost in list(self._holders):
+                on_lost()
+
+    class _NoopExecutor:
+        async def execute(self, ctx, q) -> None:
+            pass
+
+        async def cancel(self, ctx, q) -> None:
+            pass
+
+    claim = _LoseableClaim()
+    cleaned_up = asyncio.Event()
+    store = _GatedStore()
+    tm = TaskManager(
+        task_id='t-claim-lost-loop-race',
+        context_id='c-claim-lost-loop-race',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+    active = ActiveTask(
+        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
+        task_id='t-claim-lost-loop-race',
+        task_manager=tm,
+        on_cleanup=lambda _t: cleaned_up.set(),
+        claim=claim,
+    )
+    try:
+        start_task = asyncio.create_task(
+            active.start(ServerCallContext(), create_task_if_missing=True)
+        )
+        await in_get.wait()
+
+        # Simulate the DB read completing and the claim-loss callback becoming
+        # ready in the same loop turn: start_task resumes first (spawning
+        # producer and consumer at the tail of the ready queue), then
+        # claim.lose() runs ahead of the newly created producer task.
+        gate.set()
+        asyncio.get_running_loop().call_soon(claim.lose)
+
+        await start_task
+        assert active._producer_task is not None
+        assert active._consumer_task is not None
+
+        await asyncio.wait_for(
+            asyncio.shield(active._consumer_task), timeout=1.0
+        )
+        assert active._consumer_done is True
+        assert active._producer_task.done()
+        assert active._event_queue_agent.is_closed()
+        assert claim.released.is_set()
+        assert cleaned_up.is_set()
+    finally:
+        await active.aclose()
