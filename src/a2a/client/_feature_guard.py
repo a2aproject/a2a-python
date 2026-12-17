@@ -6,9 +6,11 @@ from typing import Any
 from a2a.client.errors import A2AClientError
 from a2a.types.a2a_pb2 import (
     GetTaskRequest,
+    ListTasksRequest,
     SendMessageRequest,
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
+    TaskView,
 )
 from a2a.utils.feature_guard import FeatureGuard, FeatureRule
 
@@ -68,18 +70,36 @@ SEND_LIVE_MESSAGE = FeatureRule(
     is_used=lambda _request: True,
     min_version='1.1',
 )
+SEND_TASK_VIEW = FeatureRule(
+    name='configuration.taskView',
+    is_used=lambda request: (
+        isinstance(request, SendMessageRequest)
+        and request.configuration.task_view != TaskView.TASK_VIEW_UNSPECIFIED
+    ),
+    min_version='1.1',
+)
+TASK_VIEW = FeatureRule(
+    name='view',
+    is_used=lambda request: (
+        isinstance(request, GetTaskRequest | ListTasksRequest)
+        and request.view != TaskView.TASK_VIEW_UNSPECIFIED
+    ),
+    min_version='1.1',
+)
 
 _SEND_MESSAGE_RULES = (
     IF_GENERATION_MATCH,
     ARTIFACT_UPDATES,
     SEND_PUSH_PROTOCOL_VERSION,
+    SEND_TASK_VIEW,
 )
 
 DEFAULT_RULES: Mapping[str, Sequence[FeatureRule]] = {
     'send_message': _SEND_MESSAGE_RULES,
     'send_message_streaming': _SEND_MESSAGE_RULES,
     'send_live_message': (SEND_LIVE_MESSAGE,),
-    'get_task': (CURRENT_GENERATION,),
+    'get_task': (CURRENT_GENERATION, TASK_VIEW),
+    'list_tasks': (TASK_VIEW,),
     'subscribe': (LAST_SEEN_GENERATION,),
     'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),
 }

@@ -53,6 +53,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.task import list_tasks_include_artifacts
 from a2a.utils.telemetry import SpanKind, trace_class
 from a2a.utils.versions import resolve_requested_version
 
@@ -499,7 +500,7 @@ class JsonRpcDispatcher:
             request_obj, context
         )
         return serialize_list_tasks_response(
-            tasks_response, request_obj.include_artifacts
+            tasks_response, list_tasks_include_artifacts(request_obj)
         )
 
     async def _handle_create_task_push_notification_config(

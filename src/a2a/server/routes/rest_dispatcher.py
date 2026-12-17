@@ -32,6 +32,7 @@ from a2a.utils.errors import (
     InvalidRequestError,
     TaskNotFoundError,
 )
+from a2a.utils.task import list_tasks_include_artifacts
 from a2a.utils.telemetry import SpanKind, trace_class
 from a2a.utils.versions import resolve_requested_version
 
@@ -405,7 +406,7 @@ class RestDispatcher:
         response = await self._handle_non_streaming(request, _handler)
         return A2AJSONResponse(
             content=serialize_list_tasks_response(
-                response, params.include_artifacts
+                response, list_tasks_include_artifacts(params)
             )
         )
 

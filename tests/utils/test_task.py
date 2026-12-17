@@ -8,20 +8,28 @@ from a2a.helpers.proto_helpers import new_task
 from a2a.types.a2a_pb2 import (
     Artifact,
     GetTaskRequest,
+    ListTasksRequest,
     Message,
     Part,
     Role,
     SendMessageConfiguration,
+    Task,
     TaskState,
+    TaskStatus,
+    TaskView,
 )
 from a2a.utils.errors import InvalidParamsError
 from a2a.utils.task import (
     ListTasksCursor,
     apply_history_length,
+    apply_list_tasks_view,
+    apply_send_configuration,
+    apply_task_view,
     decode_list_tasks_cursor,
     decode_page_token,
     encode_list_tasks_cursor,
     encode_page_token,
+    list_tasks_include_artifacts,
 )
 
 
@@ -142,6 +150,155 @@ class TestApplyHistoryLength(unittest.TestCase):
             self.task, SendMessageConfiguration(history_length=0)
         )
         self.assertEqual(len(result.history), 0)
+
+
+def _full_task() -> Task:
+    task = new_task(
+        task_id='t1',
+        context_id='c1',
+        state=TaskState.TASK_STATE_COMPLETED,
+        artifacts=[Artifact(artifact_id='a1', parts=[Part(text='a')])],
+        history=[
+            Message(message_id=str(i), role=Role.ROLE_USER) for i in range(3)
+        ],
+    )
+    task.timeline.add(
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED), generation=1
+    )
+    task.generation = 1
+    return task
+
+
+_UNKNOWN_VIEW = 99
+
+
+@pytest.mark.parametrize(
+    'view',
+    [TaskView.TASK_VIEW_UNSPECIFIED, TaskView.TASK_VIEW_FULL, _UNKNOWN_VIEW],
+)
+def test_apply_task_view_keeps_full_task(view: TaskView) -> None:
+    task = _full_task()
+
+    assert apply_task_view(task, view) is task
+
+
+def test_apply_task_view_summary_drops_large_fields() -> None:
+    task = _full_task()
+
+    result = apply_task_view(task, TaskView.TASK_VIEW_SUMMARY)
+
+    assert result is not task
+    assert not result.artifacts
+    assert not result.history
+    assert not result.timeline
+    assert result.id == 't1'
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    assert result.generation == 1
+    assert task.artifacts and task.history and task.timeline
+
+
+def test_apply_task_view_summary_without_large_fields_is_noop() -> None:
+    task = Task(id='t1', status=TaskStatus(state=TaskState.TASK_STATE_WORKING))
+
+    assert apply_task_view(task, TaskView.TASK_VIEW_SUMMARY) is task
+
+
+def test_apply_send_configuration() -> None:
+    task = _full_task()
+
+    assert apply_send_configuration(task, None) is task
+    limited = apply_send_configuration(
+        task,
+        SendMessageConfiguration(
+            history_length=1, task_view=TaskView.TASK_VIEW_FULL
+        ),
+    )
+    assert len(limited.history) == 1
+    assert limited.artifacts and limited.timeline
+    summary = apply_send_configuration(
+        task, SendMessageConfiguration(task_view=TaskView.TASK_VIEW_SUMMARY)
+    )
+    assert not summary.history and not summary.artifacts
+
+
+@pytest.mark.parametrize(
+    ('params', 'expected'),
+    [
+        (ListTasksRequest(), False),
+        (ListTasksRequest(include_artifacts=True), True),
+        (ListTasksRequest(view=TaskView.TASK_VIEW_FULL), True),
+        (
+            ListTasksRequest(
+                view=TaskView.TASK_VIEW_SUMMARY, include_artifacts=True
+            ),
+            False,
+        ),
+        (ListTasksRequest(view=_UNKNOWN_VIEW, include_artifacts=True), True),
+    ],
+)
+def test_list_tasks_include_artifacts(
+    params: ListTasksRequest, expected: bool
+) -> None:
+    assert list_tasks_include_artifacts(params) is expected
+
+
+def test_apply_list_tasks_view_unset_leaves_out_timeline() -> None:
+    task = _full_task()
+
+    result = apply_list_tasks_view(task, ListTasksRequest())
+
+    assert not result.timeline
+    assert not result.artifacts
+    assert len(result.history) == 3
+
+
+def test_apply_list_tasks_view_unset_honors_include_artifacts() -> None:
+    result = apply_list_tasks_view(
+        _full_task(), ListTasksRequest(include_artifacts=True, history_length=1)
+    )
+
+    assert not result.timeline
+    assert len(result.artifacts) == 1
+    assert len(result.history) == 1
+
+
+def test_apply_list_tasks_view_unset_without_fields_to_drop_is_noop() -> None:
+    task = Task(id='t1', artifacts=[Artifact(artifact_id='a1')])
+
+    assert (
+        apply_list_tasks_view(task, ListTasksRequest(include_artifacts=True))
+        is task
+    )
+
+
+def test_apply_list_tasks_view_full_ignores_include_artifacts() -> None:
+    task = _full_task()
+
+    result = apply_list_tasks_view(
+        task,
+        ListTasksRequest(
+            view=TaskView.TASK_VIEW_FULL,
+            include_artifacts=False,
+            history_length=2,
+        ),
+    )
+
+    assert len(result.artifacts) == 1
+    assert len(result.timeline) == 1
+    assert len(result.history) == 2
+
+
+def test_apply_list_tasks_view_summary_ignores_include_artifacts() -> None:
+    result = apply_list_tasks_view(
+        _full_task(),
+        ListTasksRequest(
+            view=TaskView.TASK_VIEW_SUMMARY, include_artifacts=True
+        ),
+    )
+
+    assert not result.artifacts
+    assert not result.history
+    assert not result.timeline
 
 
 def test_validate_supported_send_fields() -> None:

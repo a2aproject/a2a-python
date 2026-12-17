@@ -304,6 +304,18 @@ class TestRestDispatcherEndpoints:
                 False,
                 id='mixed-case-false',
             ),
+            pytest.param(
+                QueryParams({'view': 'TASK_VIEW_FULL'}),
+                True,
+                id='view-full',
+            ),
+            pytest.param(
+                QueryParams(
+                    {'view': 'TASK_VIEW_SUMMARY', 'includeArtifacts': 'true'}
+                ),
+                False,
+                id='view-summary-ignores-include-artifacts',
+            ),
         ],
     )
     async def test_list_tasks_artifact_presence(

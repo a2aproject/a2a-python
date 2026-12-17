@@ -8,10 +8,13 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 from a2a.types.a2a_pb2 import (
+    ListTasksRequest,
     Message,
+    SendMessageConfiguration,
     SendMessageRequest,
     Task,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils.constants import MAX_LIST_TASKS_PAGE_SIZE, TERMINAL_TASK_STATES
 from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
@@ -99,6 +102,60 @@ def apply_history_length(
         return task_copy
 
     return task
+
+
+def _known_view(view: TaskView) -> TaskView:
+    if view in (TaskView.TASK_VIEW_FULL, TaskView.TASK_VIEW_SUMMARY):
+        return view
+    return TaskView.TASK_VIEW_UNSPECIFIED
+
+
+def apply_task_view(task: Task, view: TaskView) -> Task:
+    """Drops artifacts, history, and timeline for `TASK_VIEW_SUMMARY`."""
+    if _known_view(view) != TaskView.TASK_VIEW_SUMMARY:
+        return task
+    if not (task.artifacts or task.history or task.timeline):
+        return task
+    task_copy = Task()
+    task_copy.CopyFrom(task)
+    task_copy.ClearField('artifacts')
+    task_copy.ClearField('history')
+    task_copy.ClearField('timeline')
+    return task_copy
+
+
+def apply_send_configuration(
+    task: Task, config: SendMessageConfiguration | None
+) -> Task:
+    """Applies `history_length` and `task_view` to `task`."""
+    task = apply_history_length(task, config)
+    if config is None:
+        return task
+    return apply_task_view(task, config.task_view)
+
+
+def list_tasks_include_artifacts(params: ListTasksRequest) -> bool:
+    """Returns whether `ListTasks` includes artifacts."""
+    view = _known_view(params.view)
+    if view == TaskView.TASK_VIEW_UNSPECIFIED:
+        return params.include_artifacts
+    return view == TaskView.TASK_VIEW_FULL
+
+
+def apply_list_tasks_view(task: Task, params: ListTasksRequest) -> Task:
+    """Applies `ListTasks` view and `history_length` to `task`."""
+    task = apply_history_length(task, params)
+    if _known_view(params.view) != TaskView.TASK_VIEW_UNSPECIFIED:
+        return apply_task_view(task, params.view)
+    drop_artifacts = not params.include_artifacts and bool(task.artifacts)
+    if not drop_artifacts and not task.timeline:
+        return task
+    task_copy = Task()
+    task_copy.CopyFrom(task)
+    if drop_artifacts:
+        task_copy.ClearField('artifacts')
+    task_copy.ClearField('timeline')
+    return task_copy
 
 
 def validate_page_size(page_size: int) -> None:

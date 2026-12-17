@@ -110,6 +110,9 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    apply_list_tasks_view,
+    apply_send_configuration,
+    apply_task_view,
     get_task_context_id,
     is_final_event,
     validate_history_length,
@@ -430,14 +433,16 @@ class DefaultRequestHandlerV2(RequestHandler):
             stored = await self._versioned_store.get(params.id, context)
             if stored is None:
                 raise TaskNotFoundError
-            return apply_history_length(stored.task, params)
+            return apply_task_view(
+                apply_history_length(stored.task, params), params.view
+            )
 
         # Long-polling: return once the task moves past current_generation,
         # or with the current state when the wait times out.
         task = await self._wait_for_generation(
             params.id, params.current_generation, context
         )
-        return apply_history_length(task, params)
+        return apply_task_view(apply_history_length(task, params), params.view)
 
     async def _wait_for_generation(
         self, task_id: str, generation: int, context: ServerCallContext
@@ -550,10 +555,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         page = await self._versioned_store.list(params, context)
         for task in page.tasks:
-            if not params.include_artifacts:
-                task.ClearField('artifacts')
-
-            updated_task = apply_history_length(task, params)
+            updated_task = apply_list_tasks_view(task, params)
             if updated_task is not task:
                 task.CopyFrom(updated_task)
 
@@ -1385,7 +1387,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             result = task
 
         if isinstance(result, Task):
-            result = apply_history_length(result, params.configuration)
+            result = apply_send_configuration(result, params.configuration)
 
         logger.debug('Returning result for task %s: %s', task_id, result)
         return Outcome(result=result)
@@ -1518,7 +1520,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                     #   - an event after a terminal state
                     if isinstance(event, Task):
                         self._validate_task_id_match(task_id, event.id)
-                        yield apply_history_length(event, params.configuration)
+                        yield apply_send_configuration(
+                            event, params.configuration
+                        )
                     else:
                         yield event
         except ClaimLostError as e:
@@ -1609,7 +1613,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     event.generation = 0
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
-                    yield apply_history_length(event, params.configuration)
+                    yield apply_send_configuration(event, params.configuration)
                 else:
                     yield event
 
@@ -1644,7 +1648,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     event.generation = 0
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
-                    yield apply_history_length(event, params.configuration)
+                    yield apply_send_configuration(event, params.configuration)
                 else:
                     yield event
 

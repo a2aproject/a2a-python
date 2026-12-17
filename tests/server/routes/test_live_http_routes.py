@@ -35,6 +35,7 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     Task,
     TaskState,
+    TaskView,
 )
 from a2a.utils import constants
 from a2a.utils._httpx_compat import httpx_lib
@@ -520,3 +521,32 @@ async def test_send_live_input_without_a_stream_returns_the_saved_task() -> (
     assert isinstance(saved, Task)
     assert saved.id == task.id
     assert [m.parts[0].text for m in saved.history] == ['more']
+
+
+@pytest.mark.asyncio
+async def test_send_live_input_applies_task_view() -> None:
+    agent = _Agent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=_card(),
+        live_input=True,
+    )
+    context = ServerCallContext()
+    try:
+        task = await handler.on_message_send(_started('read'), context)
+        await asyncio.wait_for(agent.reading.wait(), TIMEOUT)
+
+        request = _send('more', task.id)
+        request.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+        saved = await asyncio.wait_for(
+            handler.on_send_live_input(StreamRequest(request=request), context),
+            TIMEOUT,
+        )
+    finally:
+        await handler.aclose()
+
+    assert isinstance(saved, Task)
+    assert saved.id == task.id
+    assert not saved.history
+    assert not saved.timeline

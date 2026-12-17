@@ -31,7 +31,7 @@ from a2a.utils.errors import (
 from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.proto_utils import validate_proto_required_fields
 from a2a.utils.task import (
-    apply_history_length,
+    apply_send_configuration,
     get_task_context_id,
     is_final_event,
 )
@@ -241,7 +241,7 @@ class LiveStreamHandler:
         task = await self._handler.task_streams.get(
             self._task_id, self._context
         )
-        return apply_history_length(task, params.configuration)
+        return apply_send_configuration(task, params.configuration)
 
     def _bind_opening_tenant(self, first: StreamRequest) -> None:
         payload_tenant = (
@@ -322,8 +322,8 @@ class LiveStreamHandler:
                 # The task ended before it took the opening message.
                 raise UnsupportedOperationError(message=rejected.message)
         if isinstance(opening, Task):
-            # The opening request's historyLength applies to it alone.
-            opening = apply_history_length(opening, config)
+            # The opening request's historyLength and taskView apply to it alone.
+            opening = apply_send_configuration(opening, config)
         return opening
 
     async def _pump(self, downlink: AsyncGenerator[TaskEvent, None]) -> None:

@@ -81,6 +81,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.push_url_validator import (
@@ -1239,6 +1240,86 @@ async def test_on_message_send_stream_limit_history(agent_card):
     task = await task_store.get(tasks[0].id, context)
     assert task is not None
     assert len(task.history) > 0
+
+
+@pytest.mark.asyncio
+async def test_task_view_summary_on_send_stream_and_get(agent_card):
+    task_store = InMemoryTaskStore()
+    request_handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=task_store,
+        agent_card=agent_card,
+    )
+    summary = SendMessageConfiguration(task_view=TaskView.TASK_VIEW_SUMMARY)
+    context = create_server_call_context()
+
+    result = await request_handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER, message_id='m1', parts=[Part(text='Hi')]
+            ),
+            configuration=summary,
+        ),
+        context,
+    )
+    assert isinstance(result, Task)
+    assert not result.history and not result.artifacts
+
+    streamed = [
+        event
+        async for event in request_handler.on_message_send_stream(
+            SendMessageRequest(
+                message=Message(
+                    role=Role.ROLE_USER,
+                    message_id='m2',
+                    parts=[Part(text='Hi')],
+                ),
+                configuration=summary,
+            ),
+            context,
+        )
+        if isinstance(event, Task)
+    ]
+    assert streamed
+    assert all(not task.history and not task.artifacts for task in streamed)
+
+    full = await request_handler.on_get_task(
+        GetTaskRequest(id=result.id), context
+    )
+    assert full is not None and full.history and full.artifacts
+    viewed = await request_handler.on_get_task(
+        GetTaskRequest(id=result.id, view=TaskView.TASK_VIEW_SUMMARY), context
+    )
+    assert viewed is not None
+    assert not viewed.history and not viewed.artifacts
+
+
+@pytest.mark.asyncio
+async def test_on_list_tasks_view(agent_card):
+    task = create_sample_task(task_id='task1')
+    task.artifacts.append(Artifact(artifact_id='a1', parts=[Part(text='a')]))
+    task.timeline.add(status=task.status, generation=1)
+    mock_task_store = AsyncMock(spec=TaskStore)
+    request_handler = DefaultRequestHandler(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    context = create_server_call_context()
+
+    mock_task_store.list.return_value = ListTasksResponse(tasks=[task])
+    unset = await request_handler.on_list_tasks(
+        ListTasksRequest(include_artifacts=True), context
+    )
+    assert unset.tasks[0].artifacts
+    assert not unset.tasks[0].timeline
+
+    mock_task_store.list.return_value = ListTasksResponse(tasks=[task])
+    full = await request_handler.on_list_tasks(
+        ListTasksRequest(view=TaskView.TASK_VIEW_FULL), context
+    )
+    assert full.tasks[0].artifacts
+    assert full.tasks[0].timeline
 
 
 @pytest.mark.asyncio
