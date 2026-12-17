@@ -47,6 +47,7 @@ except ImportError as e:
         "or 'pip install a2a-sdk[sql]'"
     ) from e
 
+from a2a.server.cluster._task_isolation import run_in_isolated_task
 from a2a.server.cluster._wq._claims import ClaimManager, DatabaseClaim
 from a2a.server.cluster._wq._common import (
     DEFAULT_ATTEMPTS,
@@ -640,50 +641,14 @@ class DatabaseWorkQueue(WorkQueue):
         *,
         on_abandoned: Callable[[T], None] | None = None,
     ) -> T:
-        """Runs a DB round-trip in its own task outside caller cancel scopes.
-
-        Streaming callers such as `sse-starlette` cancel through a
-        level-triggered anyio cancel scope, which re-cancels every `await`
-        during session teardown and leaves broken connections in the pool.
-        Isolating each DB round-trip in an `asyncio.Task` lets the session
-        finish and return its connection cleanly even when the caller is
-        cancelled.
-        """
-        task: asyncio.Task[T] = self._spawn(coro)
-        waiter: asyncio.Future[T] = asyncio.get_running_loop().create_future()
-
-        def _on_done(completed: asyncio.Task[T]) -> None:
-            if completed.cancelled():
-                if not waiter.done():
-                    waiter.cancel()
-                return
-            exc = completed.exception()
-            if waiter.done():
-                if exc is not None:
-                    logger.debug(
-                        'Abandoned work-queue DB operation failed',
-                        exc_info=exc,
-                    )
-                elif on_abandoned is not None:
-                    on_abandoned(completed.result())
-                return
-            if exc is not None:
-                waiter.set_exception(exc)
-            else:
-                waiter.set_result(completed.result())
-
-        task.add_done_callback(_on_done)
-        try:
-            return await waiter
-        except BaseException:
-            if (
-                waiter.done()
-                and not waiter.cancelled()
-                and waiter.exception() is None
-                and on_abandoned is not None
-            ):
-                on_abandoned(waiter.result())
-            raise
+        """Runs a DB round-trip in its own task outside caller cancel scopes."""
+        return await run_in_isolated_task(
+            coro,
+            spawn=self._spawn,
+            on_abandoned=on_abandoned,
+            abandoned_log='Abandoned work-queue DB operation failed',
+            log=logger,
+        )
 
     def _require_worker(self) -> TaskWorker:
         if self._worker is None:
