@@ -164,6 +164,43 @@ def test_migration_4e8b1f6a2c9d_backfills_and_downgrades(temp_db: str) -> None:
     assert 'generation' not in _columns(temp_db, 'task_events')
 
 
+def test_migration_4e8b1f6a2c9d_backfills_from_custom_versions_table(
+    temp_db: str,
+) -> None:
+    """Custom --task-versions-table is used to backfill tasks.generation."""
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_previous_head(temp_db, db_url)
+
+    conn = sqlite3.connect(temp_db)
+    conn.execute('ALTER TABLE task_versions RENAME TO custom_versions')
+    conn.execute(
+        'INSERT INTO tasks (id, context_id, kind, owner) '
+        "VALUES ('t-versioned', 'c', 'task', 'alice')"
+    )
+    conn.execute(
+        'INSERT INTO custom_versions (task_id, owner, version) '
+        "VALUES ('t-versioned', 'alice', 9)"
+    )
+    conn.commit()
+    conn.close()
+
+    _run(
+        db_url,
+        '--task-versions-table',
+        'custom_versions',
+        'upgrade',
+        REVISION,
+    )
+
+    conn = sqlite3.connect(temp_db)
+    try:
+        assert dict(conn.execute('SELECT id, generation FROM tasks')) == {
+            't-versioned': 9,
+        }
+    finally:
+        conn.close()
+
+
 def test_migration_4e8b1f6a2c9d_work_queue_full_cycle(temp_db: str) -> None:
     """Upgrade creates the work queue tables and indexes; downgrade drops them."""
     db_url = f'sqlite+aiosqlite:///{temp_db}'

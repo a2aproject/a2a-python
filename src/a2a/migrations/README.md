@@ -68,8 +68,8 @@ Custom tasks and push notification configs tables to update. If not set, the def
 ```bash
 uv run a2a-db --tasks-table "my_tasks" --push-notification-configs-table "my_configs"
 ```
-#### --task-events-table / --replicas-table / --task-claims-table / --work-items-table
-Custom names for the `task_events` table and the `DatabaseWorkQueue` tables. If not set, the defaults are `task_events`, `a2a_replicas`, `a2a_task_claims` and `a2a_work_items`. Pass the same names to downgrade as to upgrade, and the same work-queue names as `replica_table_name`, `claim_table_name` and `work_item_table_name` of `DatabaseWorkQueue`.
+#### --task-events-table / --task-versions-table / --replicas-table / --task-claims-table / --work-items-table
+Custom names for the `task_events`, `task_versions` and `DatabaseWorkQueue` tables. If not set, the defaults are `task_events`, `task_versions`, `a2a_replicas`, `a2a_task_claims` and `a2a_work_items`. Pass the same names to downgrade as to upgrade, and the same work-queue names as `replica_table_name`, `claim_table_name` and `work_item_table_name` of `DatabaseWorkQueue`.
 
 ```bash
 uv run a2a-db --replicas-table "my_replicas" --task-claims-table "my_claims" --work-items-table "my_items"
