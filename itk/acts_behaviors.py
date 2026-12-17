@@ -46,7 +46,15 @@ from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Struct, Value
 
 from a2a.server.tasks import TaskUpdater
-from a2a.types.a2a_pb2 import Message, Part, Task, TaskState, TaskStatus
+from a2a.types.a2a_pb2 import (
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    Task,
+    TaskState,
+    TaskStatus,
+)
 
 
 if TYPE_CHECKING:
@@ -204,6 +212,12 @@ async def _dispatch(
         await _long_running(updater)
     elif behavior in ('tck-stream-basic', 'tck-stream-chunked'):
         await _stream(behavior, updater)
+    elif behavior in (
+        'tck-user-artifact-echo',
+        'tck-artifact-owned',
+        'tck-artifact-shared',
+    ):
+        await _artifact_conversation(behavior, context, updater)
     elif behavior.startswith('tck-artifact-'):
         await _artifact(behavior, updater)
     elif behavior == 'tck-progress-update':
@@ -499,13 +513,15 @@ async def _live_echo(
         )
 
 
-def declines(task: Task, message: Message) -> bool:
-    """Does this task's behaviour decline ``message`` before it is admitted?
+def declines(task: Task, request: SendMessageRequest) -> bool:
+    """Does this task's behaviour decline ``request`` before it is admitted?
 
-    `tck-live-reject` declines a client message starting with `reject`. The
-    agent says so by raising from its `RequestContextBuilder` (`main.py`),
-    which runs before the SDK saves the message; the SDK turns the error into
-    the `StreamError` the client sees. Nothing here shapes that error.
+    `tck-live-reject` declines a client message starting with `reject`, and
+    `tck-artifact-owned` declines a client update to an artifact the agent
+    wrote. The agent says so by raising from its `RequestContextBuilder`
+    (`main.py`), which runs before the SDK saves the request; the SDK turns
+    the error into the `InvalidParamsError` or, on a live exchange, the
+    `StreamError` the client sees. Nothing here shapes that error.
     """
     behavior = next(
         (
@@ -515,6 +531,71 @@ def declines(task: Task, message: Message) -> bool:
         ),
         None,
     )
-    return behavior == 'tck-live-reject' and _first_text(
-        message
-    ).strip().lower().startswith(LIVE_REJECT)
+    if behavior == 'tck-artifact-owned':
+        agent_written = {
+            artifact.artifact_id
+            for artifact in task.artifacts
+            if artifact.role == Role.ROLE_AGENT
+        }
+        return any(
+            update.artifact.artifact_id in agent_written
+            for update in request.artifact_updates
+        )
+    return (
+        behavior == 'tck-live-reject'
+        and request.HasField('message')
+        and _first_text(request.message).strip().lower().startswith(LIVE_REJECT)
+    )
+
+
+#: The `artifactId` `tck-artifact-owned` and `tck-artifact-shared` give the
+#: artifact they write when the message names none.
+AGENT_ARTIFACT_ID = 'agent-artifact'
+
+
+async def _artifact_conversation(
+    behavior: str, context: RequestContext, updater: TaskUpdater
+) -> None:
+    """Take client-written artifacts until the client says `done`.
+
+    `tck-user-artifact-echo` writes nothing of its own. `tck-artifact-owned`
+    and `tck-artifact-shared` first write one text artifact, whose id is the
+    argument; whether the client may then update it is decided before a
+    request is admitted (:func:`declines`), and when it may, the SDK keeps the
+    artifact's role as the agent's. After each request the task waits in
+    INPUT_REQUIRED, saying `artifact-received:<text>` for the first part of
+    the last artifact the request carried, or what it said before when the
+    request carried none.
+
+    ACTS §11.2 has `tck-artifact-owned` wait in WORKING on a live exchange.
+    A turn does not say whether its request came on one, so the task waits
+    in INPUT_REQUIRED there too; the live exchange stays open across the
+    next turn, which is what `STREAM-LIVE-018` reads.
+    """
+    if not _is_continuation(context) and behavior != 'tck-user-artifact-echo':
+        await updater.add_artifact(
+            [Part(text='agent artifact')],
+            artifact_id=_argument(context) or AGENT_ARTIFACT_ID,
+            name='agent-artifact',
+            last_chunk=True,
+        )
+    if _first_text(context.message).strip().lower() == MULTI_TURN_DONE:
+        await updater.complete(
+            updater.new_agent_message([Part(text='artifact exchange complete')])
+        )
+        return
+    received = [
+        update.artifact.parts[0].text
+        for update in context.artifact_updates
+        if update.artifact.parts and update.artifact.parts[0].text
+    ]
+    if received:
+        said = f'artifact-received:{received[-1]}'
+    else:
+        before = context.current_task
+        said = (
+            _first_text(before.status.message)
+            if before is not None and before.status.HasField('message')
+            else ''
+        ) or 'waiting for input'
+    await updater.requires_input(updater.new_agent_message([Part(text=said)]))

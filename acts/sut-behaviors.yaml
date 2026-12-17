@@ -105,9 +105,7 @@ behaviors:
     artifacts:
       - text: "chunk one chunk two chunk three"
 
-  # A2A 1.1. The three behaviours that need client-written artifacts
-  # (`tck-user-artifact-echo`, `tck-artifact-owned`, `tck-artifact-shared`) are
-  # not implemented, and the card does not advertise `userArtifacts`.
+  # A2A 1.1.
 
   - prefix: "tck-progress-update"
     description: "Report progress twice in WORKING with a new status message, then complete"
@@ -136,3 +134,18 @@ behaviors:
     response_type: task
     terminal_state: TASK_STATE_COMPLETED
     streaming: true
+
+  - prefix: "tck-user-artifact-echo"
+    description: "Take client-written artifacts and write none; after each request wait in INPUT_REQUIRED saying artifact-received:<text>, until 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-artifact-owned"
+    description: "Write one text artifact (id from the argument), reject client updates to it, wait in INPUT_REQUIRED until 'done'"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
+
+  - prefix: "tck-artifact-shared"
+    description: "As tck-artifact-owned, but accept a client update to the artifact and say artifact-received:<text>"
+    response_type: task
+    terminal_state: TASK_STATE_COMPLETED
