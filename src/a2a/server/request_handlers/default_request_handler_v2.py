@@ -891,7 +891,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
                 async for event in self._tail_events(
                     resume_subscription,
-                    current_generation=task.generation,
+                    replay_through_generation=task.generation,
                 ):
                     yielded = True
                     yield event
@@ -945,7 +945,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         async for event in self._tail_events(
             subscription,
             after=snapshot_version,
-            current_generation=task.generation,
         ):
             yield event
 
@@ -953,16 +952,15 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         subscription: AsyncGenerator[VersionedEvent, None],
         *,
-        current_generation: int,
         after: TaskVersion | None = None,
+        replay_through_generation: int | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Yields events from the shared stream until the task stops.
 
         The stream ends on a Message, or on a status in a terminal or
-        interrupted state. When replaying by generation (`after` is `None`),
-        an interrupted state with a positive generation that the task had
-        already moved past when the subscription started is part of the
-        replay and does not end it.
+        interrupted state. When `replay_through_generation` is set, an
+        interrupted state with a positive generation strictly below that
+        bound is part of the replay and does not end the stream.
         """
         clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(subscription):
@@ -980,13 +978,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                     return
                 if isinstance(event, TaskStatusUpdateEvent | Task):
                     state = event.status.state
+                    replayed_interrupted = (
+                        replay_through_generation is not None
+                        and 0 < event.generation < replay_through_generation
+                    )
                     if state in TERMINAL_TASK_STATES or (
                         state in INTERRUPTED_TASK_STATES
-                        and (
-                            after is not None
-                            or event.generation == 0
-                            or event.generation >= current_generation
-                        )
+                        and not replayed_interrupted
                     ):
                         return
 
