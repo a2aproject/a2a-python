@@ -769,7 +769,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         reloaded after the partial save.
         """
         params = cast('SendMessageRequest', item.request)
-        trimmed = apply_history_length(saved, params.configuration)
+        trimmed = apply_send_configuration(saved, params.configuration)
         if item.streaming and not item.forwarded:
 
             async def _partial_stream() -> AsyncGenerator[TaskEvent, None]:
@@ -779,7 +779,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         done_outcome: asyncio.Future[Outcome] = loop.create_future()
         if item.streaming:
             # The receiving replica cleans the forwarded events for its store
-            # (`_forwarded_events`) and applies `history_length` itself.
+            # (`_forwarded_events`) and applies the send configuration itself.
             done_outcome.set_result(Outcome(result=saved))
             cancelled_start: asyncio.Future[TaskVersion] = loop.create_future()
             cancelled_start.cancel()
@@ -1634,7 +1634,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         except QueuedBehindTurnError:
             queued.set_result(None)
             return Outcome(
-                result=apply_history_length(
+                result=apply_send_configuration(
                     cast('Task', saved), params.configuration
                 )
             )
