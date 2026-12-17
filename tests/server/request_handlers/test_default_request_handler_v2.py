@@ -6,7 +6,7 @@ import time
 import uuid
 import warnings
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -6213,6 +6213,79 @@ async def test_turn_events_does_not_yield_events_past_known_end_version() -> (
         await t2
 
     assert events2 == []
+
+
+@pytest.mark.asyncio
+async def test_turn_events_early_stream_end_after_outcome_raises_internal_error() -> (
+    None
+):
+    """An early subscription end after outcome resolves raises InternalError."""
+
+    async def empty_log() -> AsyncGenerator[VersionedEvent, None]:
+        if False:
+            yield  # pragma: no cover
+
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[TaskVersion] = loop.create_future()
+    started.set_result(TaskVersion(1))
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    outcome.set_result(
+        Outcome(start_version=TaskVersion(1), end_version=TaskVersion(2))
+    )
+    admission = Admission(outcome=outcome, turn_start=started)
+
+    with pytest.raises(
+        InternalError, match='The task event stream ended early'
+    ):
+        async for _ in _turn_events(empty_log(), admission):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_turn_events_early_stream_end_without_end_version_raises_internal_error() -> (
+    None
+):
+    """An early subscription end after outcome resolves with no end_version raises InternalError."""
+
+    async def empty_log() -> AsyncGenerator[VersionedEvent, None]:
+        if False:
+            yield  # pragma: no cover
+
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[TaskVersion] = loop.create_future()
+    started.set_result(TaskVersion(1))
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    outcome.set_result(Outcome(start_version=TaskVersion(1), end_version=None))
+    admission = Admission(outcome=outcome, turn_start=started)
+
+    with pytest.raises(
+        InternalError, match='The task event stream ended early'
+    ):
+        async for _ in _turn_events(empty_log(), admission):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_turn_events_early_stream_end_before_outcome_raises_internal_error() -> (
+    None
+):
+    """An early subscription end before outcome resolves raises InternalError."""
+
+    async def empty_log() -> AsyncGenerator[VersionedEvent, None]:
+        if False:
+            yield  # pragma: no cover
+
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[TaskVersion] = loop.create_future()
+    started.set_result(TaskVersion(1))
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    admission = Admission(outcome=outcome, turn_start=started)
+
+    with pytest.raises(
+        InternalError, match='The task event stream ended early'
+    ):
+        async for _ in _turn_events(empty_log(), admission):
+            pass
 
 
 class _RecordingInputAgent(AgentExecutor):

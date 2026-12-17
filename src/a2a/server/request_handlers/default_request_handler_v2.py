@@ -1855,7 +1855,7 @@ class _LogReader:
     async def next(self) -> VersionedEvent:
         """Returns the next event."""
         if not self._held:
-            await self._read()
+            await asyncio.wait({self._read()})
             self._collect()
         return self._held.pop(0)
 
