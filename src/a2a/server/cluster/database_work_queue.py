@@ -265,16 +265,18 @@ class DatabaseWorkQueue(WorkQueue):
                 raise RuntimeError(
                     'DatabaseWorkQueue is bound to a different event loop'
                 )
+            if self._closed:
+                raise RuntimeError('DatabaseWorkQueue is closed')
             if self._started:
                 return
         await self._run_in_task(self._start_impl())
 
     async def _start_impl(self) -> None:
         async with self._acquire_start_lock():
-            if self._started:
-                return
             if self._closed:
                 raise RuntimeError('DatabaseWorkQueue is closed')
+            if self._started:
+                return
             if self._create_table:
                 async with self._engine.begin() as conn:
                     tables = [
@@ -326,9 +328,6 @@ class DatabaseWorkQueue(WorkQueue):
                         'DatabaseWorkQueue with create_table=True.'
                     )
             await self._membership.join()
-            if self._closed:
-                await self._membership.mark_dead()
-                raise RuntimeError('DatabaseWorkQueue is closed')
             self._stop_event = asyncio.Event()
             # Separate heartbeat, peer-watch, and orphan-recovery loops so slow
             # recovery never stalls heartbeats or delays peer-failure detection.
@@ -436,6 +435,8 @@ class DatabaseWorkQueue(WorkQueue):
     async def submit(self, item: WorkItem) -> Admission:  # noqa: D102
         if self._worker is None:
             raise RuntimeError('No TaskWorker is registered')
+        if self._closed:
+            raise RuntimeError('DatabaseWorkQueue is closed')
         if not self._started:
             await self.start()
         worker = self._worker
