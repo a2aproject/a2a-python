@@ -444,20 +444,28 @@ async def test_unary_call_reports_task_attributes(
 
 
 @pytest.mark.parametrize(
-    'events',
+    ('events', 'expected_state'),
     [
-        [
-            status_event(TaskState.TASK_STATE_WORKING),
-            status_event(TaskState.TASK_STATE_COMPLETED),
-        ],
-        [status_event(TaskState.TASK_STATE_COMPLETED)],
-        [],
+        (
+            [
+                status_event(TaskState.TASK_STATE_WORKING),
+                status_event(TaskState.TASK_STATE_COMPLETED),
+            ],
+            None,
+        ),
+        (
+            [status_event(TaskState.TASK_STATE_COMPLETED)],
+            'TASK_STATE_COMPLETED',
+        ),
+        ([], None),
     ],
     ids=['state-changes', 'single-state', 'no-events'],
 )
 @pytest.mark.asyncio
-async def test_stream_reports_ids_but_not_state(exporter, make_client, events):
-    """A stream reports task and context IDs but never the task state."""
+async def test_stream_reports_ids_and_single_state(
+    exporter, make_client, events, expected_state
+):
+    """A stream reports the task state only when all its events share it."""
     transport = AsyncMock(spec=ClientTransport)
     transport.send_message_streaming = streaming(*events)
 
@@ -465,7 +473,7 @@ async def test_stream_reports_ids_but_not_state(exporter, make_client, events):
         pass
 
     span = only_span(exporter)
-    assert_absent(span, _semconv.A2A_TASK_STATE)
+    assert span.attributes.get(_semconv.A2A_TASK_STATE) == expected_state
     if events:
         assert span.attributes[_semconv.A2A_TASK_ID] == 't-1'
         assert span.attributes[_semconv.GEN_AI_CONVERSATION_ID] == 'c-1'
@@ -475,7 +483,7 @@ async def test_stream_reports_ids_but_not_state(exporter, make_client, events):
 
 @pytest.mark.asyncio
 async def test_server_stream_reports_ids_but_not_state(exporter, make_handler):
-    """A server stream moving through states reports IDs, never the state."""
+    """A server stream moving through states reports IDs but not the state."""
     handler = await make_handler()
 
     events = [

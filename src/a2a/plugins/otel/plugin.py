@@ -442,15 +442,13 @@ def _collect_response(
 ) -> None:
     """Records the task attributes a response payload carries.
 
-    The task state is recorded for unary calls only: a stream moves through
-    several states, which no single value describes.
+    Across the events of a stream, the task state is only reported when they
+    all carry the same one.
     """
     if response.payload is None or response.method in _SKIP_TASK_ATTRIBUTES:
         return
     payload = _unwrap(response.payload)
     _collect_ids(state, payload, response.method)
-    if response.is_stream_event:
-        return
     status = getattr(payload, 'status', None)
     if status is not None:
         state.task_state.add(_semconv.task_state_name(status.state))
