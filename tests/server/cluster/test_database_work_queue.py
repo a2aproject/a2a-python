@@ -4719,3 +4719,136 @@ async def test_submit_after_start_and_aclose_raises_closed_error(
     finally:
         await _stop_queue(q_unstarted)
         await _stop_queue(q_started)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_acquire_claim_rejects_takeover_when_fenced_during_db_roundtrip(
+    dsn: str,
+) -> None:
+    """A replica fenced during _take_over must not install a claim or recover it."""
+    q, worker = await _queue(dsn, 'rep-b')
+    try:
+        for task in q._loops:  # noqa: SLF001
+            task.cancel()
+        await asyncio.gather(*q._loops, return_exceptions=True)  # noqa: SLF001
+        q._loops.clear()  # noqa: SLF001
+
+        async with q._sessions.begin() as session:  # noqa: SLF001
+            await session.execute(
+                ReplicaModel.__table__.insert().values(
+                    replica_id='dead-peer-1', beat=1, dead=True
+                )
+            )
+            await session.execute(
+                TaskClaimModel.__table__.insert().values(
+                    task_id='t-orphan',
+                    replica_id='dead-peer-1',
+                    epoch=42,
+                    context={
+                        'tenant': '',
+                        'extensions': [],
+                        'user': '',
+                        'authenticated': False,
+                    },
+                    turn_running=True,
+                )
+            )
+
+        orig_take_over = q._claim_mgr._take_over  # noqa: SLF001
+        take_over_done = asyncio.Event()
+        fence_done = asyncio.Event()
+        taken: list[Any] = []
+
+        async def _gated_take_over(task_id: str) -> Any:
+            claim = await orig_take_over(task_id)
+            if task_id == 't-orphan':
+                taken.append(claim)
+                take_over_done.set()
+                await fence_done.wait()
+            return claim
+
+        q._claim_mgr._take_over = _gated_take_over  # type: ignore[method-assign]  # noqa: SLF001
+        claim_task = asyncio.create_task(
+            q._claim_mgr.claim('t-orphan', None)  # noqa: SLF001
+        )
+        try:
+            await asyncio.wait_for(take_over_done.wait(), timeout=5.0)
+            q._membership._lease_until = 0.0  # noqa: SLF001
+            await q._fence_expired_lease()  # noqa: SLF001
+            fence_done.set()
+
+            with pytest.raises(InternalError, match='rejoining'):
+                await asyncio.wait_for(claim_task, timeout=5.0)
+        finally:
+            fence_done.set()
+            if not claim_task.done():
+                claim_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await claim_task
+
+        assert q._membership.fenced  # noqa: SLF001
+        assert not q._membership.lease_valid()  # noqa: SLF001
+        assert 't-orphan' not in q._claim_mgr.claims  # noqa: SLF001
+        assert worker.recovered == []
+        assert len(taken) == 1
+        assert not taken[0].active
+    finally:
+        await _stop_queue(q)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_acquire_claim_rejects_claim_when_replica_rejoined_during_db_roundtrip(
+    dsn: str,
+) -> None:
+    """A claim taken under a previous replica_id is rejected after a rejoin."""
+    q, _ = await _queue(dsn, 'rep-rejoin')
+    try:
+        for task in q._loops:  # noqa: SLF001
+            task.cancel()
+        await asyncio.gather(*q._loops, return_exceptions=True)  # noqa: SLF001
+        q._loops.clear()  # noqa: SLF001
+
+        initial_id = q.replica_id
+        orig_insert_claim = q._claim_mgr._insert_claim  # noqa: SLF001
+        insert_done = asyncio.Event()
+        rejoin_done = asyncio.Event()
+        inserted: list[Any] = []
+
+        async def _gated_insert_claim(
+            task_id: str, context: dict[str, Any]
+        ) -> Any:
+            claim = await orig_insert_claim(task_id, context)
+            if task_id == 't-rejoin':
+                inserted.append(claim)
+                insert_done.set()
+                await rejoin_done.wait()
+            return claim
+
+        q._claim_mgr._insert_claim = _gated_insert_claim  # type: ignore[method-assign]  # noqa: SLF001
+        claim_task = asyncio.create_task(
+            q._claim_mgr.claim('t-rejoin', {})  # noqa: SLF001
+        )
+        try:
+            await asyncio.wait_for(insert_done.wait(), timeout=5.0)
+            q._membership.mark_fenced()  # noqa: SLF001
+            await q._membership.heartbeat(q._claim_mgr.lose_all)  # noqa: SLF001
+            assert q.replica_id != initial_id
+            assert q._membership.lease_valid()  # noqa: SLF001
+            rejoin_done.set()
+
+            with pytest.raises(InternalError, match='rejoining'):
+                await asyncio.wait_for(claim_task, timeout=5.0)
+        finally:
+            rejoin_done.set()
+            if not claim_task.done():
+                claim_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await claim_task
+
+        assert 't-rejoin' not in q._claim_mgr.claims  # noqa: SLF001
+        assert len(inserted) == 1
+        assert not inserted[0].active
+    finally:
+        await _stop_queue(q)

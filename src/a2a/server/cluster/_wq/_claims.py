@@ -195,6 +195,7 @@ class ClaimManager:
         async with self._task_lock(task_id):
             if self._rt._is_closed() or not self._membership.lease_valid():  # noqa: SLF001
                 raise InternalError(message=REJOINING_MESSAGE)
+            replica_id = self._membership.replica_id
             claim = self.claims.get(task_id)
             if claim is None or not claim.active:
                 claim = None
@@ -208,6 +209,13 @@ class ClaimManager:
                     )
                 if claim is None:
                     return None
+                if (
+                    self._rt._is_closed()  # noqa: SLF001
+                    or not self._membership.lease_valid()
+                    or self._membership.replica_id != replica_id
+                ):
+                    claim.lose()
+                    raise InternalError(message=REJOINING_MESSAGE)
                 self.claims[task_id] = claim
                 if claim.turn_running:
                     claim.recovery = self._rt._spawn(  # noqa: SLF001
