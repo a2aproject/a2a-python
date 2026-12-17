@@ -71,20 +71,23 @@ class RequestContext:
         )
         self._inputs = TaskInputs(closed=True)
         # If the task id and context id were provided, make sure they
-        # match the request. Otherwise, create them. A request with only
-        # artifact updates has no message to write them to.
-        if self._params and self._params.HasField('message'):
+        # match the task. Otherwise, create them when a message is present;
+        # a request with only artifact updates has no message to write them to.
+        if self._params:
+            has_message = self._params.HasField('message')
             if task_id:
-                self._params.message.task_id = task_id
+                if has_message:
+                    self._params.message.task_id = task_id
                 if task and task.id != task_id:
                     raise InvalidParamsError(message='bad task id')
-            else:
+            elif has_message:
                 self._check_or_generate_task_id()
             if context_id:
-                self._params.message.context_id = context_id
+                if has_message:
+                    self._params.message.context_id = context_id
                 if task and task.context_id != context_id:
                     raise InvalidParamsError(message='bad context id')
-            else:
+            elif has_message:
                 self._check_or_generate_context_id()
 
     def get_user_input(self, delimiter: str = '\n') -> str:
