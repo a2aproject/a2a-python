@@ -1801,6 +1801,7 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
+        context: ServerCallContext | None = None,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
@@ -1821,6 +1822,8 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
+            context: The call context whose protocol version decides whether
+                `TaskMessageUpdateEvent` is yielded; defaults to `request`'s.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1841,6 +1844,7 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
+            context=context,
             queue_behind_turn=queue_behind_turn,
         )
         try:

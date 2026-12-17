@@ -654,6 +654,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         include_initial_task=False,
                         in_use=guard.take(),
                         on_turn_start=started.append,
+                        context=item.call_context,
                     )
                 )
             except BaseException as e:
@@ -693,7 +694,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         return Admission(
             outcome=await self._admit(
                 self._stream_bounds(
-                    active_task, request_context, turn_start, guard, queued
+                    active_task,
+                    request_context,
+                    item.call_context,
+                    turn_start,
+                    guard,
+                    queued,
                 ),
                 guard,
                 queued,
@@ -796,7 +802,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         item: WorkItem,
         guard: _UseGuard,
         subscription: AsyncGenerator[TaskEvent, None],
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Streams a joined send on its owner, attached by `_handle`."""
         params = cast('SendMessageRequest', item.request)
         active_task = guard.active_task
@@ -1398,6 +1404,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 in_use=guard.take(),
                 on_turn_start=started.append,
                 on_turn_end=ended.append,
+                context=item.call_context,
                 queue_behind_turn=(
                     saved is not None
                     and params.configuration.return_immediately
@@ -1491,10 +1498,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise _ended_before_turn(task_id)
         return stored.task
 
-    async def _stream_bounds(
+    async def _stream_bounds(  # noqa: PLR0913
         self,
         active_task: ActiveTask,
         request_context: RequestContext,
+        call_context: ServerCallContext,
         turn_start: asyncio.Future[TaskVersion],
         guard: _UseGuard,
         queued: asyncio.Future[None],
@@ -1521,6 +1529,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 in_use=guard.take(),
                 on_turn_start=started,
                 on_turn_end=end_versions.append,
+                context=call_context,
             )
             queued.set_result(None)
             async with aclosing(events):
