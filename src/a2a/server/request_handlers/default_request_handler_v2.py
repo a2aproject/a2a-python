@@ -68,7 +68,7 @@ from a2a.server.request_handlers.live_session import (
 )
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
-    _refuse_unsupported_send_fields,
+    _check_request_params,
     validate,
     validate_request_params,
 )
@@ -1268,6 +1268,15 @@ class DefaultRequestHandlerV2(RequestHandler):
                 params.configuration.task_push_notification_config.url
             )
 
+    def _check_user_artifacts_supported(self, req: SendMessageRequest) -> None:
+        if (
+            req.artifact_updates
+            and not self._agent_card.capabilities.user_artifacts
+        ):
+            raise UnsupportedOperationError(
+                message='The agent does not accept client-written artifacts'
+            )
+
     def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
         """Checks `artifact_updates`.
 
@@ -1277,10 +1286,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         """
         if not req.artifact_updates:
             return
-        if not self._agent_card.capabilities.user_artifacts:
-            raise UnsupportedOperationError(
-                message='The agent does not accept client-written artifacts'
-            )
+        self._check_user_artifacts_supported(req)
         task_id, context_id = get_task_context_id(req)
         if not task_id and not req.HasField('message'):
             # message MUST be present when creating a new task.
@@ -1396,7 +1402,9 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     @server_plugin_hooks('send_message')
-    @_refuse_unsupported_send_fields
+    @_check_request_params(
+        lambda self, params: self._check_user_artifacts_supported(params)
+    )
     @validate_request_params
     async def on_message_send(  # noqa: D102
         self,
@@ -1602,7 +1610,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
     @server_plugin_hooks('send_message_streaming')
-    @_refuse_unsupported_send_fields
+    @_check_request_params(
+        lambda self, params: self._check_user_artifacts_supported(params)
+    )
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,

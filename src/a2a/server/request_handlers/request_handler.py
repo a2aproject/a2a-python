@@ -309,6 +309,13 @@ class RequestHandler(ABC):
 def _check_request_params(
     check: Callable[[Any, Any], None],
 ) -> Callable[[Callable], Callable]:
+    """Returns a decorator that runs `check(self, params)` before the method.
+
+    Works for coroutine methods and async-generator methods. A check meant
+    to run before the required-field check goes outside
+    `validate_request_params`.
+    """
+
     def decorator(method: Callable) -> Callable:
         if inspect.isasyncgenfunction(method):
 
@@ -357,9 +364,10 @@ def _refuse_unsupported_send_fields(method: Callable) -> Callable:
     """Rejects `artifact_updates` for handlers that do not accept them.
 
     For the SDK's own handlers only; apply outside `validate_request_params`
-    so that a request with `artifact_updates` gets UnsupportedOperationError
-    even when an update omits the ids the required-field check asks for.
-    Custom handlers that use `validate_request_params` are not affected.
+    so that a request with unsupported `artifact_updates` gets
+    UnsupportedOperationError even when an update omits the ids the
+    required-field check asks for. Custom handlers that use
+    `validate_request_params` are not affected.
     """
     return _check_request_params(
         lambda _self, params: validate_supported_send_fields(params)
