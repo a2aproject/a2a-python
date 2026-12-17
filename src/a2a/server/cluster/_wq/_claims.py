@@ -525,14 +525,7 @@ class ClaimManager:
         """Deletes this replica's idle claims on tasks no work waits for."""
         claim_model = self._rt.models.claim
         item_model = self._rt.models.item
-        waiting = select(item_model.id).where(
-            and_(
-                item_model.task_id == claim_model.task_id,
-                item_model.state.in_(
-                    (WorkItemState.PENDING.value, WorkItemState.ACCEPTED.value)
-                ),
-            )
-        )
+        waiting = task_waiting_subquery(item_model, claim_model.task_id)
 
         async def write() -> None:
             async with self._rt.transaction() as session:

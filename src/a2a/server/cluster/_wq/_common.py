@@ -182,7 +182,7 @@ def waiting_tasks_subquery(item_model: Any) -> Any:
     )
 
 
-def task_waiting_subquery(item_model: Any, task_id: str) -> Any:
+def task_waiting_subquery(item_model: Any, task_id: Any) -> Any:
     """Subquery of pending or accepted work item IDs for one task."""
     return select(item_model.id).where(
         and_(
