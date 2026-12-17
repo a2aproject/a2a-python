@@ -11,12 +11,11 @@ from a2a.types.a2a_pb2 import StreamRequest
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable
     from types import TracebackType
 
     from typing_extensions import Self
 
-    from a2a.client.base_client import LiveResponses
     from a2a.client.transports.base import LiveStream
     from a2a.types.a2a_pb2 import SendMessageRequest, StreamResponse
 
@@ -40,15 +39,11 @@ class LiveSession:
         self,
         stream: LiveStream,
         *,
-        responses: AsyncIterable[StreamResponse] | LiveResponses | None = None,
         to_request: Callable[[SendMessageRequest], StreamRequest] = (
             lambda request: StreamRequest(request=request)
         ),
     ) -> None:
         self._stream = stream
-        self._responses: AsyncIterable[StreamResponse] | LiveResponses = (
-            responses if responses is not None else stream.responses()
-        )
         self._to_request = to_request
         self._closed = False
         self._active_iter: AsyncIterator[StreamResponse] | None = None
@@ -84,7 +79,7 @@ class LiveSession:
         """Yields what the agent sends until the stream ends."""
         if self._closed:
             return
-        iterator = aiter(self._responses)
+        iterator = aiter(self._stream.responses())
         self._active_iter = iterator
         try:
             async for response in iterator:
@@ -134,13 +129,6 @@ class LiveSession:
                     # `_stream.close()` above ends that read cleanly.
                     with contextlib.suppress(RuntimeError):
                         await aclose()
-            finish_unread = getattr(self._responses, 'finish_unread', None)
-            if finish_unread is not None:
-                await finish_unread()
-            else:
-                finish = getattr(self._responses, 'finish', None)
-                if finish is not None:
-                    await finish()
 
     async def __aenter__(self) -> Self:
         """Returns the open session."""
