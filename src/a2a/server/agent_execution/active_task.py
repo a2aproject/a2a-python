@@ -276,11 +276,11 @@ class EventConsumer:
                 self.active_task._push_sender, task.id, task
             )
             self.active_task._task_created.set()
-            self.active_task._terminal_persisted = True
+            self.active_task._state_settled = True
             return task
         if not task or task.status.state in TERMINAL_TASK_STATES:
             if task is not None:
-                self.active_task._terminal_persisted = True
+                self.active_task._state_settled = True
             return None
         # Stamped with the failure time, which DatabaseTaskStore also uses for
         # last_updated.
@@ -305,14 +305,14 @@ class EventConsumer:
                     TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES
                 ):
                     if task is not None:
-                        self.active_task._terminal_persisted = True
+                        self.active_task._state_settled = True
                     return None
                 continue
             await self.active_task._publish(handled_event)
             await send_push_notification(
                 self.active_task._push_sender, task.id, handled_event
             )
-            self.active_task._terminal_persisted = True
+            self.active_task._state_settled = True
             return await task_manager.get_task()
         # Still conflicting after retries; leave turn_running=True for recovery.
         self.active_task._failed_status_unwritten = True
@@ -459,7 +459,7 @@ class EventConsumer:
             task = await self.active_task._task_manager.get_task()
             if task is None or task.status.state in TERMINAL_TASK_STATES:
                 if task is not None:
-                    self.active_task._terminal_persisted = True
+                    self.active_task._state_settled = True
                 return
             try:
                 (
@@ -674,7 +674,7 @@ class EventConsumer:
             self.active_task._task_id,
             updated_task.status.state,
         )
-        self.active_task._terminal_persisted = True
+        self.active_task._state_settled = True
         self.active_task._is_finished.set()
         self.active_task._request_queue.shutdown(immediate=True)
 
@@ -775,7 +775,8 @@ class ActiveTask:
         self._claim_lost = False
         self._cancelling = False
         self._failed_status_unwritten = False
-        self._terminal_persisted = False
+        # Set once a terminal or interrupted state is persisted (no recovery needed).
+        self._state_settled = False
         self._turn_running = False
         # Set when the task is released while idle; see release_if_idle().
         self._released = False
@@ -1178,15 +1179,14 @@ class ActiveTask:
             await self._event_queue_agent.close(immediate=True)
             await self._close_subscriber_queue()
             # A turn that failed or was cancelled never sent _RequestCompleted.
-            # Only clear turn_running once a terminal state is persisted (or no
-            # task was created), so recovery still runs if persistence failed.
+            # Only clear turn_running once a terminal or interrupted state is
+            # persisted (or no task was created), so recovery still runs if
+            # persistence failed.
             if (
                 self._turn_running
                 and not self._claim_lost
                 and not self._failed_status_unwritten
-                and (
-                    self._terminal_persisted or not self._task_created.is_set()
-                )
+                and (self._state_settled or not self._task_created.is_set())
             ):
                 await self._end_turn()
 
@@ -1564,7 +1564,7 @@ class ActiveTask:
                 self._task_manager._call_context = call_context
                 result = await self._close_out_cancelled()
             if result.status.state in TERMINAL_TASK_STATES:
-                self._terminal_persisted = True
+                self._state_settled = True
                 await self._end_turn()
             return result
         finally:
@@ -1885,7 +1885,7 @@ class ActiveTask:
             await self._event_queue_subscribers.enqueue_event(
                 cast('Any', (event_to_send, task_copy))
             )
-            self._terminal_persisted = True
+            self._state_settled = True
             self._is_finished.set()
             self._request_queue.shutdown(immediate=True)
             producer = self._producer_task
@@ -1990,16 +1990,18 @@ class ActiveTask:
             self._claim_released = True
             await self._claim.release(self._on_claim_lost)
 
-    def _needs_cleanup_locked(self) -> bool:
+    def _cleanup_actions_locked(self) -> tuple[bool, bool]:
+        """Returns `(release_claim, run_cleanup)`; caller must hold `_lock`."""
         if not self._is_finished.is_set() or self._pending_users != 0:
-            return False
-        needs_claim_release = not self._claim_released and (
+            return False, False
+        release_claim = not self._claim_released and (
             self._consumer_done or self._consumer_task is None
         )
-        needs_registry_cleanup = (
-            self._reference_count == 0 and not self._cleaned_up
-        )
-        return needs_claim_release or needs_registry_cleanup
+        run_cleanup = self._reference_count == 0 and not self._cleaned_up
+        return release_claim, run_cleanup
+
+    def _needs_cleanup_locked(self) -> bool:
+        return any(self._cleanup_actions_locked())
 
     async def _maybe_cleanup(self) -> None:
         """Triggers cleanup if task is finished and has no subscribers.
@@ -2011,7 +2013,6 @@ class ActiveTask:
         Protected by `_lock` to prevent race conditions where a new subscriber
         attaches at the exact moment the task decides to garbage collect itself.
         """
-        release_claim = False
         async with self._lock:
             logger.debug(
                 'Cleanup[%s]: Subscribers count: %d is_finished: %s',
@@ -2019,14 +2020,8 @@ class ActiveTask:
                 self._reference_count,
                 self._is_finished.is_set(),
             )
-
-            if not self._is_finished.is_set() or self._pending_users != 0:
-                return
-            if not self._claim_released and (
-                self._consumer_done or self._consumer_task is None
-            ):
-                release_claim = True
-            if self._reference_count == 0 and not self._cleaned_up:
+            release_claim, run_cleanup = self._cleanup_actions_locked()
+            if run_cleanup:
                 self._cleaned_up = True
                 if self._on_cleanup:
                     logger.debug(
