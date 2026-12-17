@@ -535,3 +535,92 @@ def test_append_artifact_to_task_role() -> None:
             sender_role=Role.ROLE_USER,
             allow_collaboration=False,
         )
+
+
+def _role_update(
+    role: Role = Role.ROLE_UNSPECIFIED, append: bool = False
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id='task-abc',
+        context_id='session-xyz',
+        append=append,
+        artifact=Artifact(
+            artifact_id='art-1', parts=[Part(text='x')], role=role
+        ),
+    )
+
+
+def test_append_artifact_to_task_without_timeline_sets_no_role() -> None:
+    task = create_minimal_task()
+    for update in (
+        _role_update(),
+        _role_update(append=True),
+        _role_update(),
+    ):
+        append_artifact_to_task(task, update, record_timeline=False)
+        assert update.artifact.role == Role.ROLE_UNSPECIFIED
+        assert task.artifacts[0].role == Role.ROLE_UNSPECIFIED
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(artifact=Artifact(artifact_id='art-2')),
+        record_timeline=False,
+        sender_role=Role.ROLE_USER,
+    )
+    assert task.artifacts[1].role == Role.ROLE_UNSPECIFIED
+
+
+def test_append_artifact_to_task_collaboration_needs_recorded_roles() -> None:
+    # With record_timeline=True collaboration is enforced; without recorded
+    # roles there is nothing to check against and the check is skipped.
+    tracked = create_minimal_task()
+    append_artifact_to_task(
+        tracked,
+        _role_update(append=False),
+        sender_role=Role.ROLE_USER,
+        allow_collaboration=False,
+        record_timeline=True,
+    )
+    assert tracked.artifacts[0].role == Role.ROLE_USER
+    with pytest.raises(
+        InvalidAgentResponseError, match='collaboration is disabled'
+    ):
+        append_artifact_to_task(
+            tracked,
+            _role_update(append=True),
+            sender_role=Role.ROLE_AGENT,
+            allow_collaboration=False,
+            record_timeline=True,
+        )
+    assert len(tracked.artifacts[0].parts) == 1
+
+    untracked = create_minimal_task()
+    append_artifact_to_task(
+        untracked,
+        _role_update(append=False),
+        sender_role=Role.ROLE_USER,
+        allow_collaboration=False,
+        record_timeline=False,
+    )
+    assert untracked.artifacts[0].role == Role.ROLE_UNSPECIFIED
+    append_artifact_to_task(
+        untracked,
+        _role_update(append=True),
+        sender_role=Role.ROLE_AGENT,
+        allow_collaboration=False,
+        record_timeline=False,
+    )
+    assert len(untracked.artifacts[0].parts) == 2
+    assert untracked.artifacts[0].role == Role.ROLE_UNSPECIFIED
+
+
+def test_append_artifact_to_task_nonexistent_append_leaves_role_unset() -> None:
+    task = create_minimal_task()
+    missing = _role_update(append=True)
+    with pytest.raises(
+        InvalidAgentResponseError,
+        match='append=True for nonexistent artifact_id',
+    ):
+        append_artifact_to_task(task, missing)
+    assert missing.artifact.role == Role.ROLE_UNSPECIFIED
+    assert missing.artifact.start_generation == 0
+    assert missing.artifact.end_generation == 0

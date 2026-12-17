@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 _TASK_TIMELINE_FIELDS = frozenset(('timeline', 'created_at', 'updated_at'))
 _ARTIFACT_TIMELINE_FIELDS = frozenset(
-    ('start_generation', 'end_generation', 'updated_at')
+    ('start_generation', 'end_generation', 'updated_at', 'role')
 )
 
 
@@ -80,7 +80,8 @@ def clear_untracked(
 
     Without generation tracking, `generation` is 0. Without timeline tracking,
     a task has no `timeline`, `created_at` or `updated_at`, and artifacts have
-    no generation bounds and no `updated_at`. Event timestamps are kept.
+    no generation bounds, no `updated_at` and no `role`. Event timestamps are
+    kept.
     """
     if isinstance(item, Message):
         return

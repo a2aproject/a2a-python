@@ -3888,6 +3888,7 @@ def _assert_without_timeline_fields(item: object) -> None:
     for artifact in artifacts:
         assert artifact.start_generation == artifact.end_generation == 0
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio
@@ -4161,6 +4162,52 @@ async def test_legacy_streams_never_carry_message_updates(agent_card) -> None:
         assert not any(isinstance(e, TaskMessageUpdateEvent) for e in events)
         assert isinstance(events[-1], TaskStatusUpdateEvent)
         assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_legacy_handler_stores_no_artifact_role(agent_card):
+    """Tasks of the legacy handler carry no artifact `role`."""
+    store = InMemoryTaskStore()
+    agent = _TaskTwiceAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent, task_store=store, agent_card=agent_card
+    )
+    context = create_server_call_context()
+
+    first = await handler.on_message_send(
+        SendMessageRequest(
+            message=new_text_message('one', role=Role.ROLE_USER)
+        ),
+        context,
+    )
+    assert isinstance(first, Task)
+    second = await handler.on_message_send(
+        SendMessageRequest(
+            message=new_text_message(
+                'two',
+                role=Role.ROLE_USER,
+                task_id=first.id,
+                context_id=first.context_id,
+            )
+        ),
+        context,
+    )
+    assert isinstance(second, Task)
+    stored = await store.get(first.id, context)
+    assert stored is not None
+
+    artifacts = [
+        *first.artifacts,
+        *second.artifacts,
+        *stored.artifacts,
+        *(
+            e.artifact
+            for e in agent.events
+            if isinstance(e, TaskArtifactUpdateEvent)
+        ),
+    ]
+    assert artifacts
+    assert all(a.role == Role.ROLE_UNSPECIFIED for a in artifacts)
 
 
 _WARN_LOGGER = 'a2a.server.request_handlers.default_request_handler'

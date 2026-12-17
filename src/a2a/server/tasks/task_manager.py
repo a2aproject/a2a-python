@@ -113,6 +113,23 @@ def _check_collaboration(
     raise InvalidAgentResponseError(message)
 
 
+def _set_role(
+    new_artifact: Artifact,
+    existing_artifact: Artifact | None,
+    sender_role: Role,
+) -> None:
+    """Sets the role of an artifact update; it is immutable once set.
+
+    An existing artifact keeps its role (an unset role reads as
+    `ROLE_AGENT`); a new artifact gets `sender_role`.
+    """
+    if existing_artifact is not None:
+        new_artifact.role = _effective_role(existing_artifact)
+        existing_artifact.role = new_artifact.role
+    else:
+        new_artifact.role = sender_role
+
+
 @trace_function()
 def append_artifact_to_task(
     task: Task,
@@ -126,18 +143,20 @@ def append_artifact_to_task(
 
     Handles creating the artifacts list if it doesn't exist, adding new artifacts,
     and appending parts to existing artifacts based on the `append` flag in the event.
-    Also sets the artifact's `role`, and its generation bounds and
-    `updated_at` unless `record_timeline` is false.
+    Also sets the artifact's `role` and generation bounds and keeps its
+    `updated_at`, unless `record_timeline` is false.
 
     Args:
         task: The `Task` object to modify.
         event: The `TaskArtifactUpdateEvent` containing the artifact data.
-        record_timeline: Whether to set `start_generation` and
-            `end_generation` and copy `updated_at` onto the artifact.
+        record_timeline: Whether to set `role`, `start_generation` and
+            `end_generation` and copy `updated_at` onto the artifact. With
+            ``False`` no role is written and the collaboration check does not
+            apply.
         sender_role: Who sent the update: `ROLE_AGENT` for the agent,
             `ROLE_USER` for a client.
         allow_collaboration: Whether an update may target an artifact created
-            with a different role.
+            with a different role. Applies only when `record_timeline` is true.
 
     Raises:
         InvalidAgentResponseError: If the agent updates a client artifact while
@@ -150,7 +169,7 @@ def append_artifact_to_task(
     append_parts: bool = event.append
 
     existing_artifact: Artifact | None = None
-    existing_artifact_list_index: int | None = None
+    existing_artifact_list_index = -1
 
     # Find existing artifact by its id
     for i, art in enumerate(task.artifacts):
@@ -159,74 +178,69 @@ def append_artifact_to_task(
             existing_artifact_list_index = i
             break
 
-    # Role is immutable once set
-    if existing_artifact is not None:
+    if existing_artifact is None:
+        if append_parts:
+            # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
+            # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
+            #   "append — If true, the content of this artifact should be
+            #    appended to a previously sent artifact."
+            # append=True with no prior artifact of this ID is an agent
+            # protocol violation (#1038).
+            raise InvalidAgentResponseError(
+                f'append=True for nonexistent artifact_id={artifact_id!r} '
+                f'in task {task.id!r}. The artifact must be created (append=False) '
+                f'before appending parts to it.'
+            )
+        # On the event first: a new artifact is copied from it below.
+        # Like the generation bounds, the role is stored only where the
+        # timeline is recorded and tracked.
+        if record_timeline:
+            _set_role(new_artifact_data, None, sender_role)
+            _set_generation_bounds(
+                new_artifact_data, None, next_generation(task)
+            )
+        logger.debug(
+            'Adding new artifact with id %s for task %s',
+            artifact_id,
+            task.id,
+        )
+        task.artifacts.append(new_artifact_data)
+        return
+
+    # Like the generation bounds, the role is stored only where the timeline
+    # is recorded and tracked; where it is not, there is no role to check.
+    if record_timeline:
         _check_collaboration(
             existing_artifact,
             sender_role,
             allow_collaboration=allow_collaboration,
         )
-        new_artifact_data.role = _effective_role(existing_artifact)
-        existing_artifact.role = new_artifact_data.role
-    else:
-        new_artifact_data.role = sender_role
-
-    # On the event first: a new or replaced artifact is copied from it below.
-    if record_timeline:
+        _set_role(new_artifact_data, existing_artifact, sender_role)
         _set_generation_bounds(
             new_artifact_data, existing_artifact, next_generation(task)
         )
 
     if not append_parts:
-        # This represents the first chunk for this artifact index.
-        if existing_artifact_list_index is not None:
-            # Replace the existing artifact entirely with the new data
-            logger.debug(
-                'Replacing artifact at id %s for task %s', artifact_id, task.id
-            )
-            task.artifacts[existing_artifact_list_index].CopyFrom(
-                new_artifact_data
-            )
-        else:
-            # Append the new artifact since no artifact with this index exists yet
-            logger.debug(
-                'Adding new artifact with id %s for task %s',
-                artifact_id,
-                task.id,
-            )
-            task.artifacts.append(new_artifact_data)
-    elif existing_artifact:
-        # Append new parts to the existing artifact's part list
+        # Replace the existing artifact entirely with the new data
         logger.debug(
-            'Appending parts to artifact id %s for task %s',
-            artifact_id,
-            task.id,
+            'Replacing artifact at id %s for task %s', artifact_id, task.id
         )
-        existing_artifact.parts.extend(new_artifact_data.parts)
-        existing_artifact.metadata.update(
-            dict(new_artifact_data.metadata.items())
-        )
-        if record_timeline:
-            existing_artifact.start_generation = (
-                new_artifact_data.start_generation
-            )
-            existing_artifact.end_generation = new_artifact_data.end_generation
-            if new_artifact_data.HasField('updated_at'):
-                existing_artifact.updated_at.CopyFrom(
-                    new_artifact_data.updated_at
-                )
-    else:
-        # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
-        # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
-        #   "append — If true, the content of this artifact should be
-        #    appended to a previously sent artifact."
-        # append=True with no prior artifact of this ID is an agent
-        # protocol violation (#1038).
-        raise InvalidAgentResponseError(
-            f'append=True for nonexistent artifact_id={artifact_id!r} '
-            f'in task {task.id!r}. The artifact must be created (append=False) '
-            f'before appending parts to it.'
-        )
+        task.artifacts[existing_artifact_list_index].CopyFrom(new_artifact_data)
+        return
+
+    # Append new parts to the existing artifact's part list
+    logger.debug(
+        'Appending parts to artifact id %s for task %s',
+        artifact_id,
+        task.id,
+    )
+    existing_artifact.parts.extend(new_artifact_data.parts)
+    existing_artifact.metadata.update(dict(new_artifact_data.metadata.items()))
+    if record_timeline:
+        existing_artifact.start_generation = new_artifact_data.start_generation
+        existing_artifact.end_generation = new_artifact_data.end_generation
+        if new_artifact_data.HasField('updated_at'):
+            existing_artifact.updated_at.CopyFrom(new_artifact_data.updated_at)
 
 
 @dataclass(frozen=True)
@@ -330,11 +344,12 @@ class TaskManager:
                 target an artifact created with a different `role`.
             record_timeline: Whether to record the task timeline and the
                 write times: `timeline`, `created_at` and `updated_at` on the
-                task, generation bounds and `updated_at` on artifacts, event
-                timestamps, and `status.timestamp` of a status update or a
-                replacement `Task` (set to the write time), or of a new task
+                task, generation bounds, `updated_at` and `role` on artifacts,
+                event timestamps, and `status.timestamp` of a status update or
+                a replacement `Task` (set to the write time), or of a new task
                 when the agent leaves it unset. With ``False`` none of them
-                is set.
+                is set, and `allow_artifact_collaboration` is not checked
+                because no artifact role is recorded.
         """
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')
@@ -851,11 +866,13 @@ class TaskManager:
         """Sets the server-owned fields of a `Task` that replaces `prev`.
 
         The stored `created_at` and `timeline` are kept, artifacts that already
-        exist keep their `start_generation`, and the replacement is recorded
-        as one status change at the next generation. `task` may be `prev`
-        itself (the cached task, changed and saved back).
+        exist keep their `start_generation` and `role`, new artifacts get
+        `ROLE_AGENT`, and the replacement is recorded as one status change at
+        the next generation. `task` may be `prev` itself (the cached task,
+        changed and saved back).
         """
         starts = {a.artifact_id: a.start_generation for a in prev.artifacts}
+        roles = {a.artifact_id: _effective_role(a) for a in prev.artifacts}
         ts = mutation_time(prev, task.status.timestamp)
         task.status.timestamp.CopyFrom(ts)
         if not self._timeline_tracked():
@@ -876,6 +893,7 @@ class TaskManager:
             )
             artifact.end_generation = generation
             artifact.updated_at.CopyFrom(ts)
+            artifact.role = roles.get(artifact.artifact_id, Role.ROLE_AGENT)
 
     def _init_task_obj(self, task_id: str, context_id: str) -> Task:
         """Initializes a new task object in memory.
