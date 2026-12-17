@@ -58,6 +58,11 @@ class PluginAgentExecutor(AgentExecutor):
         """The wrapped executor."""
         return self._inner
 
+    @property
+    def supports_live_input(self) -> bool:
+        """Whether the wrapped executor accepts client input while a turn runs."""
+        return getattr(self._inner, 'supports_live_input', False) is True
+
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
