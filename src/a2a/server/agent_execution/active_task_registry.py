@@ -92,35 +92,6 @@ class ActiveTaskRegistry:
         `claim` is this replica's ownership of the task; a new ActiveTask
         holds it until it is cleaned up.
         """
-        active_task = await self._get_or_create_in_use(
-            task_id,
-            call_context,
-            context_id=context_id,
-            create_task_if_missing=create_task_if_missing,
-            initial_message=initial_message,
-            claim=claim,
-            release_idle=in_use,
-        )
-        if not in_use:
-            await self._stop_using(active_task, release_idle=False)
-        return active_task
-
-    async def _get_or_create_in_use(  # noqa: PLR0913
-        self,
-        task_id: str,
-        call_context: ServerCallContext,
-        *,
-        context_id: str | None,
-        create_task_if_missing: bool,
-        initial_message: Message | None,
-        claim: TaskClaim,
-        release_idle: bool,
-    ) -> ActiveTask:
-        """Implements `get_or_create`, always returning the task in use.
-
-        With `release_idle`, an existing task that this call fails to return
-        is released if nothing else uses it.
-        """
         while True:
             lost_task: ActiveTask | None = None
             with self._lock:
@@ -171,25 +142,46 @@ class ActiveTaskRegistry:
                     task_id,
                     call_context,
                     create_task_if_missing=create_task_if_missing,
-                    release_idle=release_idle,
+                    release_idle=in_use,
                 )
                 if ready is None:
                     continue
-                return ready
+                active_task = ready
+                break
 
-            try:
-                await active_task.start(
-                    call_context=call_context,
-                    create_task_if_missing=create_task_if_missing,
-                )
-            except BaseException:
-                with self._lock:
-                    if self._active_tasks.get(task_id) is active_task:
-                        del self._active_tasks[task_id]
-                active_task.stop_using()
-                await self._run_cleanup(self._cleanup_failed_start(active_task))
-                raise
-            return active_task
+            await self._start_new(
+                active_task,
+                task_id,
+                call_context,
+                create_task_if_missing=create_task_if_missing,
+            )
+            break
+
+        if not in_use:
+            await self._stop_using(active_task, release_idle=False)
+        return active_task
+
+    async def _start_new(
+        self,
+        active_task: ActiveTask,
+        task_id: str,
+        call_context: ServerCallContext,
+        *,
+        create_task_if_missing: bool,
+    ) -> None:
+        """Starts a newly registered task, rolling back registration on error."""
+        try:
+            await active_task.start(
+                call_context=call_context,
+                create_task_if_missing=create_task_if_missing,
+            )
+        except BaseException:
+            with self._lock:
+                if self._active_tasks.get(task_id) is active_task:
+                    del self._active_tasks[task_id]
+            active_task.stop_using()
+            await self._run_cleanup(self._cleanup_failed_start(active_task))
+            raise
 
     async def _wait_for_existing(
         self,
@@ -208,16 +200,13 @@ class ActiveTaskRegistry:
         `release_idle` the task is released if nothing else uses it.
         """
         try:
-            await existing._wait_started()  # noqa: SLF001
-            if (
-                existing._producer_task is not None  # noqa: SLF001
-                and not create_task_if_missing
-            ):
+            started = await existing._wait_started()  # noqa: SLF001
+            if started and not create_task_if_missing:
                 await self._check_owner(task_id, call_context)
         except BaseException:
             await self._stop_using(existing, release_idle=release_idle)
             raise
-        if existing._producer_task is None:  # noqa: SLF001
+        if not started:
             await self._stop_using(existing, release_idle=True)
             return None
         return existing

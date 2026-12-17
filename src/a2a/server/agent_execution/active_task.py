@@ -1009,9 +1009,10 @@ class ActiveTask:
             if self._producer_task is None and not self._start_done.is_set():
                 await self._abort_unstarted_locked()
 
-    async def _wait_started(self) -> None:
-        """Waits until `start()` has either spawned background tasks or failed."""
+    async def _wait_started(self) -> bool:
+        """Waits until `start()` finishes; returns True if background tasks spawned."""
         await self._start_done.wait()
+        return self._producer_task is not None
 
     async def _run_producer(self) -> None:
         """Executes the agent logic.
