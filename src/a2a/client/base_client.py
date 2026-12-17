@@ -425,10 +425,9 @@ class BaseClient(Client):
         else:
             first.request.CopyFrom(request)
             self._apply_client_config(first.request, apply_polling=False)
-        stream, responses = await self._open_live(first, context)
+        stream = await self._open_live(first, context)
         return LiveSession(
             stream,
-            responses=responses,
             to_request=self._live_request,
         )
 
@@ -451,7 +450,7 @@ class BaseClient(Client):
 
     async def _open_live(
         self, first: StreamRequest, context: ClientCallContext | None
-    ) -> tuple[LiveStream, 'LiveResponses']:
+    ) -> LiveStream:
         plugins = self._plugins
         request = self._client_request(first, _LIVE, context)
         if plugins.has_client_hooks:
@@ -472,7 +471,23 @@ class BaseClient(Client):
                     ClientResponse(_LIVE, None, request.context, error=e)
                 )
             raise
-        return stream, LiveResponses(self, stream, request, before_args)
+
+        async def intercept_after(response: StreamResponse) -> StreamResponse:
+            after_args = AfterArgs(
+                result=response,
+                method=_LIVE,
+                agent_card=self._card,
+                context=before_args.context,
+            )
+            await self._intercept_after(after_args)
+            return after_args.result
+
+        return _InterceptedLiveStream(
+            stream,
+            plugins=plugins,
+            intercept_after=intercept_after,
+            request=request,
+        )
 
     async def _connect_live(self, before_args: BeforeArgs) -> LiveStream:
         if await self._intercept_before(before_args) is not None:
@@ -744,32 +759,33 @@ class BaseClient(Client):
                 return
 
 
-class LiveResponses:
-    """The responses of a live stream, passed through interceptors and plugins.
-
-    `finish` runs the plugins' end-of-stream hook exactly once, also for a
-    stream closed before anything was read.
-    """
+class _InterceptedLiveStream(LiveStream):
+    """A `LiveStream` whose responses pass through client interceptors and plugins."""
 
     def __init__(
         self,
-        client: BaseClient,
         stream: LiveStream,
+        *,
+        plugins: PluginManager,
+        intercept_after: Callable[[StreamResponse], Awaitable[StreamResponse]],
         request: ClientRequest,
-        before_args: BeforeArgs,
     ) -> None:
-        self._client = client
         self._stream = stream
+        self._plugins = plugins
+        self._intercept_after = intercept_after
         self._request = request
-        self._before_args = before_args
         self._reading = False
         self._finished = False
 
-    async def __aiter__(self) -> AsyncIterator[StreamResponse]:
-        """Yields the responses until the stream ends."""
+    async def send(self, request: StreamRequest) -> None:
+        await self._stream.send(request)
+
+    async def done_sending(self) -> None:
+        await self._stream.done_sending()
+
+    async def responses(self) -> AsyncIterator[StreamResponse]:
         self._reading = True
-        client = self._client
-        plugins = client._plugins  # noqa: SLF001
+        plugins = self._plugins
         responses = aiter(self._stream.responses())
         error: BaseException | None = None
         try:
@@ -782,24 +798,18 @@ class LiveResponses:
                 if response.WhichOneof('payload') is None:
                     # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
                     continue
-                after_args = AfterArgs(
-                    result=response,
-                    method=_LIVE,
-                    agent_card=client._card,  # noqa: SLF001
-                    context=self._before_args.context,
-                )
-                await client._intercept_after(after_args)  # noqa: SLF001
+                result = await self._intercept_after(response)
                 if plugins.has_client_hooks:
                     await plugins.after_client_request(
                         ClientResponse(
                             _LIVE,
-                            after_args.result,
+                            result,
                             self._request.context,
                             is_stream_event=True,
                             is_final=False,
                         )
                     )
-                yield after_args.result
+                yield result
         except (Exception, asyncio.CancelledError) as e:
             error = e
             raise
@@ -807,20 +817,20 @@ class LiveResponses:
             aclose = getattr(responses, 'aclose', None)
             if aclose is not None:
                 await aclose()
-            await self.finish(error)
+            await self._finish(error)
 
-    async def finish_unread(self) -> None:
-        """Ends a stream nobody read; a reader ends it itself."""
-        if not self._reading:
-            await self.finish()
+    async def close(self) -> None:
+        try:
+            await self._stream.close()
+        finally:
+            if not self._reading:
+                await self._finish()
 
-    async def finish(self, error: BaseException | None = None) -> None:
-        """Runs the end-of-stream plugin hook, once."""
+    async def _finish(self, error: BaseException | None = None) -> None:
         if self._finished:
             return
         self._finished = True
-        plugins = self._client._plugins  # noqa: SLF001
-        if plugins.has_client_hooks:
-            await plugins.after_client_request(
+        if self._plugins.has_client_hooks:
+            await self._plugins.after_client_request(
                 ClientResponse(_LIVE, None, self._request.context, error=error)
             )
