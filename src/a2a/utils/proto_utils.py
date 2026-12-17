@@ -52,13 +52,7 @@ logger = logging.getLogger(__name__)
 
 
 # Define Event type locally to avoid circular imports
-Event = (
-    Message
-    | Task
-    | TaskStatusUpdateEvent
-    | TaskArtifactUpdateEvent
-    | TaskMessageUpdateEvent
-)
+Event = Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
 
 _MessageT = TypeVar('_MessageT', bound=ProtobufMessage)
 
@@ -97,7 +91,7 @@ def parse_lenient(
     return ParseDict(data, message, ignore_unknown_fields=True)
 
 
-def to_stream_response(event: Event) -> StreamResponse:
+def to_stream_response(event: Event | TaskMessageUpdateEvent) -> StreamResponse:
     """Convert internal Event to StreamResponse proto.
 
     Args:
