@@ -1707,8 +1707,6 @@ async def _turn_events(  # noqa: PLR0912
             last = versioned.version
             if isinstance(versioned.event, TaskMessageUpdateEvent):
                 # Client message updates are not sent on 1.0 streams.
-                if _reached_end(outcome, last):
-                    break
                 continue
             if _is_failed(versioned.event):
                 # A FAILED event in the log may be the status written when the
@@ -1726,8 +1724,6 @@ async def _turn_events(  # noqa: PLR0912
                     and outcome.exception() is not None
                 ):
                     outcome.result()
-                break
-            if _reached_end(outcome, last):
                 break
     finally:
         outcome.cancel()
