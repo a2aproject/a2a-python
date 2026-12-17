@@ -1310,24 +1310,31 @@ class DefaultRequestHandlerV2(RequestHandler):
         for update in req.artifact_updates:
             if task_id:
                 # The context is checked against the stored task later.
-                valid = update.task_id == task_id
+                ids_match = update.task_id == task_id
             else:
-                # Updates for a new task may omit the IDs the server assigns,
-                # and can only append to an artifact created earlier in it.
-                valid = (
-                    not update.task_id
-                    and update.context_id in ('', context_id)
-                    and (
-                        not update.append
-                        or update.artifact.artifact_id in created
+                # An update for a new task may omit the IDs the server assigns.
+                ids_match = not update.task_id and update.context_id in (
+                    '',
+                    context_id,
+                )
+            if not ids_match:
+                raise InvalidParamsError(
+                    message='Artifact updates must name the task of an '
+                    'existing task, or omit task and context for a new task'
+                )
+            if task_id:
+                continue
+            # A new task has only the artifacts this request creates.
+            if update.append and update.artifact.artifact_id not in created:
+                raise InvalidParamsError(
+                    message=(
+                        f'append=True for nonexistent '
+                        f'artifact_id={update.artifact.artifact_id!r}. '
+                        'The artifact must be created (append=False) '
+                        'before appending parts to it.'
                     )
                 )
-                created.add(update.artifact.artifact_id)
-            if not valid:
-                raise InvalidParamsError(
-                    message='Artifact updates must name the task and context '
-                    'of an existing task, or omit them for a new task'
-                )
+            created.add(update.artifact.artifact_id)
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim

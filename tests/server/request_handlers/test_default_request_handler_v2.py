@@ -6794,16 +6794,26 @@ async def test_client_artifact_updates_on_new_task(
     )
 
     # IDs the server would overwrite, and appends with nothing to append
-    # to, are rejected.
-    for field, value in (
-        ('task_id', 'other'),
-        ('context_id', 'other'),
-        ('append', True),
+    # to, are rejected with messages stating what is wrong.
+    for field, value, expected_match in (
+        (
+            'task_id',
+            'other',
+            'must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'context_id',
+            'other',
+            'must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        ('append', True, "append=True for nonexistent artifact_id='a1'"),
     ):
         bad = SendMessageRequest()
         bad.CopyFrom(request)
         setattr(bad.artifact_updates[0], field, value)
-        with pytest.raises(InvalidParamsError, match='task and context'):
+        with pytest.raises(InvalidParamsError, match=expected_match):
             await handler.on_message_send(bad, context)
     # Appending to an artifact created earlier in the same request is fine.
     request.artifact_updates.add(
@@ -6839,6 +6849,68 @@ async def test_client_artifact_updates_on_new_task(
     assert [p.text for p in artifact.parts] == ['x', 'y']
     assert artifact.start_generation == 2
     await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('case', 'expected_match'),
+    [
+        (
+            'existing_task_wrong_task_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'new_task_unexpected_task_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'new_task_unexpected_context_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'new_task_append_nonexistent',
+            "append=True for nonexistent artifact_id='a1'",
+        ),
+    ],
+)
+async def test_client_artifact_update_validation_messages(
+    case: str, expected_match: str
+) -> None:
+    """Validation errors distinguish ID mismatches from nonexistent new-task appends."""
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        message = Message(
+            message_id='m1', role=Role.ROLE_USER, parts=[Part(text='hi')]
+        )
+        update = TaskArtifactUpdateEvent(
+            artifact=Artifact(artifact_id='a1', parts=[Part(text='draft')])
+        )
+        if case == 'existing_task_wrong_task_id':
+            message.task_id = 'task-1'
+            update.task_id = 'task-2'
+        elif case == 'new_task_unexpected_task_id':
+            update.task_id = 'task-1'
+        elif case == 'new_task_unexpected_context_id':
+            message.context_id = 'ctx-1'
+            update.context_id = 'ctx-2'
+        elif case == 'new_task_append_nonexistent':
+            update.append = True
+        request = SendMessageRequest(
+            message=message,
+            artifact_updates=[update],
+        )
+        with pytest.raises(InvalidParamsError, match=expected_match):
+            await handler.on_message_send(request, context)
+    finally:
+        await handler.aclose()
 
 
 class _ScriptedLiveAgent(AgentExecutor):
