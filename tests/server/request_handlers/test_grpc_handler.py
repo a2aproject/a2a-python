@@ -823,3 +823,52 @@ class TestContextBuilderTenant:
             grpc.StatusCode.INVALID_ARGUMENT,
             'The tenant in the request does not match the caller.',
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('servicer_method', 'core_method', 'request_proto'),
+    [
+        (
+            'SendStreamingMessage',
+            'on_message_send_stream',
+            a2a_pb2.SendMessageRequest(),
+        ),
+        (
+            'SubscribeToTask',
+            'on_subscribe_to_task',
+            a2a_pb2.SubscribeToTaskRequest(id='task-1'),
+        ),
+    ],
+)
+async def test_stream_closes_handler_stream_on_aclose(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    servicer_method: str,
+    core_method: str,
+    request_proto,
+) -> None:
+    """Closing the servicer stream closes the request handler's stream."""
+    closed = []
+
+    async def handler_stream():
+        try:
+            yield types.Task(id='task-1', context_id='ctx-1')
+            yield types.Task(id='task-1', context_id='ctx-1')
+        finally:
+            closed.append(True)
+
+    setattr(
+        mock_request_handler,
+        core_method,
+        MagicMock(return_value=handler_stream()),
+    )
+
+    stream = getattr(grpc_handler, servicer_method)(
+        request_proto, mock_grpc_context
+    )
+    await anext(stream)
+    await stream.aclose()
+
+    assert closed == [True]
