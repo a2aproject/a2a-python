@@ -1,7 +1,13 @@
 # ruff: noqa: N802
 import logging
 
-from collections.abc import AsyncIterable, Awaitable, Callable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    Awaitable,
+    Callable,
+)
+from contextlib import aclosing
 from typing import TypeVar
 
 import grpc
@@ -74,13 +80,14 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
     async def _handle_stream(
         self,
         context: grpc.aio.ServicerContext,
-        handler_func: Callable[[ServerCallContext], AsyncIterable[TResponse]],
-    ) -> AsyncIterable[TResponse]:
+        handler_func: Callable[[ServerCallContext], AsyncGenerator[TResponse]],
+    ) -> AsyncGenerator[TResponse]:
         """Centralized error handling and context management for streaming calls."""
         try:
             server_context = self._context_builder.build(context)
-            async for item in handler_func(server_context):
-                yield item
+            async with aclosing(handler_func(server_context)) as stream:
+                async for item in stream:
+                    yield item
         except A2AError as e:
             await self.abort_context(e, context)
 
@@ -155,19 +162,21 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
 
         async def _handler(
             server_context: ServerCallContext,
-        ) -> AsyncIterable[a2a_v0_3_pb2.StreamResponse]:
+        ) -> AsyncGenerator[a2a_v0_3_pb2.StreamResponse]:
             req_v03 = types_v03.SendMessageRequest(
                 id=0, params=proto_utils.FromProto.message_send_params(request)
             )
-            async for v03_stream_resp in self.handler03.on_message_send_stream(
-                req_v03, server_context
-            ):
-                yield proto_utils.ToProto.stream_response(
-                    v03_stream_resp.result
-                )
+            async with aclosing(
+                self.handler03.on_message_send_stream(req_v03, server_context)
+            ) as events:
+                async for v03_stream_resp in events:
+                    yield proto_utils.ToProto.stream_response(
+                        v03_stream_resp.result
+                    )
 
-        async for item in self._handle_stream(context, _handler):
-            yield item
+        async with aclosing(self._handle_stream(context, _handler)) as stream:
+            async for item in stream:
+                yield item
 
     async def GetTask(
         self,
@@ -214,19 +223,21 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
 
         async def _handler(
             server_context: ServerCallContext,
-        ) -> AsyncIterable[a2a_v0_3_pb2.StreamResponse]:
+        ) -> AsyncGenerator[a2a_v0_3_pb2.StreamResponse]:
             req_v03 = types_v03.TaskResubscriptionRequest(
                 id=0, params=proto_utils.FromProto.task_id_params(request)
             )
-            async for v03_stream_resp in self.handler03.on_subscribe_to_task(
-                req_v03, server_context
-            ):
-                yield proto_utils.ToProto.stream_response(
-                    v03_stream_resp.result
-                )
+            async with aclosing(
+                self.handler03.on_subscribe_to_task(req_v03, server_context)
+            ) as events:
+                async for v03_stream_resp in events:
+                    yield proto_utils.ToProto.stream_response(
+                        v03_stream_resp.result
+                    )
 
-        async for item in self._handle_stream(context, _handler):
-            yield item
+        async with aclosing(self._handle_stream(context, _handler)) as stream:
+            async for item in stream:
+                yield item
 
     async def CreateTaskPushNotificationConfig(
         self,
