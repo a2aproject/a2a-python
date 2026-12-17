@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import threading
 
 from collections.abc import AsyncGenerator
 
@@ -24,6 +26,7 @@ from a2a.server.cluster.work_queue import (
     Outcome,
     TaskClaim,
     WorkItem,
+    _KeyedAsyncLocks,
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import EventQueue
@@ -873,3 +876,167 @@ async def test_recovery_notifies_waiters_and_plugins_before_stream_and_push() ->
     assert len(direct_stream.published) == 1
     assert direct_stream.published[0][1].version == failed.version
     assert len(direct_push.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_keyed_async_locks_serializes_same_key_and_allows_independent_keys() -> (
+    None
+):
+    """Serializes one key in FIFO order, allows other keys, and evicts on exit."""
+    locks = _KeyedAsyncLocks(loop_error='cross-loop')
+    assert not locks
+    assert 'k1' not in locks
+    assert locks.ref_count('k1') == 0
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    events: list[str] = []
+    in_flight = 0
+    max_in_flight = 0
+
+    async def _run(tag: str) -> None:
+        nonlocal in_flight, max_in_flight
+        async with locks.acquire('k1'):
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            events.append(f'enter:{tag}')
+            try:
+                if tag == 'first':
+                    first_entered.set()
+                    await release_first.wait()
+                events.append(f'exit:{tag}')
+            finally:
+                in_flight -= 1
+
+    t1 = asyncio.create_task(_run('first'))
+    await asyncio.wait_for(first_entered.wait(), timeout=5.0)
+    assert bool(locks)
+    assert 'k1' in locks
+    assert locks.ref_count('k1') == 1
+
+    t2 = asyncio.create_task(_run('second'))
+    await asyncio.sleep(0)
+    t3 = asyncio.create_task(_run('third'))
+    await asyncio.sleep(0)
+    assert locks.ref_count('k1') == 3
+    assert events == ['enter:first']
+
+    # An independent key is not blocked by k1 and is evicted when it leaves.
+    async with locks.acquire('k2'):
+        assert 'k2' in locks
+        assert locks.ref_count('k2') == 1
+    assert 'k2' not in locks
+    assert locks.ref_count('k2') == 0
+
+    release_first.set()
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3), timeout=5.0)
+
+    assert max_in_flight == 1
+    assert events == [
+        'enter:first',
+        'exit:first',
+        'enter:second',
+        'exit:second',
+        'enter:third',
+        'exit:third',
+    ]
+    assert 'k1' not in locks
+    assert locks.ref_count('k1') == 0
+    assert not locks
+
+
+@pytest.mark.asyncio
+async def test_keyed_async_locks_evicts_on_exception_and_cancellation() -> None:
+    """Removes the key when the last holder raises or is cancelled."""
+    locks = _KeyedAsyncLocks(loop_error='cross-loop')
+
+    with pytest.raises(RuntimeError, match='body failed'):
+        async with locks.acquire('k-err'):
+            assert locks.ref_count('k-err') == 1
+            raise RuntimeError('body failed')
+    assert 'k-err' not in locks
+    assert locks.ref_count('k-err') == 0
+    assert not locks
+
+    holder_entered = asyncio.Event()
+    never = asyncio.Event()
+    ran: list[str] = []
+
+    async def _hold() -> None:
+        async with locks.acquire('k-cancel'):
+            holder_entered.set()
+            await never.wait()
+
+    async def _wait(tag: str) -> None:
+        async with locks.acquire('k-cancel'):
+            ran.append(tag)
+
+    t_holder = asyncio.create_task(_hold())
+    await asyncio.wait_for(holder_entered.wait(), timeout=5.0)
+    t_waiter = asyncio.create_task(_wait('cancelled-waiter'))
+    await asyncio.sleep(0)
+    t_next = asyncio.create_task(_wait('next'))
+    await asyncio.sleep(0)
+    assert locks.ref_count('k-cancel') == 3
+
+    t_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(t_waiter, timeout=5.0)
+    assert locks.ref_count('k-cancel') == 2
+
+    t_holder.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(t_holder, timeout=5.0)
+
+    await asyncio.wait_for(t_next, timeout=5.0)
+    assert ran == ['next']
+    assert 'k-cancel' not in locks
+    assert locks.ref_count('k-cancel') == 0
+    assert not locks
+
+
+@pytest.mark.asyncio
+async def test_keyed_async_locks_rejects_other_event_loop() -> None:
+    """Acquiring an active key from another event loop raises the given error."""
+    locks = _KeyedAsyncLocks(loop_error='custom cross-loop error')
+    held = threading.Event()
+    other_loop: list[asyncio.AbstractEventLoop] = []
+    release_other: list[asyncio.Event] = []
+    thread_errors: list[BaseException] = []
+
+    def _run_other() -> None:
+        async def _hold() -> None:
+            ev = asyncio.Event()
+            other_loop.append(asyncio.get_running_loop())
+            release_other.append(ev)
+            async with locks.acquire('k1'):
+                held.set()
+                await ev.wait()
+
+        try:
+            asyncio.run(_hold())
+        except BaseException as exc:  # noqa: BLE001
+            thread_errors.append(exc)
+
+    thread = threading.Thread(target=_run_other)
+    thread.start()
+    try:
+        assert held.wait(timeout=5.0)
+        with pytest.raises(RuntimeError, match='custom cross-loop error'):
+            async with locks.acquire('k1'):
+                pass
+        assert locks.ref_count('k1') == 1
+        # Independent keys may still be held on another event loop.
+        async with locks.acquire('k2'):
+            assert locks.ref_count('k2') == 1
+        assert 'k2' not in locks
+    finally:
+        if other_loop and release_other:
+            with contextlib.suppress(RuntimeError):
+                other_loop[0].call_soon_threadsafe(release_other[0].set)
+        thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert not thread_errors
+    assert 'k1' not in locks
+    assert not locks
