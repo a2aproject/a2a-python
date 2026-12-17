@@ -68,6 +68,7 @@ from a2a.server.cluster.work_queue import (
     TaskWorker,
     WorkItem,
     WorkQueue,
+    _KeyedAsyncLocks,
 )
 from a2a.server.models import Base
 
@@ -212,7 +213,9 @@ class DatabaseWorkQueue(WorkQueue):
         # Reference-counted per-task locks created lazily to serialize
         # admission (and `worker.handle`) per task in submit order without
         # holding loop-bound primitives at construction time.
-        self._admission_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+        self._admission_locks = _KeyedAsyncLocks(
+            loop_error='DatabaseWorkQueue is bound to a different event loop'
+        )
         self._started = False
         self._closed = False
 
@@ -416,19 +419,8 @@ class DatabaseWorkQueue(WorkQueue):
                 raise RuntimeError(
                     'DatabaseWorkQueue is bound to a different event loop'
                 )
-        lock, refs = self._admission_locks.get(task_id, (None, 0))
-        if lock is None:
-            lock = asyncio.Lock()
-        self._admission_locks[task_id] = (lock, refs + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            cur_lock, cur_refs = self._admission_locks[task_id]
-            if cur_refs <= 1:
-                del self._admission_locks[task_id]
-            else:
-                self._admission_locks[task_id] = (cur_lock, cur_refs - 1)
+        async with self._admission_locks.acquire(task_id):
+            yield
 
     async def submit(self, item: WorkItem) -> Admission:  # noqa: D102
         if self._worker is None:

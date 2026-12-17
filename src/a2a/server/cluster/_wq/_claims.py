@@ -23,12 +23,16 @@ from a2a.server.cluster._wq._common import (
     waiting_tasks_subquery,
 )
 from a2a.server.cluster.recovery import ABANDONED_TASK_REASON, SHUTDOWN_REASON
-from a2a.server.cluster.work_queue import ClaimLostError, TaskClaim
+from a2a.server.cluster.work_queue import (
+    ClaimLostError,
+    TaskClaim,
+    _KeyedAsyncLocks,
+)
 from a2a.utils.errors import InternalError
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import Callable
 
     from a2a.server.cluster._wq._common import QueueRuntime
     from a2a.server.cluster._wq._membership import MembershipManager
@@ -126,23 +130,9 @@ class ClaimManager:
         self.claims: dict[str, DatabaseClaim] = {}
         # Reference-counted per-task locks so a lock is never evicted while a
         # waiter is queued on it (avoids CPython Lock.release handoff races).
-        self._task_locks: dict[str, tuple[asyncio.Lock, int]] = {}
-
-    @contextlib.asynccontextmanager
-    async def _task_lock(self, task_id: str) -> AsyncIterator[None]:
-        lock, refs = self._task_locks.get(task_id, (None, 0))
-        if lock is None:
-            lock = asyncio.Lock()
-        self._task_locks[task_id] = (lock, refs + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            cur_lock, cur_refs = self._task_locks[task_id]
-            if cur_refs <= 1:
-                del self._task_locks[task_id]
-            else:
-                self._task_locks[task_id] = (cur_lock, cur_refs - 1)
+        self._task_locks = _KeyedAsyncLocks(
+            loop_error='DatabaseWorkQueue is bound to a different event loop'
+        )
 
     def lease_valid(self) -> bool:
         return self._membership.lease_valid()
@@ -190,7 +180,7 @@ class ClaimManager:
     async def _acquire_claim(
         self, task_id: str, context: dict[str, Any] | None
     ) -> DatabaseClaim | None:
-        async with self._task_lock(task_id):
+        async with self._task_locks.acquire(task_id):
             if self._rt._is_closed() or not self._membership.lease_valid():  # noqa: SLF001
                 raise InternalError(message=REJOINING_MESSAGE)
             replica_id = self._membership.replica_id
@@ -247,7 +237,7 @@ class ClaimManager:
 
     async def reserve(self, task_id: str) -> DatabaseClaim | None:
         """Reserves an existing local claim that is ready for work, if any."""
-        async with self._task_lock(task_id):
+        async with self._task_locks.acquire(task_id):
             claim = self.claims.get(task_id)
             if (
                 claim is None
@@ -434,7 +424,7 @@ class ClaimManager:
     async def _release_if_idle(self, claim: DatabaseClaim) -> None:
         claim_model = self._rt._models.claim  # noqa: SLF001
         item_model = self._rt._models.item  # noqa: SLF001
-        async with self._task_lock(claim.task_id):
+        async with self._task_locks.acquire(claim.task_id):
             if (
                 self.claims.get(claim.task_id) is not claim
                 or not claim.active
@@ -566,7 +556,7 @@ class ClaimManager:
         """Retries failed orphan recoveries on claims this replica kept."""
         retries: list[asyncio.Task[None]] = []
         for claim in list(self.claims.values()):
-            async with self._task_lock(claim.task_id):
+            async with self._task_locks.acquire(claim.task_id):
                 if (
                     self.claims.get(claim.task_id) is claim
                     and claim.active

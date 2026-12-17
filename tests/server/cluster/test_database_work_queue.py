@@ -3735,14 +3735,14 @@ async def test_database_work_queue_serializes_local_handle_in_submit_order(
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=q._admission_locks.get('t-order', (None, 0))[1] == 2,  # noqa: SLF001
+                result=q._admission_locks.ref_count('t-order') == 2,  # noqa: SLF001
             )
         )
         t3 = asyncio.create_task(q.submit(_work_item_send('t-order', 'local3')))
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=q._admission_locks.get('t-order', (None, 0))[1] == 3,  # noqa: SLF001
+                result=q._admission_locks.ref_count('t-order') == 3,  # noqa: SLF001
             )
         )
 
@@ -3884,7 +3884,7 @@ async def test_database_work_queue_serializes_forwarded_and_local_and_counts_adm
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-fifo', (None, 0))[1] == 2,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-fifo') == 2,  # noqa: SLF001
             )
         )
         assert order == ['enter:fwd-1:fwd=True']
@@ -3923,7 +3923,7 @@ async def test_database_work_queue_serializes_forwarded_and_local_and_counts_adm
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-fifo', (None, 0))[1] == 2,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-fifo') == 2,  # noqa: SLF001
             )
         )
         gates['fwd-a'].set()
@@ -4036,7 +4036,7 @@ async def test_database_work_queue_admission_does_not_deadlock_on_error_or_cance
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-err', (None, 0))[1] == 2,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
             )
         )
         gates['local-boom'].set()
@@ -4055,7 +4055,7 @@ async def test_database_work_queue_admission_does_not_deadlock_on_error_or_cance
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-err', (None, 0))[1] == 2,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
             )
         )
         gates['fwd-boom'].set()
@@ -4077,7 +4077,7 @@ async def test_database_work_queue_admission_does_not_deadlock_on_error_or_cance
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-err', (None, 0))[1] == 2,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
             )
         )
         t_after_cancel = asyncio.create_task(
@@ -4086,7 +4086,7 @@ async def test_database_work_queue_admission_does_not_deadlock_on_error_or_cance
         await _wait_for(
             lambda: asyncio.sleep(
                 0,
-                result=qa._admission_locks.get('t-err', (None, 0))[1] == 3,  # noqa: SLF001
+                result=qa._admission_locks.ref_count('t-err') == 3,  # noqa: SLF001
             )
         )
         t_waiter.cancel()

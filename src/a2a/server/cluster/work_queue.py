@@ -189,53 +189,74 @@ LOCAL_CLAIM: TaskClaim = _LocalClaim()
 """The claim of a process that owns every task, such as a single replica."""
 
 
+class _KeyedAsyncLocks:
+    """Reference-counted per-key asyncio locks, lazy and cross-loop safe."""
+
+    def __init__(self, *, loop_error: str) -> None:
+        self._guard = threading.Lock()
+        self._loop_error = loop_error
+        self._locks: dict[
+            str, tuple[asyncio.Lock, asyncio.AbstractEventLoop, int]
+        ] = {}
+
+    def __contains__(self, key: str) -> bool:
+        with self._guard:
+            return key in self._locks
+
+    def __bool__(self) -> bool:
+        with self._guard:
+            return bool(self._locks)
+
+    def ref_count(self, key: str) -> int:
+        with self._guard:
+            entry = self._locks.get(key)
+            return 0 if entry is None else entry[2]
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, key: str) -> AsyncIterator[None]:
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            entry = self._locks.get(key)
+            if entry is None:
+                lock = asyncio.Lock()
+                self._locks[key] = (lock, loop, 1)
+            else:
+                lock, owner_loop, refs = entry
+                if owner_loop is not loop:
+                    raise RuntimeError(self._loop_error)
+                self._locks[key] = (lock, owner_loop, refs + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            with self._guard:
+                lock, owner_loop, refs = self._locks[key]
+                if refs <= 1:
+                    del self._locks[key]
+                else:
+                    self._locks[key] = (lock, owner_loop, refs - 1)
+
+
 class InMemoryWorkQueue(WorkQueue):
     """Runs every task in this process. The default for a single replica."""
 
     def __init__(self) -> None:
         self._worker: TaskWorker | None = None
-        self._locks_guard = threading.Lock()
         # Reference-counted per-task locks created lazily on submit so no
         # asyncio primitive is bound at construction time and no lock is
         # evicted while another caller is queued on it.
-        self._task_locks: dict[
-            str, tuple[asyncio.Lock, asyncio.AbstractEventLoop, int]
-        ] = {}
+        self._task_locks = _KeyedAsyncLocks(
+            loop_error='InMemoryWorkQueue task admission cannot span event loops'
+        )
 
     def register(self, worker: TaskWorker) -> None:  # noqa: D102
         if self._worker is not None:
             raise RuntimeError('A WorkQueue serves one request handler')
         self._worker = worker
 
-    @contextlib.asynccontextmanager
-    async def _task_lock(self, task_id: str) -> AsyncIterator[None]:
-        loop = asyncio.get_running_loop()
-        with self._locks_guard:
-            entry = self._task_locks.get(task_id)
-            if entry is None:
-                lock = asyncio.Lock()
-                self._task_locks[task_id] = (lock, loop, 1)
-            else:
-                lock, owner_loop, refs = entry
-                if owner_loop is not loop:
-                    raise RuntimeError(
-                        'InMemoryWorkQueue task admission cannot span event loops'
-                    )
-                self._task_locks[task_id] = (lock, owner_loop, refs + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            with self._locks_guard:
-                lock, owner_loop, refs = self._task_locks[task_id]
-                if refs <= 1:
-                    del self._task_locks[task_id]
-                else:
-                    self._task_locks[task_id] = (lock, owner_loop, refs - 1)
-
     async def submit(self, item: WorkItem) -> Admission:  # noqa: D102
         if self._worker is None:
             raise RuntimeError('No TaskWorker is registered')
         worker = self._worker
-        async with self._task_lock(item.task_id):
+        async with self._task_locks.acquire(item.task_id):
             return await worker.handle(item, LOCAL_CLAIM)
