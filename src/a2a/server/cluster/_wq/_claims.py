@@ -141,7 +141,7 @@ class ClaimManager:
         return await self._membership.hold_lease()
 
     def is_mine_predicate(self, claim: DatabaseClaim) -> Any:
-        claim_model = self._rt._models.claim  # noqa: SLF001
+        claim_model = self._rt.models.claim
         return and_(
             claim_model.task_id == claim.task_id,
             claim_model.replica_id == self._membership.replica_id,
@@ -152,12 +152,9 @@ class ClaimManager:
         self, task_id: str, context: dict[str, Any] | None
     ) -> DatabaseClaim | None:
         """Takes the task for this replica, or returns None if another owns it."""
-        if (
-            self._rt._is_closed()  # noqa: SLF001
-            or not await self._membership.hold_lease()
-        ):
+        if self._rt.is_closed() or not await self._membership.hold_lease():
             raise InternalError(message=REJOINING_MESSAGE)
-        claim = await self._rt._run_in_task(  # noqa: SLF001
+        claim = await self._rt.run_in_task(
             self._acquire_claim(task_id, context),
             on_abandoned=self._unreserve_abandoned,
         )
@@ -181,24 +178,24 @@ class ClaimManager:
         self, task_id: str, context: dict[str, Any] | None
     ) -> DatabaseClaim | None:
         async with self._task_locks.acquire(task_id):
-            if self._rt._is_closed() or not self._membership.lease_valid():  # noqa: SLF001
+            if self._rt.is_closed() or not self._membership.lease_valid():
                 raise InternalError(message=REJOINING_MESSAGE)
             replica_id = self._membership.replica_id
             claim = self.claims.get(task_id)
             if claim is None or not claim.active:
                 claim = None
                 if context is not None:
-                    claim = await self._rt._retry(  # noqa: SLF001
+                    claim = await self._rt.retry(
                         functools.partial(self._insert_claim, task_id, context)
                     )
                 if claim is None:
-                    claim = await self._rt._retry(  # noqa: SLF001
+                    claim = await self._rt.retry(
                         functools.partial(self._take_over, task_id)
                     )
                 if claim is None:
                     return None
                 if (
-                    self._rt._is_closed()  # noqa: SLF001
+                    self._rt.is_closed()
                     or not self._membership.lease_valid()
                     or self._membership.replica_id != replica_id
                 ):
@@ -206,13 +203,13 @@ class ClaimManager:
                     raise InternalError(message=REJOINING_MESSAGE)
                 self.claims[task_id] = claim
                 if claim.turn_running:
-                    claim.recovery = self._rt._spawn(  # noqa: SLF001
+                    claim.recovery = self._rt.spawn(
                         self.recover_quietly(claim, ABANDONED_TASK_REASON)
                     )
             elif claim.needs_recovery and (
                 claim.recovery is None or claim.recovery.done()
             ):
-                claim.recovery = self._rt._spawn(  # noqa: SLF001
+                claim.recovery = self._rt.spawn(
                     self.recover_quietly(claim, ABANDONED_TASK_REASON)
                 )
             claim.users += 1
@@ -222,8 +219,8 @@ class ClaimManager:
         if claim is None:
             return
         claim.users = max(0, claim.users - 1)
-        if not self._rt._is_closed():  # noqa: SLF001
-            self._rt._spawn(self._release_if_idle_quietly(claim))  # noqa: SLF001
+        if not self._rt.is_closed():
+            self._rt.spawn(self._release_if_idle_quietly(claim))
 
     async def _release_if_idle_quietly(self, claim: DatabaseClaim) -> None:
         try:
@@ -252,11 +249,11 @@ class ClaimManager:
     async def _insert_claim(
         self, task_id: str, context: dict[str, Any]
     ) -> DatabaseClaim | None:
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        claim_model = self._rt._models.claim  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        claim_model = self._rt.models.claim
         epoch = new_epoch()
         try:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 alive = (
                     await session.execute(
                         select(replica_model.replica_id).where(
@@ -299,7 +296,7 @@ class ClaimManager:
         where this statement locks the index gap it reads and two replicas
         that claim different tasks at once deadlock.
         """
-        claim_model = self._rt._models.claim  # noqa: SLF001
+        claim_model = self._rt.models.claim
         columns = claim_model.__table__.c
         taken = select(claim_model.task_id).where(
             claim_model.task_id == task_id
@@ -317,9 +314,9 @@ class ClaimManager:
 
     async def _take_over(self, task_id: str) -> DatabaseClaim | None:
         """Takes a task whose owner is not alive. At most one replica wins."""
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         alive = alive_replicas_subquery(replica_model)
         self_alive = select(replica_model.replica_id).where(
             self._membership.alive_predicate()
@@ -329,7 +326,7 @@ class ClaimManager:
         # snapshot reads; re-read in a fresh transaction if the row changed
         # before the UPDATE acquired it.
         for _ in range(3):
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 row = (
                     await session.execute(
                         select(
@@ -391,11 +388,11 @@ class ClaimManager:
             not claim.active or not await self._membership.hold_lease()
         ):
             raise ClaimLostError(claim.task_id)
-        await self._rt._run_in_task(self._set_turn(claim, running))  # noqa: SLF001
+        await self._rt.run_in_task(self._set_turn(claim, running))
 
     async def _set_turn(self, claim: DatabaseClaim, running: bool) -> None:
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        replica_model = self._rt._models.replica  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        replica_model = self._rt.models.replica
         self_alive = select(replica_model.replica_id).where(
             self._membership.alive_predicate()
         )
@@ -404,7 +401,7 @@ class ClaimManager:
             predicate = self.is_mine_predicate(claim)
             if running:
                 predicate = and_(predicate, self_alive.exists())
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 result = await session.execute(
                     update(claim_model)
                     .where(predicate)
@@ -412,18 +409,18 @@ class ClaimManager:
                 )
             return result.rowcount  # ty:ignore[unresolved-attribute]
 
-        if await self._rt._retry(write) != 1:  # noqa: SLF001
+        if await self._rt.retry(write) != 1:
             claim.lose()
             raise ClaimLostError(claim.task_id)
         claim.turn_running = running
 
     async def release_if_idle(self, claim: DatabaseClaim) -> None:
         """Gives the task up once idle, unrecovered turns excluded, and no work waits."""
-        await self._rt._run_in_task(self._release_if_idle(claim))  # noqa: SLF001
+        await self._rt.run_in_task(self._release_if_idle(claim))
 
     async def _release_if_idle(self, claim: DatabaseClaim) -> None:
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         async with self._task_locks.acquire(claim.task_id):
             if (
                 self.claims.get(claim.task_id) is not claim
@@ -436,7 +433,7 @@ class ClaimManager:
                 return
 
             async def delete_claim() -> int:
-                async with self._rt._transaction() as session:  # noqa: SLF001
+                async with self._rt.transaction() as session:
                     waiting = task_waiting_subquery(item_model, claim.task_id)
                     result = await session.execute(
                         delete(claim_model).where(
@@ -449,7 +446,7 @@ class ClaimManager:
                     )
                 return result.rowcount  # ty:ignore[unresolved-attribute]
 
-            if await self._rt._retry(delete_claim) == 1:  # noqa: SLF001
+            if await self._rt.retry(delete_claim) == 1:
                 self.claims.pop(claim.task_id, None)
                 claim.mark_released()
 
@@ -464,12 +461,12 @@ class ClaimManager:
         """Fails a task whose turn stopped and clears `turn_running`."""
         try:
             await asyncio.wait_for(
-                self._rt._require_worker().recover(  # noqa: SLF001
+                self._rt.require_worker().recover(
                     claim.task_id,
-                    self._rt._codec.decode(claim.context),  # noqa: SLF001
+                    self._rt.codec.decode(claim.context),
                     reason,
                 ),
-                max(self._rt._liveness_timeout, MIN_RECOVERY_TIMEOUT),  # noqa: SLF001
+                max(self._rt.liveness_timeout, MIN_RECOVERY_TIMEOUT),
             )
             await self.set_turn(claim, running=False)
             claim.needs_recovery = False
@@ -479,15 +476,15 @@ class ClaimManager:
         finally:
             if claim.recovery is asyncio.current_task():
                 claim.recovery = None
-        if not self._rt._is_closed():  # noqa: SLF001
+        if not self._rt.is_closed():
             with contextlib.suppress(Exception):
                 await self.release_if_idle(claim)
 
     async def still_mine(self, claim: DatabaseClaim) -> bool:
-        claim_model = self._rt._models.claim  # noqa: SLF001
+        claim_model = self._rt.models.claim
 
         async def read() -> Any:
-            async with self._rt._session() as session:  # noqa: SLF001
+            async with self._rt.session() as session:
                 return (
                     await session.execute(
                         select(claim_model.task_id).where(
@@ -496,7 +493,7 @@ class ClaimManager:
                     )
                 ).first()
 
-        return await self._rt._retry(read) is not None  # noqa: SLF001
+        return await self._rt.retry(read) is not None
 
     async def lose_all(self) -> None:
         """Drops every local claim after this replica was declared dead."""
@@ -526,8 +523,8 @@ class ClaimManager:
 
     async def give_up_idle_claims(self) -> None:
         """Deletes this replica's idle claims on tasks no work waits for."""
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         waiting = select(item_model.id).where(
             and_(
                 item_model.task_id == claim_model.task_id,
@@ -538,7 +535,7 @@ class ClaimManager:
         )
 
         async def write() -> None:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     delete(claim_model).where(
                         and_(
@@ -550,7 +547,7 @@ class ClaimManager:
                     )
                 )
 
-        await self._rt._retry(write)  # noqa: SLF001
+        await self._rt.retry(write)
 
     async def _retry_unrecovered(self) -> None:
         """Retries failed orphan recoveries on claims this replica kept."""
@@ -564,7 +561,7 @@ class ClaimManager:
                     and not claim.in_use
                     and (claim.recovery is None or claim.recovery.done())
                 ):
-                    claim.recovery = self._rt._spawn(  # noqa: SLF001
+                    claim.recovery = self._rt.spawn(
                         self.recover_quietly(claim, ABANDONED_TASK_REASON)
                     )
                     retries.append(claim.recovery)
@@ -573,15 +570,15 @@ class ClaimManager:
 
     async def adopt_orphans(self) -> None:
         """Takes over dead replicas' tasks needing recovery or waiting work."""
-        if not self._rt._has_worker():  # noqa: SLF001
+        if not self._rt.has_worker():
             return
         await self._retry_unrecovered()
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         alive = alive_replicas_subquery(replica_model)
         waiting = waiting_tasks_subquery(item_model)
-        async with self._rt._session() as session:  # noqa: SLF001
+        async with self._rt.session() as session:
             task_ids = (
                 (
                     await session.execute(
@@ -646,12 +643,12 @@ class ClaimManager:
                 with contextlib.suppress(Exception):
                     await self.release_if_idle(claim)
 
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         alive = alive_replicas_subquery(replica_model)
         waiting = waiting_tasks_subquery(item_model)
-        async with self._rt._session() as session:  # noqa: SLF001
+        async with self._rt.session() as session:
             item_ids = (
                 (
                     await session.execute(
@@ -699,10 +696,10 @@ class ClaimManager:
                 .all()
             )
         for start in range(0, len(item_ids), _CLEANUP_DELETE_BATCH_SIZE):
-            if self._rt._is_closed():  # noqa: SLF001
+            if self._rt.is_closed():
                 return
             batch = item_ids[start : start + _CLEANUP_DELETE_BATCH_SIZE]
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     delete(item_model).where(
                         and_(
@@ -712,10 +709,10 @@ class ClaimManager:
                     )
                 )
         for task_id, replica_id, epoch in claims:
-            if self._rt._is_closed():  # noqa: SLF001
+            if self._rt.is_closed():
                 return
             still_waiting = task_waiting_subquery(item_model, task_id)
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     delete(claim_model).where(
                         and_(
@@ -728,12 +725,12 @@ class ClaimManager:
                     )
                 )
         for replica_id in dead:
-            if self._rt._is_closed():  # noqa: SLF001
+            if self._rt.is_closed():
                 return
             owns = select(claim_model.task_id).where(
                 claim_model.replica_id == replica_id
             )
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     delete(replica_model).where(
                         and_(

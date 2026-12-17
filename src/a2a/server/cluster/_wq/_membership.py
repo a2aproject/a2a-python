@@ -39,7 +39,7 @@ class MembershipManager:
 
     def alive_predicate(self) -> Any:
         """SQL predicate matching this replica's row while still alive."""
-        replica_model = self._rt._models.replica  # noqa: SLF001
+        replica_model = self._rt.models.replica
         return and_(
             replica_model.replica_id == self.replica_id,
             replica_model.dead.is_(False),
@@ -57,29 +57,27 @@ class MembershipManager:
 
     def lease_valid(self) -> bool:
         """Whether this replica's self-fencing lease is currently valid."""
-        return not self._fenced and self._rt._now() < self._lease_until  # noqa: SLF001
+        return not self._fenced and self._rt.now() < self._lease_until
 
     def lease_remaining(self) -> float:
         """Seconds remaining on the current lease (0.0 if expired or fenced)."""
         if self._fenced:
             return 0.0
-        return max(0.0, self._lease_until - self._rt._now())  # noqa: SLF001
+        return max(0.0, self._lease_until - self._rt.now())
 
     def renew_lease(self, sent: float) -> None:
         """Extends the lease from a heartbeat sent at `sent` that landed."""
         self._lease_until = (
-            sent
-            + self._rt._liveness_timeout  # noqa: SLF001
-            - self._rt._heartbeat_interval  # noqa: SLF001
+            sent + self._rt.liveness_timeout - self._rt.heartbeat_interval
         )
         if self._lease_renewed is not None:
             self._lease_renewed.set()
 
     async def hold_lease(self) -> bool:
         """Waits until this replica may act as an owner; False if it may not."""
-        deadline = self._rt._now() + self._rt._liveness_timeout  # noqa: SLF001
+        deadline = self._rt.now() + self._rt.liveness_timeout
         while not self.lease_valid():
-            if self._rt._is_closed() or self._rt._now() > deadline:  # noqa: SLF001
+            if self._rt.is_closed() or self._rt.now() > deadline:
                 return False
             if self._lease_renewed is None:
                 self._lease_renewed = asyncio.Event()
@@ -87,7 +85,7 @@ class MembershipManager:
             with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
                 await asyncio.wait_for(
                     self._lease_renewed.wait(),
-                    self._rt._heartbeat_interval,  # noqa: SLF001
+                    self._rt.heartbeat_interval,
                 )
         return True
 
@@ -97,13 +95,13 @@ class MembershipManager:
         Commits the new row before updating `self.replica_id`, so a failed
         boot or rejoin never leaves an uncommitted ID in memory.
         """
-        replica_model = self._rt._models.replica  # noqa: SLF001
+        replica_model = self._rt.models.replica
         while True:
             candidate = f'{self._base_name}-{uuid.uuid4().hex[:8]}'
-            sent = self._rt._now()  # noqa: SLF001
+            sent = self._rt.now()
 
             async def insert_row(replica_id: str = candidate) -> None:
-                async with self._rt._transaction() as session:  # noqa: SLF001
+                async with self._rt.transaction() as session:
                     await session.execute(
                         insert(replica_model).values(
                             replica_id=replica_id, beat=0, dead=False
@@ -111,7 +109,7 @@ class MembershipManager:
                     )
 
             try:
-                await self._rt._retry(insert_row)  # noqa: SLF001
+                await self._rt.retry(insert_row)
             except IntegrityError:
                 continue
             self.replica_id = candidate
@@ -123,7 +121,7 @@ class MembershipManager:
         self, on_declared_dead: Callable[[], Awaitable[None]]
     ) -> float:
         """Advances this replica's heartbeat counter or rejoins if declared dead."""
-        sent = self._rt._now()  # noqa: SLF001
+        sent = self._rt.now()
         if self._fenced:
             logger.warning(
                 'Replica %s lost its lease; marking dead and rejoining',
@@ -133,10 +131,10 @@ class MembershipManager:
             await self.mark_dead()
             await self.join()
             return sent
-        replica_model = self._rt._models.replica  # noqa: SLF001
+        replica_model = self._rt.models.replica
 
         async def beat() -> int:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 result = await session.execute(
                     update(replica_model)
                     .where(self.alive_predicate())
@@ -144,7 +142,7 @@ class MembershipManager:
                 )
             return result.rowcount  # ty:ignore[unresolved-attribute]
 
-        if await self._rt._retry(beat) == 1:  # noqa: SLF001
+        if await self._rt.retry(beat) == 1:
             self.renew_lease(sent)
             return sent
 
@@ -159,13 +157,13 @@ class MembershipManager:
 
     def next_heartbeat_delay(self, sent: float) -> float:
         """Seconds to wait before the next heartbeat, paced from `sent`."""
-        elapsed = max(0.0, self._rt._now() - sent)  # noqa: SLF001
-        return max(0.0, self._rt._heartbeat_interval - elapsed)  # noqa: SLF001
+        elapsed = max(0.0, self._rt.now() - sent)
+        return max(0.0, self._rt.heartbeat_interval - elapsed)
 
     async def watch_others(self) -> None:
         """Declares dead the peer replicas whose counter stopped moving."""
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        async with self._rt._session() as session:  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        async with self._rt.session() as session:
             rows = (
                 await session.execute(
                     select(replica_model.replica_id, replica_model.beat).where(
@@ -176,16 +174,16 @@ class MembershipManager:
                     )
                 )
             ).all()
-        now = self._rt._now()  # noqa: SLF001
+        now = self._rt.now()
         alive: set[str] = set()
         for replica_id, beat in rows:
             alive.add(replica_id)
             seen = self._seen_beats.get(replica_id)
             if seen is None or seen[0] != beat:
                 self._seen_beats[replica_id] = (beat, now)
-            elif now - seen[1] > self._rt._liveness_timeout:  # noqa: SLF001
+            elif now - seen[1] > self._rt.liveness_timeout:
                 try:
-                    await self._rt._retry(  # noqa: SLF001
+                    await self._rt.retry(
                         functools.partial(self.declare_dead, replica_id, beat)
                     )
                 except DBAPIError:
@@ -200,8 +198,8 @@ class MembershipManager:
 
     async def declare_dead(self, replica_id: str, beat: int) -> None:
         """Marks `replica_id` dead if its counter has not moved past `beat`."""
-        replica_model = self._rt._models.replica  # noqa: SLF001
-        async with self._rt._transaction() as session:  # noqa: SLF001
+        replica_model = self._rt.models.replica
+        async with self._rt.transaction() as session:
             result = await session.execute(
                 update(replica_model)
                 .where(
@@ -218,14 +216,14 @@ class MembershipManager:
 
     async def mark_dead(self) -> None:
         """Marks this replica dead on clean shutdown."""
-        replica_model = self._rt._models.replica  # noqa: SLF001
+        replica_model = self._rt.models.replica
 
         async def write() -> None:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     update(replica_model)
                     .where(replica_model.replica_id == self.replica_id)
                     .values(dead=True)
                 )
 
-        await self._rt._retry(write)  # noqa: SLF001
+        await self._rt.retry(write)
