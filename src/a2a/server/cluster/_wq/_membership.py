@@ -98,16 +98,20 @@ class MembershipManager:
         boot or rejoin never leaves an uncommitted ID in memory.
         """
         replica_model = self._rt._models.replica  # noqa: SLF001
-        sent = self._rt._now()  # noqa: SLF001
         while True:
             candidate = f'{self._base_name}-{uuid.uuid4().hex[:8]}'
-            try:
+            sent = self._rt._now()  # noqa: SLF001
+
+            async def insert_row(replica_id: str = candidate) -> None:
                 async with self._rt._transaction() as session:  # noqa: SLF001
                     await session.execute(
                         insert(replica_model).values(
-                            replica_id=candidate, beat=0, dead=False
+                            replica_id=replica_id, beat=0, dead=False
                         )
                     )
+
+            try:
+                await self._rt._retry(insert_row)  # noqa: SLF001
             except IntegrityError:
                 continue
             self.replica_id = candidate

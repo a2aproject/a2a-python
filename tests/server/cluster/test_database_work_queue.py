@@ -4852,3 +4852,138 @@ async def test_acquire_claim_rejects_claim_when_replica_rejoined_during_db_round
         assert not inserted[0].active
     finally:
         await _stop_queue(q)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_join_retries_transient_contention_and_integrity_collisions(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MembershipManager.join() retries transient contention and ID collisions."""
+    q = DatabaseWorkQueue(
+        _create_engine(dsn),
+        replica_name='rep-join',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    orig_tx = q._transaction  # noqa: SLF001
+    seen_ids: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _flaky_tx() -> AsyncGenerator[Any, None]:
+        async with orig_tx() as session:
+            execute = session.execute
+
+            async def _execute(stmt, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                sql = str(stmt)
+                if sql.startswith('INSERT INTO a2a_replicas'):
+                    seen_ids.append(stmt.compile().params['replica_id'])
+                    if len(seen_ids) == 1:
+                        raise OperationalError(
+                            sql, {}, Exception('database is locked')
+                        )
+                    if len(seen_ids) == 2:
+                        raise IntegrityError(
+                            sql, {}, Exception('duplicate replica_id')
+                        )
+                return await execute(stmt, *args, **kwargs)
+
+            session.execute = _execute
+            yield session
+
+    monkeypatch.setattr(q, '_transaction', _flaky_tx)
+    try:
+        await q._membership.join()  # noqa: SLF001
+        assert len(seen_ids) == 3
+        # Retry after transient contention keeps the same candidate ID.
+        assert seen_ids[1] == seen_ids[0]
+        # IntegrityError generates a fresh candidate ID.
+        assert seen_ids[2] != seen_ids[1]
+        assert q.replica_id == seen_ids[2]
+        assert q.replica_id.startswith('rep-join-')
+    finally:
+        monkeypatch.setattr(q, '_transaction', orig_tx)
+        await _stop_queue(q)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_start_retries_real_sqlite_write_lock_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """start() survives a real SQLite write lock during join()."""
+    db_path = tmp_path / 'join_lock_contention.db'
+    eng = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=0)
+    eng_peer = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=0)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    peer_locked = asyncio.Event()
+    release_peer = asyncio.Event()
+    peer_released = asyncio.Event()
+
+    async def _hold_write_lock() -> None:
+        try:
+            async with eng_peer.begin() as conn:
+                await conn.execute(
+                    ReplicaModel.__table__.insert().values(
+                        replica_id='peer-blocker', beat=0, dead=False
+                    )
+                )
+                peer_locked.set()
+                await release_peer.wait()
+        finally:
+            peer_released.set()
+
+    q = DatabaseWorkQueue(
+        eng,
+        replica_name='rep-real',
+        create_table=False,
+        poll_interval=0.02,
+        heartbeat_interval=0.1,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    orig_tx = q._transaction  # noqa: SLF001
+    contention_errors = 0
+
+    @contextlib.asynccontextmanager
+    async def _release_on_join_lock() -> AsyncGenerator[Any, None]:
+        async with orig_tx() as session:
+            execute = session.execute
+
+            async def _execute(stmt, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+                nonlocal contention_errors
+                is_join_insert = str(stmt).startswith(
+                    'INSERT INTO a2a_replicas'
+                )
+                try:
+                    return await execute(stmt, *args, **kwargs)
+                except OperationalError:
+                    if is_join_insert:
+                        contention_errors += 1
+                        release_peer.set()
+                        await asyncio.wait_for(
+                            peer_released.wait(), timeout=5.0
+                        )
+                    raise
+
+            session.execute = _execute
+            yield session
+
+    monkeypatch.setattr(q, '_transaction', _release_on_join_lock)
+    peer_task = asyncio.create_task(_hold_write_lock())
+    try:
+        await asyncio.wait_for(peer_locked.wait(), timeout=5.0)
+        await asyncio.wait_for(q.start(), timeout=5.0)
+        assert contention_errors == 1
+        assert q.replica_id.startswith('rep-real-')
+    finally:
+        release_peer.set()
+        if not peer_task.done():
+            await asyncio.wait_for(peer_task, timeout=5.0)
+        monkeypatch.setattr(q, '_transaction', orig_tx)
+        await q.aclose()
+        await eng.dispose()
+        await eng_peer.dispose()
