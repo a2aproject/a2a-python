@@ -266,16 +266,33 @@ def _terminal_status_event(task: Task) -> TaskStatusUpdateEvent:
     # The time of the write that ended the task; the spec requires it set.
     if task.HasField('updated_at'):
         event.timestamp.CopyFrom(task.updated_at)
+        event.status.timestamp.CopyFrom(task.updated_at)
     elif task.status.HasField('timestamp'):
         event.timestamp.CopyFrom(task.status.timestamp)
     return event
 
 
-def _canceled_event(task: Task) -> TaskStatusUpdateEvent:
-    status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-    status.timestamp.FromDatetime(datetime.now(timezone.utc))
+def _server_status(state: TaskState, task_manager: TaskManager) -> TaskStatus:
+    """A status the server writes itself (cancel, failure).
+
+    When `task_manager` records timelines, `status.timestamp` is left unset so
+    the write stamps it with the time it records for `updated_at`, the event
+    and the timeline entry. Otherwise (including a manager that does not
+    say) it is set to the current time here.
+    """
+    status = TaskStatus(state=state)
+    if getattr(task_manager, '_record_timeline', False) is not True:
+        status.timestamp.FromDatetime(datetime.now(timezone.utc))
+    return status
+
+
+def _canceled_event(
+    task: Task, task_manager: TaskManager
+) -> TaskStatusUpdateEvent:
     return TaskStatusUpdateEvent(
-        task_id=task.id, context_id=task.context_id, status=status
+        task_id=task.id,
+        context_id=task.context_id,
+        status=_server_status(TaskState.TASK_STATE_CANCELED, task_manager),
     )
 
 
@@ -382,8 +399,9 @@ class EventConsumer:
             task = task_manager._init_task_obj(
                 self.active_task._task_id, task_manager.context_id or ''
             )
-            task.status.state = TaskState.TASK_STATE_FAILED
-            task.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            task.status.CopyFrom(
+                _server_status(TaskState.TASK_STATE_FAILED, task_manager)
+            )
             await task_manager.save_task_event(task)
             await self.active_task._publish(task)
             await send_push_notification(
@@ -399,8 +417,7 @@ class EventConsumer:
         # Stamped with the failure time, which DatabaseTaskStore also uses for
         # last_updated.
         for _ in range(_MAX_APPEND_ATTEMPTS):
-            status = TaskStatus(state=TaskState.TASK_STATE_FAILED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
+            status = _server_status(TaskState.TASK_STATE_FAILED, task_manager)
             handled_event = TaskStatusUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,
@@ -2435,7 +2452,7 @@ class ActiveTask:
                             # Saved by the consumer, so streams see it. Dropped
                             # if the executor already ended the task.
                             await self._event_queue_agent.enqueue_event(
-                                _canceled_event(task)
+                                _canceled_event(task, self._task_manager)
                             )
                     except BaseException as e:
                         self._cancelling = False
@@ -2492,7 +2509,7 @@ class ActiveTask:
             if task.status.state in TERMINAL_TASK_STATES:
                 return task, None
             await self._claim.ensure_active()
-            event = _canceled_event(task)
+            event = _canceled_event(task, self._task_manager)
             try:
                 cancelled = await self._task_manager.save_task_event(event)
             except ConcurrentTaskModificationError:

@@ -162,6 +162,59 @@ async def test_streamed_events_carry_consecutive_generations() -> None:
         await handler.aclose()
 
 
+class _EarlyStatusTimeAgent(AgentExecutor):
+    """Reports WORKING with its own status time, earlier than the task's."""
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = new_task_from_user_message(context.message)
+        await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.update_status(
+            TaskState.TASK_STATE_WORKING, timestamp='2001-01-01T00:00:00Z'
+        )
+        await updater.update_status(
+            TaskState.TASK_STATE_COMPLETED, timestamp='2001-01-01T00:00:01Z'
+        )
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_status_timestamp_equals_event_timestamp() -> None:
+    handler = _handler(_EarlyStatusTimeAgent())
+    try:
+        events = [
+            e
+            async for e in handler.on_message_send_stream(
+                SendMessageRequest(message=_message('m-1')),
+                ServerCallContext(),
+            )
+        ]
+        updates = [e for e in events if isinstance(e, TaskStatusUpdateEvent)]
+        assert len(updates) == 2
+        for update in updates:
+            assert update.status.timestamp.seconds > 978307201
+            assert update.status.timestamp == update.timestamp
+
+        task = await handler.on_get_task(
+            GetTaskRequest(id=events[0].id), ServerCallContext()
+        )
+        entries = {e.generation: e for e in task.timeline}
+        for update in updates:
+            entry = entries[update.generation]
+            assert entry.timestamp == update.timestamp
+            assert entry.status.timestamp == update.timestamp
+        assert task.status.timestamp == updates[-1].timestamp
+    finally:
+        await handler.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_if_generation_match_accepts_current_generation() -> None:
