@@ -13,7 +13,7 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server._stream_errors import (
     StreamErrorCode,
     error_for_stream_error,
@@ -100,7 +100,6 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.constants import (
     INTERRUPTED_TASK_STATES,
-    PROTOCOL_VERSION_0_3,
     TERMINAL_TASK_STATES,
 )
 from a2a.utils.errors import (
@@ -114,7 +113,6 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
-from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -1941,20 +1939,15 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`.
+        `TaskMessageUpdateEvent` is yielded only when the protocol version
+        of `context` was declared as 1.1 or later.
 
         The stream ends on a Message, or on a status in a terminal or
         interrupted state. When `replay_through_generation` is set, an
         interrupted state with a positive generation strictly below that
         bound is part of the replay and does not end the stream.
         """
-        feature_guard = FeatureGuard(
-            context.protocol_version
-            if context is not None
-            else PROTOCOL_VERSION_0_3,
-            SERVER_RULES,
-        )
+        feature_guard = server_feature_guard(context)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -2106,23 +2099,24 @@ async def _turn_events(  # noqa: PLR0912
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
-    Nothing is yielded until the owner reports where the turn starts: until
-    then the log holds turns queued before this one. Events are then passed
-    on as they arrive, up to the version where the turn ended. A turn that
-    did not end on its own, e.g. because it was cancelled, is read up to a
-    final or interrupted state.
+        Nothing is yielded until the owner reports where the turn starts: until
+        then the log holds turns queued before this one. Events are then passed
+        on as they arrive, up to the version where the turn ended. A turn that
+        did not end on its own, e.g. because it was cancelled, is read up to a
+        final or interrupted state.
 
-    Log entries carry no turn identifier. A turn that ends in a non-final,
-    non-interrupted state (e.g. WORKING) cannot tell its own events from
-    those of the next turn until the owner reports `end_version`: an event
-    of the next turn read before that report is passed on. Once the end is
-    known, nothing past it is yielded.
+        Log entries carry no turn identifier. A turn that ends in a non-final,
+        non-interrupted state (e.g. WORKING) cannot tell its own events from
+        those of the next turn until the owner reports `end_version`: an event
+        of the next turn read before that report is passed on. Once the end is
+        known, nothing past it is yielded.
 
     When `live=True`, keeps the same subscription open across turns until a
     terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
     so no mid-stream `Task` snapshot is duplicated and no events between
     turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
-    on only to clients on A2A 1.1 or later, read from `context`.
+    on only when the protocol version of `context` was declared as 1.1 or
+    later.
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed
@@ -2132,12 +2126,7 @@ async def _turn_events(  # noqa: PLR0912
     on the owning replica waits until the turn that took the input reaches an
     interrupted or terminal state or finishes.
     """
-    feature_guard = FeatureGuard(
-        context.protocol_version
-        if context is not None
-        else PROTOCOL_VERSION_0_3,
-        SERVER_RULES,
-    )
+    feature_guard = server_feature_guard(context)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)

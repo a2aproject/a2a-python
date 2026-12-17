@@ -16,6 +16,12 @@ class ServerCallContext(BaseModel):
     """A context passed when calling a server method.
 
     This class allows storing arbitrary user data in the state attribute.
+
+    `protocol_version` is the A2A version the client declared; SDK
+    transports set it on every request. An undeclared version (left at the
+    default) counts as 1.0 for features that 1.0 clients must not see. To
+    copy a context, use `model_copy()`, which preserves whether the field
+    was set; rebuilding it from `model_dump()` marks the field as set.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)

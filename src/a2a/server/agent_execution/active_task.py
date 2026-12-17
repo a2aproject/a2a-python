@@ -45,7 +45,7 @@ import warnings
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from a2a.server._feature_rules import MESSAGE_UPDATE, SERVER_RULES
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
@@ -100,7 +100,6 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.constants import (
     INTERRUPTED_TASK_STATES,
-    PROTOCOL_VERSION_0_3,
     TERMINAL_TASK_STATES,
 )
 from a2a.utils.errors import (
@@ -110,7 +109,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.task import is_final_event
 
 
@@ -1772,9 +1770,10 @@ class ActiveTask:
         attached. `on_turn_start` gets the task version before the first
         saved event of `request`'s turn, and `on_turn_end` the version after
         its last one, just before the subscription ends.
-        Payloads newer than the client's protocol version in `context` (or
-        else `request`), such as `TaskMessageUpdateEvent` for a 1.0 client,
-        are withheld.
+        Payloads newer than the client's declared protocol version in
+        `context` (or else `request`), such as `TaskMessageUpdateEvent` for a
+        1.0 client, are withheld; a caller that declared no protocol version
+        gets the events of a 1.0 client.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -1825,8 +1824,11 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
-            context: The call context whose protocol version decides whether
-                `TaskMessageUpdateEvent` is yielded; defaults to `request`'s.
+            context: The call context; payloads newer than its declared
+                protocol version, such as `TaskMessageUpdateEvent` for a 1.0
+                client, are withheld. Defaults to `request`'s call context; a
+                context that declared no protocol version gets the events of
+                a 1.0 client.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1873,14 +1875,7 @@ class ActiveTask:
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
         if context is None and request is not None:
             context = request.call_context
-        # Without a caller context, assume the oldest protocol and withhold
-        # every payload a newer version introduced.
-        feature_guard = FeatureGuard(
-            context.protocol_version
-            if context is not None
-            else PROTOCOL_VERSION_0_3,
-            SERVER_RULES,
-        )
+        feature_guard = server_feature_guard(context)
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions
@@ -2271,12 +2266,7 @@ class ActiveTask:
         """Yields task events after `opening` until the turn taking `queued` stops."""
         if context is None:
             context = queued.input.call_context
-        guard = FeatureGuard(
-            context.protocol_version
-            if context is not None
-            else PROTOCOL_VERSION_0_3,
-            SERVER_RULES,
-        )
+        feature_guard = server_feature_guard(context)
         taken = False
         latest_task: Task = opening
         last_yielded_task: Task = opening
@@ -2297,7 +2287,7 @@ class ActiveTask:
                 continue
             if updated_task is not None:
                 latest_task = updated_task
-            if not guard.allows(MESSAGE_UPDATE, event):
+            if not feature_guard.allows(MESSAGE_UPDATE, event):
                 continue
             out: TaskEvent = (
                 updated_task

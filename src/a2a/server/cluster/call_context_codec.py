@@ -3,9 +3,10 @@
 A message that another replica owns is stored in the database and run there,
 so the request's `ServerCallContext` has to be rebuilt from what was stored.
 Only plain fields cross: the tenant, the requested extensions, the protocol
-version, and the user's name and authentication. `state` is not carried; it
-holds request headers, which can contain credentials, and framework objects
-that do not serialize.
+version, and the user's name and authentication. The protocol version is
+written only when the caller set it, so a context that did not declare one
+is rebuilt without one. `state` is not carried; it holds request headers,
+which can contain credentials, and framework objects that do not serialize.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from a2a.auth.user import User
 from a2a.server.context import ServerCallContext
-from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 
 
 if TYPE_CHECKING:
@@ -68,8 +68,9 @@ class DefaultCallContextCodec:
             'extensions': sorted(context.requested_extensions),
             'user': context.user.user_name,
             'authenticated': context.user.is_authenticated,
-            'protocol_version': context.protocol_version,
         }
+        if 'protocol_version' in context.model_fields_set:
+            data['protocol_version'] = context.protocol_version
         if self._state_keys:
             carried = {
                 key: context.state[key]
@@ -89,15 +90,14 @@ class DefaultCallContextCodec:
                 for key in self._state_keys
                 if key in raw_state
             }
-        protocol_version = data.get('protocol_version')
-        return ServerCallContext(
+        context = ServerCallContext(
             state=state,
             tenant=data['tenant'],
             requested_extensions=set(data['extensions']),
             user=ForwardedUser(data['user'], data['authenticated']),
-            protocol_version=(
-                protocol_version
-                if isinstance(protocol_version, str)
-                else PROTOCOL_VERSION_CURRENT
-            ),
         )
+        # A missing version stays unset: the caller did not declare one.
+        protocol_version = data.get('protocol_version')
+        if isinstance(protocol_version, str):
+            context.protocol_version = protocol_version
+        return context

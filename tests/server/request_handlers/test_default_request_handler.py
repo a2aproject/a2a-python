@@ -4079,3 +4079,97 @@ async def test_legacy_streams_record_no_timeline_fields(agent_card):
         *agent.events,
     ):
         _assert_without_timeline_fields(item)
+
+
+class _FollowUpGatedAgent(AgentExecutor):
+    """Asks for input on a new task; a follow-up waits for `gate`."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if task is None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_input()
+            return
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        self.started.set()
+        await self.gate.wait()
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        raise NotImplementedError
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'make_context',
+    [
+        pytest.param(create_server_call_context, id='undeclared'),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.0'), id='1.0'
+        ),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.1'), id='1.1'
+        ),
+    ],
+)
+async def test_legacy_streams_never_carry_message_updates(
+    agent_card, make_context
+) -> None:
+    """The legacy handler's streams have no TaskMessageUpdateEvent, for any version."""
+    from a2a.types.a2a_pb2 import TaskMessageUpdateEvent
+
+    agent = _FollowUpGatedAgent()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=agent_card,
+    )
+    context = make_context()
+    task = await handler.on_message_send(
+        SendMessageRequest(
+            message=new_text_message('start', role=Role.ROLE_USER)
+        ),
+        context,
+    )
+    assert isinstance(task, Task)
+    follow_up = new_text_message('next', role=Role.ROLE_USER)
+    follow_up.task_id = task.id
+    follow_up.context_id = task.context_id
+    stream = handler.on_message_send_stream(
+        SendMessageRequest(message=follow_up), context
+    )
+    streamed = [await anext(stream)]
+    await asyncio.wait_for(agent.started.wait(), timeout=5)
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), context
+    )
+    subscribed = [await anext(subscription)]
+
+    async def _rest(agen, into: list) -> None:  # noqa: ANN001
+        async for event in agen:
+            into.append(event)
+
+    readers = asyncio.gather(
+        _rest(stream, streamed), _rest(subscription, subscribed)
+    )
+    agent.gate.set()
+    await asyncio.wait_for(readers, timeout=5)
+
+    for events in (streamed, subscribed):
+        assert not any(isinstance(e, TaskMessageUpdateEvent) for e in events)
+        assert isinstance(events[-1], TaskStatusUpdateEvent)
+        assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
