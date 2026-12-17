@@ -105,6 +105,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
@@ -697,6 +698,182 @@ async def test_on_get_task_limit_history():
         get_task_result.history is not None
         and len(get_task_result.history) == 1
     )
+
+
+async def _send_hello(
+    request_handler: DefaultRequestHandlerV2,
+    configuration: SendMessageConfiguration | None = None,
+) -> Task:
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER, message_id='msg_view', parts=[Part(text='Hi')]
+        ),
+        configuration=configuration,
+    )
+    result = await request_handler.on_message_send(
+        params, create_server_call_context()
+    )
+    assert isinstance(result, Task)
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'view', [TaskView.TASK_VIEW_UNSPECIFIED, TaskView.TASK_VIEW_FULL]
+)
+async def test_on_get_task_full_view_returns_all_fields(view: TaskView):
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    sent = await _send_hello(request_handler)
+
+    task = await request_handler.on_get_task(
+        GetTaskRequest(id=sent.id, view=view), create_server_call_context()
+    )
+
+    assert task is not None
+    assert task.artifacts
+    assert task.history
+    assert task.timeline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('long_poll', [False, True])
+async def test_on_get_task_summary_view_drops_large_fields(long_poll: bool):
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    sent = await _send_hello(request_handler)
+    params = GetTaskRequest(id=sent.id, view=TaskView.TASK_VIEW_SUMMARY)
+    if long_poll:
+        params.current_generation = 0
+
+    task = await request_handler.on_get_task(
+        params, create_server_call_context()
+    )
+
+    assert task is not None
+    assert task.id == sent.id
+    assert task.status.state == TaskState.TASK_STATE_COMPLETED
+    assert task.generation == sent.generation
+    assert not task.artifacts
+    assert not task.history
+    assert not task.timeline
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_applies_task_view():
+    task_store = InMemoryTaskStore()
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=HelloAgentExecutor(),
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+
+    result = await _send_hello(
+        request_handler,
+        SendMessageConfiguration(task_view=TaskView.TASK_VIEW_SUMMARY),
+    )
+
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    assert not result.artifacts
+    assert not result.history
+    assert not result.timeline
+    stored = await task_store.get(result.id, create_server_call_context())
+    assert stored is not None
+    assert stored.artifacts and stored.history and stored.timeline
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_applies_task_view_to_tasks():
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=HelloAgentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER, message_id='msg_view', parts=[Part(text='Hi')]
+        ),
+        configuration=SendMessageConfiguration(
+            task_view=TaskView.TASK_VIEW_SUMMARY
+        ),
+    )
+
+    events = [
+        event
+        async for event in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        )
+    ]
+
+    tasks = [event for event in events if isinstance(event, Task)]
+    assert tasks
+    for task in tasks:
+        assert not task.history
+        assert not task.timeline
+        assert not task.artifacts
+    assert any(isinstance(event, TaskArtifactUpdateEvent) for event in events)
+
+
+def _task_with_timeline(task_id: str) -> Task:
+    task = create_sample_task(task_id=task_id)
+    task.artifacts.append(Artifact(artifact_id='a1', parts=[Part(text='a')]))
+    task.history.append(new_text_message('Hello'))
+    task.timeline.add(status=task.status, generation=1)
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('params', 'artifacts', 'history', 'timeline'),
+    [
+        (ListTasksRequest(), False, True, False),
+        (ListTasksRequest(include_artifacts=True), True, True, False),
+        (
+            ListTasksRequest(
+                view=TaskView.TASK_VIEW_FULL, include_artifacts=False
+            ),
+            True,
+            True,
+            True,
+        ),
+        (
+            ListTasksRequest(
+                view=TaskView.TASK_VIEW_SUMMARY, include_artifacts=True
+            ),
+            False,
+            False,
+            False,
+        ),
+    ],
+    ids=['unset', 'unset_include_artifacts', 'full', 'summary'],
+)
+async def test_on_list_tasks_applies_view(
+    params: ListTasksRequest, artifacts: bool, history: bool, timeline: bool
+):
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.list.return_value = ListTasksResponse(
+        tasks=[_task_with_timeline('task1')]
+    )
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=mock_task_store,
+        agent_card=create_default_agent_card(),
+    )
+
+    result = await request_handler.on_list_tasks(
+        params, create_server_call_context()
+    )
+
+    task = result.tasks[0]
+    assert bool(task.artifacts) is artifacts
+    assert bool(task.history) is history
+    assert bool(task.timeline) is timeline
 
 
 async def wait_until(predicate, timeout: float = 0.2, interval: float = 0.0):

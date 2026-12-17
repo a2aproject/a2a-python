@@ -536,6 +536,12 @@ class TestJsonRpcDispatcherMethodRouting:
         [
             pytest.param({}, False, id='default'),
             pytest.param({'includeArtifacts': True}, True, id='included'),
+            pytest.param({'view': 'TASK_VIEW_FULL'}, True, id='view-full'),
+            pytest.param(
+                {'view': 'TASK_VIEW_SUMMARY', 'includeArtifacts': True},
+                False,
+                id='view-summary-ignores-include-artifacts',
+            ),
         ],
     )
     def test_list_tasks_artifact_presence(

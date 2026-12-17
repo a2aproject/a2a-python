@@ -77,6 +77,9 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    apply_list_tasks_view,
+    apply_send_configuration,
+    apply_task_view,
     validate_history_length,
     validate_page_size,
 )
@@ -244,7 +247,7 @@ class LegacyRequestHandler(RequestHandler):
         if not task:
             raise TaskNotFoundError
 
-        return apply_history_length(task, params)
+        return apply_task_view(apply_history_length(task, params), params.view)
 
     @validate_request_params
     async def on_list_tasks(
@@ -259,10 +262,7 @@ class LegacyRequestHandler(RequestHandler):
 
         page = await self.task_store.list(params, context)
         for task in page.tasks:
-            if not params.include_artifacts:
-                task.ClearField('artifacts')
-
-            updated_task = apply_history_length(task, params)
+            updated_task = apply_list_tasks_view(task, params)
             if updated_task is not task:
                 task.CopyFrom(updated_task)
 
@@ -525,7 +525,7 @@ class LegacyRequestHandler(RequestHandler):
         if isinstance(result, Task):
             self._validate_task_id_match(task_id, result.id)
             if params.configuration:
-                result = apply_history_length(result, params.configuration)
+                result = apply_send_configuration(result, params.configuration)
 
         return result
 
@@ -563,7 +563,9 @@ class LegacyRequestHandler(RequestHandler):
                 response = event
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
-                    response = apply_history_length(event, params.configuration)
+                    response = apply_send_configuration(
+                        event, params.configuration
+                    )
 
                 await self._send_push_notification_if_needed(task_id, event)
                 yield response
