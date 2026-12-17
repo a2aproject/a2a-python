@@ -18,6 +18,7 @@ except ImportError as e:
     ) from e
 
 
+from google.protobuf.message import DecodeError
 from google.rpc import (  # type: ignore[reportMissingModuleSource]
     error_details_pb2,
 )
@@ -58,7 +59,14 @@ def _map_grpc_error(e: grpc.aio.AioRpcError) -> NoReturn:
     if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
         raise A2AClientTimeoutError('Client Request timed out') from e
 
-    status = status_from_call(cast('grpc.Call', e))
+    try:
+        status = status_from_call(cast('grpc.Call', e))
+    except (ValueError, DecodeError):
+        logger.debug(
+            'Ignoring malformed or mismatched grpc-status-details-bin',
+            exc_info=True,
+        )
+        status = None
     data = None
 
     if status is not None:
