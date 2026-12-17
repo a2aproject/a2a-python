@@ -1,6 +1,8 @@
 import argparse  # noqa: I001
 import asyncio
 import base64
+import contextlib
+import dataclasses
 import logging
 import os
 import signal
@@ -24,12 +26,23 @@ from pyproto import instruction_pb2
 
 import acts_behaviors
 
-from a2a.client import Client, ClientConfig, create_client
+from a2a.client import (
+    A2ACardResolver,
+    Client,
+    ClientConfig,
+    LiveSession,
+    create_client,
+)
 from a2a.client.errors import A2AClientError
 from a2a.compat.v0_3 import a2a_v0_3_pb2_grpc
 from a2a.compat.v0_3.grpc_handler import CompatGrpcHandler
 from a2a.compat.v0_3.types import Role as LegacyRole
-from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution import (
+    AgentExecutor,
+    RequestContext,
+    SimpleRequestContextBuilder,
+)
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.routes import (
     create_agent_card_routes,
@@ -50,13 +63,16 @@ from a2a.types.a2a_pb2 import (
     AgentCard,
     AgentInterface,
     AgentSkill,
+    Artifact,
     CancelTaskRequest,
+    GetTaskRequest,
     HTTPAuthSecurityScheme,
     Message,
     Part,
     SecurityRequirement,
     SecurityScheme,
     SendMessageRequest,
+    StreamResponse,
     StringList,
     SubscribeToTaskRequest,
     Task,
@@ -65,11 +81,27 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
 )
 from a2a.utils import TransportProtocol
+from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils.errors import InvalidParamsError, TaskGenerationMismatchError
+from a2a.utils.task import get_task_context_id
+from a2a.utils.versions import major_minor
 
 log_level_str = os.environ.get('ITK_LOG_LEVEL', 'INFO').upper()
 log_level = getattr(logging, log_level_str, logging.INFO)
 logging.basicConfig(level=log_level)
 logger = logging.getLogger(__name__)
+
+#: The last line of a reply whose task stays open, so that a caller reading
+#: the task's events knows the reply is whole.
+TASK_FINISHED = 'task-finished'
+
+#: How long a long poll may keep asking before it gives up. The harness
+#: bounds the whole traversal with `ITK_SCENARIO_TIMEOUT`, so this only stops
+#: an agent that never finishes from holding a call open forever.
+LONG_POLL_LIMIT_S = 120.0
+
+#: How long a live exchange waits for the called agent's answers.
+LIVE_EXCHANGE_LIMIT_S = 60.0
 
 
 def extract_instruction(
@@ -156,14 +188,57 @@ def _extract_text_from_event(event: Any) -> list[str]:
     return results
 
 
+def _generation(event: StreamResponse) -> int:
+    """The generation an event carries, or 0 for one that carries none."""
+    kind = event.WhichOneof('payload')
+    if kind in ('task', 'status_update', 'artifact_update', 'message_update'):
+        return getattr(event, kind).generation
+    return 0
+
+
+def _event_task_id(event: StreamResponse) -> str | None:
+    """The id of the task an event is about, if it names one."""
+    kind = event.WhichOneof('payload')
+    if kind == 'task':
+        return event.task.id
+    if kind in ('status_update', 'artifact_update', 'message_update'):
+        return getattr(event, kind).task_id
+    return None
+
+
+def _event_state(event: StreamResponse) -> 'TaskState.ValueType | None':
+    """The task state an event reports, if it reports one."""
+    kind = event.WhichOneof('payload')
+    if kind == 'task':
+        return event.task.status.state
+    if kind == 'status_update':
+        return event.status_update.status.state
+    return None
+
+
+def _without_task_finished(text: str) -> str:
+    """``text`` without the line that says a held task's reply is whole."""
+    return '\n'.join(line for line in text.split('\n') if line != TASK_FINISHED)
+
+
 async def _handle_call_agent_with_resubscribe(  # noqa: PLR0912, PLR0915
-    client: Client, request: SendMessageRequest
+    client: Client,
+    request: SendMessageRequest,
+    *,
+    from_last_seen_generation: bool = False,
 ) -> list[str]:
-    """Handles the send-disconnect-resubscribe flow."""
+    """Handles the send-disconnect-resubscribe flow.
+
+    With ``from_last_seen_generation`` the second subscription names the
+    last generation seen on the first stream, as A2A 1.1 allows. The called
+    agent may continue from it or open with the task again; both are read
+    the same way here.
+    """
     results = []
     logger.info('Executing re-subscribe behavior')
     agen = client.send_message(request)
     task_id = None
+    generation = 0
 
     async for event in agen:
         logger.info('Event before disconnect: %s', event)
@@ -171,12 +246,16 @@ async def _handle_call_agent_with_resubscribe(  # noqa: PLR0912, PLR0915
             task_id = event.task.id
         elif event.HasField('status_update'):
             task_id = event.status_update.task_id
+        generation = _generation(event)
         break
 
     await agen.aclose()
     logger.info('Disconnected from task %s. Now re-subscribing.', task_id)
 
-    resub_agen = client.subscribe(SubscribeToTaskRequest(id=task_id))
+    subscription = SubscribeToTaskRequest(id=task_id)
+    if from_last_seen_generation and generation:
+        subscription.last_seen_generation = generation
+    resub_agen = client.subscribe(subscription)
 
     task_obj = None
     finished = False
@@ -258,7 +337,248 @@ def wrap_instruction_to_request(inst: instruction_pb2.Instruction) -> Message:
     )
 
 
-async def handle_call_agent(
+def _keep_version(card: AgentCard, binding: str, version: str) -> AgentCard:
+    """``card`` with only the interfaces for ``binding`` at ``version``.
+
+    `ClientFactory` picks the newest version a card offers. A call that the
+    instruction pins to one version is made through the interface that
+    names it, so the card is cut down to those before the client is built.
+    A call the card cannot make at that version fails here, as it should.
+    """
+    kept = [
+        interface
+        for interface in card.supported_interfaces
+        if interface.protocol_binding == binding
+        and major_minor(interface.protocol_version or '0.0')
+        == major_minor(version)
+    ]
+    if not kept:
+        raise ValueError(
+            f'{card.name} lists no {binding} interface for A2A {version}'
+        )
+    pinned = AgentCard()
+    pinned.CopyFrom(card)
+    del pinned.supported_interfaces[:]
+    pinned.supported_interfaces.extend(kept)
+    return pinned
+
+
+async def _create_client(
+    call: instruction_pb2.CallAgent,
+    config: ClientConfig,
+    binding: str,
+) -> Client:
+    """A client for the called agent, at ``call.protocol_version`` if set."""
+    if not call.protocol_version:
+        return await create_client(call.agent_card_uri, client_config=config)
+    httpx_client = config.httpx_client
+    assert httpx_client is not None  # noqa: S101
+    card = await A2ACardResolver(
+        httpx_client, call.agent_card_uri
+    ).get_agent_card()
+    return await create_client(
+        _keep_version(card, binding, call.protocol_version),
+        client_config=config,
+    )
+
+
+async def _call_user_artifacts(
+    client: Client, request: SendMessageRequest, text: str
+) -> list[str]:
+    """Send the instruction with one client-written artifact; return the reply.
+
+    The artifact names no task, context or generation: the server assigns
+    them to the task this request creates.
+    """
+    request.artifact_updates.add(
+        artifact=Artifact(
+            artifact_id=str(uuid.uuid4()),
+            parts=[Part(text=text)],
+        )
+    )
+    results = []
+    async for event in client.send_message(request):
+        logger.info('Event: %s', event)
+        results.extend(_extract_text_from_event(event))
+    return results
+
+
+def _final_text(task: Task) -> list[str]:
+    """The reply a finished task holds: the text of its status message."""
+    return [part.text for part in task.status.message.parts if part.text]
+
+
+async def _call_long_poll(
+    client: Client, request: SendMessageRequest
+) -> list[str]:
+    """Send without waiting, then long-poll the task until it has finished.
+
+    Each `GetTask` names the last generation seen, so the called agent
+    answers when the task moves past it. The reply is the finished task's
+    text and `long-poll:<generation>`, with the generation it ended at.
+    """
+    request.configuration.return_immediately = True
+    task = None
+    async for event in client.send_message(request):
+        logger.info('Event: %s', event)
+        if event.HasField('task'):
+            task = event.task
+    if task is None:
+        raise RuntimeError('long_poll: the send returned no task')
+
+    async def poll(task: Task) -> Task:
+        while task.status.state not in TERMINAL_TASK_STATES:
+            task = await client.get_task(
+                GetTaskRequest(id=task.id, current_generation=task.generation)
+            )
+            logger.info(
+                'long_poll: task %s is %s at generation %s',
+                task.id,
+                TaskState.Name(task.status.state),
+                task.generation,
+            )
+        return task
+
+    task = await asyncio.wait_for(poll(task), LONG_POLL_LIMIT_S)
+    return [*_final_text(task), f'long-poll:{task.generation}']
+
+
+async def _call_multi_turn(
+    client: Client,
+    answering: Client,
+    request: SendMessageRequest,
+    *,
+    stale_attempt: bool,
+) -> list[str]:
+    """Stream until the task asks for input, then answer it at its generation.
+
+    The answer is a blocking `SendMessage`, made with ``answering``, a client
+    that does not stream, whose `ifGenerationMatch` is the generation of the
+    event that reported `INPUT_REQUIRED`. With ``stale_attempt`` one answer
+    at the generation before that goes first, and has to be refused with a
+    generation mismatch.
+    """
+    task_id = context_id = None
+    asked_at = None
+    stream = client.send_message(request)
+    try:
+        async for event in stream:
+            logger.info('Event: %s', event)
+            if event.HasField('task'):
+                task_id = event.task.id
+                context_id = event.task.context_id
+            if _event_state(event) == TaskState.TASK_STATE_INPUT_REQUIRED:
+                asked_at = _generation(event)
+                task_id = task_id or _event_task_id(event)
+                break
+    finally:
+        await stream.aclose()
+    if task_id is None or asked_at is None:
+        raise RuntimeError('multi_turn: the task never asked for input')
+
+    def answer(generation: int) -> SendMessageRequest:
+        reply = SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id=str(uuid.uuid4()),
+                task_id=task_id,
+                context_id=context_id or '',
+                parts=[Part(text='here is the input')],
+            )
+        )
+        reply.configuration.if_generation_match = generation
+        return reply
+
+    results = []
+    if stale_attempt:
+        try:
+            async for event in answering.send_message(answer(asked_at - 1)):
+                logger.info('Stale answer accepted: %s', event)
+        except TaskGenerationMismatchError:
+            results.append('generation-mismatch:ok')
+        else:
+            raise RuntimeError(
+                'multi_turn: an answer at an outdated generation was accepted'
+            )
+
+    finished = None
+    async for event in answering.send_message(answer(asked_at)):
+        logger.info('Event: %s', event)
+        if event.HasField('task'):
+            finished = event.task
+    if finished is None:
+        raise RuntimeError('multi_turn: the answer returned no task')
+    return [*_final_text(finished), *results]
+
+
+async def _call_live_message(
+    client: Client,
+    request: SendMessageRequest,
+    behavior: instruction_pb2.LiveMessageBehavior,
+) -> list[str]:
+    """Open a live exchange, send more messages on it, and read the answers.
+
+    The called agent holds its task, so the exchange stays open until the
+    reply (ending in `task-finished`) and an answer to every later request
+    have arrived; then the task is canceled. A request the agent refuses is
+    reported as `stream-error:<code>`.
+    """
+    expected = behavior.follow_ups + (1 if behavior.foreign_task_request else 0)
+    reply: list[str] = []
+    answers: list[str] = []
+    task_id = None
+
+    def message(text: str, task: str) -> SendMessageRequest:
+        return SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id=str(uuid.uuid4()),
+                task_id=task,
+                parts=[Part(text=text)],
+            )
+        )
+
+    async def exchange(session: LiveSession) -> None:
+        nonlocal task_id
+        responses = aiter(session)
+        # The reply comes first: it ends what the instruction asked for.
+        while not reply:
+            event = await anext(responses)
+            logger.info('Live event: %s', event)
+            task_id = task_id or _event_task_id(event)
+            texts = _extract_text_from_event(event)
+            if any(TASK_FINISHED in text for text in texts):
+                reply.extend(_without_task_finished(text) for text in texts)
+        for n in range(1, behavior.follow_ups + 1):
+            await session.send(message(f'follow-up {n}', task_id or ''))
+        if behavior.foreign_task_request:
+            await session.send(
+                message('a request for another task', str(uuid.uuid4()))
+            )
+        while len(answers) < expected:
+            event = await anext(responses)
+            logger.info('Live event: %s', event)
+            if event.HasField('error'):
+                answers.append(f'stream-error:{event.error.code}')
+                continue
+            answers.extend(
+                text
+                for text in _extract_text_from_event(event)
+                if text.startswith('live-echo:')
+            )
+
+    try:
+        async with await client.send_live_message(request) as session:
+            await asyncio.wait_for(exchange(session), LIVE_EXCHANGE_LIMIT_S)
+    finally:
+        # The called agent holds the task until it is canceled, so cancel
+        # it whether or not the exchange went as expected.
+        if task_id:
+            await client.cancel_task(CancelTaskRequest(id=task_id))
+    return [*reply, *answers]
+
+
+async def handle_call_agent(  # noqa: PLR0912
     call: instruction_pb2.CallAgent,
 ) -> list[str]:
     """Handles the CallAgent instruction by invoking another agent."""
@@ -279,11 +599,15 @@ async def handle_call_agent(
     if selected_transport is None:
         raise ValueError(f'Unsupported transport: {call.transport}')
 
+    behavior = call.WhichOneof('behavior')
     config = ClientConfig()
     config.grpc_channel_factory = grpc.aio.insecure_channel
     config.supported_protocol_bindings = [selected_transport]
-    config.streaming = call.streaming or (
-        selected_transport == TransportProtocol.GRPC
+    # A live exchange and a multi-turn call are streams of their own, and a
+    # long poll is unary, whatever the instruction says about streaming.
+    config.streaming = behavior in ('live_message', 'multi_turn') or (
+        behavior != 'long_poll'
+        and (call.streaming or selected_transport == TransportProtocol.GRPC)
     )
 
     if call.HasField('resubscribe') and not config.streaming:
@@ -298,15 +622,17 @@ async def handle_call_agent(
         config.push_notification_config = TaskPushNotificationConfig(
             url=f'{url}/notifications',
             token='itk-token',  # noqa: S106
+            protocol_version=call.push_notification.protocol_version,
         )
 
-    async with httpx.AsyncClient(timeout=30.0) as httpx_client:
+    async with (
+        httpx.AsyncClient(timeout=30.0) as httpx_client,
+        contextlib.AsyncExitStack() as clients,
+    ):
         config.httpx_client = httpx_client
         try:
-            client = await create_client(
-                call.agent_card_uri,
-                client_config=config,
-            )
+            client = await _create_client(call, config, selected_transport)
+            clients.push_async_callback(client.close)
 
             # Wrap nested instruction
             nested_msg = wrap_instruction_to_request(call.instruction)
@@ -314,9 +640,42 @@ async def handle_call_agent(
 
             results = []
 
-            if call.HasField('resubscribe'):
+            if behavior == 'resubscribe':
                 results.extend(
-                    await _handle_call_agent_with_resubscribe(client, request)
+                    await _handle_call_agent_with_resubscribe(
+                        client,
+                        request,
+                        from_last_seen_generation=(
+                            call.resubscribe.from_last_seen_generation
+                        ),
+                    )
+                )
+            elif behavior == 'user_artifacts':
+                results.extend(
+                    await _call_user_artifacts(
+                        client, request, call.user_artifacts.text
+                    )
+                )
+            elif behavior == 'long_poll':
+                results.extend(await _call_long_poll(client, request))
+            elif behavior == 'multi_turn':
+                answering = await _create_client(
+                    call,
+                    dataclasses.replace(config, streaming=False),
+                    selected_transport,
+                )
+                clients.push_async_callback(answering.close)
+                results.extend(
+                    await _call_multi_turn(
+                        client,
+                        answering,
+                        request,
+                        stale_attempt=call.multi_turn.stale_attempt,
+                    )
+                )
+            elif behavior == 'live_message':
+                results.extend(
+                    await _call_live_message(client, request, call.live_message)
                 )
             else:
                 async for event in client.send_message(request):
@@ -332,30 +691,123 @@ async def handle_call_agent(
             return results
 
 
+def _own_responses(
+    inst: instruction_pb2.Instruction,
+) -> list[instruction_pb2.ReturnResponse]:
+    """The replies the agent gives itself in ``inst``.
+
+    Those are what `hold_task`, `hold_ms` and `await_input` are read from. A
+    reply inside an instruction the agent passes on to another agent is that
+    agent's, so it does not count.
+    """
+    if inst.HasField('return_response'):
+        return [inst.return_response]
+    if inst.HasField('steps'):
+        return [
+            response
+            for step in inst.steps.instructions
+            for response in _own_responses(step)
+        ]
+    return []
+
+
 def _should_hold(inst: instruction_pb2.Instruction) -> bool:
     """Recursively checks if any part of the instruction requests holding the task."""
-    if inst.HasField('return_response') and inst.return_response.hold_task:
-        return True
-    if inst.HasField('steps'):
-        return any(_should_hold(step) for step in inst.steps.instructions)
-    return False
+    return any(response.hold_task for response in _own_responses(inst))
+
+
+def _hold_ms(inst: instruction_pb2.Instruction) -> int:
+    """How long to keep the task in WORKING after carrying ``inst`` out."""
+    return max((r.hold_ms for r in _own_responses(inst)), default=0)
+
+
+def _awaits_input(inst: instruction_pb2.Instruction) -> bool:
+    """Whether to ask for input before carrying ``inst`` out."""
+    return any(response.await_input for response in _own_responses(inst))
+
+
+def _instruction_in_task(
+    task: Task | None,
+) -> instruction_pb2.Instruction | None:
+    """The instruction a task was started with, if its history holds one.
+
+    A task that asked for input continues with a message that carries no
+    instruction; the instruction to carry out is the one that opened it.
+    """
+    if task is None:
+        return None
+    for message in task.history:
+        if message.role == Role.ROLE_USER:
+            instruction = extract_instruction(message)
+            if instruction is not None:
+                return instruction
+    return None
 
 
 async def handle_instruction(
     inst: instruction_pb2.Instruction,
+    served: str | None = None,
 ) -> list[str]:
-    """Recursively handles instructions."""
+    """Recursively handles instructions.
+
+    ``served`` is the A2A version of the request the agent is answering,
+    which a reply that asks for it reports as `served:<version>`.
+    """
     if inst.HasField('call_agent'):
         return await handle_call_agent(inst.call_agent)
     if inst.HasField('return_response'):
-        return [inst.return_response.response]
+        response = inst.return_response
+        if response.report_protocol_version:
+            return [f'{response.response} served:{served}']
+        return [response.response]
     if inst.HasField('steps'):
         all_results = []
         for step in inst.steps.instructions:
-            results = await handle_instruction(step)
+            results = await handle_instruction(step, served)
             all_results.extend(results)
         return all_results
     raise ValueError('Unknown instruction type')
+
+
+def _received_artifacts(context: RequestContext) -> list[str]:
+    """`artifact-received:<text>` for each client-written artifact sent."""
+    return [
+        f'artifact-received:{update.artifact.parts[0].text}'
+        for update in context.artifact_updates
+        if update.artifact.parts and update.artifact.parts[0].text
+    ]
+
+
+async def _hold(context: RequestContext, task_updater: TaskUpdater) -> None:
+    """Keep a held task in WORKING until it is canceled.
+
+    Every client message that reaches the task on a live exchange meanwhile
+    is answered with `live-echo:<n>`, counting from 1. Without one for two
+    seconds the task reports that it is still working.
+    """
+    answered = 0
+    while True:
+        async with context.inputs.interrupt_on_input() as interrupt:
+            await asyncio.sleep(2)
+        if not interrupt.interrupted:
+            logger.info(
+                'Emitting periodic status update for held task %s',
+                context.task_id,
+            )
+            await task_updater.update_status(
+                TaskState.TASK_STATE_WORKING, message=None
+            )
+            continue
+        for item in context.inputs.pending():
+            if item.message is None:
+                continue
+            answered += 1
+            await task_updater.update_status(
+                TaskState.TASK_STATE_WORKING,
+                message=task_updater.new_agent_message(
+                    [Part(text=f'live-echo:{answered}')]
+                ),
+            )
 
 
 class V10AgentExecutor(AgentExecutor):
@@ -383,19 +835,28 @@ class V10AgentExecutor(AgentExecutor):
             context.context_id,
         )
 
-        # Explicitly create the task by sending it to the queue
-        task = Task(
-            id=context.task_id,
-            context_id=context.context_id,
-            status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-            history=[context.message] if context.message else [],
+        # A task that asked for input continues with a message that carries
+        # no instruction, and already exists.
+        instruction = extract_instruction(context.message)
+        continuing = (
+            instruction is None
+            and (instruction := _instruction_in_task(context.current_task))
+            is not None
         )
-        async with task_updater._lock:  # noqa: SLF001
-            await event_queue.enqueue_event(task)
+
+        if not continuing:
+            # Explicitly create the task by sending it to the queue
+            task = Task(
+                id=context.task_id,
+                context_id=context.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                history=[context.message] if context.message else [],
+            )
+            async with task_updater._lock:  # noqa: SLF001
+                await event_queue.enqueue_event(task)
 
         await task_updater.update_status(TaskState.TASK_STATE_WORKING)
 
-        instruction = extract_instruction(context.message)
         if not instruction:
             error_msg = 'No valid instruction found in request'
             logger.error(error_msg)
@@ -405,11 +866,22 @@ class V10AgentExecutor(AgentExecutor):
             )
             return
 
+        if not continuing and _awaits_input(instruction):
+            logger.info('Asking for input on task %s', context.task_id)
+            await task_updater.requires_input(
+                task_updater.new_agent_message([Part(text='input required')])
+            )
+            return
+
         should_hold_task = _should_hold(instruction)
+        # The version the request was made at. The SDK takes a request that
+        # names none for 0.3, as A2A does.
+        served = context.call_context.protocol_version
 
         try:
             logger.info('Instruction: %s', instruction)
-            results = await handle_instruction(instruction)
+            results = await handle_instruction(instruction, served)
+            results.extend(_received_artifacts(context))
 
             response_text = '\n'.join(results)
             logger.info('Response: %s', response_text)
@@ -424,27 +896,23 @@ class V10AgentExecutor(AgentExecutor):
                 await task_updater.update_status(
                     TaskState.TASK_STATE_WORKING,
                     message=task_updater.new_agent_message(
-                        [Part(text=response_text + '\n' + 'task-finished')]
+                        [Part(text=response_text + '\n' + TASK_FINISHED)]
                     ),
                 )
-                await asyncio.sleep(2)
-
-                # Continue emitting "task-finished" every 2 seconds
                 try:
-                    while True:
-                        logger.info(
-                            'Emitting periodic status update for held task %s',
-                            context.task_id,
-                        )
-                        await task_updater.update_status(
-                            TaskState.TASK_STATE_WORKING,
-                            message=None,
-                        )
-                        await asyncio.sleep(2)
+                    await _hold(context, task_updater)
                 except asyncio.CancelledError:
                     logger.info('Task %s cancelled', context.task_id)
                     return
             else:
+                hold_ms = _hold_ms(instruction)
+                if hold_ms:
+                    logger.info(
+                        'Keeping task %s in WORKING for %s ms',
+                        context.task_id,
+                        hold_ms,
+                    )
+                    await asyncio.sleep(hold_ms / 1000)
                 await task_updater.update_status(
                     TaskState.TASK_STATE_COMPLETED,
                     message=task_updater.new_agent_message(
@@ -470,6 +938,45 @@ class V10AgentExecutor(AgentExecutor):
             context.context_id,
         )
         await task_updater.update_status(TaskState.TASK_STATE_CANCELED)
+
+
+class ActsRequestContextBuilder(SimpleRequestContextBuilder):
+    """Declines requests a task's ACTS behaviour does not take.
+
+    A2A 1.1 §3.1.12 lets an agent decline one request of a live exchange. The
+    SDK builds a request's context before it saves the request, and an error
+    raised here refuses it; on a live stream the SDK reports it as a
+    `StreamError` that names the message, or for a request without one its
+    first artifact, and keeps the stream open.
+    """
+
+    def __init__(self, task_store: InMemoryTaskStore) -> None:
+        super().__init__()
+        self._task_store = task_store
+
+    async def build(
+        self,
+        context: ServerCallContext,
+        params: SendMessageRequest | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        task: Task | None = None,
+    ) -> RequestContext:
+        """Refuses a declined request, else builds the context as usual."""
+        named_task = get_task_context_id(params)[0] if params else ''
+        if params is not None and named_task:
+            stored = await self._task_store.get(named_task, context)
+            if stored is not None and acts_behaviors.declines(stored, params):
+                raise InvalidParamsError(
+                    message='the agent declined this request, as asked'
+                )
+        return await super().build(
+            context=context,
+            params=params,
+            task_id=task_id,
+            context_id=context_id,
+            task=task,
+        )
 
 
 #: Credentials the ACTS runner presents. Not secrets: the runner attaches the
@@ -652,11 +1159,15 @@ def _capabilities() -> AgentCapabilities:
             streaming=False,
             push_notifications=False,
             extended_agent_card=False,
+            user_artifacts=False,
         )
     return AgentCapabilities(
         streaming=True,
         push_notifications=True,
         extended_agent_card=True,
+        # A2A 1.1: the agent takes client-written artifacts (`artifactUpdates`),
+        # which the `user_artifacts` traversal behavior and ACTS send.
+        user_artifacts=True,
     )
 
 
@@ -702,6 +1213,20 @@ async def main_async(http_port: int, grpc_port: int) -> None:
             url=f'http://127.0.0.1:{http_port}/rest/',
             protocol_version='0.3',
         )
+    )
+    # A2A 1.1 on the same endpoints: the SDK serves every minor version up to
+    # its own on one URL. An entry serves only the version it names, so a
+    # client (and the ACTS runner) dialing 1.1 needs its own entry per binding.
+    # Appended after the existing entries so a client that takes the first
+    # match for a binding keeps getting the one it got before.
+    interfaces.extend(
+        AgentInterface(
+            protocol_binding=interface.protocol_binding,
+            url=interface.url,
+            protocol_version='1.1',
+        )
+        for interface in list(interfaces)
+        if interface.protocol_version == '1.0'
     )
 
     agent_card = AgentCard(
@@ -757,7 +1282,13 @@ async def main_async(http_port: int, grpc_port: int) -> None:
         queue_manager=InMemoryQueueManager(),
         push_config_store=push_config_store,
         push_sender=push_sender,
+        request_context_builder=ActsRequestContextBuilder(task_store),
         extended_agent_card=agent_card,
+        # A2A 1.1 SendLiveMessage: client messages sent while a turn runs
+        # reach the agent through `context.inputs`, which `tck-live-echo`,
+        # `tck-live-reject` and the ITK `live_message` behavior read. Without
+        # it the SDK declines a message that arrives during a turn.
+        live_input=True,
         # CORE-SEND-004 sends a part whose mediaType the card does not
         # declare and expects ContentTypeNotSupportedError. Off by default in
         # the SDK; this card states its input modes accurately, so the
@@ -783,8 +1314,14 @@ async def main_async(http_port: int, grpc_port: int) -> None:
     # Each binding is its own sub-app, so the credential guard goes on the
     # sub-app rather than on a path prefix of the parent: the public card is
     # served from the parent alone and must stay reachable without one.
-    jsonrpc_app = FastAPI(routes=jsonrpc_routes)
-    rest_app = FastAPI(routes=rest_routes)
+    # A2A 1.1 §8.1 recommends answering a GET on each interface URL with the
+    # public card, so a client that knows only that URL needs no well-known
+    # path. Served by the SDK's own card route, after the binding's routes.
+    def interface_card_routes() -> list[Any]:
+        return create_agent_card_routes(agent_card=agent_card, card_url='/')
+
+    jsonrpc_app = FastAPI(routes=jsonrpc_routes + interface_card_routes())
+    rest_app = FastAPI(routes=rest_routes + interface_card_routes())
     if _auth_enforced():
         logger.info('Requiring a bearer credential on /jsonrpc and /rest')
         jsonrpc_app.add_middleware(_ActsCredentialMiddleware, guard_all=True)
