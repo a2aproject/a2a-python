@@ -83,6 +83,7 @@ class LiveStreamHost:
     submit_work: Callable[
         [WorkItem, RequestContext | None], Awaitable[Admission]
     ]
+    check_user_artifacts: Callable[[SendMessageRequest], None]
     forwarded_new_task_events: Callable[
         [str, Admission, ServerCallContext],
         AsyncGenerator[TaskEvent, None],
@@ -413,6 +414,7 @@ class LiveStreamHandler:
             downlink, expects_opening = await self._open_subscribe(first)
             return downlink, None, expects_opening
         params = first.request
+        self._host.check_user_artifacts(params)
         validate_proto_required_fields(params)
         new_task = not get_task_context_id(params)[0]
         (
@@ -598,6 +600,7 @@ class LiveStreamHandler:
 
     async def _submit_followup(self, params: SendMessageRequest) -> Admission:
         """Checks a validated later message for the task and submits it."""
+        self._host.check_user_artifacts(params)
         if params.HasField('message'):
             params.message.task_id = self._task_id
         # Updates that omit the task ID apply to the bound task, like messages.

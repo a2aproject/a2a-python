@@ -1228,56 +1228,14 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         task_id, context_id = get_task_context_id(params)
         if task_id:
-            stored = await self._versioned_store.get(task_id, call_context)
-            if stored is None:
-                raise TaskNotFoundError(f'Task {task_id} not found')
-            task = stored.task
-            # Agents must reject a message whose contextId differs from that
-            # of the task it names.
-            if context_id and task.context_id != context_id:
-                raise InvalidParamsError(
-                    message=(
-                        f'Context {context_id} does not match '
-                        f'context {task.context_id} of task {task_id}'
-                    )
-                )
-            # A missing update context is inferred from the task, like a message's.
-            if any(
-                (update.context_id or task.context_id) != task.context_id
-                for update in params.artifact_updates
-            ):
-                raise InvalidParamsError(
-                    message=f'Artifact updates must name context '
-                    f'{task.context_id} of task {task_id}'
-                )
-            # Agents must infer the contextId from the task when the message
-            # names only a taskId.
-            if params.HasField('message'):
-                params.message.context_id = task.context_id
-            if (
-                params.configuration.HasField('if_generation_match')
-                and not self._versioned_store.tracks_generations
-            ):
-                raise UnsupportedOperationError(
-                    message=UNTRACKED_GENERATION_MESSAGE
-                )
-            await self._reject_unsafe_send_push_url(params)
-            if task.status.state in TERMINAL_TASK_STATES:
-                raise UnsupportedOperationError(
-                    message=f'Task {task_id} is in terminal state: '
-                    f'{TaskState.Name(task.status.state)}'
-                )
-            if live and await self._runs_on_another_replica(
-                task_id, task.status.state
-            ):
-                raise UnsupportedOperationError(
-                    message=(
-                        f'Task {task_id} is running on another replica; live '
-                        'sessions across replicas need a shared work queue '
-                        'such as DatabaseWorkQueue'
-                    )
-                )
-            return task_id, None, params, stored.version
+            version = await self._validate_followup_send(
+                params,
+                task_id,
+                context_id,
+                call_context,
+                live=live,
+            )
+            return task_id, None, params, version
 
         request_context = await self._request_context_builder.build(
             params=params,
@@ -1301,6 +1259,69 @@ class DefaultRequestHandlerV2(RequestHandler):
         ):
             wire_request.message.context_id = request_context.context_id
         return new_task_id, request_context, wire_request, TaskVersion.MISSING
+
+    async def _validate_followup_send(
+        self,
+        params: SendMessageRequest,
+        task_id: str,
+        context_id: str,
+        call_context: ServerCallContext,
+        *,
+        live: bool,
+    ) -> TaskVersion:
+        """Validates a follow-up request against the stored task and infers context IDs."""
+        stored = await self._versioned_store.get(task_id, call_context)
+        if stored is None:
+            raise TaskNotFoundError(f'Task {task_id} not found')
+        task = stored.task
+        # Agents must reject a message whose contextId differs from that
+        # of the task it names.
+        if context_id and task.context_id != context_id:
+            raise InvalidParamsError(
+                message=(
+                    f'Context {context_id} does not match '
+                    f'context {task.context_id} of task {task_id}'
+                )
+            )
+        # A missing update context is inferred from the task, like a message's.
+        if any(
+            (update.context_id or task.context_id) != task.context_id
+            for update in params.artifact_updates
+        ):
+            raise InvalidParamsError(
+                message=f'Artifact updates must name context '
+                f'{task.context_id} of task {task_id}'
+            )
+        # Agents must infer the contextId from the task when the message
+        # or artifact updates name only a taskId.
+        if params.HasField('message'):
+            params.message.context_id = task.context_id
+        for update in params.artifact_updates:
+            update.context_id = task.context_id
+        if (
+            params.configuration.HasField('if_generation_match')
+            and not self._versioned_store.tracks_generations
+        ):
+            raise UnsupportedOperationError(
+                message=UNTRACKED_GENERATION_MESSAGE
+            )
+        await self._reject_unsafe_send_push_url(params)
+        if task.status.state in TERMINAL_TASK_STATES:
+            raise UnsupportedOperationError(
+                message=f'Task {task_id} is in terminal state: '
+                f'{TaskState.Name(task.status.state)}'
+            )
+        if live and await self._runs_on_another_replica(
+            task_id, task.status.state
+        ):
+            raise UnsupportedOperationError(
+                message=(
+                    f'Task {task_id} is running on another replica; live '
+                    'sessions across replicas need a shared work queue '
+                    'such as DatabaseWorkQueue'
+                )
+            )
+        return stored.version
 
     async def _runs_on_another_replica(
         self, task_id: str, state: TaskState
@@ -1837,6 +1858,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_streams=self._task_streams,
             validate_send=self._validate_send_request,
             submit_work=self._submit_work,
+            check_user_artifacts=self._check_user_artifacts_supported,
             forwarded_new_task_events=lambda task_id, admission, ctx: (
                 self._forwarded_events(
                     task_id, TaskVersion.MISSING, admission, ctx, live=True

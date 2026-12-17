@@ -7761,6 +7761,238 @@ async def test_existing_task_forwarded_streaming_partial_save_returns_task() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['unary', 'streaming', 'forwarded'])
+async def test_artifacts_only_followup_without_context_id_infers_context_id(
+    mode: str,
+) -> None:
+    """An artifacts-only follow-up omitting context_id infers RequestContext.context_id."""
+    from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.work_queue import TaskWorker, WorkQueue
+
+    seen_contexts: list[tuple[str | None, list[str]]] = []
+
+    class _ContextCheckingAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if context.current_task is None:
+                assert context.message is not None
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).requires_input()
+                return
+            seen_contexts.append(
+                (
+                    context.context_id,
+                    [u.context_id for u in context.artifact_updates],
+                )
+            )
+            await TaskUpdater(
+                event_queue,
+                str(context.task_id),
+                context.context_id or '',
+            ).complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            del context, event_queue
+
+    store = InMemoryTaskStore()
+    card = _user_artifacts_agent_card()
+    context = ServerCallContext(protocol_version='1.1')
+
+    if mode != 'forwarded':
+        handler = DefaultRequestHandlerV2(
+            agent_executor=_ContextCheckingAgent(),
+            task_store=store,
+            agent_card=card,
+        )
+        try:
+            t1 = await handler.on_message_send(
+                SendMessageRequest(
+                    message=Message(
+                        message_id='m1',
+                        role=Role.ROLE_USER,
+                        parts=[Part(text='start')],
+                    )
+                ),
+                context,
+            )
+            assert isinstance(t1, Task)
+            req = SendMessageRequest(
+                artifact_updates=[
+                    TaskArtifactUpdateEvent(
+                        task_id=t1.id,
+                        context_id='',
+                        artifact=Artifact(
+                            artifact_id='u1', parts=[Part(text='p1')]
+                        ),
+                    ),
+                    TaskArtifactUpdateEvent(
+                        task_id=t1.id,
+                        context_id=t1.context_id,
+                        artifact=Artifact(
+                            artifact_id='u2', parts=[Part(text='p2')]
+                        ),
+                    ),
+                ]
+            )
+            if mode == 'unary':
+                res = await handler.on_message_send(req, context)
+                assert isinstance(res, Task)
+                assert res.context_id == t1.context_id
+                assert res.status.state == TaskState.TASK_STATE_COMPLETED
+            else:
+                events = [
+                    ev
+                    async for ev in handler.on_message_send_stream(req, context)
+                ]
+                status_events = [
+                    ev for ev in events if isinstance(ev, TaskStatusUpdateEvent)
+                ]
+                assert status_events
+                assert all(
+                    ev.context_id == t1.context_id for ev in status_events
+                )
+            assert seen_contexts == [
+                (t1.context_id, [t1.context_id, t1.context_id])
+            ]
+        finally:
+            await handler.aclose()
+        return
+
+    class _LogStream(TaskEventStream):
+        def __init__(self) -> None:
+            self._events: dict[str, list[VersionedEvent]] = {}
+            self._conds: dict[str, asyncio.Condition] = {}
+
+        def _cond(self, task_id: str) -> asyncio.Condition:
+            return self._conds.setdefault(task_id, asyncio.Condition())
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            *,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            del context
+            cond = self._cond(task_id)
+            async with cond:
+                self._events.setdefault(task_id, []).append(event)
+                cond.notify_all()
+
+        async def subscribe(
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ):
+            del context
+            cond = self._cond(task_id)
+            idx = 0
+            while True:
+                async with cond:
+                    while idx >= len(self._events.get(task_id, ())):
+                        await cond.wait()
+                    batch = list(self._events[task_id][idx:])
+                    idx += len(batch)
+                for versioned in batch:
+                    if versioned.version.is_after(after):
+                        yield versioned
+
+        async def destroy(self, task_id: str) -> None:
+            self._events.pop(task_id, None)
+
+    class _OwnerQueue(WorkQueue):
+        def __init__(self) -> None:
+            self.worker: TaskWorker | None = None
+
+        def register(self, worker: TaskWorker) -> None:
+            self.worker = worker
+
+        async def submit(self, item: WorkItem) -> Admission:
+            assert self.worker is not None
+            return await self.worker.handle(item, LOCAL_CLAIM)
+
+    class _ForwardingQueue(WorkQueue):
+        def __init__(self, target: _OwnerQueue) -> None:
+            self._target = target
+            self._worker: TaskWorker | None = None
+
+        def register(self, worker: TaskWorker) -> None:
+            self.worker = worker
+
+        async def submit(self, item: WorkItem) -> Admission:
+            assert isinstance(item.request, SendMessageRequest)
+            copy = SendMessageRequest()
+            copy.ParseFromString(item.request.SerializeToString())
+            forwarded = WorkItem(
+                task_id=item.task_id,
+                request=copy,
+                call_context=item.call_context,
+                streaming=item.streaming,
+                forwarded=True,
+            )
+            assert self._target.worker is not None
+            return await self._target.worker.handle(forwarded, LOCAL_CLAIM)
+
+    event_stream = _LogStream()
+    owner_queue = _OwnerQueue()
+    forwarding_queue = _ForwardingQueue(owner_queue)
+    owner = DefaultRequestHandlerV2(
+        agent_executor=_ContextCheckingAgent(),
+        task_store=store,
+        agent_card=card,
+        event_stream=event_stream,
+        work_queue=owner_queue,
+    )
+    receiver = DefaultRequestHandlerV2(
+        agent_executor=_ContextCheckingAgent(),
+        task_store=store,
+        agent_card=card,
+        event_stream=event_stream,
+        work_queue=forwarding_queue,
+    )
+    try:
+        t1 = await owner.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+        res = await receiver.on_message_send(
+            SendMessageRequest(
+                artifact_updates=[
+                    TaskArtifactUpdateEvent(
+                        task_id=t1.id,
+                        context_id='',
+                        artifact=Artifact(
+                            artifact_id='u1', parts=[Part(text='p1')]
+                        ),
+                    )
+                ]
+            ),
+            context,
+        )
+        assert isinstance(res, Task)
+        assert res.status.state == TaskState.TASK_STATE_COMPLETED
+        assert seen_contexts == [(t1.context_id, [t1.context_id])]
+    finally:
+        await receiver.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('case', 'expected_match'),
     [
