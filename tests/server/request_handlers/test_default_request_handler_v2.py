@@ -6820,6 +6820,201 @@ async def test_client_artifact_updates_on_new_task(
 
 
 @pytest.mark.asyncio
+async def test_new_task_terminal_initial_task_keeps_client_artifacts_on_versioned_store(
+    tmp_path,
+) -> None:
+    """A terminal initial Task is saved with its creating client artifacts in one write."""
+    from a2a.server.cluster.database_task_store import (
+        VersionedDatabaseTaskStore,
+    )
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    class _ImmediateCompleteAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            task.status.state = TaskState.TASK_STATE_COMPLETED
+            await event_queue.enqueue_event(task)
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "t.db"}')
+    store = VersionedDatabaseTaskStore(engine)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_ImmediateCompleteAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        request = SendMessageRequest(
+            message=Message(
+                message_id='m1', role=Role.ROLE_USER, parts=[Part(text='hi')]
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    artifact=Artifact(
+                        artifact_id='client-1', parts=[Part(text='payload')]
+                    )
+                )
+            ],
+        )
+        result = await handler.on_message_send(request, context)
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+        assert result.generation == 2
+        assert [(a.artifact_id, a.role) for a in result.artifacts] == [
+            ('client-1', Role.ROLE_USER)
+        ]
+        stored = await store.get(result.id, context)
+        assert stored is not None
+        assert stored.task.generation == 2
+        assert [(a.artifact_id, a.role) for a in stored.task.artifacts] == [
+            ('client-1', Role.ROLE_USER)
+        ]
+    finally:
+        await handler.aclose()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_new_task_first_event_artifact_update_keeps_client_artifacts() -> (
+    None
+):
+    """When the agent creates a task with TaskArtifactUpdateEvent, client updates precede it."""
+
+    class _ArtifactFirstAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            updater = TaskUpdater(
+                event_queue, str(context.task_id), str(context.context_id)
+            )
+            await updater.add_artifact(
+                [Part(text='from-agent')], artifact_id='agent-1'
+            )
+            await updater.complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_ArtifactFirstAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        request = SendMessageRequest(
+            message=Message(
+                message_id='m1', role=Role.ROLE_USER, parts=[Part(text='hi')]
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    artifact=Artifact(
+                        artifact_id='client-1', parts=[Part(text='from-client')]
+                    )
+                )
+            ],
+        )
+        result = await handler.on_message_send(request, context)
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+        stored = await store.get(result.id, context)
+        assert stored is not None
+        assert [a.artifact_id for a in stored.artifacts] == [
+            'client-1',
+            'agent-1',
+        ]
+        c1, a1 = stored.artifacts
+        assert (c1.role, c1.start_generation, c1.end_generation) == (
+            Role.ROLE_USER,
+            2,
+            2,
+        )
+        assert (a1.role, a1.start_generation, a1.end_generation) == (
+            Role.ROLE_AGENT,
+            3,
+            3,
+        )
+        assert stored.generation == 4
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('allow_collab', [True, False])
+async def test_new_task_initial_task_colliding_artifact_id_through_handler(
+    allow_collab: bool,
+) -> None:
+    """An initial Task colliding with a client artifact applies client first."""
+
+    class _CollidingAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            task.artifacts.append(
+                Artifact(artifact_id='shared', parts=[Part(text='agent')])
+            )
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_CollidingAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+        allow_artifact_collaboration=allow_collab,
+    )
+    context = create_server_call_context()
+    try:
+        request = SendMessageRequest(
+            message=Message(
+                message_id='m1', role=Role.ROLE_USER, parts=[Part(text='hi')]
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    artifact=Artifact(
+                        artifact_id='shared', parts=[Part(text='client')]
+                    )
+                )
+            ],
+        )
+        if not allow_collab:
+            with pytest.raises(
+                InvalidAgentResponseError, match='collaboration is disabled'
+            ):
+                await handler.on_message_send(request, context)
+            listed = await store.list(ListTasksRequest(), context)
+            assert not listed.tasks
+            return
+
+        result = await handler.on_message_send(request, context)
+        assert isinstance(result, Task)
+        [artifact] = result.artifacts
+        assert artifact.role == Role.ROLE_USER
+        assert [p.text for p in artifact.parts] == ['agent']
+        assert (artifact.start_generation, artifact.end_generation) == (2, 2)
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('case', 'expected_match'),
     [

@@ -1065,9 +1065,6 @@ class EventConsumer:
             )
         else:
             await self.active_task._task_manager.save_task_event(event)
-        # Client artifacts from the creating request are saved before anyone
-        # sees the task; a retry after a conflict saves those still held.
-        await self.active_task._task_manager.save_initial_artifacts()
 
     async def _handle_task_modification_event(
         self,

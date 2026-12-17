@@ -349,8 +349,8 @@ class TaskManager:
             change_notifier: Signaled after every successful task write.
             allow_artifact_collaboration: Whether an artifact update may
                 target an artifact created with a different `role`.
-            initial_artifact_updates: Client artifact updates saved once the
-                agent creates the task.
+            initial_artifact_updates: Client artifact updates applied when the
+                task is first created.
             record_timeline: Whether to populate timeline and write-time
                 fields: `timeline`, `created_at`, and `updated_at` on the
                 task; `start_generation`, `end_generation`, `updated_at`, and
@@ -389,6 +389,9 @@ class TaskManager:
         self._current_version: TaskVersion = TaskVersion.MISSING
         # Transient: the event currently being persisted, read by _save_task.
         self._pending_event: TaskEvent | None = None
+        # Transient: generation to assign when creating a new task with
+        # initial client artifacts, read by _save_task.
+        self._pending_generation: int | None = None
         self._plugins = (
             plugins if plugins is not None and plugins.has_task_hooks else None
         )
@@ -544,7 +547,7 @@ class TaskManager:
             type(event).__name__,
             task_id_from_event,
         )
-        if not self._record_timeline:
+        if not self._record_timeline and not self._initial_artifact_updates:
             return await self._apply_and_save(event, sender_role)
         with self._restore_on_failure(event):
             return await self._apply_and_save(event, sender_role)
@@ -600,13 +603,20 @@ class TaskManager:
     ) -> Task:
         """Applies `event` and saves the resulting task."""
         if isinstance(event, Task):
+            is_new = self._current_task is None
             if self._record_timeline:
                 self._stamp_task_event(event)
+            elif is_new and self._initial_artifact_updates:
+                self._apply_initial_to_task(event, timeline=False)
             self._pending_event = event
+            self._pending_generation = (
+                1 + len(self._initial_artifact_updates) if is_new else None
+            )
             try:
                 await self._save_task(event)
             finally:
                 self._pending_event = None
+                self._pending_generation = None
             return event
 
         # Apply the event to a copy; _save_task caches it only once the store
@@ -621,10 +631,14 @@ class TaskManager:
             self._apply_artifact_event(task, event, sender_role)
 
         self._pending_event = event
+        self._pending_generation = (
+            next_generation(task) if self._current_task is None else None
+        )
         try:
             await self._save_task(task)
         finally:
             self._pending_event = None
+            self._pending_generation = None
         return task
 
     async def _working_copy(self, task_id: str, context_id: str) -> Task:
@@ -636,6 +650,9 @@ class TaskManager:
         else:
             task.CopyFrom(self._init_task_obj(task_id, context_id))
             self._stamp_new_task(task)
+            self._apply_initial_artifacts(
+                task, timeline=self._timeline_tracked()
+            )
         return task
 
     def _stamp_task_event(self, event: Task) -> None:
@@ -700,17 +717,6 @@ class TaskManager:
             allow_collaboration=self._allow_artifact_collaboration,
         )
 
-    async def save_initial_artifacts(self) -> Task | None:
-        """Saves the held client artifact updates, one change each."""
-        task = await self.get_task()
-        while task is not None and self._initial_artifact_updates:
-            _, task = await self.save_client_artifact(
-                self._initial_artifact_updates[0]
-            )
-            # Dropped only once saved, so a retried save keeps the rest.
-            self._initial_artifact_updates.pop(0)
-        return task
-
     def check_client_artifacts(
         self, task: Task, updates: Sequence[TaskArtifactUpdateEvent]
     ) -> None:
@@ -719,12 +725,14 @@ class TaskManager:
             return
         probe = Task()
         probe.CopyFrom(task)
+        timeline = self._timeline_tracked()
         for update in updates:
             event = TaskArtifactUpdateEvent()
             event.CopyFrom(update)
             append_artifact_to_task(
                 probe,
                 event,
+                record_timeline=timeline,
                 sender_role=Role.ROLE_USER,
                 allow_collaboration=self._allow_artifact_collaboration,
             )
@@ -839,7 +847,14 @@ class TaskManager:
             # Create a task object with the available information and persist the event
             task = self._init_task_obj(task_id, context_id)
             self._stamp_new_task(task)
-            await self._save_task(task)
+            self._apply_initial_artifacts(
+                task, timeline=self._timeline_tracked()
+            )
+            self._pending_generation = 1 + len(self._initial_artifact_updates)
+            try:
+                await self._save_task(task)
+            finally:
+                self._pending_generation = None
 
         return task
 
@@ -904,16 +919,106 @@ class TaskManager:
                 timeline_entry(1, ts, message=self._initial_message)
             )
 
+    def _apply_initial_artifacts(self, task: Task, *, timeline: bool) -> None:
+        """Applies the creating request's client artifact updates to `task`.
+
+        Advances `task.generation` from 1 (task creation) through K+1 in list
+        order so each update takes its generation per A2A 1.1 section 3.2.1.
+        When `timeline` is false, client-supplied role, generation bounds, and
+        timestamps are stripped and the collaboration check is skipped.
+        """
+        if not self._initial_artifact_updates:
+            return
+        saved_generation = task.generation
+        task.generation = 1
+        try:
+            for update in self._initial_artifact_updates:
+                client_event = TaskArtifactUpdateEvent()
+                client_event.CopyFrom(update)
+                if timeline:
+                    client_event.artifact.ClearField('updated_at')
+                    ts = mutation_time(task)
+                    client_event.artifact.updated_at.CopyFrom(ts)
+                    task.updated_at.CopyFrom(ts)
+                else:
+                    clear_untracked(
+                        client_event,
+                        tracks_generations=False,
+                        tracks_timeline=False,
+                    )
+                append_artifact_to_task(
+                    task,
+                    client_event,
+                    record_timeline=timeline,
+                    sender_role=Role.ROLE_USER,
+                    allow_collaboration=self._allow_artifact_collaboration,
+                )
+                task.generation += 1
+        except BaseException:
+            task.generation = saved_generation
+            raise
+
+    def _apply_initial_to_task(self, task: Task, *, timeline: bool) -> None:
+        """Applies creating-request client updates before `task`'s own artifacts.
+
+        Any artifacts already on `task` come from the agent and are applied
+        after the client's updates at generation K+1 through
+        `append_artifact_to_task`, so collisions share the single role and
+        collaboration check.
+        """
+        agent_artifacts: list[Artifact] = []
+        for art in task.artifacts:
+            copy = Artifact()
+            copy.CopyFrom(art)
+            agent_artifacts.append(copy)
+        del task.artifacts[:]
+        saved_generation = task.generation
+        try:
+            self._apply_initial_artifacts(task, timeline=timeline)
+            # Agent artifacts on the initial Task land at generation K+1;
+            # append_artifact_to_task assigns `next_generation(task)`.
+            task.generation = len(self._initial_artifact_updates)
+            for art in agent_artifacts:
+                agent_event = TaskArtifactUpdateEvent(
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    artifact=art,
+                )
+                if timeline:
+                    ts = mutation_time(task)
+                    agent_event.artifact.updated_at.CopyFrom(ts)
+                    task.updated_at.CopyFrom(ts)
+                elif self._record_timeline:
+                    clear_untracked(
+                        agent_event,
+                        tracks_generations=False,
+                        tracks_timeline=False,
+                    )
+                append_artifact_to_task(
+                    task,
+                    agent_event,
+                    record_timeline=timeline,
+                    sender_role=Role.ROLE_AGENT,
+                    allow_collaboration=self._allow_artifact_collaboration,
+                )
+        finally:
+            task.generation = saved_generation
+
     def _stamp_gen_initial_task(self, task: Task) -> None:
         """Sets the server-owned fields of a `Task` the agent creates.
 
-        The task is created at generation 1, together with the request message
-        and any initial artifacts, all recorded at the creation time.
+        The task is created at generation 1, together with the request message,
+        followed by any client artifact updates of the creating request at
+        generations 2..K+1, then any artifacts the agent placed on the initial
+        `Task` at generation K+1.
         """
         ts = mutation_time(None)
         if not task.status.HasField('timestamp'):
             task.status.timestamp.CopyFrom(ts)
-        if not self._timeline_tracked():
+        timeline = self._timeline_tracked()
+        if not timeline:
+            if self._initial_artifact_updates:
+                self._apply_initial_to_task(task, timeline=False)
             return
         task.created_at.CopyFrom(ts)
         task.updated_at.CopyFrom(ts)
@@ -922,6 +1027,9 @@ class TaskManager:
             task.timeline.append(
                 timeline_entry(1, ts, message=self._initial_message)
             )
+        if self._initial_artifact_updates:
+            self._apply_initial_to_task(task, timeline=True)
+            return
         for artifact in task.artifacts:
             artifact.start_generation = artifact.end_generation = 1
             artifact.updated_at.CopyFrom(ts)
@@ -997,7 +1105,12 @@ class TaskManager:
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task
         if self._versioned_store.tracks_generations:
-            task.generation = next_generation(prev) if prev is not None else 1
+            if prev is not None:
+                task.generation = next_generation(prev)
+            elif self._pending_generation is not None:
+                task.generation = self._pending_generation
+            else:
+                task.generation = 1
         else:
             task.generation = 0
         event = self._pending_event
@@ -1028,6 +1141,7 @@ class TaskManager:
         # during save().
         self._clear_untracked_fields(task, event)
         self._current_task = task
+        self._initial_artifact_updates.clear()
         self._cache_epoch += 1
         if not self.task_id:
             logger.info('New task created with id: %s', task.id)

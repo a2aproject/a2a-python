@@ -31,7 +31,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
     TimelineEntry,
 )
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import InvalidAgentResponseError, InvalidParamsError
 from google.protobuf.timestamp_pb2 import Timestamp
 from tests.server.cluster.conftest import VersionedInMemoryTaskStore
 
@@ -588,13 +588,14 @@ def _ts(seconds: int) -> Timestamp:
 FUTURE = 2_000_000_000
 
 
-def _manager_with_request(store=None) -> TaskManager:
+def _manager_with_request(store=None, **kwargs) -> TaskManager:
     return TaskManager(
         task_store=store or InMemoryTaskStore(),
         context=ServerCallContext(),
         task_id='t-1',
         context_id='c-1',
         initial_message=_user_message('m-1'),
+        **kwargs,
     )
 
 
@@ -1665,3 +1666,319 @@ def test_cleaned_for_untracked_timeline_drops_a_role_only_artifact() -> None:
         )
         assert [a.role for a in artifacts] == [Role.ROLE_UNSPECIFIED]
         assert [a.artifact_id for a in artifacts] == ['a-1']
+
+
+def _client_update(
+    artifact_id: str,
+    text: str,
+    *,
+    append: bool = False,
+    role: Role = Role.ROLE_UNSPECIFIED,
+    generation: int = 0,
+    updated_at: Timestamp | None = None,
+) -> TaskArtifactUpdateEvent:
+    artifact = Artifact(
+        artifact_id=artifact_id,
+        role=role,
+        parts=[Part(text=text)],
+    )
+    if updated_at is not None:
+        artifact.updated_at.CopyFrom(updated_at)
+    return TaskArtifactUpdateEvent(
+        append=append,
+        generation=generation,
+        artifact=artifact,
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_task_with_initial_client_artifacts_saved_in_one_write() -> (
+    None
+):
+    store = _RecordingVersionedStore()
+    spoofed_ts = Timestamp(seconds=4_000_000_000)
+    updates = [
+        _client_update(
+            'a-1',
+            'p1',
+            role=Role.ROLE_AGENT,
+            generation=999,
+            updated_at=spoofed_ts,
+        ),
+        _client_update('a-1', 'p2', append=True, generation=888),
+        _client_update('a-2', 'q1', role=Role.ROLE_AGENT),
+    ]
+    tm = _manager_with_request(
+        store,
+        initial_artifact_updates=updates,
+    )
+    initial = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        history=[_user_message('m-1')],
+        generation=77,
+    )
+
+    saved = await tm.save_task_event(initial)
+
+    assert saved is not None
+    assert len(store.events) == 1
+    assert isinstance(store.events[0], Task)
+    assert store.task is not None
+    assert saved.generation == 4
+    assert store.task.generation == 4
+    assert store.events[0].generation == 4
+    assert [e.generation for e in store.task.timeline] == [1]
+    assert [a.artifact_id for a in store.task.artifacts] == ['a-1', 'a-2']
+    a1, a2 = store.task.artifacts
+    assert a1.role == Role.ROLE_USER
+    assert [p.text for p in a1.parts] == ['p1', 'p2']
+    assert (a1.start_generation, a1.end_generation) == (2, 3)
+    assert a1.HasField('updated_at')
+    assert a1.updated_at != spoofed_ts
+    assert a2.role == Role.ROLE_USER
+    assert [p.text for p in a2.parts] == ['q1']
+    assert (a2.start_generation, a2.end_generation) == (4, 4)
+    assert a2.HasField('updated_at')
+    # Subsequent event advances from K+1 to K+2.
+    next_ev = _status(TaskState.TASK_STATE_COMPLETED)
+    after = await tm.save_task_event(next_ev)
+    assert after is not None
+    assert next_ev.generation == 5
+    assert after.generation == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('allow_collab', [True, False])
+async def test_new_task_initial_task_colliding_artifact_id(
+    allow_collab: bool,
+) -> None:
+    store = _RecordingVersionedStore()
+    tm = _manager_with_request(
+        store,
+        initial_artifact_updates=[
+            _client_update('shared', 'client-part'),
+            _client_update('other', 'client-other'),
+        ],
+        allow_artifact_collaboration=allow_collab,
+    )
+    initial = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        history=[_user_message('m-1')],
+        artifacts=[
+            Artifact(artifact_id='shared', parts=[Part(text='agent-part')]),
+            Artifact(artifact_id='agent-only', parts=[Part(text='from-agent')]),
+        ],
+    )
+    before = Task()
+    before.CopyFrom(initial)
+
+    if not allow_collab:
+        with pytest.raises(
+            InvalidAgentResponseError, match='collaboration is disabled'
+        ):
+            await tm.save_task_event(initial)
+        assert store.task is None
+        assert store.events == []
+        assert initial == before
+        return
+
+    saved = await tm.save_task_event(initial)
+    assert saved is not None
+    assert len(store.events) == 1
+    assert store.task is not None
+    assert store.task.generation == 3
+    by_id = {a.artifact_id: a for a in store.task.artifacts}
+    assert set(by_id) == {'shared', 'other', 'agent-only'}
+    shared = by_id['shared']
+    assert shared.role == Role.ROLE_USER
+    assert [p.text for p in shared.parts] == ['agent-part']
+    assert (shared.start_generation, shared.end_generation) == (2, 3)
+    assert by_id['other'].role == Role.ROLE_USER
+    assert (
+        by_id['other'].start_generation,
+        by_id['other'].end_generation,
+    ) == (3, 3)
+    assert by_id['agent-only'].role == Role.ROLE_AGENT
+    assert (
+        by_id['agent-only'].start_generation,
+        by_id['agent-only'].end_generation,
+    ) == (3, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('allow_collab', [True, False])
+async def test_new_task_implicit_artifact_event_applies_client_updates_first(
+    allow_collab: bool,
+) -> None:
+    store = _RecordingVersionedStore()
+    tm = _manager_with_request(
+        store,
+        initial_artifact_updates=[
+            _client_update('client-1', 'c1'),
+            _client_update('client-2', 'c2'),
+        ],
+        allow_artifact_collaboration=allow_collab,
+    )
+    if not allow_collab:
+        colliding = TaskArtifactUpdateEvent(
+            task_id='t-1',
+            context_id='c-1',
+            artifact=Artifact(
+                artifact_id='client-1', parts=[Part(text='agent-overwrite')]
+            ),
+        )
+        with pytest.raises(
+            InvalidAgentResponseError, match='collaboration is disabled'
+        ):
+            await tm.save_task_event(colliding)
+        assert store.task is None
+        assert store.events == []
+        return
+
+    agent_event = TaskArtifactUpdateEvent(
+        task_id='t-1',
+        context_id='c-1',
+        artifact=Artifact(artifact_id='agent-1', parts=[Part(text='a1')]),
+    )
+    saved = await tm.save_task_event(agent_event)
+    assert saved is not None
+    assert len(store.events) == 1
+    assert store.events[0] is agent_event
+    assert agent_event.generation == 4
+    assert saved.generation == 4
+    assert store.task is not None
+    assert [a.artifact_id for a in store.task.artifacts] == [
+        'client-1',
+        'client-2',
+        'agent-1',
+    ]
+    c1, c2, a1 = store.task.artifacts
+    assert (c1.role, c1.start_generation, c1.end_generation) == (
+        Role.ROLE_USER,
+        2,
+        2,
+    )
+    assert (c2.role, c2.start_generation, c2.end_generation) == (
+        Role.ROLE_USER,
+        3,
+        3,
+    )
+    assert (a1.role, a1.start_generation, a1.end_generation) == (
+        Role.ROLE_AGENT,
+        4,
+        4,
+    )
+
+
+@pytest.mark.asyncio
+async def test_new_task_initial_artifacts_conflict_retries_in_one_write() -> (
+    None
+):
+    store = _RecordingVersionedStore()
+    store.reject_next_save = True
+    tm = _manager_with_request(
+        store,
+        initial_artifact_updates=[
+            _client_update('a-1', 'p1'),
+            _client_update('a-1', 'p2', append=True),
+        ],
+    )
+    initial = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        history=[_user_message('m-1')],
+        artifacts=[Artifact(artifact_id='agent-1', parts=[Part(text='ag')])],
+    )
+    with pytest.raises(ConcurrentTaskModificationError):
+        await tm.save_task_event(initial)
+    assert store.task is None
+    assert [a.artifact_id for a in initial.artifacts] == ['agent-1']
+
+    saved = await tm.save_task_event(initial)
+    assert saved is not None
+    assert len(store.events) == 1
+    assert store.task is not None
+    assert store.task.generation == 3
+    by_id = {a.artifact_id: a for a in store.task.artifacts}
+    assert [p.text for p in by_id['a-1'].parts] == ['p1', 'p2']
+    assert [p.text for p in by_id['agent-1'].parts] == ['ag']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('kind', 'tracks_gen'),
+    [
+        ('untracked_store', False),
+        ('untracked_timeline_only', True),
+        ('lazy_untracked', True),
+        ('record_timeline_false', True),
+    ],
+)
+async def test_untracked_new_task_with_initial_client_artifacts_stores_no_timeline_or_role(
+    kind: str,
+    tracks_gen: bool,
+) -> None:
+    if kind == 'untracked_store':
+        store: VersionedTaskStore = _UntrackedTimelineStore(
+            tracks_generations=False
+        )
+        record_timeline = True
+    elif kind == 'untracked_timeline_only':
+        store = _UntrackedTimelineStore(tracks_generations=True)
+        record_timeline = True
+    elif kind == 'lazy_untracked':
+        store = _LearnsFlagsInSaveStore()
+        record_timeline = True
+    else:
+        store = _RecordingVersionedStore()
+        record_timeline = False
+
+    spoofed_ts = Timestamp(seconds=4_000_000_000)
+    tm = _manager_with_request(
+        store,
+        initial_artifact_updates=[
+            _client_update(
+                'shared',
+                'from-client',
+                role=Role.ROLE_USER,
+                updated_at=spoofed_ts,
+            ),
+            _client_update('c-2', 'second', role=Role.ROLE_AGENT),
+        ],
+        allow_artifact_collaboration=(kind == 'lazy_untracked'),
+        record_timeline=record_timeline,
+    )
+    initial = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        history=[_user_message('m-1')],
+        artifacts=[
+            Artifact(artifact_id='shared', parts=[Part(text='from-agent')]),
+        ],
+    )
+    saved = await tm.save_task_event(initial)
+    assert saved is not None
+    assert isinstance(store, _RecordingVersionedStore)
+    assert len(store.events) == 1
+    assert store.task is not None
+    expected_gen = 3 if tracks_gen else 0
+    assert saved.generation == expected_gen
+    assert store.task.generation == expected_gen
+    for target in (saved, store.task):
+        assert list(target.timeline) == []
+        assert not target.HasField('created_at')
+        assert not target.HasField('updated_at')
+        by_id = {a.artifact_id: a for a in target.artifacts}
+        assert [p.text for p in by_id['shared'].parts] == ['from-agent']
+        assert [p.text for p in by_id['c-2'].parts] == ['second']
+        for art in target.artifacts:
+            assert art.role == Role.ROLE_UNSPECIFIED
+            assert art.start_generation == 0
+            assert art.end_generation == 0
+            assert not art.HasField('updated_at')
