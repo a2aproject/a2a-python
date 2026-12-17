@@ -20,8 +20,20 @@ MESSAGE_UPDATE_RULE = FeatureRule(
     min_version='1.1',
 )
 
+# Streams that end at a terminal state only, not at an interrupted state or
+# at the end of a turn (A2A 1.1 section 3.1.2). Not tied to a payload, so
+# callers pass None as the object.
+OPEN_STREAM = 'open_stream'
+
+OPEN_STREAM_RULE = FeatureRule(
+    name='Stream open until a terminal state',
+    is_used=lambda _: True,
+    min_version='1.1',
+)
+
 SERVER_RULES: Mapping[str, Sequence[FeatureRule]] = {
     MESSAGE_UPDATE: (MESSAGE_UPDATE_RULE,),
+    OPEN_STREAM: (OPEN_STREAM_RULE,),
 }
 
 

@@ -13,7 +13,11 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
+from a2a.server._feature_rules import (
+    MESSAGE_UPDATE,
+    OPEN_STREAM,
+    server_feature_guard,
+)
 from a2a.server._stream_errors import (
     StreamErrorCode,
     error_for_stream_error,
@@ -654,6 +658,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         in_use=guard.take(),
                         on_turn_start=started.append,
                         context=item.call_context,
+                        follow_task=True,
                     )
                 )
             except BaseException as e:
@@ -1943,11 +1948,14 @@ class DefaultRequestHandlerV2(RequestHandler):
         of `context` was declared as 1.1 or later.
 
         The stream ends on a Message, or on a status in a terminal or
-        interrupted state. When `replay_through_generation` is set, an
-        interrupted state with a positive generation strictly below that
-        bound is part of the replay and does not end the stream.
+        interrupted state; for a caller on protocol 1.1 or later, only on a
+        terminal state (A2A 1.1 section 3.1.2). When
+        `replay_through_generation` is set, an interrupted state with a
+        positive generation strictly below that bound is part of the replay
+        and does not end the stream.
         """
         feature_guard = server_feature_guard(context)
+        open_stream = feature_guard.allows(OPEN_STREAM, None)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
@@ -1965,7 +1973,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                         and 0 < event.generation < replay_through_generation
                     )
                     if state in TERMINAL_TASK_STATES or (
-                        state in INTERRUPTED_TASK_STATES
+                        not open_stream
+                        and state in INTERRUPTED_TASK_STATES
                         and not replayed_interrupted
                     ):
                         return
@@ -2090,7 +2099,7 @@ def _is_failed(event: TaskEvent) -> bool:
     )
 
 
-async def _turn_events(  # noqa: PLR0912
+async def _turn_events(  # noqa: PLR0912, PLR0915
     subscription: AsyncGenerator[VersionedEvent, None],
     admission: Admission,
     *,
@@ -2099,24 +2108,25 @@ async def _turn_events(  # noqa: PLR0912
 ) -> AsyncGenerator[TaskEvent, None]:
     """Yields the log events of a turn (or full live task) on another replica.
 
-        Nothing is yielded until the owner reports where the turn starts: until
-        then the log holds turns queued before this one. Events are then passed
-        on as they arrive, up to the version where the turn ended. A turn that
-        did not end on its own, e.g. because it was cancelled, is read up to a
-        final or interrupted state.
+    Nothing is yielded until the owner reports where the turn starts: until
+    then the log holds turns queued before this one. Events are then passed
+    on as they arrive, up to the version where the turn ended. A turn that
+    did not end on its own, e.g. because it was cancelled, is read up to a
+    final or interrupted state.
 
-        Log entries carry no turn identifier. A turn that ends in a non-final,
-        non-interrupted state (e.g. WORKING) cannot tell its own events from
-        those of the next turn until the owner reports `end_version`: an event
-        of the next turn read before that report is passed on. Once the end is
-        known, nothing past it is yielded.
+    Log entries carry no turn identifier. A turn that ends in a non-final,
+    non-interrupted state (e.g. WORKING) cannot tell its own events from
+    those of the next turn until the owner reports `end_version`: an event
+    of the next turn read before that report is passed on. Once the end is
+    known, nothing past it is yielded.
 
     When `live=True`, keeps the same subscription open across turns until a
     terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
     so no mid-stream `Task` snapshot is duplicated and no events between
     turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
     on only when the protocol version of `context` was declared as 1.1 or
-    later.
+    later. A caller on protocol 1.1 or later gets the stream end of
+    `live=True` (A2A 1.1 section 3.1.2) with the payloads of `live=False`.
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed
@@ -2127,6 +2137,8 @@ async def _turn_events(  # noqa: PLR0912
     interrupted or terminal state or finishes.
     """
     feature_guard = server_feature_guard(context)
+    # Whether the stream ends at a terminal event, not at the turn's end.
+    open_stream = live or feature_guard.allows(OPEN_STREAM, None)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2152,7 +2164,7 @@ async def _turn_events(  # noqa: PLR0912
         log.drop_through(start)
         last = start
         while True:
-            if not live and _reached_end(outcome, last):
+            if not open_stream and _reached_end(outcome, last):
                 break
             versioned = await log.next_or(outcome)
             if versioned is None:
@@ -2161,13 +2173,13 @@ async def _turn_events(  # noqa: PLR0912
                     # The agent replied with a direct Message after turn_start.
                     yield end.result
                     break
-                if not live and _reached_end(outcome, last):
+                if not open_stream and _reached_end(outcome, last):
                     break
                 versioned = await log.next()
             if not versioned.version.is_after(start):
                 # From an earlier turn, read after this turn's start was known.
                 continue
-            if not live and _past_end(outcome, versioned.version):
+            if not open_stream and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
             if not live and not feature_guard.allows(
@@ -2181,10 +2193,10 @@ async def _turn_events(  # noqa: PLR0912
                 # exception reaches the caller even when the log event arrives
                 # before `outcome` resolves.
                 await outcome
-                if not live and _past_end(outcome, versioned.version):
+                if not open_stream and _past_end(outcome, versioned.version):
                     break
             yield versioned.event
-            if _ends_stream(versioned.event, live=live):
+            if _ends_stream(versioned.event, live=open_stream):
                 if (
                     outcome.done()
                     and not outcome.cancelled()

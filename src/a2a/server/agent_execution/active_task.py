@@ -45,7 +45,11 @@ import warnings
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
+from a2a.server._feature_rules import (
+    MESSAGE_UPDATE,
+    OPEN_STREAM,
+    server_feature_guard,
+)
 from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
@@ -1804,6 +1808,7 @@ class ActiveTask:
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
         context: ServerCallContext | None = None,
+        follow_task: bool = False,
         queue_behind_turn: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
@@ -1829,6 +1834,11 @@ class ActiveTask:
                 client, are withheld. Defaults to `request`'s call context; a
                 context that declared no protocol version gets the events of
                 a 1.0 client.
+            follow_task: For a caller on protocol 1.1 or later, keep the
+                stream open after `request`'s turn ends while the task
+                exists and is not finished, and end it at a terminal state
+                (A2A 1.1 section 3.1.2). Such a stream is evicted if it
+                falls behind the task, and then ends with `InternalError`.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1850,6 +1860,7 @@ class ActiveTask:
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
             context=context,
+            follow_task=follow_task,
             queue_behind_turn=queue_behind_turn,
         )
         try:
@@ -1868,6 +1879,7 @@ class ActiveTask:
         in_use: bool,
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
+        follow_task: bool = False,
         queue_behind_turn: bool = False,
         context: ServerCallContext | None = None,
     ) -> AsyncGenerator[object, None]:
@@ -1876,16 +1888,28 @@ class ActiveTask:
         if context is None and request is not None:
             context = request.call_context
         feature_guard = server_feature_guard(context)
+        open_stream = (
+            follow_task
+            and request is not None
+            and feature_guard.allows(OPEN_STREAM, None)
+        )
 
-        # Passive observers (request is None) can be evicted if they fall
-        # behind so they cannot wedge dispatch. Request-driving subscriptions
-        # must never be silently evicted mid-turn.
+        # Passive observers (request is None) and streams that outlive their
+        # turn can be evicted if they fall behind so they cannot wedge
+        # dispatch. Other request-driving subscriptions must never be
+        # silently evicted mid-turn.
         tapped_queue, request_id = await self._attach(
             request,
             in_use,
-            evict_on_full=(request is None),
+            evict_on_full=(request is None or open_stream),
             queue_behind_turn=queue_behind_turn,
         )
+        # Set once the request's turn ended and the stream follows the task.
+        observing = False
+        # The task as of the stream's position, and whether the turn replied
+        # with a Message; `_is_finished` may already reflect later turns.
+        last_task: Task | None = None
+        replied = False
 
         # The tap may still receive events the snapshot already includes.
         snapshot_generation = 0
@@ -1906,7 +1930,16 @@ class ActiveTask:
             while True:
                 try:
                     dequeued = await tapped_queue.dequeue_event()
-                    event, updated_task, _ = _unpack_subscriber_item(dequeued)
+                    event, updated_task, live_event = _unpack_subscriber_item(
+                        dequeued
+                    )
+                    if updated_task is not None:
+                        last_task = updated_task
+                    if observing and live_event is not None:
+                        # Another turn's failure or a remote finish, as the
+                        # status event a stream gets (never a raw exception
+                        # or a mid-stream `Task`).
+                        event = live_event
                     logger.debug(
                         'Subscriber[%s] Dequeued event [%s]:\n %s\nUpdated task:\n%s\n',
                         self._task_id,
@@ -1915,12 +1948,16 @@ class ActiveTask:
                         updated_task,
                     )
                     if isinstance(event, BaseException):
+                        tapped_queue.task_done()
+                        if observing:
+                            # Another request's error; its FAILED status, if
+                            # written, came as `live_event`.
+                            continue
                         logger.debug(
                             'Subscriber[%s]: Raising exception: %s',
                             self._task_id,
                             event,
                         )
-                        tapped_queue.task_done()
                         raise event
 
                     if replace_status_update_with_task and isinstance(
@@ -1946,6 +1983,18 @@ class ActiveTask:
                             )
                             if on_turn_end is not None:
                                 on_turn_end(event.version)
+                            if (
+                                open_stream
+                                and self._task_created.is_set()
+                                and not replied
+                                and (
+                                    last_task is None
+                                    or last_task.status.state
+                                    not in TERMINAL_TASK_STATES
+                                )
+                            ):
+                                observing = True
+                                continue
                             return
                         continue
                     elif isinstance(event, _RequestStarted):
@@ -1971,13 +2020,27 @@ class ActiveTask:
                     if _included_in_snapshot(event, snapshot_generation):
                         tapped_queue.task_done()
                         continue
+                    if isinstance(event, Message):
+                        replied = True
                     try:
                         yield cast('TaskEvent', event)
                     finally:
                         tapped_queue.task_done()
+                    if observing and is_final_event(event):
+                        return
                 except QueueShutDown:
+                    if open_stream and tapped_queue.evicted:
+                        raise InternalError(
+                            message='The stream fell too far behind the task'
+                        ) from None
                     if request_id is not None and self._claim_lost:
                         raise ClaimLostError(self._task_id) from None
+                    if observing:
+                        # The task stopped here without a terminal state.
+                        raise InternalError(
+                            message='Task stream interrupted; reconnect to '
+                            'continue'
+                        ) from None
                     break
         finally:
             await self._detach(tapped_queue)

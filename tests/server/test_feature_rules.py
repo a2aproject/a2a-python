@@ -6,6 +6,7 @@ import pytest
 
 from a2a.server._feature_rules import (
     MESSAGE_UPDATE,
+    OPEN_STREAM,
     SERVER_RULES,
     server_feature_guard,
 )
@@ -95,13 +96,14 @@ def _assigned_1_1() -> ServerCallContext:
 def test_server_feature_guard_uses_the_declared_version(
     make_context: Callable[[], ServerCallContext | None], allowed: bool
 ) -> None:
-    """Test that only a declared 1.1+ version gets message updates."""
+    """Test that only a declared 1.1+ version gets message updates and open streams."""
     guard = server_feature_guard(make_context())
     update = TaskMessageUpdateEvent(
         task_id='t', message=Message(message_id='m')
     )
 
     assert guard.allows(MESSAGE_UPDATE, update) is allowed
+    assert guard.allows(OPEN_STREAM, None) is allowed
     for event in (
         Task(id='t'),
         TaskStatusUpdateEvent(task_id='t'),
