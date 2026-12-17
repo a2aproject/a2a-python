@@ -163,7 +163,6 @@ class DatabaseWorkQueue(WorkQueue):
         replica_table_name: str = 'a2a_replicas',
         claim_table_name: str = 'a2a_task_claims',
         work_item_table_name: str = 'a2a_work_items',
-        _clock: Callable[[], float] | None = None,
     ) -> None:
         for name, value in (
             ('poll_interval', poll_interval),
@@ -185,7 +184,6 @@ class DatabaseWorkQueue(WorkQueue):
         self._engine = engine
         self._sessions = async_sessionmaker(engine, expire_on_commit=False)
         self._create_table = create_table
-        self._clock = _clock
         self._models = WorkQueueModels.create(
             replica_table_name=replica_table_name,
             claim_table_name=claim_table_name,
@@ -523,8 +521,6 @@ class DatabaseWorkQueue(WorkQueue):
     # --- Internal runtime hooks for `_wq` managers ------------------------
 
     def _now(self) -> float:
-        if self._clock is not None:
-            return self._clock()
         return asyncio.get_running_loop().time()
 
     def _is_closed(self) -> bool:

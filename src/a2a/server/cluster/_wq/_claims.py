@@ -65,7 +65,6 @@ class DatabaseClaim(TaskClaim):
         # Requests that got the claim and may not hold it yet.
         self.users = 0
         self._holders: list[Callable[[], None]] = []
-        self._released = False
 
     @property
     def in_use(self) -> bool:
@@ -73,7 +72,7 @@ class DatabaseClaim(TaskClaim):
 
     @property
     def active(self) -> bool:
-        return not self._lost and not self._released
+        return not self._lost
 
     def hold(self, on_lost: Callable[[], None]) -> None:
         if not self.active:
@@ -113,7 +112,6 @@ class DatabaseClaim(TaskClaim):
 
     def mark_released(self) -> None:
         """Marks this claim deleted from the DB so stale references cannot reuse it."""
-        self._released = True
         self._lost = True
 
 
