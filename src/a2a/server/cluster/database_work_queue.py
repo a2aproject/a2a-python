@@ -82,6 +82,7 @@ if TYPE_CHECKING:
         Coroutine,
         Iterable,
     )
+    from contextlib import AbstractAsyncContextManager
 
     from sqlalchemy.engine import Connection
 
@@ -110,6 +111,74 @@ def _missing_tables(
         for name, schema in tables
         if not inspector.has_table(name, schema=schema)
     ]
+
+
+class _QueueRuntimeView:
+    """Exposes `DatabaseWorkQueue`'s private runtime hooks to `_wq`."""
+
+    def __init__(self, queue: DatabaseWorkQueue) -> None:
+        self._q = queue
+
+    @property
+    def models(self) -> WorkQueueModels:
+        return self._q._models  # noqa: SLF001
+
+    @property
+    def poll_interval(self) -> float:
+        return self._q._poll_interval  # noqa: SLF001
+
+    @property
+    def heartbeat_interval(self) -> float:
+        return self._q._heartbeat_interval  # noqa: SLF001
+
+    @property
+    def liveness_timeout(self) -> float:
+        return self._q._liveness_timeout  # noqa: SLF001
+
+    @property
+    def admission_timeout(self) -> float:
+        return self._q._admission_timeout  # noqa: SLF001
+
+    @property
+    def codec(self) -> CallContextCodec:
+        return self._q._codec  # noqa: SLF001
+
+    def now(self) -> float:
+        return self._q._now()  # noqa: SLF001
+
+    def is_closed(self) -> bool:
+        return self._q._is_closed()  # noqa: SLF001
+
+    def has_worker(self) -> bool:
+        return self._q._has_worker()  # noqa: SLF001
+
+    def session(self) -> AbstractAsyncContextManager[AsyncSession]:
+        return self._q._session()  # noqa: SLF001
+
+    def transaction(self) -> AbstractAsyncContextManager[AsyncSession]:
+        return self._q._transaction()  # noqa: SLF001
+
+    def admission_lock(self, task_id: str) -> AbstractAsyncContextManager[None]:
+        return self._q._admission_lock(task_id)  # noqa: SLF001
+
+    async def retry(self, operation: Callable[[], Awaitable[T]]) -> T:
+        return await self._q._retry(operation)  # noqa: SLF001
+
+    def spawn(self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+        return self._q._spawn(coro)  # noqa: SLF001
+
+    async def run_in_task(
+        self,
+        coro: Coroutine[Any, Any, T],
+        *,
+        on_abandoned: Callable[[T], None] | None = None,
+    ) -> T:
+        return await self._q._run_in_task(  # noqa: SLF001
+            coro, on_abandoned=on_abandoned
+        )
+
+    def require_worker(self) -> TaskWorker:
+        return self._q._require_worker()  # noqa: SLF001
 
 
 class DatabaseWorkQueue(WorkQueue):
@@ -198,9 +267,12 @@ class DatabaseWorkQueue(WorkQueue):
         self._codec: CallContextCodec = codec or DefaultCallContextCodec()
 
         self._worker: TaskWorker | None = None
-        self._membership = MembershipManager(self, base_name)
-        self._claim_mgr = ClaimManager(self, self._membership)
-        self._mailbox = MailboxManager(self, self._membership, self._claim_mgr)
+        runtime = _QueueRuntimeView(self)
+        self._membership = MembershipManager(runtime, base_name)
+        self._claim_mgr = ClaimManager(runtime, self._membership)
+        self._mailbox = MailboxManager(
+            runtime, self._membership, self._claim_mgr
+        )
         self._claims = self._claim_mgr.claims
         self._loops: list[asyncio.Task[None]] = []
         self._running: set[asyncio.Task[Any]] = set()

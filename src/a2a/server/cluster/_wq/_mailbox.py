@@ -75,21 +75,21 @@ class MailboxManager:
         """Returns whether any PENDING or unadmitted ACCEPTED items exist for `task_id`."""
         if self._has_admitting(task_id, before_id=before_id):
             return True
-        return await self._rt._run_in_task(  # noqa: SLF001
+        return await self._rt.run_in_task(
             self._has_pending(task_id, before_id=before_id)
         )
 
     async def _has_pending(
         self, task_id: str, *, before_id: int | None = None
     ) -> bool:
-        item_model = self._rt._models.item  # noqa: SLF001
+        item_model = self._rt.models.item
         conditions = [
             item_model.task_id == task_id,
             item_model.state == WorkItemState.PENDING.value,
         ]
         if before_id is not None:
             conditions.append(item_model.id < before_id)
-        async with self._rt._session() as session:  # noqa: SLF001
+        async with self._rt.session() as session:
             row = (
                 await session.execute(
                     select(item_model.id).where(and_(*conditions)).limit(1)
@@ -101,7 +101,7 @@ class MailboxManager:
         self, item: WorkItem, encoded_context: dict[str, Any]
     ) -> int:
         """Inserts one forwarded item into the mailbox table."""
-        return await self._rt._run_in_task(  # noqa: SLF001
+        return await self._rt.run_in_task(
             self._insert_item(item, encoded_context),
             on_abandoned=self._forget_abandoned,
         )
@@ -109,13 +109,13 @@ class MailboxManager:
     async def _insert_item(
         self, item: WorkItem, encoded_context: dict[str, Any]
     ) -> int:
-        item_model = self._rt._models.item  # noqa: SLF001
+        item_model = self._rt.models.item
         kind = (
             WorkItemKind.CANCEL.value
             if isinstance(item.request, CancelTaskRequest)
             else WorkItemKind.SEND.value
         )
-        async with self._rt._transaction() as session:  # noqa: SLF001
+        async with self._rt.transaction() as session:
             result = await session.execute(
                 insert(item_model).values(
                     task_id=item.task_id,
@@ -130,16 +130,16 @@ class MailboxManager:
             return cast('int', result.inserted_primary_key[0])  # ty:ignore[unresolved-attribute]
 
     def _forget_abandoned(self, item_id: int) -> None:
-        if not self._rt._is_closed():  # noqa: SLF001
-            self._rt._spawn(self.forget_quietly(item_id))  # noqa: SLF001
+        if not self._rt.is_closed():
+            self._rt.spawn(self.forget_quietly(item_id))
 
     async def withdraw(self, item_id: int) -> bool:
         """Marks a pending item expired. False if the owner took it first."""
-        return await self._rt._run_in_task(self._withdraw(item_id))  # noqa: SLF001
+        return await self._rt.run_in_task(self._withdraw(item_id))
 
     async def _withdraw(self, item_id: int) -> bool:
-        item_model = self._rt._models.item  # noqa: SLF001
-        async with self._rt._transaction() as session:  # noqa: SLF001
+        item_model = self._rt.models.item
+        async with self._rt.transaction() as session:
             result = await session.execute(
                 update(item_model)
                 .where(
@@ -165,15 +165,13 @@ class MailboxManager:
             started = True
             return await self._poll_item(item_id, turn_start)
 
-        outcome: asyncio.Task[Outcome] = self._rt._spawn(poll())  # noqa: SLF001
+        outcome: asyncio.Task[Outcome] = self._rt.spawn(poll())
 
         def on_done(done: asyncio.Task[Outcome]) -> None:
             if turn_start is not None and not turn_start.done():
                 turn_start.cancel()
-            if (
-                done.cancelled() and not started and not self._rt._is_closed()  # noqa: SLF001
-            ):
-                self._rt._spawn(self.forget_quietly(item_id))  # noqa: SLF001
+            if done.cancelled() and not started and not self._rt.is_closed():
+                self._rt.spawn(self.forget_quietly(item_id))
 
         outcome.add_done_callback(on_done)
         if not streaming:
@@ -186,11 +184,11 @@ class MailboxManager:
         turn_start: asyncio.Future[TaskVersion] | None,
     ) -> Outcome:
         """Polls one forwarded item until answered, timed out, or cancelled."""
-        item_model = self._rt._models.item  # noqa: SLF001
-        deadline = self._rt._now() + self._rt._admission_timeout  # noqa: SLF001
+        item_model = self._rt.models.item
+        deadline = self._rt.now() + self._rt.admission_timeout
 
         async def read_row() -> Any:
-            async with self._rt._session() as session:  # noqa: SLF001
+            async with self._rt.session() as session:
                 return (
                     await session.execute(
                         select(
@@ -203,7 +201,7 @@ class MailboxManager:
 
         try:
             while True:
-                row = await self._rt._retry(read_row)  # noqa: SLF001
+                row = await self._rt.retry(read_row)
                 if (
                     turn_start is not None
                     and not turn_start.done()
@@ -217,24 +215,22 @@ class MailboxManager:
                     return decode_outcome(row.result)
                 if (
                     row.state == WorkItemState.PENDING.value
-                    and self._rt._now() > deadline  # noqa: SLF001
-                    and await self._rt._retry(  # noqa: SLF001
+                    and self._rt.now() > deadline
+                    and await self._rt.retry(
                         functools.partial(self.withdraw, item_id)
                     )
                 ):
                     raise InternalError(message=UNAVAILABLE_MESSAGE)
-                await asyncio.sleep(self._rt._poll_interval)  # noqa: SLF001
+                await asyncio.sleep(self._rt.poll_interval)
         finally:
             if turn_start is not None and not turn_start.done():
                 turn_start.cancel()
-            if not self._rt._is_closed():  # noqa: SLF001
-                self._rt._spawn(self.forget_quietly(item_id))  # noqa: SLF001
+            if not self._rt.is_closed():
+                self._rt.spawn(self.forget_quietly(item_id))
 
     async def forget_quietly(self, item_id: int) -> None:
         try:
-            await self._rt._retry(  # noqa: SLF001
-                functools.partial(self._forget_item, item_id)
-            )
+            await self._rt.retry(functools.partial(self._forget_item, item_id))
         except Exception:
             logger.warning(
                 'Forgetting work item %s failed', item_id, exc_info=True
@@ -242,8 +238,8 @@ class MailboxManager:
 
     async def _forget_item(self, item_id: int) -> None:
         """Deletes a finished/pending item, or orphans an already-accepted one."""
-        item_model = self._rt._models.item  # noqa: SLF001
-        async with self._rt._transaction() as session:  # noqa: SLF001
+        item_model = self._rt.models.item
+        async with self._rt.transaction() as session:
             await session.execute(
                 update(item_model)
                 .where(
@@ -271,14 +267,14 @@ class MailboxManager:
 
     async def fail_accepted_items(self, replica_id: str, reason: str) -> None:
         """Answers with an error the items `replica_id` admitted but left."""
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         owned = select(claim_model.task_id).where(
             claim_model.replica_id == replica_id
         )
 
         async def write() -> None:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     fail_items_stmt(
                         item_model,
@@ -290,15 +286,15 @@ class MailboxManager:
                     )
                 )
 
-        await self._rt._retry(write)  # noqa: SLF001
+        await self._rt.retry(write)
 
     async def deliver_pending(self) -> None:
         """Delivers pending items for tasks this replica owns, FIFO per task."""
-        if not self._rt._has_worker():  # noqa: SLF001
+        if not self._rt.has_worker():
             return
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
-        async with self._rt._session() as session:  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
+        async with self._rt.session() as session:
             rows = (
                 (
                     await session.execute(
@@ -340,11 +336,11 @@ class MailboxManager:
 
     async def _deliver_task_rows(self, task_id: str, rows: list[Any]) -> None:
         for row in rows:
-            if self._rt._is_closed():  # noqa: SLF001
+            if self._rt.is_closed():
                 return
             failed_error: Exception | None = None
-            async with self._rt._admission_lock(task_id):  # noqa: SLF001
-                if self._rt._is_closed():  # noqa: SLF001
+            async with self._rt.admission_lock(task_id):
+                if self._rt.is_closed():
                     return
                 claim = await self._claims.reserve(task_id)
                 if claim is None:
@@ -353,7 +349,7 @@ class MailboxManager:
                     admitting = self._admitting.setdefault(task_id, set())
                     admitting.add(row.id)
                     try:
-                        if await self._rt._retry(  # noqa: SLF001
+                        if await self._rt.retry(
                             functools.partial(self._accept, row.id, claim)
                         ):
                             failed_error = await self._run_item(row, claim)
@@ -370,14 +366,14 @@ class MailboxManager:
 
     async def _accept(self, item_id: int, claim: DatabaseClaim) -> bool:
         """Takes a pending item only while this replica owns its task."""
-        if self._rt._is_closed() or not self._membership.lease_valid():  # noqa: SLF001
+        if self._rt.is_closed() or not self._membership.lease_valid():
             return False
-        claim_model = self._rt._models.claim  # noqa: SLF001
-        item_model = self._rt._models.item  # noqa: SLF001
+        claim_model = self._rt.models.claim
+        item_model = self._rt.models.item
         owned = select(claim_model.task_id).where(
             self._claims.is_mine_predicate(claim)
         )
-        async with self._rt._transaction() as session:  # noqa: SLF001
+        async with self._rt.transaction() as session:
             result = await session.execute(
                 update(item_model)
                 .where(
@@ -405,18 +401,18 @@ class MailboxManager:
             item = WorkItem(
                 task_id=row.task_id,
                 request=request,
-                call_context=self._rt._codec.decode(row.context),  # noqa: SLF001
+                call_context=self._rt.codec.decode(row.context),
                 streaming=row.streaming,
                 forwarded=True,
             )
-            admission = await self._rt._require_worker().handle(item, claim)  # noqa: SLF001
+            admission = await self._rt.require_worker().handle(item, claim)
         except Exception as e:  # noqa: BLE001
             return e
-        self._rt._spawn(  # noqa: SLF001
+        self._rt.spawn(
             self._answer_when_done(row.id, row.task_id, admission.outcome)
         )
         if admission.turn_start is not None:
-            self._rt._spawn(  # noqa: SLF001
+            self._rt.spawn(
                 self._report_turn_start(row.id, admission.turn_start)
             )
         return None
@@ -424,19 +420,19 @@ class MailboxManager:
     async def _report_turn_start(
         self, item_id: int, turn_start: Awaitable[TaskVersion]
     ) -> None:
-        item_model = self._rt._models.item  # noqa: SLF001
+        item_model = self._rt.models.item
         try:
             version = await turn_start
 
             async def write() -> None:
-                async with self._rt._transaction() as session:  # noqa: SLF001
+                async with self._rt.transaction() as session:
                     await session.execute(
                         update(item_model)
                         .where(item_model.id == item_id)
                         .values(turn_start=version.to_json())
                     )
 
-            await self._rt._retry(write)  # noqa: SLF001
+            await self._rt.retry(write)
         except asyncio.CancelledError:
             return
         except Exception:
@@ -483,15 +479,15 @@ class MailboxManager:
         task_id: str | None = None,
     ) -> None:
         """Stores the answer, retrying transient DB errors until closed."""
-        item_model = self._rt._models.item  # noqa: SLF001
+        item_model = self._rt.models.item
         fallback = encode_error(
             InternalError(message='The answer could not be stored')
         )
         attempts = 0
-        while not self._rt._is_closed():  # noqa: SLF001
+        while not self._rt.is_closed():
             attempts += 1
             try:
-                async with self._rt._transaction() as session:  # noqa: SLF001
+                async with self._rt.transaction() as session:
                     await session.execute(
                         update(item_model)
                         .where(
@@ -518,8 +514,8 @@ class MailboxManager:
                 )
                 await asyncio.sleep(
                     min(
-                        self._rt._poll_interval * attempts,  # noqa: SLF001
-                        self._rt._heartbeat_interval,  # noqa: SLF001
+                        self._rt.poll_interval * attempts,
+                        self._rt.heartbeat_interval,
                     )
                 )
             except Exception:
@@ -531,7 +527,7 @@ class MailboxManager:
             else:
                 # Now that ACCEPTED -> DONE landed, release the task's claim if
                 # ActiveTask already became idle while this answer was in flight.
-                if task_id is not None and not self._rt._is_closed():  # noqa: SLF001
+                if task_id is not None and not self._rt.is_closed():
                     await self._claims.release_task_if_idle(task_id)
                 return
 
@@ -543,10 +539,10 @@ class MailboxManager:
         The submitter then finds the row gone and fails instead of waiting
         for an answer that will never come.
         """
-        item_model = self._rt._models.item  # noqa: SLF001
+        item_model = self._rt.models.item
 
         async def write() -> None:
-            async with self._rt._transaction() as session:  # noqa: SLF001
+            async with self._rt.transaction() as session:
                 await session.execute(
                     delete(item_model).where(
                         and_(
@@ -557,9 +553,9 @@ class MailboxManager:
                 )
 
         try:
-            await self._rt._retry(write)  # noqa: SLF001
+            await self._rt.retry(write)
         except Exception:
             logger.exception('Discarding work item %s failed', item_id)
             return
-        if task_id is not None and not self._rt._is_closed():  # noqa: SLF001
+        if task_id is not None and not self._rt.is_closed():
             await self._claims.release_task_if_idle(task_id)
