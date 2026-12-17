@@ -400,6 +400,10 @@ class TaskManager:
         # Bumped on every change to the cached snapshot, so a store read that
         # finishes after a newer write does not replace it.
         self._cache_epoch = 0
+        # Monotonic count of writes accepted by the store, incremented before
+        # notifications and plugin hooks run so callers can tell whether a
+        # write committed even if a post-save hook is cancelled.
+        self._writes_accepted = 0
         # State of the task as last read from or written to the store, None
         # if it is not known to exist. Tracked separately because writes
         # mutate `_current_task` in place before saving it.
@@ -1129,6 +1133,7 @@ class TaskManager:
             prev_version=self._current_version,
             context=self._call_context,
         )
+        self._writes_accepted += 1
         marker = _current_write.get()
         if (
             marker is not None

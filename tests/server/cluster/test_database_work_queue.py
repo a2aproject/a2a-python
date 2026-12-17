@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import os
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
@@ -4366,4 +4367,180 @@ async def test_shutdown_flushes_only_a_live_turn_start_being_written(
     finally:
         write_gate.set()
         await _stop_queue(b)
+        await _stop_queue(a)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_set_turn_false_waits_for_cancelled_inflight_start_write(
+    dsn: str,
+) -> None:
+    """`set_turn(False)` waits for an in-flight cancelled `set_turn(True)` before returning."""
+    a, _ = await _queue(dsn, 'replica-a')
+    write_entered = asyncio.Event()
+    write_gate = asyncio.Event()
+    clear_entered = asyncio.Event()
+    clear_write_entered = asyncio.Event()
+    orig_set_turn = a._claim_mgr._set_turn  # noqa: SLF001
+    orig_retry = a._retry  # noqa: SLF001
+    set_turn_calls = 0
+    turn_write_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+        'turn_write_id', default=None
+    )
+
+    async def _wrapped_set_turn(*args: Any, **kwargs: Any) -> None:
+        nonlocal set_turn_calls
+        set_turn_calls += 1
+        call_id = set_turn_calls
+        if call_id == 2:
+            clear_entered.set()
+        token = turn_write_id.set(call_id)
+        try:
+            await orig_set_turn(*args, **kwargs)
+        finally:
+            turn_write_id.reset(token)
+
+    async def _wrapped_retry(operation: Any) -> Any:
+        call_id = turn_write_id.get()
+        if call_id == 1:
+            write_entered.set()
+            await write_gate.wait()
+        elif call_id == 2:
+            clear_write_entered.set()
+        return await orig_retry(operation)
+
+    a._claim_mgr._set_turn = _wrapped_set_turn  # type: ignore[method-assign]  # noqa: SLF001
+    a._retry = _wrapped_retry  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        claim = await a._claim_mgr.claim(  # noqa: SLF001
+            't-turn-inflight',
+            a._codec.encode(_ctx()),  # noqa: SLF001
+        )
+        assert claim is not None
+
+        start_task = asyncio.create_task(a._claim_mgr.set_turn(claim, True))  # noqa: SLF001
+        await asyncio.wait_for(write_entered.wait(), timeout=5)
+        start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+
+        end_task = asyncio.create_task(a._claim_mgr.set_turn(claim, False))  # noqa: SLF001
+        await asyncio.wait_for(clear_entered.wait(), timeout=5)
+        # While the first write is still in flight, set_turn(False) must stay
+        # blocked behind it rather than racing ahead and returning early.
+        await asyncio.wait({end_task}, timeout=0.05)
+        end_returned_early = end_task.done()
+        clear_ran_concurrently = clear_write_entered.is_set()
+
+        write_gate.set()
+        await asyncio.wait_for(end_task, timeout=5)
+
+        row_on_return = await _claim_row(a, 't-turn-inflight')
+        if a._running:  # noqa: SLF001
+            await asyncio.wait_for(
+                asyncio.gather(*list(a._running), return_exceptions=True),  # noqa: SLF001
+                timeout=5,
+            )
+        row_after = await _claim_row(a, 't-turn-inflight')
+
+        assert end_returned_early is False
+        assert clear_ran_concurrently is False
+        assert row_on_return is not None and row_on_return.turn_running is False
+        assert claim.turn_running is False
+        assert row_after is not None and row_after.turn_running is False
+    finally:
+        write_gate.set()
+        await _stop_queue(a)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_set_turn_false_overrides_cancelled_unstarted_start_write(
+    dsn: str,
+) -> None:
+    """An unstarted `set_turn(True)` left by a cancelled caller applies the latest wanted value."""
+    a, _ = await _queue(dsn, 'replica-a')
+    start_entered = asyncio.Event()
+    start_gate = asyncio.Event()
+    orig_set_turn = a._claim_mgr._set_turn  # noqa: SLF001
+    set_turn_calls = 0
+
+    async def _wrapped_set_turn(*args: Any, **kwargs: Any) -> None:
+        nonlocal set_turn_calls
+        set_turn_calls += 1
+        if set_turn_calls == 1:
+            start_entered.set()
+            await start_gate.wait()
+        await orig_set_turn(*args, **kwargs)
+
+    a._claim_mgr._set_turn = _wrapped_set_turn  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        claim = await a._claim_mgr.claim(  # noqa: SLF001
+            't-turn-unstarted',
+            a._codec.encode(_ctx()),  # noqa: SLF001
+        )
+        assert claim is not None
+
+        start_task = asyncio.create_task(a._claim_mgr.set_turn(claim, True))  # noqa: SLF001
+        await asyncio.wait_for(start_entered.wait(), timeout=5)
+        start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+
+        await asyncio.wait_for(a._claim_mgr.set_turn(claim, False), timeout=5)  # noqa: SLF001
+        row_on_return = await _claim_row(a, 't-turn-unstarted')
+        assert claim.turn_running is False
+        assert row_on_return is not None and row_on_return.turn_running is False
+
+        start_gate.set()
+        if a._running:  # noqa: SLF001
+            await asyncio.wait_for(
+                asyncio.gather(*list(a._running), return_exceptions=True),  # noqa: SLF001
+                timeout=5,
+            )
+
+        row_after = await _claim_row(a, 't-turn-unstarted')
+        assert claim.turn_running is False
+        assert row_after is not None and row_after.turn_running is False
+    finally:
+        start_gate.set()
+        await _stop_queue(a)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_set_turn_on_missing_claim_row_loses_claim_and_raises(
+    dsn: str,
+) -> None:
+    """`set_turn` loses the claim and raises `ClaimLostError` when the claim row is gone."""
+    a, _ = await _queue(dsn, 'replica-a')
+    try:
+        claim = await a._claim_mgr.claim(  # noqa: SLF001
+            't-turn-gone',
+            a._codec.encode(_ctx()),  # noqa: SLF001
+        )
+        assert claim is not None
+        lost: list[bool] = []
+        claim.hold(lambda: lost.append(True))
+
+        async with a._transaction() as session:  # noqa: SLF001
+            await session.execute(
+                delete(TaskClaimModel).where(
+                    TaskClaimModel.task_id == 't-turn-gone'
+                )
+            )
+
+        with pytest.raises(ClaimLostError):
+            await a._claim_mgr.set_turn(claim, True)  # noqa: SLF001
+        assert claim.active is False
+        assert lost == [True]
+
+        released_claim = await a._claim_mgr.claim(  # noqa: SLF001
+            't-turn-released',
+            a._codec.encode(_ctx()),  # noqa: SLF001
+        )
+        assert released_claim is not None
+        await released_claim.unreserve()
+        assert await _claim_row(a, 't-turn-released') is None
+        with pytest.raises(ClaimLostError):
+            await a._claim_mgr.set_turn(released_claim, False)  # noqa: SLF001
+    finally:
         await _stop_queue(a)

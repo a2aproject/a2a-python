@@ -144,6 +144,8 @@ class _ClientSaveProgress:
     message_saved: bool = False
     next_update: int = 0
     attempts: int = 0
+    marked_turn: bool = False
+    last_saved_version: TaskVersion = TaskVersion.MISSING
 
     @property
     def any_saved(self) -> bool:
@@ -843,16 +845,20 @@ class EventConsumer:
         finally:
             task_manager._call_context = prev_context
 
-    async def _reject_client_message(
+    async def _reject_client_message(  # noqa: PLR0913
         self,
         event: _ClientMessage,
         task: Task | None,
         code: str,
         message: str,
         *,
+        progress: _ClientSaveProgress | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Declines `event` and wakes any opening live stream with `task`."""
+        if progress is not None and progress.marked_turn:
+            progress.marked_turn = False
+            await self._clear_marked_turn()
         event.queued.drop(code, message, metadata=metadata)
         await self._enqueue_to_subscribers(
             cast('Event', _RejectedMarker(event.update)),
@@ -861,7 +867,7 @@ class EventConsumer:
         )
 
     async def _check_live_message_preconditions(
-        self, event: _ClientMessage
+        self, event: _ClientMessage, progress: _ClientSaveProgress
     ) -> Task | None:
         """Checks task state and `if_generation_match`; returns Task if admissible."""
         active_task = self.active_task
@@ -873,11 +879,16 @@ class EventConsumer:
                 task,
                 StreamErrorCode.FAILED_PRECONDITION,
                 ENDED_MESSAGE,
+                progress=progress,
             )
             return None
         if active_task._is_finished.is_set():
             await self._reject_client_message(
-                event, task, StreamErrorCode.UNAVAILABLE, NO_TURN_MESSAGE
+                event,
+                task,
+                StreamErrorCode.UNAVAILABLE,
+                NO_TURN_MESSAGE,
+                progress=progress,
             )
             return None
         expected_gen = event.queued.if_generation_match
@@ -888,6 +899,7 @@ class EventConsumer:
                     task,
                     StreamErrorCode.FAILED_PRECONDITION,
                     UNTRACKED_GENERATION_MESSAGE,
+                    progress=progress,
                 )
                 return None
             if task.generation != expected_gen:
@@ -902,6 +914,7 @@ class EventConsumer:
                             task,
                             StreamErrorCode.FAILED_PRECONDITION,
                             ENDED_MESSAGE,
+                            progress=progress,
                         )
                         return None
             if task.generation != expected_gen:
@@ -913,6 +926,7 @@ class EventConsumer:
                     task,
                     StreamErrorCode.ABORTED,
                     mismatch.message,
+                    progress=progress,
                     metadata={
                         **(mismatch.data or {}),
                         'reason': 'TASK_GENERATION_MISMATCH',
@@ -943,14 +957,16 @@ class EventConsumer:
             return
         await active_task._end_turn()
 
-    async def _prepare_live_input(self, event: _ClientMessage) -> bool:
+    async def _prepare_live_input(
+        self, event: _ClientMessage, progress: _ClientSaveProgress
+    ) -> bool:
         """Validates `event` and checks for duplicates before its first write.
 
         Returns True when the request is ready to persist; False when it has
         already been declined or settled as an idempotent duplicate.
         """
         task_manager = self.active_task._task_manager
-        task = await self._check_live_message_preconditions(event)
+        task = await self._check_live_message_preconditions(event, progress)
         if task is None:
             return False
         try:
@@ -960,11 +976,18 @@ class EventConsumer:
             )
         except InvalidParamsError as e:
             await self._reject_client_message(
-                event, task, 'INVALID_ARGUMENT', e.message
+                event,
+                task,
+                'INVALID_ARGUMENT',
+                e.message,
+                progress=progress,
             )
             return False
         if _is_duplicate_live_message(task, event):
             # Duplicate message_id already in history: idempotent no-op.
+            if progress.marked_turn:
+                progress.marked_turn = False
+                await self._clear_marked_turn()
             event.queued.mark_saved(task_manager.current_version)
             event.queued.settle()
             await self._enqueue_to_subscribers(
@@ -975,9 +998,7 @@ class EventConsumer:
             return False
         return True
 
-    async def _finish_live_input(
-        self, event: _ClientMessage, *, marked_turn: bool
-    ) -> None:
+    async def _finish_live_input(self, event: _ClientMessage) -> None:
         """Completes a fully saved live input: marks saved, runs hook, delivers."""
         active_task = self.active_task
         task_manager = active_task._task_manager
@@ -990,11 +1011,9 @@ class EventConsumer:
                     'Consumer[%s]: Applying a live request failed',
                     active_task._task_id,
                 )
-        delivered = active_task._live.deliver(
+        active_task._live.deliver(
             event.queued, finished=active_task._is_finished.is_set()
         )
-        if marked_turn and not delivered:
-            await self._clear_marked_turn()
         # Wakes an opening live stream; each saved change was already sent.
         await self._enqueue_to_subscribers(
             cast('Event', _RejectedMarker(event.update)),
@@ -1045,31 +1064,50 @@ class EventConsumer:
         active_task = self.active_task
         task_manager = active_task._task_manager
         if event.update.HasField('message') and not progress.message_saved:
-            updated_task = await task_manager.append_client_message(
-                event.update.message,
-                event=event.update,
-            )
+            writes_before = task_manager._writes_accepted
+            try:
+                updated_task = await task_manager.append_client_message(
+                    event.update.message,
+                    event=event.update,
+                )
+            except asyncio.CancelledError:
+                # `PluginManager.on_task_event` isolates plugin exceptions via
+                # `_run_safely`, so only cancellation can interrupt a save after
+                # the store accepted its write.
+                if task_manager._writes_accepted != writes_before:
+                    progress.message_saved = True
+                    progress.attempts = 0
+                    progress.last_saved_version = task_manager.current_version
+                raise
             progress.message_saved = True
             progress.attempts = 0
+            progress.last_saved_version = task_manager.current_version
             # A copy, so an opening stream waits for the marker sent below.
             message_event = TaskMessageUpdateEvent()
             message_event.CopyFrom(event.update)
             await active_task._fan_out(message_event, updated_task)
         artifact_updates = event.queued.input.artifact_updates
         while progress.next_update < len(artifact_updates):
-            saved_event, saved = await task_manager.save_client_artifact(
-                artifact_updates[progress.next_update]
-            )
+            writes_before = task_manager._writes_accepted
+            try:
+                saved_event, saved = await task_manager.save_client_artifact(
+                    artifact_updates[progress.next_update]
+                )
+            except asyncio.CancelledError:
+                if task_manager._writes_accepted != writes_before:
+                    progress.next_update += 1
+                    progress.attempts = 0
+                    progress.last_saved_version = task_manager.current_version
+                raise
             progress.next_update += 1
             progress.attempts = 0
+            progress.last_saved_version = task_manager.current_version
             await active_task._fan_out(saved_event, saved)
 
     async def _handle_live_conflict(
         self,
         event: _ClientMessage,
         progress: _ClientSaveProgress,
-        *,
-        marked_turn: bool,
     ) -> tuple[bool, bool]:
         """Reloads after a save conflict; returns `(done, finished_elsewhere)`."""
         active_task = self.active_task
@@ -1085,7 +1123,8 @@ class EventConsumer:
             reloaded is not None
             and reloaded.status.state in TERMINAL_TASK_STATES
         ):
-            if marked_turn:
+            if progress.marked_turn:
+                progress.marked_turn = False
                 await self._clear_marked_turn()
             if progress.any_saved:
                 finished_elsewhere = await self._stop_partial_live_input(
@@ -1123,43 +1162,62 @@ class EventConsumer:
         )
         return False
 
+    async def _mark_turn(self, progress: _ClientSaveProgress) -> None:
+        """Records `turn_running=True` before the first write when idle."""
+        if progress.marked_turn or not self._can_mark_turn():
+            return
+        active_task = self.active_task
+        # Mark before awaiting so cancellation mid-call (including an isolated
+        # work-queue write that still commits) clears `turn_running` if nothing
+        # is saved.
+        progress.marked_turn = True
+        active_task._turn_running = True
+        try:
+            await active_task._claim.turn_started()
+        except ClaimLostError:
+            progress.marked_turn = False
+            active_task._turn_running = False
+            raise
+
     async def _prepare_and_mark_live_input(
-        self, event: _ClientMessage, *, marked_turn: bool
-    ) -> tuple[bool, bool]:
+        self, event: _ClientMessage, progress: _ClientSaveProgress
+    ) -> bool:
         """Validates before the first write and marks `turn_running` when idle."""
-        if not await self._prepare_live_input(event):
-            if marked_turn:
-                await self._clear_marked_turn()
-                marked_turn = False
-            return False, marked_turn
+        if not await self._prepare_live_input(event, progress):
+            return False
         # If no turn is running or queued yet, record `turn_running=True`
         # durably BEFORE persisting so a crash or shutdown before
         # `_run_producer` dequeues `_LIVE_TURN` triggers recovery instead of
         # stranding an unanswered input.
-        if not marked_turn and self._can_mark_turn():
-            await self.active_task._claim.turn_started()
-            self.active_task._turn_running = True
-            marked_turn = True
-        return True, marked_turn
+        await self._mark_turn(progress)
+        return True
 
     async def _settle_failed_live_input(
         self,
         event: _ClientMessage,
         progress: _ClientSaveProgress,
         error: BaseException,
-        *,
-        marked_turn: bool,
     ) -> None:
         """Cleans up `turn_running` and settles `event.queued` on unexpected failure."""
-        if marked_turn and not isinstance(error, ClaimLostError):
-            await self._clear_marked_turn()
         if progress.any_saved:
-            event.queued.mark_saved(
-                self.active_task._task_manager.current_version
+            # At least one write already mutated the task (A2A 1.1 §3.1.12):
+            # settle without StreamError and keep `turn_running` set so
+            # recovery owns the saved input if no terminal state is persisted.
+            version = (
+                progress.last_saved_version
+                if not progress.last_saved_version.is_missing
+                else self.active_task._task_manager.current_version
             )
+            event.queued.mark_saved(version)
             event.queued.settle()
-        elif not isinstance(error, ClaimLostError):
-            event.queued.drop('INTERNAL', 'The input could not be saved')
+            return
+        try:
+            if progress.marked_turn and not isinstance(error, ClaimLostError):
+                progress.marked_turn = False
+                await self._clear_marked_turn()
+        finally:
+            if not isinstance(error, ClaimLostError | asyncio.CancelledError):
+                event.queued.drop('INTERNAL', 'The input could not be saved')
 
     async def _save_client_message_with_context(
         self, event: _ClientMessage
@@ -1169,34 +1227,30 @@ class EventConsumer:
         progress = _ClientSaveProgress(
             total_updates=len(event.queued.input.artifact_updates)
         )
-        marked_turn = False
         try:
             while progress.attempts < _MAX_APPEND_ATTEMPTS:
-                if not progress.any_saved:
-                    (
-                        ready,
-                        marked_turn,
-                    ) = await self._prepare_and_mark_live_input(
-                        event, marked_turn=marked_turn
+                if (
+                    not progress.any_saved
+                    and not await self._prepare_and_mark_live_input(
+                        event, progress
                     )
-                    if not ready:
-                        return False
+                ):
+                    return False
                 try:
                     await self._save_live_steps(event, progress)
                 except ConcurrentTaskModificationError:
                     progress.attempts += 1
                     done, finished_elsewhere = await self._handle_live_conflict(
-                        event, progress, marked_turn=marked_turn
+                        event, progress
                     )
                     if done:
-                        marked_turn = False
                         return finished_elsewhere
                     continue
                 except InvalidParamsError:
                     if not progress.any_saved:
                         raise
-                    if marked_turn:
-                        marked_turn = False
+                    if progress.marked_turn:
+                        progress.marked_turn = False
                         await self._clear_marked_turn()
                     return await self._stop_partial_live_input(
                         event,
@@ -1206,20 +1260,16 @@ class EventConsumer:
                         'after concurrent modification',
                     )
                 else:
-                    await self._finish_live_input(
-                        event, marked_turn=marked_turn
-                    )
-                    marked_turn = False
+                    await self._finish_live_input(event)
+                    progress.marked_turn = False
                     return False
 
-            if marked_turn:
-                marked_turn = False
+            if progress.marked_turn:
+                progress.marked_turn = False
                 await self._clear_marked_turn()
             return await self._finish_exhausted_live_input(event, progress)
         except BaseException as e:
-            await self._settle_failed_live_input(
-                event, progress, e, marked_turn=marked_turn
-            )
+            await self._settle_failed_live_input(event, progress, e)
             raise
 
     def _handle_message_completion(self) -> None:
@@ -1474,6 +1524,7 @@ class ActiveTask:
         # Set once start() either spawns background tasks or aborts/closes.
         self._start_done = asyncio.Event()
         self._background_cleanups: set[asyncio.Task[None]] = set()
+        self._pending_turn_end: asyncio.Task[None] | None = None
 
         # --- Lifecycle State ---
         # The background task executing the agent logic.
@@ -1959,13 +2010,28 @@ class ActiveTask:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await queue._dispatcher_task
 
-    async def _end_turn(self) -> None:
-        """Records `turn_ended()` at most once for the current turn."""
-        if not self._turn_running or self._claim_lost:
-            return
-        self._turn_running = False
+    async def _run_turn_ended(self) -> None:
         with contextlib.suppress(Exception):
             await self._claim.turn_ended()
+
+    async def _end_turn(self) -> None:
+        """Records `turn_ended()` at most once for the current turn.
+
+        Runs `claim.turn_ended()` in a tracked shielded task so a cancellation
+        arriving mid-call cannot abort clearing `turn_running` halfway.
+        """
+        if self._claim_lost:
+            return
+        if not self._turn_running:
+            pending = self._pending_turn_end
+            if pending is not None and not pending.done():
+                await asyncio.shield(pending)
+            return
+        self._turn_running = False
+        cleanup = asyncio.create_task(self._run_turn_ended())
+        self._pending_turn_end = cleanup
+        self._track_cleanup(cleanup)
+        await asyncio.shield(cleanup)
 
     async def _run_consumer(self) -> None:
         """Consumes events from the agent and updates system state."""
@@ -3489,6 +3555,10 @@ class ActiveTask:
                 )
 
     async def _release_claim(self) -> None:
+        pending = self._pending_turn_end
+        if pending is not None and not pending.done():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(pending)
         if not self._claim_released:
             self._claim_released = True
             await self._claim.release(self._on_claim_lost)
