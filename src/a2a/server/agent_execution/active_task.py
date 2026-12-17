@@ -328,6 +328,52 @@ class EventConsumer:
             # the write lock once the turn has finished cleanly.
             await self.active_task.release_if_idle()
 
+    async def _fence_on_terminal(
+        self,
+        task: Task,
+        *,
+        ack_agent_queue: bool = True,
+        cancel_producer: bool = True,
+    ) -> None:
+        """Fences the consumer after another writer ended the task."""
+        self.fenced = True
+        await self._enqueue_to_subscribers(
+            task,
+            task,
+            publish=False,
+            ack_agent_queue=ack_agent_queue,
+        )
+        if cancel_producer:
+            producer = self.active_task._producer_task
+            if producer is not None and not producer.done():
+                producer.cancel()
+        await self._handle_terminal_state(task)
+
+    async def _finish_cancel_close_out(
+        self,
+        cancelled_task: Task,
+        cancel_event: TaskStatusUpdateEvent | None,
+        *,
+        ack_agent_queue: bool = True,
+        cancel_producer: bool = True,
+    ) -> bool:
+        """Fans out a cancel close-out result; True if fenced on another writer."""
+        if cancel_event is None:
+            await self._fence_on_terminal(
+                cancelled_task,
+                ack_agent_queue=ack_agent_queue,
+                cancel_producer=cancel_producer,
+            )
+            return True
+        await self._enqueue_to_subscribers(
+            cancel_event,
+            cancelled_task,
+            publish=False,
+            ack_agent_queue=ack_agent_queue,
+        )
+        await self._handle_terminal_state(cancelled_task)
+        return False
+
     async def _process_event_locked(self, event: Event) -> bool:
         """Applies `event`; True if another writer had finished the task."""
         if self.fenced:
@@ -346,12 +392,7 @@ class EventConsumer:
             self.active_task._task_manager.invalidate()
             task = await self.active_task._task_manager.get_task()
             if task is not None and task.status.state in TERMINAL_TASK_STATES:
-                self.fenced = True
-                await self._enqueue_to_subscribers(task, task, publish=False)
-                producer = self.active_task._producer_task
-                if producer is not None and not producer.done():
-                    producer.cancel()
-                await self._handle_terminal_state(task)
+                await self._fence_on_terminal(task)
                 return True
             try:
                 await self._process_event_inner(event)
@@ -405,23 +446,7 @@ class EventConsumer:
             self.active_task._event_queue_agent.task_done()
             raise _CancelCloseOutFailedError from exc
 
-        if cancel_event is None:
-            # Another writer reached a terminal state before update() ran.
-            self.fenced = True
-            await self._enqueue_to_subscribers(
-                cancelled_task, cancelled_task, publish=False
-            )
-            producer = self.active_task._producer_task
-            if producer is not None and not producer.done():
-                producer.cancel()
-            await self._handle_terminal_state(cancelled_task)
-            return True
-
-        await self._enqueue_to_subscribers(
-            cancel_event, cancelled_task, publish=False
-        )
-        await self._handle_terminal_state(cancelled_task)
-        return False
+        return await self._finish_cancel_close_out(cancelled_task, cancel_event)
 
     async def _close_out_cancelling_on_shutdown(self) -> None:
         """Writes and fans out CANCELED if the agent queue closed mid-cancel.
@@ -452,22 +477,12 @@ class EventConsumer:
                 )
                 self.active_task._failed_status_unwritten = True
                 return
-            if cancel_event is None:
-                self.fenced = True
-                await self._enqueue_to_subscribers(
-                    cancelled_task,
-                    cancelled_task,
-                    publish=False,
-                    ack_agent_queue=False,
-                )
-            else:
-                await self._enqueue_to_subscribers(
-                    cancel_event,
-                    cancelled_task,
-                    publish=False,
-                    ack_agent_queue=False,
-                )
-            await self._handle_terminal_state(cancelled_task)
+            await self._finish_cancel_close_out(
+                cancelled_task,
+                cancel_event,
+                ack_agent_queue=False,
+                cancel_producer=False,
+            )
 
     def _drop_fenced_event(self, event: Event) -> None:
         logger.debug(
@@ -1575,13 +1590,7 @@ class ActiveTask:
             if task.status.state in TERMINAL_TASK_STATES:
                 return task, None
             await self._claim.ensure_active()
-            status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            event = TaskStatusUpdateEvent(
-                task_id=task.id,
-                context_id=task.context_id,
-                status=status,
-            )
+            event = _canceled_event(task)
             try:
                 cancelled = await self._task_manager.save_task_event(event)
             except ConcurrentTaskModificationError:
