@@ -46,6 +46,18 @@ class LiveStream(ABC):
         """Ends the call."""
 
 
+def stream_request_tenant(request: StreamRequest) -> str:
+    """Returns the outer tenant, or the inner payload's tenant if outer is empty."""
+    if request.tenant:
+        return request.tenant
+    payload = request.WhichOneof('payload')
+    if payload == 'request':
+        return request.request.tenant
+    if payload == 'subscribe':
+        return request.subscribe.tenant
+    return ''
+
+
 class ClientTransport(ABC):
     """Abstract base class for a client transport."""
 

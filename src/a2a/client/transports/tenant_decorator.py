@@ -3,7 +3,11 @@ import copy
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
 from a2a.client.client import ClientCallContext
-from a2a.client.transports.base import ClientTransport, LiveStream
+from a2a.client.transports.base import (
+    ClientTransport,
+    LiveStream,
+    stream_request_tenant,
+)
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -170,7 +174,7 @@ class TenantTransportDecorator(ClientTransport):
     ) -> LiveStream:
         """Opens a live stream; every request on it names the tenant."""
         request = copy.deepcopy(request)
-        request.tenant = self._resolve_tenant(_stream_request_tenant(request))
+        request.tenant = self._resolve_tenant(stream_request_tenant(request))
         base = await self._base.send_live_message(request, context=context)
         return _TenantLiveStream(base, self._resolve_tenant)
 
@@ -193,18 +197,6 @@ class TenantTransportDecorator(ClientTransport):
         await self._base.close()
 
 
-def _stream_request_tenant(request: StreamRequest) -> str:
-    """Returns the outer tenant, or the inner payload's tenant if outer is empty."""
-    if request.tenant:
-        return request.tenant
-    payload = request.WhichOneof('payload')
-    if payload == 'request':
-        return request.request.tenant
-    if payload == 'subscribe':
-        return request.subscribe.tenant
-    return ''
-
-
 class _TenantLiveStream(LiveStream):
     def __init__(self, base: LiveStream, resolve: Callable[[str], str]):
         self._base = base
@@ -212,7 +204,7 @@ class _TenantLiveStream(LiveStream):
 
     async def send(self, request: StreamRequest) -> None:
         request = copy.deepcopy(request)
-        request.tenant = self._resolve(_stream_request_tenant(request))
+        request.tenant = self._resolve(stream_request_tenant(request))
         await self._base.send(request)
 
     async def done_sending(self) -> None:
