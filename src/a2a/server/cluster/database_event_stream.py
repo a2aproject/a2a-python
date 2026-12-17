@@ -24,6 +24,7 @@ except ImportError as e:
         "or 'pip install a2a-sdk[sql]'"
     ) from e
 
+from a2a.server.cluster._task_isolation import run_in_isolated_task
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
@@ -168,47 +169,26 @@ class DatabaseTaskEventStream(TaskEventStream):
                 _log_missing_generation_warning([table_name], logger)
         self._initialized = True
 
-    async def _run_in_task(self, coro: Coroutine[Any, Any, _T]) -> _T:
-        """Runs a short DB round-trip in its own task outside caller cancel scopes.
-
-        Streaming callers such as `sse-starlette` cancel through a level-triggered
-        anyio cancel scope, which re-cancels every `await` during session teardown
-        and leaves broken connections in the pool. Isolating each round-trip in an
-        `asyncio.Task` lets the short read finish and return its connection cleanly
-        even when the caller is cancelled.
-        """
+    def _spawn_query(self, coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
         task: asyncio.Task[_T] = asyncio.create_task(coro)
         with self._in_flight_lock:
             self._in_flight_queries.add(task)
-        waiter: asyncio.Future[_T] = asyncio.get_running_loop().create_future()
 
-        def _on_done(completed: asyncio.Task[_T]) -> None:
+        def _discard(completed: asyncio.Task[_T]) -> None:
             with self._in_flight_lock:
                 self._in_flight_queries.discard(completed)
-            if completed.cancelled():
-                if not waiter.done():
-                    waiter.cancel()
-                return
-            exc = completed.exception()
-            if waiter.done():
-                if exc is not None:
-                    logger.debug(
-                        'Abandoned event-stream DB query failed',
-                        exc_info=exc,
-                    )
-                return
-            if exc is not None:
-                waiter.set_exception(exc)
-            else:
-                waiter.set_result(completed.result())
 
-        task.add_done_callback(_on_done)
-        try:
-            return await waiter
-        except BaseException:
-            if waiter.done() and not waiter.cancelled():
-                waiter.exception()
-            raise
+        task.add_done_callback(_discard)
+        return task
+
+    async def _run_in_task(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Runs a short DB round-trip in its own task outside caller cancel scopes."""
+        return await run_in_isolated_task(
+            coro,
+            spawn=self._spawn_query,
+            abandoned_log='Abandoned event-stream DB query failed',
+            log=logger,
+        )
 
     async def _ensure_initialized(self) -> None:
         if not self._initialized:
