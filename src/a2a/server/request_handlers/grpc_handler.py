@@ -30,7 +30,7 @@ from a2a.extensions.common import (
 from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types import a2a_pb2
-from a2a.utils import proto_utils
+from a2a.utils import json_utils, proto_utils
 from a2a.utils.errors import A2A_ERROR_REASONS, A2AError, TaskNotFoundError
 from a2a.utils.grpc_status import status_to_grpc
 from a2a.utils.proto_utils import validation_errors_to_bad_request
@@ -366,14 +366,37 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
     async def abort_context(
         self, error: A2AError, context: grpc.aio.ServicerContext
     ) -> None:
-        """Sets the grpc errors appropriately in the context."""
+        """Sets the grpc errors appropriately in the context.
+
+        Populates ``google.rpc.ErrorInfo.metadata`` from ``error.data``
+        (JSON-encoding non-string values to satisfy protobuf
+        ``map<string, string>``). For ``InvalidParamsError`` carrying a list of
+        validation details under ``errors``, those are sent only in
+        ``google.rpc.BadRequest``.
+        """
         code = _ERROR_CODE_MAP.get(type(error))
 
         if code:
             reason = A2A_ERROR_REASONS.get(type(error), 'UNKNOWN_ERROR')
+            data = dict(error.data) if isinstance(error.data, dict) else {}
+            validation_errors = (
+                data.pop('errors')
+                if isinstance(error, types.InvalidParamsError)
+                and isinstance(data.get('errors'), list)
+                else None
+            )
+            # google.rpc.ErrorInfo.metadata is map<string, string>, so
+            # non-string values are JSON-encoded (matching REST/JSON-RPC).
+            metadata = {
+                str(key): value
+                if isinstance(value, str)
+                else json_utils.dumps(value)
+                for key, value in data.items()
+            }
             error_info = error_details_pb2.ErrorInfo(
                 reason=reason,
                 domain='a2a-protocol.org',
+                metadata=metadata,
             )
 
             status_code = code.value[0]
@@ -388,14 +411,10 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
             status.details.append(error_info_detail)
 
             # Append structured field violations for validation errors
-            if (
-                isinstance(error, types.InvalidParamsError)
-                and error.data
-                and error.data.get('errors')
-            ):
+            if validation_errors:
                 bad_request_detail = any_pb2.Any()
                 bad_request_detail.Pack(
-                    validation_errors_to_bad_request(error.data['errors'])
+                    validation_errors_to_bad_request(validation_errors)
                 )
                 status.details.append(bad_request_detail)
 
