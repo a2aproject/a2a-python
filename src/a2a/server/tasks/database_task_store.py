@@ -25,11 +25,12 @@ except ImportError as e:
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from a2a.compat.v0_3.conversions import to_compat_task_status
 from a2a.compat.v0_3.model_conversions import (
     compat_task_model_to_core,
 )
 from a2a.server.context import ServerCallContext
-from a2a.server.models import Base, TaskModel, create_task_model
+from a2a.server.models import Base, TaskModel, as_model, create_task_model
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
@@ -142,7 +143,10 @@ class DatabaseTaskStore(TaskStore):
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
-            return self.core_to_model_conversion(task, owner)
+            # The conversion may return the default `TaskModel`; re-map it to a custom table.
+            return as_model(
+                self.core_to_model_conversion(task, owner), self.task_model
+            )
 
         return self.task_model(
             id=task.id,
@@ -259,8 +263,16 @@ class DatabaseTaskStore(TaskStore):
                 )
             if params.status:
                 base_stmt = base_stmt.where(
-                    self.task_model.status['state'].as_string()
-                    == a2a_pb2.TaskState.Name(params.status)
+                    self.task_model.status['state']
+                    .as_string()
+                    .in_(
+                        [
+                            a2a_pb2.TaskState.Name(params.status),
+                            to_compat_task_status(
+                                a2a_pb2.TaskStatus(state=params.status)
+                            ).state.value,
+                        ]
+                    )
                 )
             if params.HasField('status_timestamp_after'):
                 last_updated_after = params.status_timestamp_after.ToDatetime()
@@ -336,7 +348,7 @@ class DatabaseTaskStore(TaskStore):
             )
         try:
             cursor_timestamp = _ns_to_datetime(cursor.timestamp_ns)
-        except OverflowError as e:
+        except (OverflowError, ValueError) as e:
             raise InvalidParamsError('Invalid page token') from e
         return or_(
             timestamp_col < cursor_timestamp,

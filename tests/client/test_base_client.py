@@ -22,6 +22,9 @@ from a2a.types.a2a_pb2 import (
 )
 
 
+pytestmark = pytest.mark.httpx2
+
+
 @pytest.fixture
 def mock_transport() -> AsyncMock:
     return AsyncMock(spec=ClientTransport)
@@ -234,6 +237,44 @@ class TestClientTransport:
         assert params.configuration.accepted_output_modes == [
             'application/json'
         ]
+
+    @pytest.mark.asyncio
+    async def test_send_message_defaults_are_isolated_to_each_client(
+        self,
+        sample_agent_card: AgentCard,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+    ) -> None:
+        mock_transport.send_message.return_value = SendMessageResponse(
+            message=sample_message
+        )
+        request = SendMessageRequest(message=sample_message)
+        for polling, mode in (
+            (True, 'text/plain'),
+            (False, 'application/json'),
+        ):
+            client = BaseClient(
+                card=sample_agent_card,
+                config=ClientConfig(
+                    streaming=False,
+                    polling=polling,
+                    accepted_output_modes=[mode],
+                ),
+                transport=mock_transport,
+                interceptors=[],
+            )
+            async for _ in client.send_message(request):
+                pass
+
+        first, second = (
+            call.args[0].configuration
+            for call in mock_transport.send_message.await_args_list
+        )
+        assert first.return_immediately
+        assert first.accepted_output_modes == ['text/plain']
+        assert not second.return_immediately
+        assert second.accepted_output_modes == ['application/json']
+        assert not request.HasField('configuration')
 
     @pytest.mark.asyncio
     async def test_send_message_callsite_config_overrides_streaming(

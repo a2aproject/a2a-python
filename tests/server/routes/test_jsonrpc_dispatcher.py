@@ -19,6 +19,7 @@ from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes import jsonrpc_dispatcher
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.types.a2a_pb2 import (
@@ -36,6 +37,9 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+
+
+pytestmark = pytest.mark.httpx2
 
 
 # --- JsonRpcDispatcher Tests ---
@@ -92,6 +96,50 @@ def _make_send_message_request(
         'method': 'SendMessage',
         'params': params,
     }
+
+
+class _TenantContextBuilder(DefaultServerCallContextBuilder):
+    """Sets the tenant the way a builder that authenticates the caller would."""
+
+    def build(self, request):
+        context = super().build(request)
+        context.tenant = 'caller-tenant'
+        return context
+
+
+class TestJsonRpcRequestIds:
+    """JSON booleans are not numeric JSON-RPC request identifiers."""
+
+    @pytest.mark.parametrize('request_id', [True, False])
+    def test_boolean_id_is_rejected(
+        self, client: TestClient, mock_handler: AsyncMock, request_id: bool
+    ) -> None:
+        request = _make_send_message_request()
+        request['id'] = request_id
+
+        response = client.post('/', json=request)
+        body = response.json()
+
+        assert response.status_code == 200
+        assert body['id'] is None
+        assert body['error']['code'] == -32600
+        mock_handler.on_message_send.assert_not_awaited()
+
+    @pytest.mark.parametrize('request_id', [0, 1, '', 'request'])
+    def test_integer_and_string_ids_are_preserved(
+        self, client: TestClient, mock_handler: AsyncMock, request_id: int | str
+    ) -> None:
+        request = _make_send_message_request()
+        request['id'] = request_id
+
+        response = client.post('/', json=request)
+        body = response.json()
+
+        assert response.status_code == 200
+        assert body['id'] == request_id
+        assert type(body['id']) is type(request_id)
+        assert 'result' in body
+        mock_handler.on_message_send.assert_awaited_once()
 
 
 class TestUnrecognizedFields:
@@ -159,6 +207,29 @@ class TestParseErrorDataShape:
 
 
 class TestMalformedJsonBody:
+    def test_invalid_utf8_is_a_parse_error(self, client):
+        response = client.post(
+            '/',
+            content=b'{"jsonrpc": "2.0", "id": 1, "method": "GetTask", '
+            b'"params": {"id": "\xff"}}',
+            headers={'Content-Type': 'application/json'},
+        )
+
+        assert response.json()['error']['code'] == -32700
+
+    def test_deeply_nested_body_is_a_parse_error(self, client):
+        # No fixed depth reaches the recursion limit on every Python
+        # version, so raise RecursionError from the parse directly (#1540).
+        with patch(
+            'starlette.requests.Request.json',
+            new=AsyncMock(
+                side_effect=RecursionError('maximum recursion depth')
+            ),
+        ):
+            response = client.post('/', json=_make_send_message_request())
+
+        assert response.json()['error']['code'] == -32700
+
     def test_reported_through_logging_not_stderr(self, client, capsys, caplog):
         response = client.post(
             '/',
@@ -294,6 +365,43 @@ class TestJsonRpcDispatcherTenant:
         call_context = mock_handler.on_message_send.call_args[0][1]
         assert isinstance(call_context, ServerCallContext)
         assert call_context.tenant == ''
+
+    @pytest.fixture
+    def builder_tenant_client(self, mock_handler):
+        from starlette.applications import Starlette
+
+        routes = create_jsonrpc_routes(
+            request_handler=mock_handler,
+            rpc_url='/',
+            context_builder=_TenantContextBuilder(),
+        )
+        return TestClient(
+            Starlette(routes=routes), headers={'A2A-Version': '1.0'}
+        )
+
+    @pytest.mark.parametrize('request_tenant', [None, 'caller-tenant'])
+    def test_builder_tenant_is_kept(
+        self, builder_tenant_client, mock_handler, request_tenant
+    ):
+        response = builder_tenant_client.post(
+            '/',
+            json=_make_send_message_request(tenant=request_tenant),
+        )
+        response.raise_for_status()
+
+        call_context = mock_handler.on_message_send.call_args[0][1]
+        assert call_context.tenant == 'caller-tenant'
+
+    def test_mismatched_tenant_is_rejected(
+        self, builder_tenant_client, mock_handler
+    ):
+        response = builder_tenant_client.post(
+            '/',
+            json=_make_send_message_request(tenant='other-tenant'),
+        )
+
+        assert response.json()['error']['code'] == -32602
+        mock_handler.on_message_send.assert_not_called()
 
 
 class TestJsonRpcDispatcherV03Compat:

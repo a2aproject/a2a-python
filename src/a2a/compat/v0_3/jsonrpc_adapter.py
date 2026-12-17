@@ -1,37 +1,40 @@
 import logging
 
 from collections.abc import AsyncIterable, AsyncIterator
-from typing import TYPE_CHECKING, Any
-
-from sse_starlette.sse import EventSourceResponse
-from starlette.responses import JSONResponse
+from typing import TYPE_CHECKING, Any, get_args
 
 
 if TYPE_CHECKING:
+    from sse_starlette.sse import EventSourceResponse
     from starlette.requests import Request
+    from starlette.responses import JSONResponse
 
     from a2a.server.request_handlers.request_handler import RequestHandler
 
     _package_starlette_installed = True
 else:
     try:
+        from sse_starlette.sse import EventSourceResponse
         from starlette.requests import Request
+        from starlette.responses import JSONResponse
 
         _package_starlette_installed = True
     except ImportError:
+        EventSourceResponse = Any
         Request = Any
+        JSONResponse = Any
 
         _package_starlette_installed = False
 
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.context_builders import V03ServerCallContextBuilder
 from a2a.compat.v0_3.request_handler import RequestHandler03
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.jsonrpc_models import (
     InternalError as CoreInternalError,
 )
 from a2a.server.jsonrpc_models import (
-    InvalidRequestError as CoreInvalidRequestError,
+    InvalidParamsError as CoreInvalidParamsError,
 )
 from a2a.server.jsonrpc_models import (
     JSONRPCError as CoreJSONRPCError,
@@ -42,6 +45,7 @@ from a2a.server.routes.common import (
     create_event_source_response,
 )
 from a2a.utils import constants
+from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, A2AError
 from a2a.utils.version_validator import validate_version
 
 
@@ -93,6 +97,12 @@ class JSONRPC03Adapter:
                 {'jsonrpc': '2.0', 'id': request_id, 'error': err_dict}
             )
 
+        if isinstance(error, A2AError):
+            err_dict = _to_v03_jsonrpc_error(error).model_dump(by_alias=True)
+            return JSONResponse(
+                {'jsonrpc': '2.0', 'id': request_id, 'error': err_dict}
+            )
+
         internal_error = CoreInternalError(message=str(error))
         return JSONResponse(
             {
@@ -121,14 +131,15 @@ class JSONRPC03Adapter:
 
                 return self._generate_error_response(
                     request_id,
-                    CoreInvalidRequestError(data=str(e)),
+                    CoreInvalidParamsError(data=str(e)),
                 )
 
             call_context = self._context_builder.build(request)
-            call_context.tenant = (
+            apply_request_tenant(
+                call_context,
                 getattr(specific_request.params, 'tenant', '')
                 if hasattr(specific_request, 'params')
-                else getattr(specific_request, 'tenant', '')
+                else getattr(specific_request, 'tenant', ''),
             )
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id
@@ -141,6 +152,8 @@ class JSONRPC03Adapter:
             return await self._process_non_streaming_request(
                 request_id, specific_request, call_context
             )
+        except A2AError as e:
+            return self._generate_error_response(request_id, e)
         except Exception as e:
             logger.exception('Unhandled exception in v0.3 JSONRPCAdapter')
             return self._generate_error_response(
@@ -231,11 +244,13 @@ class JSONRPC03Adapter:
         else:
             raise ValueError(f'Unsupported method {method}')
 
-        return JSONResponse(
-            content=result.model_dump(
-                mode='json', by_alias=True, exclude_none=True
-            )
+        content = result.model_dump(
+            mode='json', by_alias=True, exclude_none=True
         )
+        # exclude_none also drops the null result of a successful delete, but
+        # JSON-RPC 2.0 requires the result member in every success response.
+        content.setdefault('result', None)
+        return JSONResponse(content=content)
 
     @validate_version(constants.PROTOCOL_VERSION_0_3)
     async def _process_streaming_request(
@@ -264,6 +279,17 @@ class JSONRPC03Adapter:
                             by_alias=True, exclude_none=True
                         )
                     }
+            except A2AError as e:
+                err_resp = types_v03.SendStreamingMessageResponse(
+                    root=types_v03.JSONRPCErrorResponse(
+                        id=request_id, error=_to_v03_jsonrpc_error(e)
+                    )
+                )
+                yield {
+                    'data': err_resp.model_dump_json(
+                        by_alias=True, exclude_none=True
+                    )
+                }
             except Exception as e:
                 logger.exception(
                     'Error during stream generation in v0.3 JSONRPCAdapter'
@@ -284,3 +310,25 @@ class JSONRPC03Adapter:
             event_generator(stream_gen),
             shutdown_grace_period=self._shutdown_grace_period,
         )
+
+
+# Error codes defined by the A2A v0.3 specification, derived from the v0.3
+# error models. Codes added in v1.0 (e.g. -32009 VersionNotSupported) are
+# unknown to v0.3 clients.
+_V03_ERROR_CODES = frozenset(
+    cls.model_fields['code'].default
+    for cls in get_args(types_v03.A2AError.model_fields['root'].annotation)
+)
+
+
+def _to_v03_jsonrpc_error(error: A2AError) -> types_v03.JSONRPCError:
+    """Maps an A2AError to a v0.3 JSON-RPC error carrying its A2A error code.
+
+    Errors without a v0.3 equivalent are reported as InternalError (-32603).
+    """
+    code = JSON_RPC_ERROR_CODE_MAP.get(type(error), -32603)
+    if code not in _V03_ERROR_CODES:
+        code = -32603
+    return types_v03.JSONRPCError(
+        code=code, message=error.message, data=error.data
+    )

@@ -5,11 +5,12 @@ import logging
 
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-import httpx
 import pytest
 
 from a2a.client import A2ACardResolver, AgentCardResolutionError
 from a2a.client.card_resolver import parse_agent_card
+from a2a.compat.v0_3 import types as types_v03
+from a2a.compat.v0_3.conversions import to_core_oauth_flows
 from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.types import AgentCard
 from a2a.types.a2a_pb2 import (
@@ -30,13 +31,17 @@ from a2a.types.a2a_pb2 import (
     StringList,
 )
 from a2a.utils import AGENT_CARD_WELL_KNOWN_PATH
+from a2a.utils._httpx_compat import httpx_lib
 from google.protobuf.json_format import ParseError
+
+
+pytestmark = pytest.mark.httpx2
 
 
 @pytest.fixture
 def mock_httpx_client():
     """Fixture providing a mocked async httpx client."""
-    return AsyncMock(spec=httpx.AsyncClient)
+    return AsyncMock(spec=httpx_lib.AsyncClient)
 
 
 @pytest.fixture
@@ -57,7 +62,7 @@ def resolver(mock_httpx_client, base_url):
 @pytest.fixture
 def mock_response():
     """Fixture providing a mock httpx Response."""
-    response = Mock(spec=httpx.Response)
+    response = Mock(spec=httpx_lib.Response)
     response.raise_for_status = Mock()
     return response
 
@@ -198,7 +203,7 @@ class TestGetAgentCard:
         mock_response,
         valid_agent_card_data,
     ):
-        """Test that http_kwargs are passed to httpx.get."""
+        """Test that http_kwargs are passed to httpx_lib.get."""
         mock_response.json.return_value = valid_agent_card_data
         mock_httpx_client.get.return_value = mock_response
         http_kwargs = {
@@ -249,9 +254,9 @@ class TestGetAgentCard:
     ):
         """Test A2AClientHTTPError raised on HTTP status error."""
         status_code = 404
-        mock_response = Mock(spec=httpx.Response)
+        mock_response = Mock(spec=httpx_lib.Response)
         mock_response.status_code = status_code
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response.raise_for_status.side_effect = httpx_lib.HTTPStatusError(
             'Not Found', request=Mock(), response=mock_response
         )
         mock_httpx_client.get.return_value = mock_response
@@ -277,11 +282,58 @@ class TestGetAgentCard:
         assert 'Failed to parse JSON' in str(exc_info.value)
 
     @pytest.mark.asyncio
+    async def test_get_agent_card_undecodable_body(self) -> None:
+        """A body json.loads rejects with a UnicodeDecodeError resolves to the documented error."""
+        response_body = '{"name": "Caf\u00e9"}'.encode('latin-1')
+        transport = httpx_lib.MockTransport(
+            lambda _request: httpx_lib.Response(200, content=response_body)
+        )
+        async with httpx_lib.AsyncClient(transport=transport) as client:
+            resolver = A2ACardResolver(client, 'https://example.com')
+            with pytest.raises(AgentCardResolutionError) as exc_info:
+                await resolver.get_agent_card()
+
+        assert 'Failed to parse JSON' in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
+
+    @pytest.mark.asyncio
+    async def test_get_agent_card_recursion_error(
+        self, resolver, mock_httpx_client, mock_response
+    ):
+        """A body nested past the decoder's depth limit resolves to the documented error.
+
+        The depth that triggers RecursionError depends on the interpreter
+        (Python 3.14 bounds C recursion by stack size), so it is raised directly.
+        """
+        mock_response.json.side_effect = RecursionError(
+            'maximum recursion depth exceeded while decoding a JSON array'
+        )
+        mock_httpx_client.get.return_value = mock_response
+        with pytest.raises(AgentCardResolutionError) as exc_info:
+            await resolver.get_agent_card()
+        assert 'Failed to parse JSON' in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RecursionError)
+
+    @pytest.mark.asyncio
+    async def test_get_agent_card_signature_verifier_error_propagates(
+        self, resolver, mock_httpx_client, mock_response, valid_agent_card_data
+    ):
+        """An error raised by the caller's verifier is not relabelled as a JSON error."""
+        mock_response.json.return_value = valid_agent_card_data
+        mock_httpx_client.get.return_value = mock_response
+
+        def verifier(_card: AgentCard) -> None:
+            raise RecursionError('verifier bug')
+
+        with pytest.raises(RecursionError, match='verifier bug'):
+            await resolver.get_agent_card(signature_verifier=verifier)
+
+    @pytest.mark.asyncio
     async def test_get_agent_card_request_error(
         self, resolver, mock_httpx_client
     ):
         """Test A2AClientHTTPError raised on network request error."""
-        mock_httpx_client.get.side_effect = httpx.RequestError(
+        mock_httpx_client.get.side_effect = httpx_lib.RequestError(
             'Connection timeout', request=Mock()
         )
         with pytest.raises(AgentCardResolutionError) as exc_info:
@@ -329,10 +381,10 @@ class TestGetAgentCard:
         self, response_body: str
     ) -> None:
         """Non-object JSON responses use the documented resolution error."""
-        transport = httpx.MockTransport(
-            lambda _request: httpx.Response(200, content=response_body)
+        transport = httpx_lib.MockTransport(
+            lambda _request: httpx_lib.Response(200, content=response_body)
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx_lib.AsyncClient(transport=transport) as client:
             resolver = A2ACardResolver(client, 'https://example.com')
             with pytest.raises(AgentCardResolutionError) as exc_info:
                 await resolver.get_agent_card()
@@ -370,10 +422,10 @@ class TestGetAgentCard:
         self, response_body: str, original_error: type[Exception]
     ) -> None:
         """Malformed legacy fields preserve the documented error chain."""
-        transport = httpx.MockTransport(
-            lambda _request: httpx.Response(200, content=response_body)
+        transport = httpx_lib.MockTransport(
+            lambda _request: httpx_lib.Response(200, content=response_body)
         )
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with httpx_lib.AsyncClient(transport=transport) as client:
             resolver = A2ACardResolver(client, 'https://example.com')
             with pytest.raises(AgentCardResolutionError) as exc_info:
                 await resolver.get_agent_card()
@@ -445,9 +497,9 @@ class TestGetAgentCard:
         self, resolver, mock_httpx_client, status_code
     ):
         """Test different HTTP status codes raise appropriate errors."""
-        mock_response = Mock(spec=httpx.Response)
+        mock_response = Mock(spec=httpx_lib.Response)
         mock_response.status_code = status_code
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response.raise_for_status.side_effect = httpx_lib.HTTPStatusError(
             f'Status {status_code}', request=Mock(), response=mock_response
         )
         mock_httpx_client.get.return_value = mock_response
@@ -473,7 +525,7 @@ class TestGetAgentCard:
         """Test that the signature verifier is called if provided."""
         mock_verifier = MagicMock()
 
-        mock_response = MagicMock(spec=httpx.Response)
+        mock_response = MagicMock(spec=httpx_lib.Response)
         mock_response.json.return_value = valid_agent_card_data
         mock_httpx_client.get.return_value = mock_response
 
@@ -682,6 +734,88 @@ class TestParseAgentCard:
         # Re-parse from the serialized payload and verify identical to original parsing
         re_parsed_card = parse_agent_card(copy.deepcopy(serialized_data))
         assert re_parsed_card == card
+
+    def test_parse_030_agent_card_with_multiple_oauth_flows(self) -> None:
+        # A 0.3 OAuthFlows may list several flows; the 1.0 one is a oneof.
+        flows = {
+            'authorizationCode': {
+                'authorizationUrl': 'http://auth.example.com',
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'clientCredentials': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'password': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'Lists three OAuth flows',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'security': [{'test_oauth': ['read']}],
+            'securitySchemes': {
+                'test_oauth': {'type': 'oauth2', 'flows': copy.deepcopy(flows)}
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        # The safest flow listed is kept.
+        expected_flows = to_core_oauth_flows(
+            types_v03.OAuthFlows.model_validate(
+                {'authorizationCode': flows['authorizationCode']}
+            )
+        )
+        assert parsed_flows == expected_flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.authorization_url == (
+            'http://auth.example.com'
+        )
+
+    def test_parse_030_agent_card_with_null_oauth_flows(self) -> None:
+        # 0.3 serializers write unused flows as null; they are not flows.
+        auth_code = {
+            'authorizationUrl': 'http://auth.example.com',
+            'tokenUrl': 'http://token.example.com',
+            'scopes': {'read': 'Read access'},
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'One OAuth flow, others null',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'securitySchemes': {
+                'test_oauth': {
+                    'type': 'oauth2',
+                    'flows': {
+                        'authorizationCode': copy.deepcopy(auth_code),
+                        'clientCredentials': None,
+                        'implicit': None,
+                        'password': None,
+                    },
+                }
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.token_url == (
+            'http://token.example.com'
+        )
 
     def test_parse_agent_card_security_scheme_without_in(self) -> None:
         data = {

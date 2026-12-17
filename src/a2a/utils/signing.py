@@ -1,3 +1,4 @@
+import binascii
 import json
 
 from collections.abc import Callable
@@ -59,6 +60,9 @@ def create_agent_card_signer(
     header: dict[str, Any] | None = None,
 ) -> Callable[[AgentCard], AgentCard]:
     """Creates a function that signs an AgentCard and adds the signature.
+
+    The returned function appends the signature to the card it is given, in
+    place, so call it on a copy if the original must stay unchanged.
 
     Args:
         signing_key: The private key for signing.
@@ -144,6 +148,13 @@ def create_signature_verifier(
                     agent_card_signature.protected.encode('utf-8')
                 ).decode('utf-8')
                 protected_header = json.loads(protected_header_json)
+            except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+
+            if not isinstance(protected_header, dict):
+                continue
+
+            try:
                 kid = protected_header.get('kid')
                 jku = protected_header.get('jku')
                 verification_key = key_provider(kid, jku)

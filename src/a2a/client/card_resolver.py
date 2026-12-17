@@ -4,13 +4,16 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-import httpx
-
 from google.protobuf.json_format import ParseDict, ParseError
 
 from a2a.client.errors import AgentCardResolutionError
 from a2a.types.a2a_pb2 import (
     AgentCard,
+)
+from a2a.utils._httpx_compat import (
+    HTTP_STATUS_ERROR,
+    REQUEST_ERROR,
+    AsyncClient,
 )
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
@@ -88,6 +91,39 @@ def _map_legacy_security(
     ]
 
 
+# Legacy flow names, safest first.
+_LEGACY_OAUTH_FLOW_PRECEDENCE = (
+    'authorizationCode',
+    'clientCredentials',
+    'implicit',
+    'password',
+)
+
+
+def _keep_single_legacy_oauth_flow(scheme: dict[str, Any]) -> None:
+    """Keep one flow of a legacy OAuth2 scheme.
+
+    0.3 cards may list several flows, but 1.0 `OAuthFlows` is a oneof.
+    """
+    flows = scheme.get('flows')
+    if not isinstance(flows, dict):
+        return
+    # 0.3 serializers may write unused flows as null; ignore those.
+    present = [
+        name
+        for name in _LEGACY_OAUTH_FLOW_PRECEDENCE
+        if flows.get(name) is not None
+    ]
+    if len(present) > 1:
+        kept = present[0]
+        logger.warning(
+            'Agent card OAuth2 scheme lists multiple flows %s; keeping %r.',
+            present,
+            kept,
+        )
+        scheme['flows'] = {kept: flows[kept]}
+
+
 def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
     """Map legacy security requirements and schemas to their 1.0.0 Protobuf equivalents."""
     legacy_security = agent_card_data.pop('security', None)
@@ -121,6 +157,8 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
                 # Map legacy 'in' to modern 'location'
                 if scheme_type == 'apiKey' and 'in' in scheme:
                     scheme['location'] = scheme.pop('in')
+                if scheme_type == 'oauth2':
+                    _keep_single_legacy_oauth_flow(scheme)
 
                 mapped_name = type_mapping[scheme_type]
                 new_scheme_wrapper = {mapped_name: scheme.copy()}
@@ -133,14 +171,15 @@ class A2ACardResolver:
 
     def __init__(
         self,
-        httpx_client: httpx.AsyncClient,
+        httpx_client: AsyncClient,
         base_url: str,
         agent_card_path: str = AGENT_CARD_WELL_KNOWN_PATH,
     ) -> None:
         """Initializes the A2ACardResolver.
 
         Args:
-            httpx_client: An async HTTP client instance (e.g., httpx.AsyncClient).
+            httpx_client: An async HTTP client instance (`httpx.AsyncClient`
+                or `httpx2.AsyncClient`).
             base_url: The base URL of the agent's host.
             agent_card_path: The path to the agent card endpoint, relative to the base URL.
         """
@@ -191,7 +230,16 @@ class A2ACardResolver:
                 **(http_kwargs or {}),
             )
             response.raise_for_status()
-            agent_card_data = response.json()
+            try:
+                agent_card_data = response.json()
+            except (
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+                RecursionError,
+            ) as e:
+                raise AgentCardResolutionError(
+                    f'Failed to parse JSON for agent card from {target_url}: {e}'
+                ) from e
             logger.info(
                 'Successfully fetched agent card data from %s: %s',
                 target_url,
@@ -200,16 +248,12 @@ class A2ACardResolver:
             agent_card = parse_agent_card(agent_card_data)
             if signature_verifier:
                 signature_verifier(agent_card)
-        except httpx.HTTPStatusError as e:
+        except HTTP_STATUS_ERROR as e:
             raise AgentCardResolutionError(
                 f'Failed to fetch agent card from {target_url} (HTTP {e.response.status_code}): {e}',
                 status_code=e.response.status_code,
             ) from e
-        except json.JSONDecodeError as e:
-            raise AgentCardResolutionError(
-                f'Failed to parse JSON for agent card from {target_url}: {e}'
-            ) from e
-        except httpx.RequestError as e:
+        except REQUEST_ERROR as e:
             raise AgentCardResolutionError(
                 f'Network communication error fetching agent card from {target_url}: {e}',
             ) from e

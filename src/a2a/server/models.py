@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 
 if TYPE_CHECKING:
@@ -23,10 +23,12 @@ try:
         Integer,
         LargeBinary,
         String,
+        inspect,
     )
     from sqlalchemy.orm import (
         DeclarativeBase,
         Mapped,
+        class_mapper,
         declared_attr,
         mapped_column,
     )
@@ -39,6 +41,23 @@ except ImportError as e:
         "'pip install a2a-sdk[sqlite]', "
         "or 'pip install a2a-sdk[sql]'"
     ) from e
+
+
+ModelT = TypeVar('ModelT')
+
+
+def as_model(model: Any, model_class: type[ModelT]) -> ModelT:
+    """Returns `model` as a `model_class` instance, copying only the column attributes it set."""
+    if isinstance(model, model_class):
+        return model
+    values = inspect(model).dict
+    return model_class(
+        **{
+            attr.key: values[attr.key]
+            for attr in class_mapper(model_class).column_attrs
+            if attr.key in values
+        }
+    )
 
 
 # Base class for all database models

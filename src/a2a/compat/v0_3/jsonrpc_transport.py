@@ -5,9 +5,7 @@ from collections.abc import AsyncGenerator
 from typing import Any, NoReturn
 from uuid import uuid4
 
-import httpx
-
-from jsonrpc.jsonrpc2 import JSONRPC20Request, JSONRPC20Response
+from jsonrpc.jsonrpc2 import JSONRPC20Request
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
@@ -38,6 +36,7 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
+from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -50,20 +49,36 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
 }
 
 
+def _infer_stream_event_kind(result: dict[str, Any]) -> str | None:
+    """Guesses the `kind` of a stream event from a server that omits it."""
+    if 'taskId' in result and 'final' in result:
+        return 'status-update'
+    if 'taskId' in result and 'artifact' in result:
+        return 'artifact-update'
+    if 'messageId' in result:
+        return 'message'
+    if 'id' in result:
+        return 'task'
+    return None
+
+
 @trace_class(kind=SpanKind.CLIENT)
 class CompatJsonRpcTransport(ClientTransport):
     """A backward compatible JSON-RPC transport for A2A v0.3."""
 
     def __init__(
         self,
-        httpx_client: httpx.AsyncClient,
+        httpx_client: AsyncClient,
         agent_card: AgentCard | None,
         url: str,
+        *,
+        is_shared_httpx: bool = False,
     ):
         """Initializes the CompatJsonRpcTransport."""
         self.url = url
         self.httpx_client = httpx_client
         self.agent_card = agent_card
+        self.is_shared_httpx = is_shared_httpx
 
     async def send_message(
         self,
@@ -86,11 +101,7 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
-
-        result_dict = json_rpc_response.result
+        result_dict = response_data['result']
         if not isinstance(result_dict, dict):
             return SendMessageResponse()
 
@@ -161,12 +172,8 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
-        return conversions.to_core_task(
-            types_v03.Task.model_validate(json_rpc_response.result)
-        )
+        result = response_data['result']
+        return conversions.to_core_task(types_v03.Task.model_validate(result))
 
     async def list_tasks(
         self,
@@ -200,13 +207,9 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
+        result = response_data['result']
 
-        return conversions.to_core_task(
-            types_v03.Task.model_validate(json_rpc_response.result)
-        )
+        return conversions.to_core_task(types_v03.Task.model_validate(result))
 
     async def create_task_push_notification_config(
         self,
@@ -230,14 +233,10 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
+        result = response_data['result']
 
         return conversions.to_core_task_push_notification_config(
-            types_v03.TaskPushNotificationConfig.model_validate(
-                json_rpc_response.result
-            )
+            types_v03.TaskPushNotificationConfig.model_validate(result)
         )
 
     async def get_task_push_notification_config(
@@ -262,14 +261,10 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
+        result = response_data['result']
 
         return conversions.to_core_task_push_notification_config(
-            types_v03.TaskPushNotificationConfig.model_validate(
-                json_rpc_response.result
-            )
+            types_v03.TaskPushNotificationConfig.model_validate(result)
         )
 
     async def list_task_push_notification_configs(
@@ -294,11 +289,7 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
-
-        configs_data = json_rpc_response.result
+        configs_data = response_data['result']
         if not isinstance(configs_data, list):
             return ListTaskPushNotificationConfigsResponse()
 
@@ -332,15 +323,10 @@ class CompatJsonRpcTransport(ClientTransport):
             ),
             _id=str(uuid4()),
         )
-        response_data = await self._send_request(
-            dict(rpc_request.data), context
+        # A v0.3 server answers a successful delete with a null result.
+        await self._send_request(
+            dict(rpc_request.data), context, allow_null_result=True
         )
-        if 'result' not in response_data and 'error' not in response_data:
-            response_data['result'] = None
-
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
 
     async def subscribe(
         self,
@@ -384,19 +370,28 @@ class CompatJsonRpcTransport(ClientTransport):
         response_data = await self._send_request(
             dict(rpc_request.data), context
         )
-        json_rpc_response = JSONRPC20Response(**response_data)
-        if json_rpc_response.error:
-            raise self._create_jsonrpc_error(json_rpc_response.error)
+        result = response_data['result']
 
         card = conversions.to_core_agent_card(
-            types_v03.AgentCard.model_validate(json_rpc_response.result)
+            types_v03.AgentCard.model_validate(result)
         )
         self.agent_card = card
         return card
 
     async def close(self) -> None:
-        """Closes the httpx client."""
-        await self.httpx_client.aclose()
+        """Closes the httpx client unless it is shared."""
+        if self.is_shared_httpx:
+            logger.debug(
+                'Cannot close a shared httpx client; only the provider '
+                'that supplied it via ClientConfig.httpx_client can close it.'
+            )
+            return
+        if self.httpx_client.is_closed:
+            raise A2AClientError('HTTP client is already closed')
+        try:
+            await self.httpx_client.aclose()
+        except Exception as e:
+            raise A2AClientError(f'Failed to close HTTP client: {e}') from e
 
     def _create_jsonrpc_error(self, error_dict: dict[str, Any]) -> Exception:
         """Raises a specific error based on jsonrpc error code."""
@@ -410,8 +405,53 @@ class CompatJsonRpcTransport(ClientTransport):
 
         return A2AClientError(message)
 
-    def _handle_http_error(self, e: httpx.HTTPStatusError) -> NoReturn:
-        """Handles HTTP errors for standard requests."""
+    def _check_jsonrpc_response(
+        self, response_data: Any, *, allow_null_result: bool = False
+    ) -> dict[str, Any]:
+        """Returns a JSON-RPC success response, raising A2A errors otherwise.
+
+        A missing or null ``result`` is accepted only with ``allow_null_result``.
+        """
+        if not isinstance(response_data, dict):
+            raise A2AClientError(
+                'Invalid JSON-RPC response: expected an object, got '
+                f'{type(response_data).__name__}'
+            )
+        error = response_data.get('error')
+        if error:
+            if not isinstance(error, dict):
+                raise A2AClientError(
+                    f'Invalid JSON-RPC response: error is not an object: '
+                    f'{error!r}'
+                )
+            raise self._create_jsonrpc_error(error)
+        if response_data.get('result') is None and not allow_null_result:
+            raise A2AClientError(
+                "Invalid JSON-RPC response: 'result' is missing or null"
+            )
+        return response_data
+
+    def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
+        """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
+        try:
+            body = e.response.json()
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
+            body = None
+        error = (
+            body.get('error')
+            if isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+            else None
+        )
+        if isinstance(error, dict):
+            code = error.get('code')
+            if (
+                isinstance(code, int)
+                and code in _JSON_RPC_ERROR_CODE_TO_A2A_ERROR
+            ):
+                raise self._create_jsonrpc_error(error) from e
         raise A2AClientError(f'HTTP Error: {e.response.status_code}') from e
 
     async def _send_stream_request(
@@ -441,15 +481,9 @@ class CompatJsonRpcTransport(ClientTransport):
             if not isinstance(result_dict, dict):
                 continue
 
-            kind = result_dict.get('kind')
-
-            if not kind:
-                if 'taskId' in result_dict and 'final' in result_dict:
-                    kind = 'status-update'
-                elif 'messageId' in result_dict:
-                    kind = 'message'
-                elif 'id' in result_dict:
-                    kind = 'task'
+            kind = result_dict.get('kind') or _infer_stream_event_kind(
+                result_dict
+            )
 
             result: (
                 types_v03.Task
@@ -480,8 +514,10 @@ class CompatJsonRpcTransport(ClientTransport):
         self,
         json_data: dict[str, Any],
         context: ClientCallContext | None = None,
+        *,
+        allow_null_result: bool = False,
     ) -> dict[str, Any]:
-        """Sends an HTTP request."""
+        """Sends a JSON-RPC request and returns the checked success response."""
         http_kwargs = get_http_args(context)
         http_kwargs.setdefault('headers', {})
         http_kwargs['headers'][VERSION_HEADER.lower()] = PROTOCOL_VERSION_0_3
@@ -493,6 +529,9 @@ class CompatJsonRpcTransport(ClientTransport):
             json=json_data,
             **http_kwargs,
         )
-        return await send_http_request(
+        response_data = await send_http_request(
             self.httpx_client, request, self._handle_http_error
+        )
+        return self._check_jsonrpc_response(
+            response_data, allow_null_result=allow_null_result
         )

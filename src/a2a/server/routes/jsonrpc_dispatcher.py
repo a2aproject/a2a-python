@@ -10,7 +10,7 @@ from google.protobuf.json_format import MessageToDict, ParseDict
 from jsonrpc.jsonrpc2 import JSONRPC20Request, JSONRPC20Response
 
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.events import Event
 from a2a.server.jsonrpc_models import (
     InternalError,
@@ -208,7 +208,7 @@ class JsonRpcDispatcher:
             status_code=200,
         )
 
-    async def handle_requests(self, request: Request) -> Response:  # noqa: PLR0911, PLR0912
+    async def handle_requests(self, request: Request) -> Response:  # noqa: PLR0911, PLR0912, PLR0915
         """Handles incoming POST requests to the main A2A endpoint.
 
         Parses the request body as JSON, validates it against A2A request types,
@@ -230,12 +230,20 @@ class JsonRpcDispatcher:
         body = None
 
         try:
-            body = await request.json()
+            try:
+                body = await request.json()
+            except RecursionError as e:
+                # Deep nesting is a malformed body, not a server fault.
+                return self._generate_error_response(
+                    None, JSONParseError(message=str(e))
+                )
             if isinstance(body, dict):
                 request_id = body.get('id')
-                # Ensure request_id is valid for JSON-RPC response (str/int/None only)
-                if request_id is not None and not isinstance(
-                    request_id, str | int
+                # Ensure request_id is valid for JSON-RPC response (str/int/None only;
+                # exclude bool since bool is a subclass of int in Python)
+                if isinstance(request_id, bool) or (
+                    request_id is not None
+                    and not isinstance(request_id, str | int)
                 ):
                     request_id = None
             logger.debug('Request body: %s', body)
@@ -255,6 +263,13 @@ class JsonRpcDispatcher:
                         request_id,
                         InvalidRequestError(
                             message="Invalid request: 'jsonrpc' must be exactly '2.0'"
+                        ),
+                    )
+                if isinstance(base_request._id, bool):  # noqa: SLF001
+                    return self._generate_error_response(
+                        request_id,
+                        InvalidRequestError(
+                            message='Invalid request: id must be a string, integer, or null'
                         ),
                     )
             except Exception as e:
@@ -308,7 +323,9 @@ class JsonRpcDispatcher:
 
             # 3) Build call context and wrap the request for downstream handling
             call_context = self._context_builder.build(request)
-            call_context.tenant = getattr(specific_request, 'tenant', '')
+            apply_request_tenant(
+                call_context, getattr(specific_request, 'tenant', '')
+            )
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id
 
@@ -331,7 +348,7 @@ class JsonRpcDispatcher:
                 except A2AError as e:
                     handler_result = build_error_response(request_id, e)
             return self._create_response(call_context, handler_result)
-        except json.decoder.JSONDecodeError as e:
+        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
             return self._generate_error_response(
                 None, JSONParseError(message=str(e))
             )

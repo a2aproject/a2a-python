@@ -3,7 +3,7 @@ import unittest
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import pytest
 
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
@@ -18,8 +18,12 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.push_url_validator import validate_push_notification_url
 from google.protobuf.json_format import MessageToDict
+
+
+pytestmark = pytest.mark.httpx2
 
 
 def _create_sample_task(
@@ -46,7 +50,7 @@ def _create_sample_push_config(
 
 class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.mock_httpx_client = AsyncMock(spec=httpx.AsyncClient)
+        self.mock_httpx_client = AsyncMock(spec=httpx_lib.AsyncClient)
         self.mock_config_store = AsyncMock()
         self.sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
@@ -63,7 +67,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         config = _create_sample_push_config(url='http://notify.me/here')
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -89,7 +93,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -114,7 +118,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             _create_sample_push_config(**config_kwargs)
         ]
         self.mock_httpx_client.post.return_value = AsyncMock(
-            spec=httpx.Response, status_code=200
+            spec=httpx_lib.Response, status_code=200
         )
 
         await self.sender.send_notification(task_data.id, task_data)
@@ -206,10 +210,10 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         config = _create_sample_push_config(url='http://notify.me/http_error')
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
 
-        mock_response = MagicMock(spec=httpx.Response)
+        mock_response = MagicMock(spec=httpx_lib.Response)
         mock_response.status_code = 404
         mock_response.text = 'Not Found'
-        http_error = httpx.HTTPStatusError(
+        http_error = httpx_lib.HTTPStatusError(
             'Not Found', request=MagicMock(), response=mock_response
         )
         self.mock_httpx_client.post.side_effect = http_error
@@ -240,7 +244,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             config2,
         ]
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -274,7 +278,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         config = _create_sample_push_config(url='http://notify.me/status')
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -298,7 +302,7 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
         config = _create_sample_push_config(url='http://notify.me/artifact')
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
 
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
 
@@ -313,6 +317,46 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
             headers={},
         )
 
+    @patch('a2a.server.tasks.base_push_notification_sender.logger')
+    async def test_send_notification_config_store_failure_is_swallowed(
+        self, mock_logger: MagicMock
+    ) -> None:
+        """A config store read failure is logged and delivery is skipped
+        instead of propagating into the task lifecycle (issue #1313)."""
+        task_id = 'task_store_error'
+        task_data = _create_sample_task(task_id=task_id)
+        self.mock_config_store.get_info_for_dispatch.side_effect = RuntimeError(
+            'transient DB error'
+        )
+
+        await self.sender.send_notification(task_id, task_data)
+
+        self.mock_config_store.get_info_for_dispatch.assert_awaited_once_with(
+            task_id
+        )
+        self.mock_httpx_client.post.assert_not_called()
+        mock_logger.exception.assert_called_once()
+
+    @patch('a2a.server.tasks.base_push_notification_sender.logger')
+    async def test_push_url_validator_raising_rejects_url(
+        self, mock_logger: MagicMock
+    ) -> None:
+        """A raising push_url_validator is treated as a rejected URL rather
+        than propagating into the task lifecycle (issue #1313)."""
+        sender = BasePushNotificationSender(
+            httpx_client=self.mock_httpx_client,
+            config_store=self.mock_config_store,
+            push_url_validator=AsyncMock(side_effect=RuntimeError('boom')),
+        )
+        task_data = _create_sample_task(task_id='task_validator_error')
+        config = _create_sample_push_config(url='http://notify.me/here')
+        self.mock_config_store.get_info_for_dispatch.return_value = [config]
+
+        await sender.send_notification(task_data.id, task_data)
+
+        self.mock_httpx_client.post.assert_not_called()
+        mock_logger.exception.assert_called_once()
+
 
 def _gai_result(ip: str, port: int = 80):
     return [(2, 1, 6, '', (ip, port))]
@@ -323,7 +367,7 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
     push URLs must not reach non-public destinations."""
 
     def setUp(self) -> None:
-        self.mock_httpx_client = AsyncMock(spec=httpx.AsyncClient)
+        self.mock_httpx_client = AsyncMock(spec=httpx_lib.AsyncClient)
         self.mock_config_store = AsyncMock()
         self.sender = BasePushNotificationSender(
             httpx_client=self.mock_httpx_client,
@@ -335,7 +379,7 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
         task = _create_sample_task()
         config = _create_sample_push_config(url=url)
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
         await self.sender.send_notification(task.id, task)
@@ -359,6 +403,21 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
         with self._patch_gai(return_value=_gai_result('10.0.0.5')):
             await self._dispatch('http://internal-service/endpoint')
         self.mock_httpx_client.post.assert_not_called()
+
+    async def test_shared_address_space_blocked(self) -> None:
+        with self._patch_gai(return_value=_gai_result('100.64.0.1')):
+            await self._dispatch('http://shared.example/hook')
+        self.mock_httpx_client.post.assert_not_called()
+
+    async def test_ipv4_mapped_shared_address_blocked(self) -> None:
+        with self._patch_gai(return_value=_gai_result('::ffff:100.64.0.1')):
+            await self._dispatch('http://shared.example/hook')
+        self.mock_httpx_client.post.assert_not_called()
+
+    async def test_address_below_shared_space_allowed(self) -> None:
+        with self._patch_gai(return_value=_gai_result('100.63.255.255')):
+            await self._dispatch('http://notify.me/here')
+        self.mock_httpx_client.post.assert_awaited_once()
 
     async def test_non_http_scheme_blocked(self) -> None:
         await self._dispatch('ftp://example.com/file')
@@ -386,7 +445,7 @@ class TestPushUrlValidation(unittest.IsolatedAsyncioTestCase):
         task = _create_sample_task()
         config = _create_sample_push_config(url='http://localhost:9000/hook')
         self.mock_config_store.get_info_for_dispatch.return_value = [config]
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx_lib.Response)
         mock_response.status_code = 200
         self.mock_httpx_client.post.return_value = mock_response
         await sender.send_notification(task.id, task)
