@@ -381,7 +381,7 @@ def _log_missing_generation_warning(
         log.warning(
             "Table '%s' has no 'generation' column; task generation tracking "
             'is disabled until the database migration is applied '
-            "(run 'a2a-db upgrade', revision 7c2f4e91b0d3).",
+            "(run 'a2a-db upgrade', revision 4e8b1f6a2c9d).",
             table_names[0],
         )
     else:
@@ -389,6 +389,6 @@ def _log_missing_generation_warning(
         log.warning(
             "Tables %s have no 'generation' column; task generation tracking "
             'is disabled until the database migration is applied '
-            "(run 'a2a-db upgrade', revision 7c2f4e91b0d3).",
+            "(run 'a2a-db upgrade', revision 4e8b1f6a2c9d).",
             tables,
         )

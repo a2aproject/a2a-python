@@ -379,7 +379,7 @@ def test_database_store_and_stream_initialize_across_event_loops(
             rec
             for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and '7c2f4e91b0d3' in rec.getMessage()
+            and '4e8b1f6a2c9d' in rec.getMessage()
         ]
         assert len(migration_warnings) == 3
     finally:

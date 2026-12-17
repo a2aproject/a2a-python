@@ -255,7 +255,7 @@ def _migration_warnings(
     return [
         rec
         for rec in records
-        if rec.levelno == logging.WARNING and '7c2f4e91b0d3' in rec.getMessage()
+        if rec.levelno == logging.WARNING and '4e8b1f6a2c9d' in rec.getMessage()
     ]
 
 
@@ -402,7 +402,7 @@ async def test_database_task_store_without_generation_column(
         msg = warnings[0].getMessage()
         assert "'tasks'" in msg
         assert 'a2a-db upgrade' in msg
-        assert '7c2f4e91b0d3' in msg
+        assert '4e8b1f6a2c9d' in msg
     finally:
         await engine.dispose()
 
@@ -933,7 +933,7 @@ async def test_new_instance_tracks_generations_after_column_added(
         assert old_store.tracks_generations is False
         assert old_stream.tracks_generations is False
 
-        # Apply schema change (equivalent to running migration 7c2f4e91b0d3).
+        # Apply schema change (equivalent to running migration 4e8b1f6a2c9d).
         async with engine.begin() as conn:
             await conn.execute(
                 text('ALTER TABLE tasks ADD COLUMN generation BIGINT')
@@ -1000,7 +1000,7 @@ async def test_new_instance_tracks_generations_after_column_added(
 def test_tracks_generations_after_alembic_upgrade(
     tmp_path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Running the real 7c2f4e91b0d3 Alembic migration enables generation tracking."""
+    """Running the real 4e8b1f6a2c9d Alembic migration enables generation tracking."""
     pytest.importorskip('alembic', reason='Alembic required for migration test')
     import sqlite3
 
@@ -1084,7 +1084,7 @@ def test_tracks_generations_after_alembic_upgrade(
         patch('logging.config.fileConfig'),
         patch(
             'sys.argv',
-            ['a2a-db', '--database-url', async_url, 'upgrade', '7c2f4e91b0d3'],
+            ['a2a-db', '--database-url', async_url, 'upgrade', '4e8b1f6a2c9d'],
         ),
     ):
         run_migrations()
