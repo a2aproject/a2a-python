@@ -580,7 +580,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         outcome = await cast('Awaitable[Outcome]', admission.outcome)
         return cast('Task', outcome.result)
 
-    async def _handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+    async def _handle(  # noqa: PLR0911, PLR0912
+        self, item: WorkItem, claim: TaskClaim
+    ) -> Admission:
         """Runs one work item on the replica that owns its task.
 
         Returns once the item is queued on its `ActiveTask`, so an item
@@ -640,7 +642,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 item, active_task, request_context, guard
             )
         try:
-            saved = await self._save_followup(
+            saved, incomplete = await self._save_followup(
                 item,
                 active_task,
                 request_context,
@@ -651,6 +653,10 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise InternalError(
                 message='Task ownership was lost during execution'
             ) from e
+        if incomplete:
+            if guard.release():
+                await active_task.release_if_idle()
+            return self._partial_save_admission(loop, item, cast('Task', saved))
         # Live input to an existing task; a new task gets an opening turn instead.
         is_input = item.live and (
             not item.streaming or active_task.task_created
@@ -731,6 +737,36 @@ class DefaultRequestHandlerV2(RequestHandler):
             ),
             turn_start=turn_start,
         )
+
+    def _partial_save_admission(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        item: WorkItem,
+        saved: Task,
+    ) -> Admission:
+        """Builds an admission for a follow-up that stopped after a partial save.
+
+        No error is returned and no turn starts: the caller gets the task as
+        reloaded after the partial save.
+        """
+        params = cast('SendMessageRequest', item.request)
+        trimmed = apply_history_length(saved, params.configuration)
+        if item.streaming and not item.forwarded:
+
+            async def _partial_stream() -> AsyncGenerator[TaskEvent, None]:
+                yield trimmed
+
+            return Admission(events=_partial_stream())
+        done_outcome: asyncio.Future[Outcome] = loop.create_future()
+        if item.streaming:
+            # The receiving replica cleans the forwarded events for its store
+            # (`_forwarded_events`) and applies `history_length` itself.
+            done_outcome.set_result(Outcome(result=saved))
+            cancelled_start: asyncio.Future[TaskVersion] = loop.create_future()
+            cancelled_start.cancel()
+            return Admission(outcome=done_outcome, turn_start=cancelled_start)
+        done_outcome.set_result(Outcome(result=trimmed))
+        return Admission(outcome=done_outcome)
 
     async def _admit(
         self,
@@ -1395,14 +1431,22 @@ class DefaultRequestHandlerV2(RequestHandler):
         guard: _UseGuard,
         *,
         is_followup: bool,
-    ) -> Task | None:
+    ) -> tuple[Task | None, bool]:
         """Saves a non-joining follow-up message and its push config.
 
-        Returns a copy of the task as saved with the follow-up message, or None
-        when no message was saved here. Releases `guard` on failure.
+        Returns `(saved, incomplete)`: a copy of the task after saving a
+        follow-up (or `None` when nothing was saved here), and whether that
+        save stopped after a partial save without completing all steps.
+        Releases `guard` on failure.
         """
         params = cast('SendMessageRequest', item.request)
         saved: Task | None = None
+        incomplete = False
+
+        def _mark_incomplete() -> None:
+            nonlocal incomplete
+            incomplete = True
+
         try:
             if is_followup and not item.live:
                 # Save a non-live follow-up before its turn starts so the
@@ -1421,10 +1465,11 @@ class DefaultRequestHandlerV2(RequestHandler):
                         else None,
                         item.call_context,
                         artifact_updates=params.artifact_updates,
+                        on_incomplete=_mark_incomplete,
                     )
                 )
 
-            if not item.live:
+            if not item.live and not incomplete:
                 # Saved after append so a rejected follow-up leaves push
                 # configs untouched. The two stores are not atomic: if
                 # saving the push config fails, the follow-up is already
@@ -1438,7 +1483,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 await active_task.release_if_idle()
             raise
 
-        return saved
+        return saved, incomplete
 
     async def _save_push_config(
         self,

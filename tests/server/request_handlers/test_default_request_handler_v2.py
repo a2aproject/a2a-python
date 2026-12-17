@@ -7014,6 +7014,752 @@ async def test_new_task_initial_task_colliding_artifact_id_through_handler(
         await handler.aclose()
 
 
+class _ConflictInjectingVersionedStore:
+    """Versioned store wrapper that fails chosen save() calls deterministically."""
+
+    def __init__(self) -> None:
+        from a2a.server.cluster import VersionedTaskStore
+
+        class _Store(VersionedTaskStore):
+            def __init__(self) -> None:
+                self._inner = InMemoryTaskStore()
+                self._versions: dict[str, int] = {}
+                self.calls = 0
+                self.fail_on_calls: set[int] = set()
+                self.always_fail_artifacts: set[str] = set()
+                self.on_fail: dict[int, Callable[[], object]] = {}
+
+            async def save(
+                self,
+                task: Task,
+                *,
+                event,
+                prev,
+                prev_version: TaskVersion,
+                context: ServerCallContext,
+            ) -> TaskVersion:
+                from a2a.server.cluster import ConcurrentTaskModificationError
+
+                self.calls += 1
+                idx = self.calls
+                if idx in self.fail_on_calls or (
+                    isinstance(event, TaskArtifactUpdateEvent)
+                    and event.artifact.artifact_id in self.always_fail_artifacts
+                ):
+                    cb = self.on_fail.pop(idx, None)
+                    if cb is not None:
+                        result = cb()
+                        if asyncio.iscoroutine(result):
+                            await result
+                    raise ConcurrentTaskModificationError(task.id)
+                cur = self._versions.get(task.id, 0)
+                if (
+                    not prev_version.is_missing
+                    and TaskVersion(cur) != prev_version
+                ):
+                    raise ConcurrentTaskModificationError(task.id)
+                new_ver = cur + 1
+                copy = Task()
+                copy.CopyFrom(task)
+                await self._inner.save(copy, context)
+                self._versions[task.id] = new_ver
+                return TaskVersion(new_ver)
+
+            async def get(self, task_id: str, context: ServerCallContext):
+                from a2a.server.cluster import StoredTask
+
+                task = await self._inner.get(task_id, context)
+                if task is None:
+                    return None
+                copy = Task()
+                copy.CopyFrom(task)
+                return StoredTask(
+                    copy, TaskVersion(self._versions.get(task_id, 0))
+                )
+
+            async def list(self, params, context):
+                return await self._inner.list(params, context)
+
+            async def delete(
+                self, task_id: str, context: ServerCallContext
+            ) -> None:
+                await self._inner.delete(task_id, context)
+                self._versions.pop(task_id, None)
+
+        self.store = _Store()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_existing_task_artifact_conflict_resumes_without_replay(
+    streaming: bool,
+) -> None:
+    """Conflicts on client artifact saves resume from the failed step without replaying earlier steps."""
+    store = _ConflictInjectingVersionedStore().store
+    turns: list[tuple[str | None, list[str]]] = []
+
+    class _Agent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if context.current_task is None:
+                assert context.message is not None
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                updater = TaskUpdater(event_queue, task.id, task.context_id)
+                await updater.add_artifact(
+                    [Part(text='init')], artifact_id='a1'
+                )
+                await updater.requires_input()
+                return
+            turns.append(
+                (
+                    context.message.message_id if context.message else None,
+                    [u.artifact.artifact_id for u in context.artifact_updates],
+                )
+            )
+            await TaskUpdater(
+                event_queue, str(context.task_id), str(context.context_id)
+            ).complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    push_config_store = InMemoryPushNotificationConfigStore()
+    set_info_calls = 0
+    real_set_info = push_config_store.set_info
+
+    async def _counting_set_info(*args, **kwargs):
+        nonlocal set_info_calls
+        set_info_calls += 1
+        return await real_set_info(*args, **kwargs)
+
+    push_config_store.set_info = _counting_set_info  # type: ignore[method-assign]
+    card = _user_artifacts_agent_card()
+    card.capabilities.push_notifications = True
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(),
+        task_store=store,
+        agent_card=card,
+        push_config_store=push_config_store,
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+        # Calls so far: 1=Task, 2=a1(agent), 3=INPUT_REQUIRED (gen=3).
+        assert store.calls == 3
+
+        # Subscribe to verify each saved step is announced exactly once.
+        sub_events: list[object] = []
+        sub_ready = asyncio.Event()
+
+        async def _sub() -> None:
+            async for ev in handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=t1.id), context
+            ):
+                sub_events.append(ev)
+                if len(sub_events) == 1:
+                    sub_ready.set()
+
+        sub_task = asyncio.create_task(_sub())
+        await asyncio.wait_for(sub_ready.wait(), timeout=5)
+
+        # Follow-up: m2 (call 4 succeeds), a1 append (call 5 conflicts once,
+        # call 6 succeeds), a2 create (call 7 conflicts once, call 8 succeeds),
+        # with ifGenerationMatch=3 checked only before the first write.
+        store.fail_on_calls = {5, 7}
+        req = SendMessageRequest(
+            message=Message(
+                message_id='m2',
+                role=Role.ROLE_USER,
+                task_id=t1.id,
+                context_id=t1.context_id,
+                parts=[Part(text='go')],
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    append=True,
+                    artifact=Artifact(
+                        artifact_id='a1', parts=[Part(text='chunk')]
+                    ),
+                ),
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='a2', parts=[Part(text='second')]
+                    ),
+                ),
+            ],
+            configuration=SendMessageConfiguration(
+                if_generation_match=t1.generation,
+                task_push_notification_config=TaskPushNotificationConfig(
+                    url='https://example.com/hook'
+                ),
+            ),
+        )
+        if streaming:
+            stream_events = [
+                ev async for ev in handler.on_message_send_stream(req, context)
+            ]
+            assert any(
+                isinstance(ev, TaskStatusUpdateEvent)
+                and ev.status.state == TaskState.TASK_STATE_COMPLETED
+                for ev in stream_events
+            )
+        else:
+            res = await handler.on_message_send(req, context)
+            assert isinstance(res, Task)
+            assert res.status.state == TaskState.TASK_STATE_COMPLETED
+
+        await asyncio.wait_for(sub_task, timeout=5)
+
+        stored = await store.get(t1.id, context)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1', 'm2']
+        by_id = {a.artifact_id: a for a in stored.task.artifacts}
+        assert [p.text for p in by_id['a1'].parts] == ['init', 'chunk']
+        assert [p.text for p in by_id['a2'].parts] == ['second']
+        assert turns == [('m2', ['a1', 'a2'])]
+        assert set_info_calls == 1
+        deltas = sub_events[1:]
+        assert [
+            (type(e).__name__, e.generation)  # type: ignore[union-attr]
+            for e in deltas
+        ] == [
+            ('TaskMessageUpdateEvent', 4),
+            ('TaskArtifactUpdateEvent', 5),
+            ('TaskArtifactUpdateEvent', 6),
+            ('TaskStatusUpdateEvent', 7),
+        ]
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_existing_task_partial_save_when_task_becomes_terminal(
+    streaming: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If the task turns terminal after a part was saved, stop without error and log INFO."""
+    store = _ConflictInjectingVersionedStore().store
+    turns: list[str] = []
+
+    class _Agent(_InterruptingAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if context.current_task is not None:
+                turns.append('followup')
+            await super().execute(context, event_queue)
+
+    push_config_store = InMemoryPushNotificationConfigStore()
+    card = _user_artifacts_agent_card()
+    card.capabilities.push_notifications = True
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(),
+        task_store=store,
+        agent_card=card,
+        push_config_store=push_config_store,
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+
+        async def _cancel_in_store() -> None:
+            stored = await store.get(t1.id, context)
+            assert stored is not None
+            canceled = Task()
+            canceled.CopyFrom(stored.task)
+            canceled.status.state = TaskState.TASK_STATE_CANCELED
+            canceled.generation += 1
+            await store.save(
+                canceled,
+                event=None,
+                prev=stored.task,
+                prev_version=stored.version,
+                context=context,
+            )
+
+        # Next call (m2) succeeds, then u1 conflicts because another writer
+        # transitioned the task to CANCELED.
+        u1_call = store.calls + 2
+        store.fail_on_calls = {u1_call}
+        store.on_fail = {u1_call: _cancel_in_store}
+
+        req = SendMessageRequest(
+            message=Message(
+                message_id='m2',
+                role=Role.ROLE_USER,
+                task_id=t1.id,
+                context_id=t1.context_id,
+                parts=[Part(text='late')],
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u1', parts=[Part(text='dropped')]
+                    ),
+                )
+            ],
+            configuration=SendMessageConfiguration(
+                task_push_notification_config=TaskPushNotificationConfig(
+                    url='https://example.com/hook'
+                )
+            ),
+        )
+        with caplog.at_level(
+            logging.INFO, logger='a2a.server.agent_execution.active_task'
+        ):
+            if streaming:
+                events = [
+                    ev
+                    async for ev in handler.on_message_send_stream(req, context)
+                ]
+                assert len(events) == 1
+                result = events[0]
+            else:
+                result = await handler.on_message_send(req, context)
+
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_CANCELED
+        assert [m.message_id for m in result.history] == ['m1', 'm2']
+        assert list(result.artifacts) == []
+        assert turns == []
+        assert await push_config_store.get_info(t1.id, context) == []
+        info_lines = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.INFO and 'mid-request' in rec.getMessage()
+        ]
+        assert len(info_lines) == 1
+        assert 'saved_artifacts=0/1' in info_lines[0]
+        assert 'dropped_artifacts=1' in info_lines[0]
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_task_partial_save_exhausted_conflicts_stops_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Exhausting retries after a partial save stops without error and logs WARNING."""
+    store = _ConflictInjectingVersionedStore().store
+    turns: list[str] = []
+
+    class _Agent(_InterruptingAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if context.current_task is not None:
+                turns.append('followup')
+            await super().execute(context, event_queue)
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+
+        # u1 succeeds, u2 always conflicts -> gives up after 3 attempts on u2.
+        store.always_fail_artifacts = {'u2'}
+        req = SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u1', parts=[Part(text='kept')]
+                    ),
+                ),
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u2', parts=[Part(text='lost')]
+                    ),
+                ),
+            ]
+        )
+        with caplog.at_level(
+            logging.WARNING, logger='a2a.server.agent_execution.active_task'
+        ):
+            result = await handler.on_message_send(req, context)
+
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert [a.artifact_id for a in result.artifacts] == ['u1']
+        assert turns == []
+        warn_lines = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING
+            and 'mid-request' in rec.getMessage()
+        ]
+        assert len(warn_lines) == 1
+        assert 'saved_artifacts=1/2' in warn_lines[0]
+        assert 'dropped_artifacts=1' in warn_lines[0]
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_task_artifacts_only_exhausted_conflicts_before_save_raises_internal_error() -> (
+    None
+):
+    """Exhausting retries when nothing was saved raises InternalError and leaves task unchanged."""
+    store = _ConflictInjectingVersionedStore().store
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+
+        store.always_fail_artifacts = {'u1'}
+        req = SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u1', parts=[Part(text='nope')]
+                    ),
+                )
+            ]
+        )
+        with pytest.raises(InternalError):
+            await handler.on_message_send(req, context)
+        stored = await store.get(t1.id, context)
+        assert stored is not None
+        assert list(stored.task.artifacts) == []
+        assert stored.task.generation == t1.generation
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['generation_mismatch', 'terminal'])
+async def test_existing_task_first_write_conflict_rejects_without_mutation(
+    reason: str,
+) -> None:
+    """A conflict before any step saves re-checks preconditions and rejects unchanged."""
+    store = _ConflictInjectingVersionedStore().store
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+
+        async def _concurrent_write() -> None:
+            stored = await store.get(t1.id, context)
+            assert stored is not None
+            updated = Task()
+            updated.CopyFrom(stored.task)
+            updated.generation += 1
+            if reason == 'terminal':
+                updated.status.state = TaskState.TASK_STATE_CANCELED
+            await store.save(
+                updated,
+                event=None,
+                prev=stored.task,
+                prev_version=stored.version,
+                context=context,
+            )
+
+        first_write_call = store.calls + 1
+        store.fail_on_calls = {first_write_call}
+        store.on_fail = {first_write_call: _concurrent_write}
+        req = SendMessageRequest(
+            message=Message(
+                message_id='m2',
+                role=Role.ROLE_USER,
+                task_id=t1.id,
+                context_id=t1.context_id,
+                parts=[Part(text='go')],
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u1', parts=[Part(text='nope')]
+                    ),
+                )
+            ],
+            configuration=SendMessageConfiguration(
+                if_generation_match=t1.generation
+            ),
+        )
+        expected = (
+            TaskGenerationMismatchError
+            if reason == 'generation_mismatch'
+            else UnsupportedOperationError
+        )
+        with pytest.raises(expected):
+            await handler.on_message_send(req, context)
+        stored = await store.get(t1.id, context)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1']
+        assert list(stored.task.artifacts) == []
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_task_forwarded_streaming_partial_save_returns_task() -> (
+    None
+):
+    """A forwarded streaming follow-up that stops after a partial save returns the Task."""
+    from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.work_queue import TaskWorker, WorkQueue
+
+    store = _ConflictInjectingVersionedStore().store
+    turns: list[str] = []
+
+    class _Agent(_InterruptingAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if context.current_task is not None:
+                turns.append('followup')
+            await super().execute(context, event_queue)
+
+    class _LogStream(TaskEventStream):
+        def __init__(self) -> None:
+            self._events: dict[str, list[VersionedEvent]] = {}
+            self._conds: dict[str, asyncio.Condition] = {}
+
+        def _cond(self, task_id: str) -> asyncio.Condition:
+            return self._conds.setdefault(task_id, asyncio.Condition())
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            *,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            del context
+            cond = self._cond(task_id)
+            async with cond:
+                self._events.setdefault(task_id, []).append(event)
+                cond.notify_all()
+
+        async def subscribe(
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ):
+            del context
+            cond = self._cond(task_id)
+            idx = 0
+            while True:
+                async with cond:
+                    while idx >= len(self._events.get(task_id, ())):
+                        await cond.wait()
+                    batch = list(self._events[task_id][idx:])
+                    idx += len(batch)
+                for versioned in batch:
+                    if versioned.version.is_after(after):
+                        yield versioned
+
+        async def destroy(self, task_id: str) -> None:
+            self._events.pop(task_id, None)
+
+    class _OwnerQueue(WorkQueue):
+        def __init__(self) -> None:
+            self.worker: TaskWorker | None = None
+
+        def register(self, worker: TaskWorker) -> None:
+            self.worker = worker
+
+        async def submit(self, item: WorkItem) -> Admission:
+            assert self.worker is not None
+            return await self.worker.handle(item, LOCAL_CLAIM)
+
+    class _ForwardingQueue(WorkQueue):
+        def __init__(self, target: _OwnerQueue) -> None:
+            self._target = target
+            self._worker: TaskWorker | None = None
+
+        def register(self, worker: TaskWorker) -> None:
+            self._worker = worker
+
+        async def submit(self, item: WorkItem) -> Admission:
+            assert isinstance(item.request, SendMessageRequest)
+            copy = SendMessageRequest()
+            copy.ParseFromString(item.request.SerializeToString())
+            forwarded = WorkItem(
+                task_id=item.task_id,
+                request=copy,
+                call_context=item.call_context,
+                streaming=item.streaming,
+                forwarded=True,
+            )
+            assert self._target.worker is not None
+            return await self._target.worker.handle(forwarded, LOCAL_CLAIM)
+
+    event_stream = _LogStream()
+    owner_queue = _OwnerQueue()
+    forwarding_queue = _ForwardingQueue(owner_queue)
+    push_store = InMemoryPushNotificationConfigStore()
+    card = _user_artifacts_agent_card()
+    card.capabilities.push_notifications = True
+    owner = DefaultRequestHandlerV2(
+        agent_executor=_Agent(),
+        task_store=store,
+        agent_card=card,
+        event_stream=event_stream,
+        work_queue=owner_queue,
+        push_config_store=push_store,
+    )
+    receiver = DefaultRequestHandlerV2(
+        agent_executor=_Agent(),
+        task_store=store,
+        agent_card=card,
+        event_stream=event_stream,
+        work_queue=forwarding_queue,
+        push_config_store=push_store,
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await owner.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='start')],
+                )
+            ),
+            context,
+        )
+        assert isinstance(t1, Task)
+
+        async def _cancel_in_store() -> None:
+            stored = await store.get(t1.id, context)
+            assert stored is not None
+            canceled = Task()
+            canceled.CopyFrom(stored.task)
+            canceled.status.state = TaskState.TASK_STATE_CANCELED
+            canceled.generation += 1
+            await store.save(
+                canceled,
+                event=None,
+                prev=stored.task,
+                prev_version=stored.version,
+                context=context,
+            )
+
+        u1_call = store.calls + 2
+        store.fail_on_calls = {u1_call}
+        store.on_fail = {u1_call: _cancel_in_store}
+
+        req = SendMessageRequest(
+            message=Message(
+                message_id='m2',
+                role=Role.ROLE_USER,
+                task_id=t1.id,
+                context_id=t1.context_id,
+                parts=[Part(text='late')],
+            ),
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=t1.id,
+                    context_id=t1.context_id,
+                    artifact=Artifact(
+                        artifact_id='u1', parts=[Part(text='dropped')]
+                    ),
+                )
+            ],
+            configuration=SendMessageConfiguration(
+                task_push_notification_config=TaskPushNotificationConfig(
+                    url='https://example.com/hook'
+                )
+            ),
+        )
+        events = [
+            ev async for ev in receiver.on_message_send_stream(req, context)
+        ]
+        assert len(events) == 1
+        assert isinstance(events[0], Task)
+        assert events[0].status.state == TaskState.TASK_STATE_CANCELED
+        assert [m.message_id for m in events[0].history] == ['m1', 'm2']
+        assert list(events[0].artifacts) == []
+        assert turns == []
+        assert await push_store.get_info(t1.id, context) == []
+    finally:
+        await receiver.aclose()
+        await owner.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('case', 'expected_match'),
