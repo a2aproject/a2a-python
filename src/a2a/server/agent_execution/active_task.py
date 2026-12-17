@@ -1966,6 +1966,15 @@ class ActiveTask:
         self._request_queue.shutdown(immediate=True)
         if self._producer_task is not None:
             self._producer_task.cancel()
+            if (
+                not self._producer_started
+                and not self._event_queue_agent.is_closed()
+            ):
+                self._track_cleanup(
+                    asyncio.create_task(
+                        self._event_queue_agent.close(immediate=True)
+                    )
+                )
 
     async def _release_claim(self) -> None:
         if not self._claim_released:
