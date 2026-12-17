@@ -360,22 +360,14 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_id,
             context,
             reason=reason,
-            push_sender=self._push_sender,
-            event_stream=self._event_stream,
         )
         if failed is not None:
-            self._change_notifier.notify(task_id)
-            if self._plugins.has_task_hooks:
-                await self._plugins.on_task_event(
-                    TaskEventInfo(
-                        task_id=task_id,
-                        from_state=failed.previous_state,
-                        to_state=TaskState.TASK_STATE_FAILED,
-                        event=failed.event,
-                        task=failed.task,
-                        context=context,
-                    )
-                )
+            await self._publish_remote_write(
+                StoredTask(failed.task, failed.version),
+                failed.previous_state,
+                failed.event,
+                context,
+            )
 
     @server_plugin_hooks('get_task')
     @validate_request_params

@@ -1,12 +1,23 @@
 import asyncio
 
+from collections.abc import AsyncGenerator
+
 import pytest
 
+from a2a.plugins.base import TaskObserverPlugin
+from a2a.plugins.manager import SequentialPluginManager
+from a2a.plugins.types import TaskEventInfo
+from a2a.server.agent_execution.agent_executor import AgentExecutor
+from a2a.server.agent_execution.context import RequestContext
 from a2a.server.cluster import InMemoryWorkQueue
 from a2a.server.cluster.call_context_codec import (
     DefaultCallContextCodec,
     ForwardedUser,
 )
+from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
+from a2a.server.cluster.recovery import fail_task
+from a2a.server.cluster.task_store import LegacyTaskStoreAdapter
+from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import (
     LOCAL_CLAIM,
     Admission,
@@ -15,11 +26,17 @@ from a2a.server.cluster.work_queue import (
     WorkItem,
 )
 from a2a.server.context import ServerCallContext
+from a2a.server.events.event_queue import EventQueue
 from a2a.server.request_handlers.default_request_handler_v2 import (
     DefaultRequestHandlerV2,
 )
 from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks.push_notification_sender import (
+    PushNotificationEvent,
+    PushNotificationSender,
+)
 from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
     AgentCard,
     CancelTaskRequest,
     Message,
@@ -28,6 +45,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     Task,
     TaskState,
+    TaskStatus,
 )
 
 from .conftest import SampleUser
@@ -589,3 +607,269 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
 
     decoded_null = codec.decode({**legacy_row, 'protocol_version': None})
     assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
+
+
+class _NoopRecoveryExecutor(AgentExecutor):
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+class _RecordingRecoveryPlugin(TaskObserverPlugin):
+    name = 'rec'
+
+    def __init__(
+        self,
+        *,
+        order: list[str] | None = None,
+        changed: asyncio.Event | None = None,
+    ) -> None:
+        self.events: list[TaskEventInfo] = []
+        self.notifier_set_on_entry: list[bool] = []
+        self._order = order
+        self._changed = changed
+
+    async def on_task_event(self, info: TaskEventInfo) -> None:
+        if self._changed is not None:
+            self.notifier_set_on_entry.append(self._changed.is_set())
+        if self._order is not None:
+            self._order.append('plugin')
+        self.events.append(info)
+
+
+class _EmptySubscribeStream(TaskEventStream):
+    def subscribe(
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        del task_id, after, context
+
+        async def _gen() -> AsyncGenerator[VersionedEvent, None]:
+            if False:
+                yield  # pragma: no cover
+
+        return _gen()
+
+    async def destroy(self, task_id: str) -> None:
+        del task_id
+
+
+class _FailingPublishStream(_EmptySubscribeStream):
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        del task_id, event, context
+        raise RuntimeError('event_stream.publish failed')
+
+
+class _RecordingPublishStream(_EmptySubscribeStream):
+    def __init__(self, order: list[str] | None = None) -> None:
+        self.published: list[tuple[str, VersionedEvent]] = []
+        self._order = order
+
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        del context
+        if self._order is not None:
+            self._order.append('publish')
+        self.published.append((task_id, event))
+
+
+class _FailingPushSender(PushNotificationSender):
+    async def send_notification(
+        self, task_id: str, event: PushNotificationEvent
+    ) -> None:
+        del task_id, event
+        raise RuntimeError('push webhook failed')
+
+
+class _HangingPushSender(PushNotificationSender):
+    def __init__(self, entered: asyncio.Event) -> None:
+        self._entered = entered
+
+    async def send_notification(
+        self, task_id: str, event: PushNotificationEvent
+    ) -> None:
+        del task_id, event
+        self._entered.set()
+        await asyncio.Future()
+
+
+class _RecordingPushSender(PushNotificationSender):
+    def __init__(self, order: list[str] | None = None) -> None:
+        self.sent: list[tuple[str, PushNotificationEvent]] = []
+        self._order = order
+
+    async def send_notification(
+        self, task_id: str, event: PushNotificationEvent
+    ) -> None:
+        if self._order is not None:
+            self._order.append('push')
+        self.sent.append((task_id, event))
+
+
+async def _seed_working_task(task_id: str) -> InMemoryTaskStore:
+    store = InMemoryTaskStore()
+    task = Task(
+        id=task_id,
+        context_id='ctx-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    await store.save(task, ServerCallContext())
+    return store
+
+
+@pytest.mark.asyncio
+async def test_recovery_push_exception_does_not_skip_notifier_or_plugins() -> (
+    None
+):
+    """A raising push sender does not skip change_notifier or task plugins."""
+    store = await _seed_working_task('t-push-err')
+    plugin = _RecordingRecoveryPlugin()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_NoopRecoveryExecutor(),
+        task_store=store,
+        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
+        push_sender=_FailingPushSender(),
+        plugins=SequentialPluginManager(plugin),
+    )
+    try:
+        with handler._change_notifier.watch('t-push-err') as changed:  # noqa: SLF001
+            await handler._recover('t-push-err', ServerCallContext(), 'dead')  # noqa: SLF001
+            assert changed.is_set()
+            assert len(plugin.events) == 1
+            assert plugin.events[0].to_state == TaskState.TASK_STATE_FAILED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_publish_exception_does_not_skip_notifier_or_plugins() -> (
+    None
+):
+    """When event_stream.publish raises, recovery still notifies local waiters and plugins."""
+    store = await _seed_working_task('t-pub-err')
+    plugin = _RecordingRecoveryPlugin()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_NoopRecoveryExecutor(),
+        task_store=store,
+        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
+        event_stream=_FailingPublishStream(),
+        plugins=SequentialPluginManager(plugin),
+    )
+    try:
+        with handler._change_notifier.watch('t-pub-err') as changed:  # noqa: SLF001
+            with pytest.raises(
+                RuntimeError, match='event_stream.publish failed'
+            ):
+                await handler._recover('t-pub-err', ServerCallContext(), 'dead')  # noqa: SLF001
+            stored = await store.get('t-pub-err', ServerCallContext())
+            assert stored is not None
+            assert stored.status.state == TaskState.TASK_STATE_FAILED
+            # A retry sees terminal FAILED and returns without re-notifying.
+            await handler._recover('t-pub-err', ServerCallContext(), 'dead')  # noqa: SLF001
+            assert changed.is_set()
+            assert len(plugin.events) == 1
+            assert plugin.events[0].to_state == TaskState.TASK_STATE_FAILED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_stalled_push_cancel_does_not_skip_notifier_or_plugins() -> (
+    None
+):
+    """When recovery is cancelled during a stalled push, waiters and plugins were already notified."""
+    store = await _seed_working_task('t-push-hang')
+    plugin = _RecordingRecoveryPlugin()
+    push_entered = asyncio.Event()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_NoopRecoveryExecutor(),
+        task_store=store,
+        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
+        push_sender=_HangingPushSender(push_entered),
+        plugins=SequentialPluginManager(plugin),
+    )
+    try:
+        with handler._change_notifier.watch('t-push-hang') as changed:  # noqa: SLF001
+            recover_task = asyncio.create_task(
+                handler._recover('t-push-hang', ServerCallContext(), 'dead')  # noqa: SLF001
+            )
+            await asyncio.wait_for(push_entered.wait(), timeout=5.0)
+            recover_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await recover_task
+            stored = await store.get('t-push-hang', ServerCallContext())
+            assert stored is not None
+            assert stored.status.state == TaskState.TASK_STATE_FAILED
+            assert changed.is_set()
+            assert len(plugin.events) == 1
+            assert plugin.events[0].to_state == TaskState.TASK_STATE_FAILED
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_notifies_waiters_and_plugins_before_stream_and_push() -> (
+    None
+):
+    """Recovery notifies in order (waiters, plugins, event stream, push) and fail_task keeps optional sinks."""
+    order: list[str] = []
+    store = await _seed_working_task('t-order')
+    stream = _RecordingPublishStream(order)
+    push = _RecordingPushSender(order)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_NoopRecoveryExecutor(),
+        task_store=store,
+        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
+        event_stream=stream,
+        push_sender=push,
+    )
+    try:
+        with handler._change_notifier.watch('t-order') as changed:  # noqa: SLF001
+            plugin = _RecordingRecoveryPlugin(order=order, changed=changed)
+            handler._plugins = SequentialPluginManager(plugin)  # noqa: SLF001
+            await handler._recover('t-order', ServerCallContext(), 'dead')  # noqa: SLF001
+            assert order == ['plugin', 'publish', 'push']
+            assert plugin.notifier_set_on_entry == [True]
+            assert len(stream.published) == 1
+            assert stream.published[0][0] == 't-order'
+            assert len(push.sent) == 1
+    finally:
+        await handler.aclose()
+
+    # Direct fail_task callers still get FailedTask.version and optional sinks.
+    direct_raw = await _seed_working_task('t-direct')
+    direct_store = LegacyTaskStoreAdapter(direct_raw)
+    direct_stream = _RecordingPublishStream()
+    direct_push = _RecordingPushSender()
+    failed = await fail_task(
+        direct_store,
+        't-direct',
+        ServerCallContext(),
+        event_stream=direct_stream,
+        push_sender=direct_push,
+    )
+    assert failed is not None
+    stored_direct = await direct_store.get('t-direct', ServerCallContext())
+    assert stored_direct is not None
+    assert failed.version == stored_direct.version
+    assert len(direct_stream.published) == 1
+    assert direct_stream.published[0][1].version == failed.version
+    assert len(direct_push.sent) == 1
