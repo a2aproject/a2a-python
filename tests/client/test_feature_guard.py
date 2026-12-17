@@ -19,6 +19,7 @@ from a2a.utils._request_features import (
     IF_GENERATION_MATCH,
     LAST_SEEN_GENERATION,
     PUSH_PROTOCOL_VERSION,
+    REQUEST_RULES,
     SEND_LIVE_MESSAGE,
     SEND_PUSH_PROTOCOL_VERSION,
 )
@@ -224,3 +225,26 @@ def test_feature_guard_reports_first_failing_rule() -> None:
 
     with pytest.raises(A2AClientError, match='first requires A2A 1.1'):
         guard.check('send_message', SendMessageRequest())
+
+
+def test_send_live_message_default_rules_include_send_and_subscribe_rules() -> (
+    None
+):
+    """Verify send_live_message checks SendLiveMessage first, then send and subscribe rules."""
+    assert REQUEST_RULES['send_live_message'] == (
+        SEND_LIVE_MESSAGE,
+        *REQUEST_RULES['send_message'],
+        *REQUEST_RULES['subscribe'],
+    )
+    with pytest.raises(
+        A2AClientError, match='SendLiveMessage requires A2A 1.1'
+    ):
+        ClientFeatureGuard('1.0').check(
+            'send_live_message', _with_if_generation_match()
+        )
+    with pytest.raises(
+        A2AClientError, match='SendLiveMessage requires A2A 1.1'
+    ):
+        ClientFeatureGuard('1.0').check(
+            'send_live_message', _with_last_seen_generation()
+        )

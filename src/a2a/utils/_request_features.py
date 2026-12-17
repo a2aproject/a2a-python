@@ -84,7 +84,11 @@ _SEND_MESSAGE_RULES = (
 REQUEST_RULES: Mapping[str, Sequence[FeatureRule]] = {
     'send_message': _SEND_MESSAGE_RULES,
     'send_message_streaming': _SEND_MESSAGE_RULES,
-    'send_live_message': (SEND_LIVE_MESSAGE,),
+    'send_live_message': (
+        SEND_LIVE_MESSAGE,
+        *_SEND_MESSAGE_RULES,
+        LAST_SEEN_GENERATION,
+    ),
     'get_task': (CURRENT_GENERATION,),
     'subscribe': (LAST_SEEN_GENERATION,),
     'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),

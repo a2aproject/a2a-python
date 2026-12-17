@@ -466,6 +466,7 @@ class BaseClient(Client):
         `push_notification_config` applies only to the opening request, and
         `polling` does not apply to live streams.
         """
+        self._feature_guard.check(_LIVE, request)
         self._check_user_artifacts(request)
         live = StreamRequest()
         live.request.CopyFrom(request)
