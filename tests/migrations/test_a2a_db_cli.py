@@ -146,6 +146,7 @@ def test_cli_owner_with_downgrade_error(
 
 _NEW_TABLE_OPTIONS = {
     'task_events_table': ('--task-events-table', 'my_events'),
+    'task_versions_table': ('--task-versions-table', 'my_versions'),
     'replicas_table': ('--replicas-table', 'my_replicas'),
     'task_claims_table': ('--task-claims-table', 'my_claims'),
     'work_items_table': ('--work-items-table', 'my_items'),

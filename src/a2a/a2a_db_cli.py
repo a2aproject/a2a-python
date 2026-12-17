@@ -54,6 +54,11 @@ def _add_shared_args(
         help='Custom task events table to update. If not set, the default is "task_events".',
     )
     parser.add_argument(
+        '--task-versions-table',
+        dest=f'{prefix}task_versions_table',
+        help='Custom task versions table to use. If not set, the default is "task_versions".',
+    )
+    parser.add_argument(
         '--replicas-table',
         dest=f'{prefix}replicas_table',
         help='Custom DatabaseWorkQueue replicas table to update. If not set, the default is "a2a_replicas".',
@@ -156,6 +161,7 @@ def run_migrations() -> None:
         option: getattr(args, option) or getattr(args, f'sub_{option}', None)
         for option in (
             'task_events_table',
+            'task_versions_table',
             'replicas_table',
             'task_claims_table',
             'work_items_table',
