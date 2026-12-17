@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 
 from dataclasses import dataclass
@@ -35,8 +34,6 @@ if TYPE_CHECKING:
         PushNotificationSender,
     )
 
-
-logger = logging.getLogger(__name__)
 
 ABANDONED_TASK_REASON = 'The replica running this task stopped responding.'
 SHUTDOWN_REASON = 'The server shut down while the task was running.'
