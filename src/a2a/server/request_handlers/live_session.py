@@ -369,7 +369,7 @@ class LiveStreamHandler:
         self._task_id = params.id
         if (
             params.HasField('last_seen_generation')
-            and await self._handler.task_streams.can_resume_from_generation()
+            and self._handler.task_streams.tracks_generations
             and 0 < params.last_seen_generation <= task.generation
         ):
             # Resume after last_seen_generation with no initial snapshot.

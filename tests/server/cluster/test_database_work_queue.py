@@ -2074,7 +2074,6 @@ async def test_forwarded_streaming_direct_message_and_silent_agent(
                     msg_task_id,
                     TaskVersion.MISSING,
                     admission,
-                    req,
                     _ctx(),
                 )
             ]
@@ -2115,7 +2114,6 @@ async def test_forwarded_streaming_direct_message_and_silent_agent(
                     silent_task_id,
                     TaskVersion.MISSING,
                     admission2,
-                    req2,
                     _ctx(),
                 ):
                     pass

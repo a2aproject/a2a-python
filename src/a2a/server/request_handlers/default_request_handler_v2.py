@@ -33,10 +33,7 @@ from a2a.server.agent_execution.inputs import ClientInput
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
 )
-from a2a.server.cluster.event_stream import (
-    _stream_accepts_context,
-    publish_event,
-)
+from a2a.server.cluster.event_stream import publish_event
 from a2a.server.cluster.recovery import fail_task
 from a2a.server.cluster.task_store import (
     ConcurrentTaskModificationError,
@@ -413,10 +410,8 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_history_length(params)
 
         if not params.HasField('current_generation'):
-            stored = await self._versioned_store.get(params.id, context)
-            if stored is None:
-                raise TaskNotFoundError
-            return apply_history_length(stored.task, params)
+            task = await self._task_streams.get(params.id, context)
+            return apply_history_length(task, params)
 
         # Long-polling: return once the task moves past current_generation,
         # or with the current state when the wait times out.
@@ -430,7 +425,7 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> Task:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._hold_timeout(context)
-        task = await self._read_task(task_id, context)
+        task = await self._task_streams.get(task_id, context)
         if not self._versioned_store.tracks_generations or _long_poll_done(
             task, generation
         ):
@@ -447,7 +442,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     # between the read and the wait still wakes us.
                     for signal in signals:
                         signal.clear()
-                    task = await self._read_task(task_id, context)
+                    task = await self._task_streams.get(task_id, context)
                     remaining = deadline - loop.time()
                     if _long_poll_done(task, generation) or remaining <= 0:
                         return task
@@ -464,14 +459,6 @@ class DefaultRequestHandlerV2(RequestHandler):
                     finally:
                         for waiter in waits:
                             waiter.cancel()
-
-    async def _read_task(
-        self, task_id: str, context: ServerCallContext
-    ) -> Task:
-        stored = await self._versioned_store.get(task_id, context)
-        if stored is None:
-            raise TaskNotFoundError
-        return stored.task
 
     def _hold_timeout(self, context: ServerCallContext) -> float:
         """Long-poll hold, ending before the caller's gRPC deadline."""
@@ -491,16 +478,15 @@ class DefaultRequestHandlerV2(RequestHandler):
         self, task_id: str, generation: int, context: ServerCallContext
     ) -> AsyncIterator[asyncio.Event | None]:
         """Watches the event stream for writes made by other replicas."""
-        stream = self._event_stream
-        if stream is None or not stream.tracks_generations:
+        if not self._task_streams.tracks_generations:
             yield None
             return
         changed = asyncio.Event()
 
         async def _watch() -> None:
             try:
-                events = stream.subscribe_after_generation(
-                    task_id, after_generation=generation, context=context
+                events = self._task_streams.subscribe_after_generation_raw(
+                    task_id, generation, context
                 )
                 async with aclosing(events):
                     async for _ in events:
@@ -1412,9 +1398,12 @@ class DefaultRequestHandlerV2(RequestHandler):
             return
 
         async for event in self._forwarded_events(
-            task_id, snapshot_version, admission, params, context
+            task_id, snapshot_version, admission, context
         ):
-            yield cast('Event', event)
+            if isinstance(event, Task):
+                yield apply_history_length(event, params.configuration)
+            else:
+                yield cast('Event', event)
 
     async def _send_events(  # noqa: PLR0913
         self,
@@ -1512,18 +1501,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         there is never a duplicate mid-stream `Task` snapshot or a gap between
         Turn 1 and subsequent turns.
         """
-        subscription = self._task_streams.subscribe_raw(
-            task_id, TaskVersion.MISSING, context
-        )
-        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(
-            _turn_events(subscription, admission, live=True)
+            self._forwarded_events(
+                task_id, TaskVersion.MISSING, admission, context, live=True
+            )
         ) as events:
             async for event in events:
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
-                if isinstance(event, Task):
-                    self._validate_task_id_match(task_id, event.id)
                 yield event
 
     async def _forwarded_events(
@@ -1531,33 +1514,33 @@ class DefaultRequestHandlerV2(RequestHandler):
         task_id: str,
         snapshot_version: TaskVersion,
         admission: Admission,
-        params: SendMessageRequest,
         context: ServerCallContext,
+        *,
+        live: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Streams a turn that runs on another replica.
 
         The log is read from the version seen before the item was submitted,
         so nothing the owner writes is missed. Events of turns queued before
         this one are skipped once the owner reports where this turn starts.
+        With `live`, the stream follows the task across its later turns too.
+
+        The events are not shaped for a request: the caller applies its
+        `historyLength` to the `Task` snapshots it wants shaped.
         """
-        if self._event_stream is None:
-            raise UnsupportedOperationError(
-                message='Streaming a task run by another replica needs an '
-                'event_stream'
-            )
-        subscription = self._stream_subscribe(
-            self._event_stream, task_id, snapshot_version, context
+        subscription = self._task_streams.subscribe_raw(
+            task_id, snapshot_version, context
         )
         clear_generation = not self._versioned_store.tracks_generations
-        async with aclosing(_turn_events(subscription, admission)) as events:
+        async with aclosing(
+            _turn_events(subscription, admission, live=live)
+        ) as events:
             async for event in events:
                 if clear_generation and not isinstance(event, Message):
                     event.generation = 0
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
-                    yield apply_history_length(event, params.configuration)
-                else:
-                    yield event
+                yield event
 
     @server_plugin_hooks('create_task_push_notification_config')
     @validate_request_params
@@ -1638,16 +1621,13 @@ class DefaultRequestHandlerV2(RequestHandler):
         # A terminal task cannot be resubscribed to (nothing further to stream),
         # including when `last_seen_generation` is set; a resuming client reads
         # the final state with `GetTask`.
-        task, snapshot_version = await self._reload_non_terminal_task(
+        task, snapshot_version = await self._task_streams.get_non_terminal(
             task_id, context
         )
 
-        stream = self._event_stream
         if (
             params.HasField('last_seen_generation')
-            and self._versioned_store.tracks_generations
-            and stream is not None
-            and stream.tracks_generations
+            and self._task_streams.tracks_generations
             and 0 < params.last_seen_generation <= task.generation
         ):
             # Resume: replay what followed the client's generation, with no
@@ -1655,10 +1635,10 @@ class DefaultRequestHandlerV2(RequestHandler):
             # which the spec allows whenever the server cannot replay.
             yielded = False
             try:
-                resume_subscription = stream.subscribe_after_generation(
-                    task_id,
-                    after_generation=params.last_seen_generation,
-                    context=context,
+                resume_subscription = (
+                    self._task_streams.subscribe_after_generation_raw(
+                        task_id, params.last_seen_generation, context
+                    )
                 )
                 async for event in self._tail_events(
                     resume_subscription,
@@ -1672,7 +1652,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             else:
                 return
 
-        if stream is None:
+        if self._event_stream is None:
             # Single-process mode
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, in_use=True
@@ -1692,15 +1672,16 @@ class DefaultRequestHandlerV2(RequestHandler):
             except (ActiveTaskReleasedError, UnsupportedOperationError):
                 if yielded_any:
                     raise
-                task, snapshot_version = await self._reload_non_terminal_task(
-                    task_id, context
-                )
+                (
+                    task,
+                    snapshot_version,
+                ) = await self._task_streams.get_non_terminal(task_id, context)
             else:
                 return
 
         # Not running here: serve the snapshot and tail the remote stream.
         async for event in self._subscribe_remote(
-            task_id, task, snapshot_version, stream, context
+            task_id, task, snapshot_version, context
         ):
             yield event
 
@@ -1717,31 +1698,17 @@ class DefaultRequestHandlerV2(RequestHandler):
             if guard.release():
                 await active_task.release_if_idle()
 
-    async def _reload_non_terminal_task(
-        self, task_id: str, context: ServerCallContext
-    ) -> tuple[Task, TaskVersion]:
-        stored = await self._versioned_store.get(task_id, context)
-        if stored is None:
-            raise TaskNotFoundError
-        if stored.task.status.state in TERMINAL_TASK_STATES:
-            raise UnsupportedOperationError(
-                message=f'Task {task_id} is in terminal state: '
-                f'{TaskState.Name(stored.task.status.state)}'
-            )
-        return stored.task, stored.version
-
     async def _subscribe_remote(
         self,
         task_id: str,
         task: Task,
         snapshot_version: TaskVersion,
-        stream: TaskEventStream,
         context: ServerCallContext,
     ) -> AsyncGenerator[Event, None]:
         """Serves a resubscription for a task running on another replica."""
         yield task
-        subscription_gen = self._stream_subscribe(
-            stream, task_id, snapshot_version, context
+        subscription_gen = self._task_streams.subscribe_raw(
+            task_id, snapshot_version, context
         )
         async for event in self._tail_events(
             subscription_gen,
@@ -1788,22 +1755,6 @@ class DefaultRequestHandlerV2(RequestHandler):
                         and not replayed_interrupted
                     ):
                         return
-
-    def _stream_subscribe(
-        self,
-        stream: TaskEventStream,
-        task_id: str,
-        after: TaskVersion,
-        context: ServerCallContext,
-    ) -> AsyncGenerator[VersionedEvent, None]:
-        if _stream_accepts_context(stream, 'subscribe'):
-            # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            return stream.subscribe(
-                task_id,
-                after=after,
-                context=context,  # ty:ignore[unknown-argument]
-            )
-        return stream.subscribe(task_id, after=after)
 
     def _validate_task_id_match(self, task_id: str, event_task_id: str) -> None:
         if task_id != event_task_id:
