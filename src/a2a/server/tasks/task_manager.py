@@ -740,6 +740,8 @@ class TaskManager:
         event.CopyFrom(update)
         event.task_id = task.id
         event.context_id = task.context_id
+        # Ignore any client-supplied timestamp; `_apply_artifact_event` passes
+        # `updated_at` to `mutation_time` as a proposed time.
         event.artifact.ClearField('updated_at')
         saved = await self.save_task_event(event, sender_role=Role.ROLE_USER)
         return event, cast('Task', saved)
