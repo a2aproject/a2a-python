@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.cluster.work_queue import TaskClaim
     from a2a.server.context import ServerCallContext
-    from a2a.server.events.event_queue import StoredEvent
+    from a2a.server.events.event_queue import TaskEvent
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationSender,
     )
@@ -1758,7 +1758,7 @@ class ActiveTask:
             message=f'Task {self._task_id} kept changing; message not saved'
         )
 
-    async def _publish(self, event: StoredEvent) -> None:
+    async def _publish(self, event: TaskEvent) -> None:
         """Sends a saved event to other replicas."""
         await publish_event(
             self._event_stream,
