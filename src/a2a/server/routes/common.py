@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from google.protobuf.json_format import MessageToDict
 
-from a2a.types.a2a_pb2 import ListTasksResponse
+from a2a.types.a2a_pb2 import ListTasksResponse, StreamRequest
 
 
 if TYPE_CHECKING:
@@ -27,6 +28,30 @@ from a2a.extensions.common import (
     get_requested_extensions,
 )
 from a2a.server.context import ServerCallContext
+from a2a.utils.errors import InvalidParamsError
+
+
+def is_live_follow_up(request: StreamRequest) -> bool:
+    """Whether an HTTP `SendLiveMessage` call is a follow-up call.
+
+    A follow-up is a `request` whose message has a task ID: it is answered
+    with the task. Every other call (a `subscribe`, or a `request` that
+    creates a task) opens a stream.
+
+    Raises:
+        InvalidParamsError: If the request has no recognized payload.
+    """
+    kind = request.WhichOneof('payload')
+    if kind is None:
+        raise InvalidParamsError(message='The request has no payload')
+    return kind == 'request' and bool(request.request.message.task_id)
+
+
+async def single_request(
+    request: StreamRequest,
+) -> AsyncIterator[StreamRequest]:
+    """The one request of an HTTP `SendLiveMessage` call, as a stream."""
+    yield request
 
 
 def serialize_list_tasks_response(
