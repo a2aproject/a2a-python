@@ -838,12 +838,8 @@ class EventConsumer:
         active_task = self.active_task
         task_manager = active_task._task_manager
         await active_task._claim.ensure_active()
-        prev_context = task_manager._call_context
-        task_manager._call_context = event.queued.input.call_context
-        try:
+        with task_manager.as_caller(event.queued.input.call_context):
             return await self._save_client_message_with_context(event)
-        finally:
-            task_manager._call_context = prev_context
 
     async def _reject_client_message(  # noqa: PLR0913
         self,
@@ -1065,7 +1061,7 @@ class EventConsumer:
         active_task = self.active_task
         task_manager = active_task._task_manager
         if event.update.HasField('message') and not progress.message_saved:
-            writes_before = task_manager._writes_accepted
+            writes_before = task_manager.writes_accepted
             try:
                 updated_task = await task_manager.append_client_message(
                     event.update.message,
@@ -1075,7 +1071,7 @@ class EventConsumer:
                 # `PluginManager.on_task_event` isolates plugin exceptions via
                 # `_run_safely`, so only cancellation can interrupt a save after
                 # the store accepted its write.
-                if task_manager._writes_accepted != writes_before:
+                if task_manager.writes_accepted != writes_before:
                     progress.message_saved = True
                     progress.attempts = 0
                     progress.last_saved_version = task_manager.current_version
@@ -1089,13 +1085,13 @@ class EventConsumer:
             await active_task._fan_out(message_event, updated_task)
         artifact_updates = event.queued.input.artifact_updates
         while progress.next_update < len(artifact_updates):
-            writes_before = task_manager._writes_accepted
+            writes_before = task_manager.writes_accepted
             try:
                 saved_event, saved = await task_manager.save_client_artifact(
                     artifact_updates[progress.next_update]
                 )
             except asyncio.CancelledError:
-                if task_manager._writes_accepted != writes_before:
+                if task_manager.writes_accepted != writes_before:
                     progress.next_update += 1
                     progress.attempts = 0
                     progress.last_saved_version = task_manager.current_version
@@ -3209,13 +3205,9 @@ class ActiveTask:
                 message=f'Task {self._task_id} kept changing; message not saved'
             )
         async with self._write_lock:
-            request_context = self._task_manager._call_context
-            self._task_manager._call_context = call_context
-            try:
+            with self._task_manager.as_caller(call_context):
                 self._task_manager.invalidate()
                 latest = await self._task_manager.get_task()
-            finally:
-                self._task_manager._call_context = request_context
         if latest is None:
             raise TaskNotFoundError
         if latest.status.state in TERMINAL_TASK_STATES:
@@ -3261,9 +3253,7 @@ class ActiveTask:
             async with self._write_lock:
                 # The consumer is excluded while the lock is held, so the
                 # follow-up's own context can scope this read and write.
-                request_context = self._task_manager._call_context
-                self._task_manager._call_context = call_context
-                try:
+                with self._task_manager.as_caller(call_context):
                     await self._claim.ensure_active()
                     self._task_manager.invalidate()
                     task = await self._task_manager.get_task()
@@ -3297,8 +3287,6 @@ class ActiveTask:
                             )
                         else:
                             return saved, False
-                finally:
-                    self._task_manager._call_context = request_context
             # Finished elsewhere: this copy has nothing left to run.
             assert terminal_task is not None  # noqa: S101
             await self._finish_stale()

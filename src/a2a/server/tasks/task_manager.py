@@ -433,6 +433,25 @@ class TaskManager:
         """The version of the most recently read/written task snapshot."""
         return self._current_version
 
+    @property
+    def writes_accepted(self) -> int:
+        """Monotonic count of writes accepted by the store on this manager."""
+        return self._writes_accepted
+
+    @contextlib.contextmanager
+    def as_caller(self, context: ServerCallContext) -> Iterator[None]:
+        """Temporarily scopes store and plugin calls to `context`.
+
+        Callers must serialize concurrent operations on this `TaskManager`
+        externally (e.g. under a write lock).
+        """
+        previous = self._call_context
+        self._call_context = context
+        try:
+            yield
+        finally:
+            self._call_context = previous
+
     async def adopt_external_write(
         self,
         stored: StoredTask,
