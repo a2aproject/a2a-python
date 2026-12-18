@@ -56,10 +56,10 @@ class _WriteMarker:
         self.accepted = False
 
     def release(self) -> None:
-        """Drops the manager and the event when the call ends.
+        """Drops the manager and event references when the call ends.
 
-        A task started during the call copies the context and so keeps this
-        marker for as long as it runs.
+        An asyncio task spawned during the call copies the `contextvars`
+        context and keeps this marker alive until it finishes.
         """
         self.manager = None
         self.event = None

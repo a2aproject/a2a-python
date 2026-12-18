@@ -58,7 +58,14 @@ class VersionedTaskStore(ABC):
         return self.tracks_generations
 
     async def _ensure_tracking_ready(self) -> None:  # noqa: B027
-        """Initializes built-in lazy stores so tracking flags are reliable."""
+        """Makes `tracks_generations` and `tracks_timeline` reliable.
+
+        Called through `ensure_store_tracking_ready` before the flags are
+        read on a store that may not have been used yet. Does nothing by
+        default. A store that learns the flags lazily (for example from the
+        database schema on its first operation) overrides this to do that
+        step; a store that wraps another forwards the call.
+        """
 
     @abstractmethod
     async def save(

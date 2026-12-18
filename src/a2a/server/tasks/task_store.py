@@ -40,7 +40,14 @@ class TaskStore(ABC):
         return self.tracks_generations
 
     async def _ensure_tracking_ready(self) -> None:  # noqa: B027
-        """Initializes built-in lazy stores so tracking flags are reliable."""
+        """Makes `tracks_generations` and `tracks_timeline` reliable.
+
+        Called through `ensure_store_tracking_ready` before the flags are
+        read on a store that may not have been used yet. Does nothing by
+        default. A store that learns the flags lazily (for example from the
+        database schema on its first operation) overrides this to do that
+        step; a store that wraps another forwards the call.
+        """
 
     @abstractmethod
     async def save(self, task: Task, context: ServerCallContext) -> None:
@@ -68,7 +75,11 @@ class TaskStore(ABC):
 async def ensure_store_tracking_ready(
     store: 'TaskStore | VersionedTaskStore',
 ) -> None:
-    """Initializes built-in lazy stores so tracking flags are reliable."""
+    """Calls the `_ensure_tracking_ready` hook of `store`.
+
+    Does nothing for a store that does not have the hook, such as one that
+    does not derive from the SDK's store classes.
+    """
     hook = getattr(store, '_ensure_tracking_ready', None)
     if hook is not None:
         await hook()

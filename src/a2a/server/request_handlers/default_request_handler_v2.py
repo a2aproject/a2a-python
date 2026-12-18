@@ -1724,6 +1724,8 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_id, snapshot_version, context
         )
         try:
+            # A forwarded new task has not touched the store on this replica.
+            # Initialize lazy stores so `cleaned_for` drops untracked fields.
             await ensure_store_tracking_ready(self._versioned_store)
         except BaseException:
             await subscription.aclose()
