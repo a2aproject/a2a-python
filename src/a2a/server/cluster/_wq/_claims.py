@@ -384,6 +384,8 @@ class ClaimManager:
 
     async def set_turn(self, claim: DatabaseClaim, running: bool) -> None:
         """Marks `turn_running` in the database while verifying ownership."""
+        # Only `running=True` requires an active lease and alive row;
+        # `recover_for_shutdown` clears `turn_running` after `claim.lose()`.
         if running and (
             not claim.active or not await self._membership.hold_lease()
         ):
@@ -415,7 +417,10 @@ class ClaimManager:
         claim.turn_running = running
 
     async def release_if_idle(self, claim: DatabaseClaim) -> None:
-        """Gives the task up once idle, unrecovered turns excluded, and no work waits."""
+        """Deletes the claim when idle, with no running turn or waiting work.
+
+        Also keeps the claim while an adopted turn still needs recovery.
+        """
         await self._rt.run_in_task(self._release_if_idle(claim))
 
     async def _release_if_idle(self, claim: DatabaseClaim) -> None:
@@ -496,7 +501,7 @@ class ClaimManager:
         return await self._rt.retry(read) is not None
 
     async def lose_all(self) -> None:
-        """Drops every local claim after this replica was declared dead."""
+        """Drops every local claim on lease expiry or being declared dead."""
         claims = list(self.claims.values())
         self.claims.clear()
         for claim in claims:
@@ -509,6 +514,8 @@ class ClaimManager:
             claim.lose()
 
         async def _recover_one(claim: DatabaseClaim) -> None:
+            # Leave adopted dead-replica turns for peers to recover with
+            # `ABANDONED_TASK_REASON`.
             if (
                 claim.turn_running
                 and not claim.needs_recovery
@@ -543,7 +550,11 @@ class ClaimManager:
         await self._rt.retry(write)
 
     async def _retry_unrecovered(self) -> None:
-        """Retries failed orphan recoveries on claims this replica kept."""
+        """Recovers idle local claims that still have `turn_running=True`.
+
+        Covers failed orphan recoveries and local tasks whose holders exited
+        without clearing `turn_running`.
+        """
         retries: list[asyncio.Task[None]] = []
         for claim in list(self.claims.values()):
             async with self._task_locks.acquire(claim.task_id):
@@ -562,7 +573,11 @@ class ClaimManager:
             await asyncio.gather(*retries, return_exceptions=True)
 
     async def adopt_orphans(self) -> None:
-        """Takes over dead replicas' tasks needing recovery or waiting work."""
+        """Adopts orphaned tasks needing recovery or waiting work.
+
+        Covers claims held by dead replicas (`turn_running=True` or waiting
+        work) and unowned tasks with pending work items.
+        """
         if not self._rt.has_worker():
             return
         await self._retry_unrecovered()

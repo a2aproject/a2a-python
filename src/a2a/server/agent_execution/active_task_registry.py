@@ -125,8 +125,9 @@ class ActiveTaskRegistry:
                         event_stream=self._event_stream,
                         claim=claim,
                     )
-                    # Held before it is visible to others, so it is never idle.
-                    # If `claim` was already inactive, hold() fired _on_claim_lost().
+                    # Take a use hold before publishing so it cannot go idle.
+                    # If `claim` was already lost, `claim.hold()` marked the
+                    # task finished in `__init__` and `try_use()` is False.
                     if not active_task.try_use():
                         lost_task = active_task
                     else:

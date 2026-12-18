@@ -190,7 +190,11 @@ LOCAL_CLAIM: TaskClaim = _LocalClaim()
 
 
 class _KeyedAsyncLocks:
-    """Reference-counted per-key asyncio locks, lazy and cross-loop safe."""
+    """Reference-counted per-key asyncio locks created lazily per event loop.
+
+    Rejects concurrent acquisition of the same key from another event loop
+    with `RuntimeError` and evicts each lock once its last holder exits.
+    """
 
     def __init__(self, *, loop_error: str) -> None:
         self._guard = threading.Lock()

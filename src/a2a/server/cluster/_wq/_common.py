@@ -59,7 +59,7 @@ REJOINING_MESSAGE = 'This replica is rejoining the cluster; try again.'
 DEFAULT_ATTEMPTS = 5
 # PostgreSQL's SQLSTATE for a lock wait cut short by lock_timeout.
 LOCK_TIMEOUT_SQLSTATE = '55P03'
-# Seconds a recovery may take at least: a few slow saves, not a hang.
+# Floor in seconds for the recovery timeout: enough for slow saves, not a hang.
 MIN_RECOVERY_TIMEOUT = 30.0
 # replica_id column is String(255) and join appends a 9-char '-xxxxxxxx' suffix.
 MAX_REPLICA_NAME_LEN = 246

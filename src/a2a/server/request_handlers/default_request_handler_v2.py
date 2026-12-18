@@ -143,14 +143,14 @@ class DefaultRequestHandlerV2(RequestHandler):
     """Default request handler for all incoming requests.
 
     The ``queue_manager`` parameter is accepted for signature compatibility
-    with `DefaultRequestHandler` but is not used. Passing a non-``None`` value
-    emits a `DeprecationWarning` and logs a warning.
+    with `LegacyRequestHandler` but is not used. Passing a non-``None``
+    value emits a `DeprecationWarning` and logs a warning.
 
-    ``interrupted_task_timeout`` is deprecated and ignored: idle tasks are now
-    released immediately once no turn or subscriber holds them, and a follow-up
-    resumes the task from the store. ``None`` (default) emits no warning; a
-    positive value emits a `DeprecationWarning` and logs a warning; a value
-    ``<= 0`` still raises `ValueError`.
+    ``interrupted_task_timeout`` is deprecated and ignored: idle tasks are
+    released immediately once no turn or subscriber holds them, and a
+    follow-up resumes the task from the store. ``None`` (default) emits no
+    warning; a positive value emits a `DeprecationWarning` and logs a
+    warning; a value ``<= 0`` raises `ValueError`.
 
     ``work_queue`` decides which replica runs a task and delivers every
     message and cancel for it there. The default, `InMemoryWorkQueue`, runs
@@ -354,7 +354,7 @@ class DefaultRequestHandlerV2(RequestHandler):
     async def _recover(
         self, task_id: str, context: ServerCallContext, reason: str
     ) -> None:
-        """Fails a task whose turn stopped before it ended."""
+        """Fails a non-terminal task whose running turn stopped."""
         failed = await fail_task(
             self._versioned_store,
             task_id,
@@ -1674,8 +1674,8 @@ async def _turn_events(  # noqa: PLR0912
             if _is_failed(versioned.event):
                 # A FAILED event in the log may be the status written when the
                 # agent raised. Wait for `outcome` before yielding so any agent
-                # exception reaches the caller even when the event log arrives
-                # before the mailbox reply.
+                # exception reaches the caller even when the log event arrives
+                # before `outcome` resolves.
                 await outcome
                 if _past_end(outcome, versioned.version):
                     break
@@ -1716,7 +1716,7 @@ class _UseGuard:
         self._held = True
 
     def take(self) -> bool:
-        """Transfers the hold to `ActiveTask.subscribe(..., in_use=True)`."""
+        """Transfers the hold to an `ActiveTask` call taking `in_use=True`."""
         if not self._held:
             return False
         self._held = False
