@@ -378,3 +378,139 @@ async def test_send_refuses_a_request_that_is_not_a_follow_up(
 
     assert agent.follow_ups == []
     assert len(agent.streams) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', BINDINGS)
+async def test_follow_up_carries_opening_tenant(binding: str) -> None:
+    agent = _Agent(binding)
+    agent.events.put_nowait(TASK)
+    agent.answers.extend([TASK, TASK, TASK])
+    first = StreamRequest(
+        tenant='acme', subscribe=SubscribeToTaskRequest(id='t-1')
+    )
+    explicit_other = StreamRequest(
+        tenant='other',
+        request=SendMessageRequest(
+            message=Message(
+                message_id='m-other',
+                role=Role.ROLE_USER,
+                parts=[Part(text='other')],
+            )
+        ),
+    )
+    async with _client(agent) as http:
+        stream = await _transport(binding, http).send_live_message(first)
+        responses = aiter(stream.responses())
+        assert await anext(responses) == TASK
+        await stream.send(_message('omitted'))
+        await stream.send(_message('with-task', task_id='t-1'))
+        await stream.send(explicit_other)
+        await stream.close()
+
+    call_omitted, call_with_task, call_other = agent.follow_ups
+    for call, expected_tenant in (
+        (call_omitted, 'acme'),
+        (call_with_task, 'acme'),
+        (call_other, 'other'),
+    ):
+        sent = agent.body(call)
+        assert (sent.tenant or sent.request.tenant) == expected_tenant
+        assert sent.request.message.task_id == 't-1'
+        if binding == 'rest':
+            assert str(call.url) == f'{URL}/{expected_tenant}/message:live'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', BINDINGS)
+async def test_follow_up_carries_opening_request_tenant(binding: str) -> None:
+    agent = _Agent(binding)
+    agent.events.put_nowait(TASK)
+    agent.answers.append(TASK)
+    first = StreamRequest(
+        request=SendMessageRequest(
+            tenant='acme',
+            message=Message(
+                message_id='m-start',
+                role=Role.ROLE_USER,
+                parts=[Part(text='start')],
+            ),
+        )
+    )
+    async with _client(agent) as http:
+        stream = await _transport(binding, http).send_live_message(first)
+        responses = aiter(stream.responses())
+        assert await anext(responses) == TASK
+        await stream.send(_message('next'))
+        await stream.close()
+
+    [call] = agent.follow_ups
+    sent = agent.body(call)
+    assert (sent.tenant or sent.request.tenant) == 'acme'
+    assert sent.request.message.task_id == 't-1'
+    if binding == 'rest':
+        assert str(call.url) == f'{URL}/acme/message:live'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', BINDINGS)
+async def test_unrecognized_first_response_does_not_unblock_send(
+    binding: str,
+) -> None:
+    events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    follow_ups: list[httpx_lib.Request] = []
+    first_sent = asyncio.Event()
+
+    def _wrap(request: httpx_lib.Request, data: dict[str, Any]) -> Any:
+        if binding == 'rest':
+            return data
+        rpc_id = json.loads(request.content)['id']
+        return {'jsonrpc': '2.0', 'id': rpc_id, 'result': data}
+
+    async def _sse(request: httpx_lib.Request) -> AsyncIterator[bytes]:
+        while (payload := await events.get()) is not None:
+            yield f'data: {json.dumps(_wrap(request, payload))}\n\n'.encode()
+            first_sent.set()
+
+    async def handle(request: httpx_lib.Request) -> httpx_lib.Response:
+        data = json.loads(request.content)
+        body = data['params'] if binding == 'jsonrpc' else data
+        req = ParseDict(body, StreamRequest())
+        if not req.request.message.task_id:
+            return httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                content=_sse(request),
+            )
+        follow_ups.append(request)
+        return httpx_lib.Response(200, json=_wrap(request, MessageToDict(TASK)))
+
+    events.put_nowait({'futureExtensionEvent': {'info': 'ignored'}})
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handle)
+    ) as http:
+        stream = await _transport(binding, http).send_live_message(
+            _message('start')
+        )
+        await asyncio.wait_for(first_sent.wait(), timeout=5)
+        send_task = asyncio.create_task(stream.send(_message('next')))
+        try:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            if send_task.done():
+                await send_task
+            assert not send_task.done()
+            events.put_nowait(MessageToDict(TASK))
+            await asyncio.wait_for(send_task, timeout=5)
+            events.put_nowait(MessageToDict(DONE))
+            events.put_nowait(None)
+            got = await _read(stream)
+        finally:
+            if not send_task.done():
+                send_task.cancel()
+                await asyncio.gather(send_task, return_exceptions=True)
+            await stream.close()
+
+    assert len(follow_ups) == 1
+    assert got == [TASK, DONE]
