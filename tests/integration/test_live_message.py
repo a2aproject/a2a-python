@@ -2081,9 +2081,11 @@ async def test_grpc_send_live_message_validates_version_metadata() -> None:
             call = stub.SendLiveMessage(
                 metadata=[('a2a-version', '1.1'), ('a2a-version', '1.0')]
             )
-            await call.write(StreamRequest(request=_send('dup-ver')))
-            await call.done_writing()
+            # The server rejects the call from its metadata alone, so the
+            # error can reach the client at the write as well as at the read.
             with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await call.write(StreamRequest(request=_send('dup-ver')))
+                await call.done_writing()
                 await call.read()
             with pytest.raises(InvalidRequestError):
                 _map_grpc_error(exc_info.value)
