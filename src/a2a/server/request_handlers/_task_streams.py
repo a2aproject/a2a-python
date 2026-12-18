@@ -146,15 +146,12 @@ class TaskStreams:
         self,
         task_id: str,
         context: ServerCallContext,
-        *,
-        after: TaskVersion | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Attaches a live stream to an existing task locally or via the log.
 
-        When `after` is supplied (the version at which an opening live message
-        was persisted on another replica), remote tailing subscribes from
-        `after` *before* yielding the task snapshot so no event between `after`
-        and the latest stored snapshot can be missed.
+        Remote tailing reads the latest stored snapshot and subscribes to the
+        event stream anchored at `stored.version` so events already reflected
+        in the snapshot are not duplicated.
         """
         local = await self._registry.get(task_id)
         if local is not None and local.try_use():
@@ -185,15 +182,13 @@ class TaskStreams:
                 yield event
             return
 
-        async for event in self.tail_remote_live(task_id, context, after=after):
+        async for event in self.tail_remote_live(task_id, context):
             yield event
 
     async def tail_remote_live(
         self,
         task_id: str,
         context: ServerCallContext,
-        *,
-        after: TaskVersion | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Follows a task on another replica across turns until a terminal state."""
         stored = await self._store.get(task_id, context)
@@ -201,8 +196,8 @@ class TaskStreams:
             raise TaskNotFoundError
         # Always anchor the subscription to `stored.version`: `stored.task`
         # already reflects every event through `stored.version`, so replaying
-        # from an earlier `after` version would duplicate events (such as
-        # append=True artifact chunks) that are already in the snapshot.
+        # from an earlier version would duplicate events (such as append=True
+        # artifact chunks) that are already in the snapshot.
         replay_after = stored.version
         if stored.task.status.state in TERMINAL_TASK_STATES:
             yield stored.task

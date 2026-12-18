@@ -38,7 +38,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 
     from a2a.server.agent_execution import RequestContext
-    from a2a.server.cluster.version import TaskVersion
     from a2a.server.cluster.work_queue import Admission, Outcome
     from a2a.server.context import ServerCallContext
     from a2a.server.events import TaskEvent
@@ -376,12 +375,10 @@ class LiveStreamHandler:
             # This replica owns the task and opens the stream itself.
             self._opening_admission = (admission, reference)
             return admission.events, config, True
-        self._opening_error, saved_version = await self._until_saved(
-            admission, reference
-        )
+        self._opening_error = await self._until_saved(admission, reference)
         return (
             self._handler.task_streams.attach_live(
-                self._task_id, self._context, after=saved_version
+                self._task_id, self._context
             ),
             config,
             True,
@@ -558,31 +555,36 @@ class LiveStreamHandler:
 
     async def _until_saved(
         self, admission: Admission, reference: str
-    ) -> tuple[StreamError | None, TaskVersion | None]:
-        """Waits until the message is saved; returns `(error, saved_version)`."""
+    ) -> StreamError | None:
+        """Waits until the message is saved; returns the error if declined."""
         outcome = asyncio.ensure_future(_await_present(admission.outcome))
-        saved = asyncio.ensure_future(_await_present(admission.turn_start))
-        saved_version: TaskVersion | None = None
+        saved = (
+            asyncio.ensure_future(_await_present(admission.turn_start))
+            if admission.turn_start is not None
+            else None
+        )
         try:
-            await asyncio.wait(
-                {outcome, saved}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if saved.done() and not saved.cancelled() and not saved.exception():
-                saved_version = saved.result()
-            elif saved.done() and (saved.cancelled() or saved.exception()):
-                # Never saved: the outcome says why.
+            if saved is None:
                 await asyncio.wait({outcome})
+            else:
+                await asyncio.wait(
+                    {outcome, saved}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if saved.done() and (saved.cancelled() or saved.exception()):
+                    # Never saved: the outcome says why.
+                    await asyncio.wait({outcome})
             if outcome.done():
                 error = self._outcome_error(outcome, reference)
                 if error is not None:
-                    return error, None
+                    return error
         except BaseException:
             outcome.cancel()
             raise
         finally:
-            saved.cancel()
+            if saved is not None:
+                saved.cancel()
         self._report_unread(admission, reference, outcome)
-        return None, saved_version
+        return None
 
     def _report_unread(
         self,
