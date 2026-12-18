@@ -388,6 +388,8 @@ class GrpcTransport(ClientTransport):
 
 
 def _is_task_cancelled() -> bool:
+    # grpc.aio raises CancelledError from write()/done_writing() when
+    # close() cancels the call, without canceling the caller's task.
     task = asyncio.current_task()
     cancelling = getattr(task, 'cancelling', None)
     return cancelling is not None and cancelling() > 0
@@ -463,7 +465,8 @@ class _GrpcLiveStream(LiveStream):
                     {read, closed}, return_when=asyncio.FIRST_COMPLETED
                 )
                 if closed.done():
-                    # close() ends the stream for this reader, not the reader.
+                    # close() ends iteration cleanly rather than raising from
+                    # the canceled call.
                     return
                 response = read.result()
                 if response == grpc.aio.EOF:  # pyright: ignore[reportAttributeAccessIssue]

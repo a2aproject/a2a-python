@@ -112,9 +112,10 @@ class LiveSession:
             self._context_id = self._context_id or event.context_id or None
 
     async def close(self) -> None:
-        """Ends the stream. The task itself keeps running.
+        """Ends the stream. The A2A task keeps running.
 
-        Safe to call multiple times; a reader in another task sees the stream end.
+        Safe to call multiple times; a reader in another asyncio task sees
+        the stream end.
         """
         if self._closed:
             return
