@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import and_, delete, func, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError
 
-from a2a.server.cluster._wq._codec import fail_items_stmt
+from a2a.server.cluster._wq._codec import abandon_accepted_items
 from a2a.server.cluster._wq._common import (
     MIN_RECOVERY_TIMEOUT,
     REJOINING_MESSAGE,
@@ -363,15 +363,11 @@ class ClaimManager:
                 )
                 if result.rowcount != 1:  # ty:ignore[unresolved-attribute]
                     continue
-                await session.execute(
-                    fail_items_stmt(
-                        item_model,
-                        and_(
-                            item_model.state == WorkItemState.ACCEPTED.value,
-                            item_model.task_id == task_id,
-                        ),
-                        ABANDONED_TASK_REASON,
-                    )
+                await abandon_accepted_items(
+                    session,
+                    item_model,
+                    item_model.task_id == task_id,
+                    ABANDONED_TASK_REASON,
                 )
             logger.info(
                 'Took over task %s from replica %s', task_id, row.replica_id
