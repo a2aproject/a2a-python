@@ -1,7 +1,7 @@
 """Live-input coordinator owned by `ActiveTask`.
 
-Keeps admitted, pending, and unread live inputs together in one cohesive
-helper so `ActiveTask` stays focused on producer/consumer coordination.
+Tracks the running turn's inbox, inputs waiting for the next turn, and
+admitted inputs whose outcome has not resolved yet.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ class QueuedInput:
     outcome: asyncio.Future[StreamError | None] = field(default_factory=_future)
 
     def mark_saved(self, version: TaskVersion) -> None:
-        """Records that the message is in the task history."""
+        """Records the task `version` once this input has been saved."""
         if not self.saved.done():
             self.saved.set_result(version)
 
@@ -141,12 +141,12 @@ class LiveInbox:
 
     @property
     def has_open_inbox(self) -> bool:
-        """Whether a running turn currently owns an open inbox."""
+        """Whether a running turn holds an inbox (even if `is_closed`)."""
         return self._inbox is not None
 
     @property
     def has_unread(self) -> bool:
-        """Whether any admitted input still awaits delivery or a turn."""
+        """Whether any admitted input has not been read, settled, or dropped."""
         return any(not q.outcome.done() for q in self._unread)
 
     @property

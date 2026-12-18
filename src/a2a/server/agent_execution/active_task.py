@@ -187,9 +187,9 @@ class _RejectedMarker:
 class _LoadTurn:
     """Serializes the producer's turn reload through `EventConsumer`.
 
-    Keeps all `TaskManager` invalidation/reads on the consumer task so a
-    turn reload can never race `_save_client_message` and overwrite
-    `_current_task` with a stale snapshot.
+    Runs the reload on the consumer under `_write_lock` in agent-queue
+    order so it cannot race `_save_client_message` and overwrite
+    `TaskManager._current_task` with a stale snapshot.
     """
 
     def __init__(
@@ -607,6 +607,8 @@ class EventConsumer:
         restarted = False
         try:
             if not hand_off:
+                # `_ending_turn` lets `_attach` accept a new turn while
+                # `turn_ended()` awaits; re-mark `turn_running` if one arrived.
                 self.active_task._ending_turn = True
                 await self.active_task._claim.turn_ended()
                 if (
@@ -1144,7 +1146,6 @@ class ActiveTask:
             tuple[RequestContext, uuid.UUID, contextvars.Context] | _LiveTurn
         ] = create_async_queue()
 
-        # Live input coordinator
         self._live = LiveInbox(
             task_id,
             live_input=live_input,

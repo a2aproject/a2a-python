@@ -25,7 +25,7 @@ class ClientInput:
     """A message a client sent on a live stream."""
 
     message: Message
-    # The identity of the request that sent it.
+    # Call context (user, tenant, state, extensions) of the sending request.
     call_context: ServerCallContext
     # Per-request metadata carried on the SendMessageRequest, if any.
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -68,7 +68,8 @@ class TaskInputs:
     async def __aiter__(self) -> AsyncIterator[ClientInput]:
         """`async for item in context.inputs` waits for each new input.
 
-        The loop ends when the inbox closes. Cancelling it loses nothing.
+        The loop ends when the inbox is closed and empty. Cancelling it
+        loses nothing: unread input stays in the inbox.
         """
         while await self._wait_for_input():
             yield self._items.pop(0).take()
@@ -77,12 +78,15 @@ class TaskInputs:
     async def interrupt_on_input(self) -> AsyncIterator[InputInterrupt]:
         """Cancels the block when input is in the inbox.
 
-        Input that arrived before the block counts too. The input stays in
-        the inbox, to be read with `pending()` or `async for`. When blocks
-        are nested, input cancels only the innermost one. A cancellation from
-        outside, such as a task cancel, passes through. On Python 3.10,
-        which cannot tell two cancellations apart, one that lands together
-        with an interrupt is taken for the interrupt.
+        Yields an `InputInterrupt`. Its `interrupted` is true once input has
+        cut the block short; the block then ends without raising. Input that
+        arrived before the block counts too. The input stays in the inbox, to
+        be read with `pending()` or `async for`. Once the inbox is closed the
+        block is never interrupted. When blocks are nested, input cancels
+        only the innermost one. A cancellation from outside, such as a task
+        cancel, passes through. On Python 3.10, which cannot tell two
+        cancellations apart, one that lands together with an interrupt is
+        taken for the interrupt.
         """
         interrupt = InputInterrupt()
         if self._closed:
