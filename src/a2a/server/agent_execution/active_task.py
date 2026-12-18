@@ -152,8 +152,8 @@ class _RequestCompleted:
         self.version = TaskVersion.MISSING
 
 
-# Yielded first by `ActiveTask._subscription` once its tap (and request) are
-# registered.
+# Yielded first by `_subscription` and `_follow` once the tap (and any request
+# or opening input) is registered.
 _ATTACHED = object()
 
 

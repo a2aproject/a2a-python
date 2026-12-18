@@ -49,7 +49,8 @@ class WorkItem:
     task_id: str
     request: SendMessageRequest | CancelTaskRequest
     call_context: ServerCallContext
-    # True for SendStreamingMessage: the caller reads events, not one result.
+    # True when the caller reads an event stream (SendStreamingMessage or a
+    # stream-opening SendLiveMessage), not one result.
     streaming: bool = False
     # True for SendLiveMessage. With streaming the item opens the caller's
     # stream; without, it is one more input on a stream that is open.
