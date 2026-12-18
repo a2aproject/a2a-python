@@ -10,6 +10,7 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
 )
+from a2a.utils.constants import PROTOCOL_VERSION_1_1
 from a2a.utils.feature_guard import FeatureGuard, FeatureRule
 
 
@@ -19,7 +20,7 @@ IF_GENERATION_MATCH = FeatureRule(
         isinstance(request, SendMessageRequest)
         and request.configuration.HasField('if_generation_match')
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 ARTIFACT_UPDATES = FeatureRule(
     name='artifactUpdates',
@@ -27,7 +28,7 @@ ARTIFACT_UPDATES = FeatureRule(
         isinstance(request, SendMessageRequest)
         and bool(request.artifact_updates)
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 SEND_PUSH_PROTOCOL_VERSION = FeatureRule(
     name='configuration.taskPushNotificationConfig.protocolVersion',
@@ -37,7 +38,7 @@ SEND_PUSH_PROTOCOL_VERSION = FeatureRule(
             request.configuration.task_push_notification_config.protocol_version
         )
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 CURRENT_GENERATION = FeatureRule(
     name='currentGeneration',
@@ -45,7 +46,7 @@ CURRENT_GENERATION = FeatureRule(
         isinstance(request, GetTaskRequest)
         and request.HasField('current_generation')
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 LAST_SEEN_GENERATION = FeatureRule(
     name='lastSeenGeneration',
@@ -53,7 +54,7 @@ LAST_SEEN_GENERATION = FeatureRule(
         isinstance(request, SubscribeToTaskRequest)
         and request.HasField('last_seen_generation')
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 PUSH_PROTOCOL_VERSION = FeatureRule(
     name='protocolVersion',
@@ -61,12 +62,12 @@ PUSH_PROTOCOL_VERSION = FeatureRule(
         isinstance(request, TaskPushNotificationConfig)
         and bool(request.protocol_version)
     ),
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 SEND_LIVE_MESSAGE = FeatureRule(
     name='SendLiveMessage',
     is_used=lambda _request: True,
-    min_version='1.1',
+    min_version=PROTOCOL_VERSION_1_1,
 )
 
 _SEND_MESSAGE_RULES = (
