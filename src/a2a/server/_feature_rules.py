@@ -1,4 +1,4 @@
-"""Payloads the server withholds from clients on an older protocol version."""
+"""Stream payloads and behaviors withheld from older protocol versions."""
 
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING

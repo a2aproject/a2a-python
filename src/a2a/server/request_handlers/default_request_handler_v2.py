@@ -2120,13 +2120,13 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
 
-    When `live=True`, keeps the same subscription open across turns until a
-    terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
-    so no mid-stream `Task` snapshot is duplicated and no events between
-    turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
-    on only when the protocol version of `context` was declared as 1.1 or
-    later. A caller on protocol 1.1 or later gets the stream end of
-    `live=True` (A2A 1.1 section 3.1.2) with the payloads of `live=False`.
+    When `live=True`, or when `context` declares protocol 1.1 or later
+    (A2A 1.1 section 3.1.2), the subscription stays open across turns until
+    a terminal state or direct `Message` and passes `TaskMessageUpdateEvent`
+    on, so no mid-stream `Task` snapshot is duplicated and no events between
+    turns are dropped. Otherwise (`live=False` on an earlier or undeclared
+    protocol version), `TaskMessageUpdateEvent` is withheld and the stream
+    ends at the turn's `end_version` or an interrupted state.
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed

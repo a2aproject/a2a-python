@@ -1,12 +1,13 @@
 """Turns the call context of a forwarded work item into JSON and back.
 
-A message that another replica owns is stored in the database and run there,
-so the request's `ServerCallContext` has to be rebuilt from what was stored.
-Only plain fields cross: the tenant, the requested extensions, the protocol
-version, and the user's name and authentication. The protocol version is
-written only when the caller set it, so a context that did not declare one
-is rebuilt without one. `state` is not carried; it holds request headers,
-which can contain credentials, and framework objects that do not serialize.
+Work for a task owned by another replica is stored in the database and run
+there, so the request's `ServerCallContext` has to be rebuilt from what was
+stored. `DefaultCallContextCodec` carries the tenant, requested extensions,
+protocol version, and user name and authentication flag. The protocol version
+is written only when the caller set it, so a context without one is rebuilt
+without one. `state` is omitted by default because it can hold credentials
+and non-serializable framework objects, though specific keys can be opted in
+via `state_keys`.
 """
 
 from __future__ import annotations
