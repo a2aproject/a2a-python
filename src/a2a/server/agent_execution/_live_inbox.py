@@ -213,25 +213,19 @@ class LiveInbox:
     def untrack(self, queued: QueuedInput) -> None:
         self._unread.discard(queued)
 
-    def deliver(self, queued: QueuedInput, *, finished: bool) -> bool:
-        """Delivers a saved input to the running turn or queues a new turn.
-
-        Returns True if the input reached an open inbox or a turn is queued to
-        read it, False if no turn will run (task finished or queue closed).
-        """
+    def deliver(self, queued: QueuedInput, *, finished: bool) -> None:
+        """Delivers a saved input to the running turn or queues a new turn."""
         if finished:
-            return False
+            return
         queued.delivered = True
         self._delivered.append(queued)
         if self._inbox is not None and self._inbox._put(queued):  # noqa: SLF001
-            return True
+            return
         self._pending.append(queued)
         if self._inbox is None:
             self._queue_live_turn()
-            return self._live_turn_queued
-        # Inbox closed while the current turn is still finishing;
-        # close_turn() will queue the next turn for pending inputs.
-        return True
+        # Otherwise the inbox closed while the current turn is still
+        # finishing; close_turn() queues the next turn for pending inputs.
 
     def pop_next_taken(self) -> QueuedInput | None:
         """Pops the oldest delivered input that the agent has taken."""
