@@ -1410,7 +1410,7 @@ class ActiveTask:
         await self._start_done.wait()
         return self._producer_task is not None
 
-    async def _run_producer(self) -> None:  # noqa: PLR0912, PLR0915
+    async def _run_producer(self) -> None:
         """Executes the agent logic.
 
         This method encapsulates the external `AgentExecutor.execute` call. It ensures
@@ -1424,97 +1424,8 @@ class ActiveTask:
         logger.debug('Producer[%s]: Started', self._task_id)
         self._producer_started = True
         try:
-            while True:
-                item = await self._request_queue.get()
-                await self._request_lock.acquire()
-                # A turn queued behind one that finished the task never runs:
-                # the previous turn's events are all saved once the lock is
-                # free, so `_is_finished` is already set then.
-                if (
-                    self._released
-                    or self._claim_lost
-                    or self._is_finished.is_set()
-                ):
-                    self._request_lock.release()
-                    self._unfinished_turns = max(0, self._unfinished_turns - 1)
-                    self._request_queue.task_done()
-                    break
-                if isinstance(item, _LiveTurn):
-                    turn = self._live.next_turn(
-                        finished=self._is_finished.is_set()
-                    )
-                    if turn is None:
-                        await self._skip_turn(started=False)
-                        continue
-                    request_context, request_id, sender_context = turn
-                else:
-                    request_context, request_id, sender_context = item
-
-                # Load/invalidate through EventConsumer so we never race
-                # _save_client_message on TaskManager._current_task.
-                loaded: asyncio.Future[tuple[Task | None, TaskVersion]] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                await self._event_queue_agent.enqueue_event(
-                    cast(
-                        'Event',
-                        _LoadTurn(request_context.call_context, loaded),
-                    )
-                )
-                task, version = await loaded
-                # In cluster mode another replica may have finished the task
-                # while this one waited for input.
-                if (
-                    self._event_stream is not None
-                    and task is not None
-                    and task.status.state in TERMINAL_TASK_STATES
-                ):
-                    raise UnsupportedOperationError(
-                        message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
-                    )
-                request_context.current_task = task
-                await self._claim.turn_started()
-                self._turn_running = True
-                started = _RequestStarted(request_id, request_context)
-                started.version = version
-
-                logger.debug(
-                    'Producer[%s]: Executing agent task %s',
-                    self._task_id,
-                    request_context.current_task,
-                )
-
-                if not self._live.open_turn(
-                    request_context,
-                    live_turn=item is _LIVE_TURN,
-                    finished=self._is_finished.is_set(),
-                ):
-                    await self._skip_turn(started=True)
-                    continue
-                try:
-                    await self._event_queue_agent.enqueue_event(
-                        cast('Event', started)
-                    )
-                    try:
-                        # Awaiting the child task propagates producer
-                        # cancellation.
-                        await sender_context.run(
-                            asyncio.create_task,
-                            self._agent_executor.execute(
-                                request_context, self._event_queue_agent
-                            ),
-                        )
-                    finally:
-                        self._live.close_turn()
-                    logger.debug(
-                        'Producer[%s]: Execution finished successfully',
-                        self._task_id,
-                    )
-                    await self._event_queue_agent.enqueue_event(
-                        cast('Event', _RequestCompleted(request_id))
-                    )
-                finally:
-                    self._request_queue.task_done()
+            while await self._run_next_turn():
+                pass
         except asyncio.CancelledError:
             logger.debug('Producer[%s]: Cancelled', self._task_id)
 
@@ -1542,6 +1453,92 @@ class ActiveTask:
         finally:
             await self._close_producer_queues()
             logger.debug('Producer[%s]: Completed', self._task_id)
+
+    async def _run_next_turn(self) -> bool:
+        """Runs one queued turn; returns False when the producer should stop."""
+        item = await self._request_queue.get()
+        await self._request_lock.acquire()
+        # A turn queued behind one that finished the task never runs:
+        # the previous turn's events are all saved once the lock is
+        # free, so `_is_finished` is already set then.
+        if self._released or self._claim_lost or self._is_finished.is_set():
+            self._request_lock.release()
+            self._unfinished_turns = max(0, self._unfinished_turns - 1)
+            self._request_queue.task_done()
+            return False
+        if isinstance(item, _LiveTurn):
+            turn = self._live.next_turn(finished=self._is_finished.is_set())
+            if turn is None:
+                await self._skip_turn(started=False)
+                return True
+            request_context, request_id, sender_context = turn
+        else:
+            request_context, request_id, sender_context = item
+
+        # Load/invalidate through EventConsumer so we never race
+        # _save_client_message on TaskManager._current_task.
+        loaded: asyncio.Future[tuple[Task | None, TaskVersion]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        await self._event_queue_agent.enqueue_event(
+            cast(
+                'Event',
+                _LoadTurn(request_context.call_context, loaded),
+            )
+        )
+        task, version = await loaded
+        # In cluster mode another replica may have finished the task
+        # while this one waited for input.
+        if (
+            self._event_stream is not None
+            and task is not None
+            and task.status.state in TERMINAL_TASK_STATES
+        ):
+            raise UnsupportedOperationError(
+                message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+            )
+        request_context.current_task = task
+        await self._claim.turn_started()
+        self._turn_running = True
+        started = _RequestStarted(request_id, request_context)
+        started.version = version
+
+        logger.debug(
+            'Producer[%s]: Executing agent task %s',
+            self._task_id,
+            request_context.current_task,
+        )
+
+        if not self._live.open_turn(
+            request_context,
+            live_turn=item is _LIVE_TURN,
+            finished=self._is_finished.is_set(),
+        ):
+            await self._skip_turn(started=True)
+            return True
+        try:
+            await self._event_queue_agent.enqueue_event(cast('Event', started))
+            try:
+                # Awaiting the child task propagates producer
+                # cancellation.
+                await sender_context.run(
+                    asyncio.create_task,
+                    self._agent_executor.execute(
+                        request_context, self._event_queue_agent
+                    ),
+                )
+            finally:
+                self._live.close_turn()
+            logger.debug(
+                'Producer[%s]: Execution finished successfully',
+                self._task_id,
+            )
+            await self._event_queue_agent.enqueue_event(
+                cast('Event', _RequestCompleted(request_id))
+            )
+        finally:
+            self._request_queue.task_done()
+        return True
 
     async def _close_producer_queues(self) -> None:
         self._request_queue.shutdown(immediate=True)
