@@ -32,6 +32,7 @@ def core_to_compat_task_model(task: pb2_v10.Task, owner: str) -> TaskModel:
         artifacts=data.get('artifacts'),
         task_metadata=data.get('metadata'),
         protocol_version='0.3',
+        generation=task.generation,
         last_updated=(
             task.status.timestamp.ToDatetime()
             if task.status.HasField('timestamp')
@@ -58,7 +59,11 @@ def compat_task_model_to_core(task_model: TaskModel) -> pb2_v10.Task:
         ),
         metadata=task_model.task_metadata,
     )
-    return to_core_task(compat_task)
+    task = to_core_task(compat_task)
+    generation = getattr(task_model, 'generation', None)
+    if generation:
+        task.generation = generation
+    return task
 
 
 def core_to_compat_push_notification_config_model(

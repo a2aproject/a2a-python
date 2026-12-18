@@ -233,6 +233,11 @@ class InMemoryTaskStore(TaskStore):
             CopyingTaskStoreAdapter(self._impl) if use_copying else self._impl
         )
 
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether this store persists and tracks task generations."""
+        return self._store.tracks_generations
+
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the store."""
         await self._store.save(task, context)
