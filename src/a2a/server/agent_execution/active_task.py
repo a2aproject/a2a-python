@@ -1256,10 +1256,10 @@ class ActiveTask:
 
     async def _drop_unread_inputs(self) -> None:
         """Settles all unread inputs once this ActiveTask finishes."""
-        if not self._live.has_unread and not self._live.is_busy_for_non_live:
+        if not self._live.has_active_state:
             return
         terminal = False
-        if not self._claim_lost:
+        if self._live.has_unread and not self._claim_lost:
             with contextlib.suppress(Exception):
                 # Read the store directly instead of invalidating the shared
                 # TaskManager, which `cancel()` may already be using.
