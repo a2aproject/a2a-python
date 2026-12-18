@@ -744,8 +744,6 @@ class TaskManager:
             ts = _mutation_time(task, event.artifact.updated_at)
             event.artifact.updated_at.CopyFrom(ts)
             task.updated_at.CopyFrom(ts)
-        elif self._record_timeline:
-            self._clear_untracked(event)
         append_artifact_to_task(task, event, record_timeline=timeline)
 
     async def append_client_message(
@@ -897,17 +895,6 @@ class TaskManager:
             and store.tracks_timeline
         )
 
-    def _clear_untracked(self, item: Task | TaskEvent | None) -> None:
-        """Clears from `item` what the store does not track."""
-        if item is None:
-            return
-        store = self._versioned_store
-        _clear_untracked(
-            item,
-            tracks_generations=store.tracks_generations,
-            tracks_timeline=store.tracks_timeline,
-        )
-
     def _stamp_new_task(self, task: Task) -> None:
         """Sets the server-owned fields of a task this manager creates.
 
@@ -938,7 +925,6 @@ class TaskManager:
         if not task.status.HasField('timestamp'):
             task.status.timestamp.CopyFrom(ts)
         if not self._timeline_tracked():
-            self._clear_untracked(task)
             return
         task.created_at.CopyFrom(ts)
         task.updated_at.CopyFrom(ts)
@@ -963,7 +949,6 @@ class TaskManager:
         ts = _mutation_time(prev, task.status.timestamp)
         task.status.timestamp.CopyFrom(ts)
         if not self._timeline_tracked():
-            self._clear_untracked(task)
             return
         generation = _next_generation(prev)
         if task is not prev:
@@ -1085,9 +1070,19 @@ class TaskManager:
         """
         store = self._versioned_store
         if self._record_timeline:
-            self._clear_untracked(task)
-            if event is not task:
-                self._clear_untracked(event)
+            tracks_generations = store.tracks_generations
+            tracks_timeline = store.tracks_timeline
+            _clear_untracked(
+                task,
+                tracks_generations=tracks_generations,
+                tracks_timeline=tracks_timeline,
+            )
+            if event is not None and event is not task:
+                _clear_untracked(
+                    event,
+                    tracks_generations=tracks_generations,
+                    tracks_timeline=tracks_timeline,
+                )
         elif not store.tracks_generations:
             task.generation = 0
             if event is not None and not isinstance(event, Message):
