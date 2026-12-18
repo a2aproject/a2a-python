@@ -294,9 +294,11 @@ class DatabaseTaskStore(TaskStore):
             return MessageToDict(artifact)
         untracked = a2a_pb2.Artifact()
         untracked.CopyFrom(artifact)
-        untracked.ClearField('start_generation')
-        untracked.ClearField('end_generation')
-        untracked.ClearField('updated_at')
+        _clear_untracked(
+            untracked,
+            tracks_generations=self._has_generation_column,
+            tracks_timeline=False,
+        )
         return MessageToDict(untracked)
 
     def _drop_untracked_fields(self, task: Task) -> None:

@@ -26,7 +26,7 @@ from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
@@ -108,13 +108,19 @@ def _timeline_entry(
     return entry
 
 
+_TASK_TIMELINE_FIELDS = frozenset(('timeline', 'created_at', 'updated_at'))
+_ARTIFACT_TIMELINE_FIELDS = frozenset(
+    ('start_generation', 'end_generation', 'updated_at')
+)
+
+
 def _clear_untracked(
-    item: Task | TaskEvent,
+    item: Task | TaskEvent | Artifact,
     *,
     tracks_generations: bool,
     tracks_timeline: bool,
 ) -> None:
-    """Clears from a task or event what the store does not track.
+    """Clears from a task, event or artifact what the store does not track.
 
     Without generation tracking, `generation` is 0. Without timeline tracking,
     a task has no `timeline`, `created_at` or `updated_at`, and artifacts have
@@ -122,23 +128,23 @@ def _clear_untracked(
     """
     if isinstance(item, Message):
         return
-    if not tracks_generations:
+    if not tracks_generations and not isinstance(item, Artifact):
         item.generation = 0
     if tracks_generations and tracks_timeline:
         return
     if isinstance(item, Task):
-        item.ClearField('timeline')
-        item.ClearField('created_at')
-        item.ClearField('updated_at')
-        artifacts: list[Artifact] = list(item.artifacts)
+        for field in _TASK_TIMELINE_FIELDS:
+            item.ClearField(field)
+        artifacts: Sequence[Artifact] = item.artifacts
     elif isinstance(item, TaskArtifactUpdateEvent):
-        artifacts = [item.artifact]
+        artifacts = (item.artifact,)
+    elif isinstance(item, Artifact):
+        artifacts = (item,)
     else:
         return
     for artifact in artifacts:
-        artifact.ClearField('start_generation')
-        artifact.ClearField('end_generation')
-        artifact.ClearField('updated_at')
+        for field in _ARTIFACT_TIMELINE_FIELDS:
+            artifact.ClearField(field)
 
 
 def _has_untracked(
@@ -155,20 +161,17 @@ def _has_untracked(
     if tracks_generations and tracks_timeline:
         return False
     if isinstance(item, Task):
-        if (
-            item.timeline
-            or item.HasField('created_at')
-            or item.HasField('updated_at')
-        ):
+        if any(f.name in _TASK_TIMELINE_FIELDS for f, _ in item.ListFields()):
             return True
-        artifacts: list[Artifact] = list(item.artifacts)
+        artifacts: Sequence[Artifact] = item.artifacts
     elif isinstance(item, TaskArtifactUpdateEvent):
-        artifacts = [item.artifact]
+        artifacts = (item.artifact,)
     else:
         return False
     return any(
-        a.start_generation or a.end_generation or a.HasField('updated_at')
+        f.name in _ARTIFACT_TIMELINE_FIELDS
         for a in artifacts
+        for f, _ in a.ListFields()
     )
 
 
