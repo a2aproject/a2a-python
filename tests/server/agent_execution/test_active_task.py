@@ -3560,6 +3560,66 @@ async def _turns_task(
         await asyncio.gather(turn, return_exceptions=True)
 
 
+def test_is_duplicate_live_message_matches_only_seen_id_of_same_role() -> None:
+    from a2a.server.agent_execution.active_task import (
+        _ClientMessage,
+        _is_duplicate_live_message,
+    )
+
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+        history=[
+            Message(
+                message_id='m-1',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hi')],
+            ),
+            Message(
+                message_id='agent-1',
+                role=Role.ROLE_AGENT,
+                parts=[Part(text='ask')],
+            ),
+            Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
+        ],
+    )
+
+    def _event(message: Message | None) -> _ClientMessage:
+        return _ClientMessage(
+            Mock(),
+            TaskMessageUpdateEvent(
+                task_id='t-1', context_id='c-1', message=message
+            ),
+        )
+
+    assert _is_duplicate_live_message(
+        task,
+        _event(
+            Message(
+                message_id='m-1',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hi')],
+            )
+        ),
+    )
+    assert not _is_duplicate_live_message(
+        task,
+        _event(
+            Message(
+                message_id='agent-1',
+                role=Role.ROLE_USER,
+                parts=[Part(text='same id as agent')],
+            )
+        ),
+    )
+    assert not _is_duplicate_live_message(
+        task,
+        _event(Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])),
+    )
+    assert not _is_duplicate_live_message(task, _event(None))
+
+
 @pytest.mark.timeout(10)
 @pytest.mark.asyncio
 async def test_attach_input_declines_on_admission_and_stale_generation() -> (

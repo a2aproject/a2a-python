@@ -763,15 +763,12 @@ class TaskManager:
         message: Message,
         *,
         event: TaskMessageUpdateEvent | None = None,
-        deduplicate: bool = False,
     ) -> Task:
         """Adds a client message to an existing task as one change.
 
         The message is saved with a `TaskMessageUpdateEvent` carrying the new
         `generation` (stamping `event` in-place when passed), and the saved
-        task is returned. With `deduplicate`, a message whose non-empty
-        `message_id` is already in the history with the same role is not
-        saved again, and the current task is returned unchanged.
+        task is returned.
 
         Raises:
             ConcurrentTaskModificationError: If the task changed since it was
@@ -782,15 +779,6 @@ class TaskManager:
             raise InvalidParamsError(
                 message=f'Task {self.task_id} does not exist'
             )
-        if (
-            deduplicate
-            and message.message_id
-            and any(
-                m.message_id == message.message_id and m.role == message.role
-                for m in current.history
-            )
-        ):
-            return current
         task = Task()
         task.CopyFrom(current)
         self.update_with_message(message, task)
