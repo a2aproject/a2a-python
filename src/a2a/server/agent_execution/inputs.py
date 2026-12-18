@@ -4,23 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from google.protobuf.struct_pb2 import Struct
-
-from a2a.types.a2a_pb2 import StreamError
-
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator
 
-    from a2a.server.agent_execution.context import RequestContext
-    from a2a.server.cluster.version import TaskVersion
+    from a2a.server.agent_execution._live_inbox import QueuedInput
     from a2a.server.context import ServerCallContext
     from a2a.types.a2a_pb2 import Message
+
+
+__all__ = ['ClientInput', 'InputInterrupt', 'TaskInputs']
 
 
 @dataclass(frozen=True, eq=False)
@@ -39,72 +36,6 @@ class InputInterrupt:
     """Reports whether `TaskInputs.interrupt_on_input` cut its block short."""
 
     interrupted: bool = False
-
-
-class InputRejectedError(Exception):
-    """Live input was declined before anything was saved."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.stream_error = StreamError(code=code, message=message)
-
-
-def _future() -> asyncio.Future[Any]:
-    return asyncio.get_running_loop().create_future()
-
-
-@dataclass(eq=False)
-class QueuedInput:
-    """Live input on its way to the agent."""
-
-    input: ClientInput
-    # The turn this input starts if no running turn takes it.
-    request_context: RequestContext
-    sender_context: contextvars.Context = field(
-        default_factory=contextvars.copy_context
-    )
-    # Optional optimistic concurrency guard (`SendMessageConfiguration.if_generation_match`).
-    if_generation_match: int | None = None
-    # Runs once the message is saved, for the request's other effects.
-    on_saved: Callable[[], Awaitable[None]] | None = None
-    # The task version once the message is saved, or None if it never is.
-    saved: asyncio.Future[TaskVersion | None] = field(default_factory=_future)
-    # None once the agent has the input, or the reason it never will.
-    outcome: asyncio.Future[StreamError | None] = field(default_factory=_future)
-
-    def mark_saved(self, version: TaskVersion) -> None:
-        """Records that the message is in the task history."""
-        if not self.saved.done():
-            self.saved.set_result(version)
-
-    def take(self) -> ClientInput:
-        """Hands the input to the agent."""
-        if not self.outcome.done():
-            self.outcome.set_result(None)
-        return self.input
-
-    def drop(
-        self,
-        code: str,
-        message: str,
-        *,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        """Records that the agent will never get the input."""
-        if not self.saved.done():
-            self.saved.set_result(None)
-        if not self.outcome.done():
-            error = StreamError(code=code, message=message)
-            if metadata:
-                meta = Struct()
-                meta.update(metadata)
-                error.metadata.CopyFrom(meta)
-            self.outcome.set_result(error)
-
-    def settle(self) -> None:
-        """Ends the wait for an input that was saved but never read."""
-        if not self.outcome.done():
-            self.outcome.set_result(None)
 
 
 class TaskInputs:

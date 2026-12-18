@@ -3,10 +3,10 @@ import sys
 
 import pytest
 
+from a2a.server.agent_execution._live_inbox import QueuedInput
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.agent_execution.inputs import (
     ClientInput,
-    QueuedInput,
     TaskInputs,
 )
 from a2a.server.cluster.version import TaskVersion
