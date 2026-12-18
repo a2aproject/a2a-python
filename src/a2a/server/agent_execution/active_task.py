@@ -856,9 +856,7 @@ class EventConsumer:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Declines `event` and wakes any opening live stream with `task`."""
-        if progress is not None and progress.marked_turn:
-            progress.marked_turn = False
-            await self._clear_marked_turn()
+        await self._clear_marked_turn(progress)
         event.queued.drop(code, message, metadata=metadata)
         await self._enqueue_to_subscribers(
             cast('Event', _LiveInputDone(event.update)),
@@ -945,8 +943,13 @@ class EventConsumer:
             and active_task._unfinished_turns == 0
         )
 
-    async def _clear_marked_turn(self) -> None:
-        """Clears `turn_running` if no turn is currently running or queued."""
+    async def _clear_marked_turn(
+        self, progress: _ClientSaveProgress | None
+    ) -> None:
+        """Clears `turn_running` if this request marked it and no turn is active."""
+        if progress is None or not progress.marked_turn:
+            return
+        progress.marked_turn = False
         active_task = self.active_task
         if (
             active_task._live.has_open_inbox
@@ -985,9 +988,7 @@ class EventConsumer:
             return False
         if _is_duplicate_live_message(task, event):
             # Duplicate message_id already in history: idempotent no-op.
-            if progress.marked_turn:
-                progress.marked_turn = False
-                await self._clear_marked_turn()
+            await self._clear_marked_turn(progress)
             event.queued.mark_saved(task_manager.current_version)
             event.queued.settle()
             await self._enqueue_to_subscribers(
@@ -1123,9 +1124,7 @@ class EventConsumer:
             reloaded is not None
             and reloaded.status.state in TERMINAL_TASK_STATES
         ):
-            if progress.marked_turn:
-                progress.marked_turn = False
-                await self._clear_marked_turn()
+            await self._clear_marked_turn(progress)
             if progress.any_saved:
                 finished_elsewhere = await self._stop_partial_live_input(
                     event,
@@ -1212,9 +1211,8 @@ class EventConsumer:
             event.queued.settle()
             return
         try:
-            if progress.marked_turn and not isinstance(error, ClaimLostError):
-                progress.marked_turn = False
-                await self._clear_marked_turn()
+            if not isinstance(error, ClaimLostError):
+                await self._clear_marked_turn(progress)
         finally:
             if not isinstance(error, ClaimLostError | asyncio.CancelledError):
                 event.queued.drop('INTERNAL', 'The input could not be saved')
@@ -1249,9 +1247,7 @@ class EventConsumer:
                 except InvalidParamsError:
                     if not progress.any_saved:
                         raise
-                    if progress.marked_turn:
-                        progress.marked_turn = False
-                        await self._clear_marked_turn()
+                    await self._clear_marked_turn(progress)
                     return await self._stop_partial_live_input(
                         event,
                         await task_manager.get_task(),
@@ -1264,9 +1260,7 @@ class EventConsumer:
                     progress.marked_turn = False
                     return False
 
-            if progress.marked_turn:
-                progress.marked_turn = False
-                await self._clear_marked_turn()
+            await self._clear_marked_turn(progress)
             return await self._finish_exhausted_live_input(event, progress)
         except BaseException as e:
             await self._settle_failed_live_input(event, progress, e)
