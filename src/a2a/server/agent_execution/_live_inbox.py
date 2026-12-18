@@ -13,6 +13,7 @@ import uuid
 
 from typing import TYPE_CHECKING
 
+from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.agent_execution.inputs import (
     InputRejectedError,
     QueuedInput,
@@ -34,6 +35,11 @@ NOT_CREATED_MESSAGE = 'The task does not exist yet'
 ENDED_MESSAGE = 'The task ended before the agent read this input'
 NO_TURN_MESSAGE = 'No turn will read this input; send it again'
 TOO_MANY_UNREAD_MESSAGE = 'Too many unread live inputs for this task'
+STREAM_INTERRUPTED_MESSAGE = 'Task stream interrupted; reconnect to continue'
+UNTRACKED_GENERATION_MESSAGE = (
+    'ifGenerationMatch is not supported because task generation is not '
+    'tracked until the database migration is run'
+)
 _MAX_UNREAD_INPUTS = 64
 
 
@@ -97,15 +103,18 @@ class LiveInbox:
         """Validates whether a new live input can be admitted now."""
         if finished:
             raise InputRejectedError(
-                'FAILED_PRECONDITION', f'Task {self._task_id} has ended'
+                StreamErrorCode.FAILED_PRECONDITION,
+                f'Task {self._task_id} has ended',
             )
         if not task_created:
-            raise InputRejectedError('UNAVAILABLE', NOT_CREATED_MESSAGE)
+            raise InputRejectedError(
+                StreamErrorCode.UNAVAILABLE, NOT_CREATED_MESSAGE
+            )
         if not self._live_input and (turn_busy or self.is_busy_for_non_live):
-            raise InputRejectedError('UNAVAILABLE', BUSY_MESSAGE)
+            raise InputRejectedError(StreamErrorCode.UNAVAILABLE, BUSY_MESSAGE)
         if len(self._unread) >= _MAX_UNREAD_INPUTS:
             raise InputRejectedError(
-                'RESOURCE_EXHAUSTED', TOO_MANY_UNREAD_MESSAGE
+                StreamErrorCode.RESOURCE_EXHAUSTED, TOO_MANY_UNREAD_MESSAGE
             )
 
     def track(self, queued: QueuedInput) -> TaskMessageUpdateEvent:
@@ -205,6 +214,6 @@ class LiveInbox:
             if saved:
                 queued.settle()
             elif terminal:
-                queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+                queued.drop(StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE)
             else:
-                queued.drop('UNAVAILABLE', NO_TURN_MESSAGE)
+                queued.drop(StreamErrorCode.UNAVAILABLE, NO_TURN_MESSAGE)
