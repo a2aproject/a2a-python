@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from a2a.server.agent_execution.active_task import ActiveTaskReleasedError
 from a2a.server.cluster.event_stream import _stream_accepts_context
-from a2a.server.tasks.task_manager import _cleaned_for
+from a2a.server.tasks._timeline import cleaned_for
 from a2a.types.a2a_pb2 import (
     Task,
     TaskState,
@@ -113,7 +113,7 @@ class TaskStreams:
             )
         ) as subscription:
             async for versioned in subscription:
-                event = _cleaned_for(versioned.event, self._store)
+                event = cleaned_for(versioned.event, self._store)
                 yield event
                 if is_final_event(event):
                     return
@@ -206,7 +206,7 @@ class TaskStreams:
             async for versioned in subscription:
                 if not versioned.version.is_after(replay_after):
                     continue
-                event = _cleaned_for(versioned.event, self._store)
+                event = cleaned_for(versioned.event, self._store)
                 yield event
                 if is_final_event(event):
                     return

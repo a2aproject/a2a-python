@@ -40,7 +40,7 @@ from a2a.server.models import (
     create_task_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
-from a2a.server.tasks.task_manager import _clear_untracked
+from a2a.server.tasks._timeline import clear_untracked
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import Task
@@ -294,7 +294,7 @@ class DatabaseTaskStore(TaskStore):
             return MessageToDict(artifact)
         untracked = a2a_pb2.Artifact()
         untracked.CopyFrom(artifact)
-        _clear_untracked(
+        clear_untracked(
             untracked,
             tracks_generations=self._has_generation_column,
             tracks_timeline=False,
@@ -303,7 +303,7 @@ class DatabaseTaskStore(TaskStore):
 
     def _drop_untracked_fields(self, task: Task) -> None:
         """Clears the fields this store does not track."""
-        _clear_untracked(
+        clear_untracked(
             task,
             tracks_generations=self._has_generation_column,
             tracks_timeline=self.tracks_timeline,

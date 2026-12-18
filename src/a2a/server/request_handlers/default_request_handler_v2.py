@@ -67,15 +67,13 @@ from a2a.server.request_handlers.request_handler import (
     validate,
     validate_request_params,
 )
+from a2a.server.tasks._timeline import cleaned_for
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
-from a2a.server.tasks.task_manager import (
-    _cleaned_for,
-    update_non_terminal_status,
-)
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.server.tasks.task_store import ensure_store_tracking_ready
 from a2a.types.a2a_pb2 import (
     AgentCard,
@@ -1734,7 +1732,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             _turn_events(subscription, admission, live=live)
         ) as events:
             async for raw_event in events:
-                event = _cleaned_for(raw_event, self._versioned_store)
+                event = cleaned_for(raw_event, self._versioned_store)
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
                 yield event
@@ -1936,7 +1934,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     continue
                 event = cast(
                     'Event',
-                    _cleaned_for(versioned.event, self._versioned_store),
+                    cleaned_for(versioned.event, self._versioned_store),
                 )
                 yield event
                 if isinstance(event, Message):

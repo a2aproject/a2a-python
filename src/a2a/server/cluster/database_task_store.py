@@ -40,8 +40,8 @@ from a2a.server.models import (
     create_task_version_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
+from a2a.server.tasks._timeline import clear_untracked
 from a2a.server.tasks.database_task_store import DatabaseTaskStore
-from a2a.server.tasks.task_manager import _clear_untracked
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types.a2a_pb2 import (
     ListTasksRequest,
@@ -76,12 +76,12 @@ def _serialize_event(
     """Serializes `event` to StreamResponse bytes, clearing untracked fields.
 
     `clear_generation` zeroes `generation`; with either flag the fields of
-    the timeline feature are cleared as well (see `_clear_untracked`).
+    the timeline feature are cleared as well (see `clear_untracked`).
     """
     response = to_stream_response(event)
     which = response.WhichOneof('payload')
     if which is not None and which != 'error':
-        _clear_untracked(
+        clear_untracked(
             getattr(response, which),
             tracks_generations=not clear_generation,
             tracks_timeline=not clear_timeline,
