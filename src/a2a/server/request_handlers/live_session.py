@@ -370,7 +370,7 @@ class LiveStreamHandler:
         )
         config = params.configuration
         if new_task:
-            return self._open_new_task(admission, params), config, True
+            return self._open_new_task(admission), config, True
         reference = params.message.message_id
         if admission.events is not None:
             # This replica owns the task and opens the stream itself.
@@ -416,7 +416,7 @@ class LiveStreamHandler:
         )
 
     async def _open_new_task(
-        self, admission: Admission, params: SendMessageRequest
+        self, admission: Admission
     ) -> AsyncGenerator[TaskEvent, None]:
         if admission.events is not None:
             async with aclosing(admission.events) as events:
@@ -428,7 +428,7 @@ class LiveStreamHandler:
         # duplicated and no events between Turn 1 and Turn 2 are dropped.
         async with aclosing(
             self._handler.forwarded_live_new_task_events(
-                self._task_id, admission, params, self._context
+                self._task_id, admission, self._context
             )
         ) as events:
             async for event in events:

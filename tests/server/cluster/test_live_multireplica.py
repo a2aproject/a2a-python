@@ -19,6 +19,7 @@ from a2a.server.agent_execution import (
 from a2a.server.cluster import (
     DatabaseTaskEventStream,
     DatabaseWorkQueue,
+    TaskEventStream,
     TaskVersion,
     VersionedDatabaseTaskStore,
     VersionedEvent,
@@ -36,6 +37,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     StreamError,
     StreamRequest,
@@ -767,3 +769,184 @@ async def test_single_process_attach_live_releases_when_idle_after_disconnect() 
         assert await handler._active_task_registry.get(task.id) is None  # noqa: SLF001
     finally:
         await handler.aclose()
+
+
+class _PublishingEventStream(TaskEventStream):
+    """In-memory TaskEventStream implementing publish(), as non-DB backends do."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, list[VersionedEvent]] = {}
+        self._queues: dict[str, list[asyncio.Queue[VersionedEvent]]] = {}
+
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        del context
+        self._events.setdefault(task_id, []).append(event)
+        for q in list(self._queues.get(task_id, [])):
+            await q.put(event)
+
+    async def subscribe(  # type: ignore[override]
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        del context
+        q: asyncio.Queue[VersionedEvent] = asyncio.Queue()
+        self._queues.setdefault(task_id, []).append(q)
+        try:
+            for ev in list(self._events.get(task_id, [])):
+                if after.is_missing or ev.version.is_after(after):
+                    yield ev
+            while True:
+                ev = await q.get()
+                if after.is_missing or ev.version.is_after(after):
+                    yield ev
+        finally:
+            self._queues.get(task_id, []).remove(q)
+
+    async def destroy(self, task_id: str) -> None:
+        self._events.pop(task_id, None)
+
+
+class _TwoTurnTaskEmittingAgent(AgentExecutor):
+    """Turn 1 creates a Task and pauses for input; Turn 2 re-emits it and completes."""
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        updater = TaskUpdater(
+            event_queue,
+            cast('str', context.task_id),
+            cast('str', context.context_id),
+        )
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            await updater.requires_input()
+        else:
+            await event_queue.enqueue_event(context.current_task)
+            await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+async def _run_two_turn_history_zero_live(
+    handler: DefaultRequestHandlerV2,
+) -> list[Task]:
+    requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+    opening = _send('turn-1')
+    opening.configuration.CopyFrom(SendMessageConfiguration(history_length=0))
+    requests.put_nowait(StreamRequest(request=opening))
+
+    tasks_seen: list[Task] = []
+    sent_followup = False
+    async for ev in handler.on_send_live_message(
+        _queued(requests), ServerCallContext()
+    ):
+        if isinstance(ev, Task):
+            tasks_seen.append(ev)
+        if (
+            not sent_followup
+            and isinstance(ev, TaskStatusUpdateEvent)
+            and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        ):
+            sent_followup = True
+            requests.put_nowait(
+                StreamRequest(request=_send('turn-2', tasks_seen[0].id))
+            )
+    requests.put_nowait(None)
+    return tasks_seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_live_new_task_shapes_only_opening_task(
+    tmp_path: Path,
+) -> None:
+    """Opening history_length shapes only the opening Task on forwarded live streams."""
+    dsn = f'sqlite+aiosqlite:///{tmp_path / "fwd_opening_shape.db"}'
+    engine_a = _make_engine(dsn)
+    engine_b = _make_engine(dsn)
+    try:
+        async with engine_a.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        stream = _PublishingEventStream()
+        card = _agent_card()
+        store_a = VersionedDatabaseTaskStore(engine_a, create_table=False)
+        store_b = VersionedDatabaseTaskStore(engine_b, create_table=False)
+        wq_a = DatabaseWorkQueue(
+            engine_a,
+            replica_name='shape-a',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        wq_b = DatabaseWorkQueue(
+            engine_b,
+            replica_name='shape-b',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        fwd_task_id = 'fwd-shape-task'
+        handler_a = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnTaskEmittingAgent(),
+            task_store=store_a,
+            agent_card=card,
+            event_stream=stream,
+            work_queue=wq_a,
+            live_input=True,
+        )
+        handler_b = DefaultRequestHandlerV2(
+            agent_executor=_TwoTurnTaskEmittingAgent(),
+            task_store=store_b,
+            agent_card=card,
+            event_stream=stream,
+            work_queue=wq_b,
+            request_context_builder=SimpleRequestContextBuilder(
+                task_id_generator=_FixedTaskId(fwd_task_id)
+            ),
+            live_input=True,
+        )
+        await wq_a.start()
+        await wq_b.start()
+        claim = None
+        try:
+            local_tasks = await asyncio.wait_for(
+                _run_two_turn_history_zero_live(handler_a), TIMEOUT
+            )
+            ctx = ServerCallContext()
+            claim = await wq_a._claim_mgr.claim(  # noqa: SLF001
+                fwd_task_id,
+                wq_a._codec.encode(ctx),  # noqa: SLF001
+            )
+            assert claim is not None
+            forwarded_tasks = await asyncio.wait_for(
+                _run_two_turn_history_zero_live(handler_b), TIMEOUT
+            )
+        finally:
+            if claim is not None:
+                with contextlib.suppress(Exception):
+                    await claim.unreserve()
+            await handler_b.aclose()
+            await handler_a.aclose()
+
+        assert len(local_tasks) == 2
+        assert len(forwarded_tasks) == 2
+        assert list(local_tasks[0].history) == []
+        assert list(forwarded_tasks[0].history) == []
+        assert len(local_tasks[1].history) == 2
+        assert len(forwarded_tasks[1].history) == 2
+    finally:
+        await engine_a.dispose()
+        await engine_b.dispose()

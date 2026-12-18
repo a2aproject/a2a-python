@@ -1511,7 +1511,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         task_id: str,
         admission: Admission,
-        params: SendMessageRequest,
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Streams a forwarded live new task continuously across all turns.
@@ -1532,9 +1531,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     event.generation = 0
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
-                    yield apply_history_length(event, params.configuration)
-                else:
-                    yield event
+                yield event
 
     async def _forwarded_events(
         self,
