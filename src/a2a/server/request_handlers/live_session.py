@@ -70,7 +70,11 @@ _BUFFER = 64
 _ERROR_BUFFER = 128
 # Decline codes a follow-up call reports as `UnsupportedOperationError`.
 _UNSUPPORTED_CODES = frozenset(
-    {'FAILED_PRECONDITION', 'UNAVAILABLE', 'RESOURCE_EXHAUSTED'}
+    {
+        StreamErrorCode.FAILED_PRECONDITION,
+        StreamErrorCode.UNAVAILABLE,
+        StreamErrorCode.RESOURCE_EXHAUSTED,
+    }
 )
 # Seconds a stream whose task ended waits to report input still on its way.
 _SETTLE_TIMEOUT = 10.0
@@ -764,9 +768,9 @@ def _raise_a2a_error(outcome: asyncio.Future[Any]) -> None:
 
 def _raise_decline(error: StreamError) -> NoReturn:
     """Raises the exception a follow-up call reports for a declined message."""
-    if error.code == 'INVALID_ARGUMENT':
+    if error.code == StreamErrorCode.INVALID_ARGUMENT:
         raise InvalidParamsError(message=error.message)
-    if error.code == 'ABORTED':
+    if error.code == StreamErrorCode.ABORTED:
         data = (
             MessageToDict(error.metadata) if error.HasField('metadata') else {}
         )
