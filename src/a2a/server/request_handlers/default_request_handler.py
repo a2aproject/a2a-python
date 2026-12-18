@@ -71,7 +71,6 @@ from a2a.utils.task import (
     apply_history_length,
     validate_history_length,
     validate_page_size,
-    validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
 
@@ -418,7 +417,6 @@ class LegacyRequestHandler(RequestHandler):
         result (Task or Message).
         """
         validate_history_length(params.configuration)
-        validate_supported_send_fields(params)
 
         (
             _task_manager,
@@ -494,7 +492,6 @@ class LegacyRequestHandler(RequestHandler):
         by the agent.
         """
         validate_history_length(params.configuration)
-        validate_supported_send_fields(params)
 
         (
             _task_manager,
