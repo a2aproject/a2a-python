@@ -428,7 +428,7 @@ class DatabaseWorkQueue(WorkQueue):
             self._closed = True
         # Give in-flight `turn_start` writes a brief window to land before
         # cancelling background tasks so saved live inputs are not failed.
-        await self._mailbox.flush_turn_starts()
+        await self._mailbox.flush_turn_starts(timeout=_SHUTDOWN_WAIT_TIMEOUT)
         if self._stop_event is not None:
             self._stop_event.set()
         await self._stop_background_tasks()
