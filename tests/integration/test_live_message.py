@@ -2914,3 +2914,97 @@ async def test_live_input_reaches_a_task_started_by_streaming_send(
     )
     assert agent.executions == ['hold read']
     assert agent.seen == ['hold read', 'http', 'grpc', 'done']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', HTTP_BINDINGS)
+async def test_http_live_session_carries_opening_tenant_to_followup(
+    binding: str,
+) -> None:
+    uvicorn = pytest.importorskip('uvicorn')
+
+    class NoSignalServer(uvicorn.Server):
+        def install_signal_handlers(self) -> None:
+            pass
+
+        @contextlib.contextmanager
+        def capture_signals(self):  # type: ignore[override]  # noqa: ANN202
+            yield
+
+    agent = LiveAgent()
+    store = InMemoryTaskStore(owner_resolver=lambda ctx: ctx.tenant)
+    card = _card(streaming=True)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_LiveInputExecutor(agent),
+        task_store=store,
+        agent_card=card,
+    )
+    app = Starlette(
+        routes=[
+            *create_jsonrpc_routes(request_handler=handler, rpc_url='/jsonrpc'),
+            *create_rest_routes(request_handler=handler),
+        ]
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(('127.0.0.1', 0))
+    sock.listen(128)
+    port = sock.getsockname()[1]
+    http_server = NoSignalServer(
+        uvicorn.Config(
+            app=app,
+            log_level='error',
+            lifespan='off',
+            timeout_graceful_shutdown=5,
+        )
+    )
+    serving = asyncio.create_task(http_server.serve(sockets=[sock]))
+    try:
+        deadline = asyncio.get_running_loop().time() + TIMEOUT
+        while not http_server.started:
+            assert not serving.done(), serving
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+        base_url = f'http://127.0.0.1:{port}'
+        url = (
+            f'{base_url}/jsonrpc'
+            if binding == TransportProtocol.JSONRPC
+            else base_url
+        )
+        client_card = AgentCard()
+        client_card.CopyFrom(card)
+        del client_card.supported_interfaces[:]
+        client_card.supported_interfaces.append(
+            AgentInterface(protocol_binding=binding, url=url)
+        )
+        async with httpx_lib.AsyncClient(timeout=TIMEOUT) as http:
+            client = ClientFactory(
+                config=ClientConfig(
+                    httpx_client=http,
+                    streaming=True,
+                    supported_protocol_bindings=[binding],
+                )
+            ).create(client_card)
+            try:
+                opening = SendMessageRequest(
+                    tenant='acme', message=_message('read finish')
+                )
+                async with await client.send_live_message(opening) as session:
+                    reader = Reader(session)
+                    first = await reader.until(lambda e: True)
+                    assert first.HasField('task')
+                    await reader.until(_state(TaskState.TASK_STATE_WORKING))
+                    await session.send(_send('done'))
+                    events = await reader.end()
+            finally:
+                await client.close()
+    finally:
+        http_server.should_exit = True
+        await asyncio.wait_for(serving, TIMEOUT)
+        sock.close()
+        await handler.aclose()
+
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert not reader.errors()
+    assert agent.seen == ['read finish', 'done']

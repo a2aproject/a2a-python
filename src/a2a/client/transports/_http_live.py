@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import LiveStream
+from a2a.client.transports.base import LiveStream, stream_request_tenant
 from a2a.types.a2a_pb2 import StreamRequest, StreamResponse
 
 
@@ -90,6 +90,7 @@ class HttpLiveStream(LiveStream):
             if first.WhichOneof('payload') == 'subscribe'
             else ''
         )
+        self._tenant = stream_request_tenant(first)
         self._pump = asyncio.ensure_future(self._run(first))
 
     async def _run(self, first: StreamRequest) -> None:
@@ -99,6 +100,10 @@ class HttpLiveStream(LiveStream):
                     self._open_stream(first)
                 ) as events:
                     async for response in events:
+                        if response.WhichOneof('payload') is None:
+                            # Spec §3.2.3: ignore unrecognized StreamResponse
+                            # payloads before marking the stream open.
+                            continue
                         self._task_id = self._task_id or _task_id(response)
                         self._queue.put_nowait(response)
                         self._opened.set()
@@ -142,20 +147,28 @@ class HttpLiveStream(LiveStream):
         return response
 
     def _for_task(self, request: StreamRequest) -> StreamRequest:
-        """Returns `request` with the stream's task ID if its message has none.
+        """Returns `request` with the stream's task ID and tenant when omitted.
 
-        Over HTTP a message without a task ID would create a new task.
+        Over HTTP a message without a task ID would create a new task, and a
+        follow-up without the opening tenant would not reach a tenant-scoped
+        task.
         """
-        if (
-            request.WhichOneof('payload') != 'request'
-            or not request.request.HasField('message')
-            or request.request.message.task_id
-            or not self._task_id
-        ):
+        if request.WhichOneof('payload') != 'request':
+            return request
+        needs_task = bool(
+            self._task_id
+            and request.request.HasField('message')
+            and not request.request.message.task_id
+        )
+        needs_tenant = bool(self._tenant and not stream_request_tenant(request))
+        if not needs_task and not needs_tenant:
             return request
         bound = StreamRequest()
         bound.CopyFrom(request)
-        bound.request.message.task_id = self._task_id
+        if needs_task:
+            bound.request.message.task_id = self._task_id
+        if needs_tenant:
+            bound.tenant = self._tenant
         return bound
 
     async def done_sending(self) -> None:
@@ -178,9 +191,6 @@ class HttpLiveStream(LiveStream):
                 if isinstance(item, BaseException):
                     self._drained = True
                     raise item
-                if item.WhichOneof('payload') is None:
-                    # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
-                    continue
                 yield item
         finally:
             self._reading = False
