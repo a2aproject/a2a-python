@@ -291,7 +291,7 @@ def _check_request_params(
 
 
 def _refuse_unsupported_send_fields(method: Callable) -> Callable:
-    """Refuses send fields this SDK's handlers do not support.
+    """Rejects `artifact_updates` for handlers that do not accept them.
 
     For the SDK's own handlers only; apply outside `validate_request_params`
     so that a request with `artifact_updates` gets UnsupportedOperationError
