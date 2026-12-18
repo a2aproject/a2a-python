@@ -16,6 +16,9 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
+from a2a.server.agent_execution._live_inbox import (
+    UNTRACKED_GENERATION_MESSAGE,
+)
 from a2a.server.agent_execution.active_task import (
     ActiveTaskReleasedError,
     QueuedBehindTurnError,
@@ -830,11 +833,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 and not self._versioned_store.tracks_generations
             ):
                 raise UnsupportedOperationError(
-                    message=(
-                        'ifGenerationMatch is not supported because task '
-                        'generation is not tracked until the database '
-                        'migration is run'
-                    )
+                    message=UNTRACKED_GENERATION_MESSAGE
                 )
             await self._reject_unsafe_send_push_url(params)
             if task.status.state in TERMINAL_TASK_STATES:

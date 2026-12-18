@@ -45,9 +45,12 @@ import warnings
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
+from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.agent_execution._live_inbox import (
     ENDED_MESSAGE,
     NO_TURN_MESSAGE,
+    STREAM_INTERRUPTED_MESSAGE,
+    UNTRACKED_GENERATION_MESSAGE,
     LiveInbox,
 )
 from a2a.server.agent_execution.context import RequestContext
@@ -469,7 +472,9 @@ class EventConsumer:
             task = await self.active_task._task_manager.get_task()
             if task is not None and task.status.state in TERMINAL_TASK_STATES:
                 if isinstance(event, _ClientMessage):
-                    event.queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+                    event.queued.drop(
+                        StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE
+                    )
                 elif isinstance(event, _LoadTurn) and not event.result.done():
                     event.result.set_result(
                         (task, self.active_task._task_manager.current_version)
@@ -578,7 +583,9 @@ class EventConsumer:
                 0, self.active_task._unfinished_turns - 1
             )
         elif isinstance(event, _ClientMessage):
-            event.queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+            event.queued.drop(
+                StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE
+            )
         elif isinstance(event, _LoadTurn) and not event.result.done():
             event.result.set_result(
                 (None, self.active_task._task_manager.current_version)
@@ -748,12 +755,15 @@ class EventConsumer:
         task = await task_manager.get_task()
         if task is None or task.status.state in TERMINAL_TASK_STATES:
             await self._reject_client_message(
-                event, task, 'FAILED_PRECONDITION', ENDED_MESSAGE
+                event,
+                task,
+                StreamErrorCode.FAILED_PRECONDITION,
+                ENDED_MESSAGE,
             )
             return None
         if active_task._is_finished.is_set():
             await self._reject_client_message(
-                event, task, 'UNAVAILABLE', NO_TURN_MESSAGE
+                event, task, StreamErrorCode.UNAVAILABLE, NO_TURN_MESSAGE
             )
             return None
         expected_gen = event.queued.if_generation_match
@@ -762,10 +772,8 @@ class EventConsumer:
                 await self._reject_client_message(
                     event,
                     task,
-                    'FAILED_PRECONDITION',
-                    'ifGenerationMatch is not supported because task '
-                    'generation is not tracked until the database migration '
-                    'is run',
+                    StreamErrorCode.FAILED_PRECONDITION,
+                    UNTRACKED_GENERATION_MESSAGE,
                 )
                 return None
             if task.generation != expected_gen:
@@ -776,7 +784,10 @@ class EventConsumer:
                     task = reloaded
                     if task.status.state in TERMINAL_TASK_STATES:
                         await self._reject_client_message(
-                            event, task, 'FAILED_PRECONDITION', ENDED_MESSAGE
+                            event,
+                            task,
+                            StreamErrorCode.FAILED_PRECONDITION,
+                            ENDED_MESSAGE,
                         )
                         return None
             if task.generation != expected_gen:
@@ -786,7 +797,7 @@ class EventConsumer:
                 await self._reject_client_message(
                     event,
                     task,
-                    'ABORTED',
+                    StreamErrorCode.ABORTED,
                     mismatch.message,
                     metadata={
                         **(mismatch.data or {}),
@@ -834,7 +845,9 @@ class EventConsumer:
             if marked_turn:
                 with contextlib.suppress(Exception):
                     await active_task._claim.turn_ended()
-            event.queued.drop('INTERNAL', 'The message could not be saved')
+            event.queued.drop(
+                StreamErrorCode.INTERNAL, 'The message could not be saved'
+            )
             raise
         is_duplicate = updated_task is task or (
             updated_task.generation == prev_gen
@@ -1224,7 +1237,9 @@ class ActiveTask:
                     cast('Event', _ClientMessage(queued, update))
                 )
             except BaseException:
-                queued.drop('UNAVAILABLE', 'The input was not taken')
+                queued.drop(
+                    StreamErrorCode.UNAVAILABLE, 'The input was not taken'
+                )
                 self._live.untrack(queued)
                 raise
             return update
@@ -1871,9 +1886,7 @@ class ActiveTask:
                 if self._claim_lost or (
                     first is not None and not is_final_event(first)
                 ):
-                    raise InternalError(
-                        message='Task stream interrupted; reconnect to continue'
-                    )
+                    raise InternalError(message=STREAM_INTERRUPTED_MESSAGE)
                 return
             async for event, _ in events:
                 if not isinstance(
@@ -1887,9 +1900,7 @@ class ActiveTask:
                     if is_final_event(event):
                         return
             if self._claim_lost or not self._is_finished.is_set():
-                raise InternalError(
-                    message='Task stream interrupted; reconnect to continue'
-                )
+                raise InternalError(message=STREAM_INTERRUPTED_MESSAGE)
         finally:
             await self._detach(tapped_queue)
 
@@ -1930,7 +1941,7 @@ class ActiveTask:
             except InputRejectedError as e:
                 opening.drop(e.stream_error.code, e.stream_error.message)
             except QueueShutDown:
-                opening.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+                opening.drop(StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE)
                 return None
         snapshot = _Snapshot()
         try:
@@ -2291,12 +2302,7 @@ class ActiveTask:
                         if if_generation_match is not None:
                             if not self._task_manager._versioned_store.tracks_generations:
                                 raise UnsupportedOperationError(
-                                    message=(
-                                        'ifGenerationMatch is not supported '
-                                        'because task generation is not '
-                                        'tracked until the database migration '
-                                        'is run'
-                                    )
+                                    message=UNTRACKED_GENERATION_MESSAGE
                                 )
                             if task.generation != if_generation_match:
                                 raise TaskGenerationMismatchError.for_task(
