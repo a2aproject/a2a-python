@@ -349,14 +349,19 @@ async def test_resume_on_other_replica_sends_message_update_to_1_1(
         ServerCallContext(protocol_version='1.1'),
     )
     received: list = []
+    replayed = asyncio.Event()
 
     async def consume() -> None:
         async for event in events:
             received.append(event)
+            if not isinstance(event, Message) and event.generation >= 4:
+                replayed.set()
 
     consumer = asyncio.create_task(consume())
-    await asyncio.sleep(0.3)
-    cluster.agent_a.release.set()
+    try:
+        await asyncio.wait_for(replayed.wait(), timeout=10)
+    finally:
+        cluster.agent_a.release.set()
     await asyncio.wait_for(consumer, timeout=10)
     await follow_up
 
