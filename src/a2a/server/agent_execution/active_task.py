@@ -151,8 +151,9 @@ class _CancelCloseOutFailedError(Exception):
 class ActiveTaskReleasedError(UnsupportedOperationError):
     """The `ActiveTask` was released while idle, before the caller attached.
 
-    Callers that get the task from `ActiveTaskRegistry.get_or_create` hold it
-    with `try_use` and never see this; a new request gets a new `ActiveTask`.
+    Callers that get the task from `ActiveTaskRegistry.get_or_create` with
+    `in_use=True` hold it via `try_use` and do not see this; a later request
+    gets a new `ActiveTask`.
     """
 
     def __init__(self, task_id: str) -> None:
@@ -780,11 +781,12 @@ class ActiveTask:
         self._producer_started = False
         self._consumer_done = False
         self._cleaned_up = False
-        # Callers that got this ActiveTask but have not subscribed yet.
+        # Callers holding this ActiveTask outside a subscription (via
+        # `try_use()` or `cancel()`); blocks idle and claim release.
         self._pending_users = 0
-        # Turns enqueued onto _request_queue whose consumer completion has not
-        # finished yet; prevents release_if_idle() during the handoff window
-        # between producer.get() and producer._request_lock.acquire().
+        # Turns enqueued onto `_request_queue` whose consumer completion has
+        # not finished yet; blocks `release_if_idle()` between
+        # `_request_queue.get()` and `_request_lock.acquire()`.
         self._unfinished_turns = 0
 
         # --- Synchronization Primitives ---
@@ -1504,6 +1506,8 @@ class ActiveTask:
 
         producer = None
         close_agent_queue = False
+        # Hold `_pending_users` until `_close_out_cancelled()` finishes so
+        # `_maybe_cleanup()` does not release the claim when the consumer exits.
         self._pending_users += 1
         try:
             async with self._lock:
@@ -1595,7 +1599,8 @@ class ActiveTask:
                 continue
             if cancelled is None:
                 raise RuntimeError('Task should have been created')
-            # The queues are closed by now, so this write is published here.
+            # This write does not go through the agent queue (closed by now),
+            # so it is published and pushed here.
             await self._publish(event)
             await send_push_notification(self._push_sender, cancelled.id, event)
             return cancelled, event
@@ -1604,13 +1609,13 @@ class ActiveTask:
     async def _close_out_cancelled(self) -> Task:
         """Writes CANCELED unless the task already reached a terminal state.
 
-        A cleanup-only executor.cancel() may not write a terminal state, and
-        a task parked in a non-terminal state (e.g. input-required) has no
-        running producer to write one either. Closing it out means a caller
-        that cancelled is never left polling a live task. Another replica
-        may write in between; the close-out then applies to its state.
-        A task that reached another terminal state, e.g. COMPLETED, is
-        returned as it is.
+        Used when the consumer exited without saving a terminal state: for
+        example a task that was released while idle in a non-terminal state
+        such as input-required, or a close-out by the consumer that failed
+        on a conflict. A caller that cancelled is then never left polling a
+        live task. The task is reloaded before the write, so a write by
+        another replica is not lost. A task that reached another terminal
+        state, e.g. COMPLETED, is returned as it is.
         """
         task, _ = await self._close_out_cancelled_with_event()
         return task
@@ -1870,7 +1875,7 @@ class ActiveTask:
         self._pending_users -= 1
 
     def schedule_idle_release(self) -> None:
-        """Deprecated no-op; idle tasks are now released immediately."""
+        """Deprecated no-op; idle tasks are released immediately."""
         warnings.warn(
             'ActiveTask.schedule_idle_release is deprecated and ignored: '
             'idle tasks are now released immediately once no turn or '
@@ -1880,7 +1885,7 @@ class ActiveTask:
         )
 
     def cancel_idle_release(self) -> None:
-        """Deprecated no-op; idle tasks are now released immediately."""
+        """Deprecated no-op; idle tasks are released immediately."""
         warnings.warn(
             'ActiveTask.cancel_idle_release is deprecated and ignored: '
             'idle tasks are now released immediately once no turn or '

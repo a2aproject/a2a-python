@@ -215,7 +215,7 @@ class MembershipManager:
             logger.warning('Declared replica %s dead', replica_id)
 
     async def mark_dead(self) -> None:
-        """Marks this replica dead on clean shutdown."""
+        """Marks this replica's row dead on shutdown or before rejoining."""
         replica_model = self._rt.models.replica
 
         async def write() -> None:

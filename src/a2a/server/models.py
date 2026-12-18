@@ -447,7 +447,7 @@ class ReplicaMixin:
 
     replica_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     beat: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # Set by another replica that saw `beat` stop moving.
+    # Set on clean shutdown, lease loss, or by a peer that saw `beat` stall.
     dead: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
