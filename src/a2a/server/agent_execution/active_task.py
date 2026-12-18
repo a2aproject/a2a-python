@@ -3146,6 +3146,9 @@ class ActiveTask:
                 context_id=task.context_id,
                 message=message,
             )
+            # A hook that runs after the save can raise when the store has
+            # already accepted the write. `writes_accepted` tells the two
+            # cases apart, so an accepted step is not saved again.
             writes_before = task_manager.writes_accepted
             try:
                 saved = await task_manager.append_client_message(

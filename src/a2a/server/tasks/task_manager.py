@@ -933,10 +933,11 @@ class TaskManager:
     def _apply_initial_artifacts(self, task: Task, *, timeline: bool) -> None:
         """Applies the creating request's client artifact updates to `task`.
 
-        Advances `task.generation` from 1 (task creation) through K+1 in list
-        order so each update takes its generation per A2A 1.1 section 3.2.1.
-        When `timeline` is false, client-supplied role, generation bounds, and
-        timestamps are stripped and the collaboration check is skipped.
+        For `K` updates, advances `task.generation` from 1 (task creation)
+        through `K + 1` in list order so each update gets its own generation
+        per A2A 1.1 section 3.2.1. When `timeline` is false, client-supplied
+        role, generation bounds, and timestamps are stripped and the
+        collaboration check is skipped.
         """
         if not self._initial_artifact_updates:
             return
@@ -972,10 +973,10 @@ class TaskManager:
     def _apply_initial_to_task(self, task: Task, *, timeline: bool) -> None:
         """Applies creating-request client updates before `task`'s own artifacts.
 
-        Any artifacts already on `task` come from the agent and are applied
-        after the client's updates at generation K+1 through
-        `append_artifact_to_task`, so collisions share the single role and
-        collaboration check.
+        Artifacts already on `task` come from the agent and are applied after
+        the `K` client updates at generation `K + 1` via
+        `append_artifact_to_task`, so ID collisions go through the same role
+        and collaboration check.
         """
         agent_artifacts: list[Artifact] = []
         for art in task.artifacts:
@@ -1019,9 +1020,9 @@ class TaskManager:
         """Sets the server-owned fields of a `Task` the agent creates.
 
         The task is created at generation 1, together with the request message,
-        followed by any client artifact updates of the creating request at
-        generations 2..K+1, then any artifacts the agent placed on the initial
-        `Task` at generation K+1.
+        followed by the `K` client artifact updates from the creating request
+        at generations `2..K+1`, then any artifacts the agent placed on the
+        initial `Task` at generation `K+1` (1 when `K` is 0).
         """
         ts = mutation_time(None)
         if not task.status.HasField('timestamp'):
@@ -1105,13 +1106,13 @@ class TaskManager:
     async def _save_task(self, task: Task) -> None:
         """Saves the task and updates the snapshot.
 
-        Every task write goes through here, except a cancel from another
-        replica, which applies the same rule in `VersionedTaskStore.update`.
-        This is where `generation` advances: by one on each write, starting
-        at 1 for a new task. The pending event gets the same value before it
-        reaches the store and any subscriber. Threads `_current_version` so a
-        VersionedTaskStore can compare-and-swap; raises
-        ConcurrentTaskModificationError on a stale write.
+        Every task write goes through here except cancels and failure recovery,
+        which apply the same rules via `update_non_terminal_status` and
+        `VersionedTaskStore.update`. Advances `generation` by one per write
+        (for a new task, `_pending_generation` or 1; 0 when untracked); the
+        pending event gets the same value before reaching the store and any
+        subscriber. Threads `_current_version` so a `VersionedTaskStore` can
+        compare-and-swap, raising `ConcurrentTaskModificationError` if stale.
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task

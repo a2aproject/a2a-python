@@ -63,7 +63,8 @@ class WorkItem:
 class Outcome:
     """What the caller of a finished item gets back."""
 
-    # The send or cancel result. On a stream, only a direct Message reply.
+    # The send or cancel result. On a forwarded stream, only a direct Message
+    # reply or a partially saved Task when no turn started.
     result: Task | Message | None = None
     # On a stream, the task versions before the turn's first saved event and
     # after its last one. `end_version` is None when the turn did not end on

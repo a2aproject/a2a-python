@@ -2317,7 +2317,8 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
             # never started.
             end = await outcome
             if end.start_version is None:
-                # The agent replied with a Message, which never reaches the log.
+                # No turn started. The result is the agent's direct `Message`,
+                # which never reaches the log, or the task of a partial save.
                 if end.result is not None:
                     yield end.result
                 return
