@@ -6,7 +6,6 @@ import warnings
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
 from a2a.plugins.manager import get_global
@@ -25,8 +24,8 @@ from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
 )
 from a2a.server.cluster.event_stream import (
-    VersionedEvent,
     _stream_accepts_context,
+    publish_event,
 )
 from a2a.server.cluster.recovery import fail_task
 from a2a.server.cluster.task_store import (
@@ -56,6 +55,7 @@ from a2a.server.tasks.push_notification_config_store import (
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -112,7 +112,7 @@ if TYPE_CHECKING:
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.active_task import ActiveTask
-    from a2a.server.cluster.event_stream import TaskEventStream
+    from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
     from a2a.server.context import ServerCallContext
     from a2a.server.events import Event
     from a2a.server.tasks import (
@@ -720,34 +720,14 @@ class DefaultRequestHandlerV2(RequestHandler):
         replica running the task sees the new version on its next save and
         stops.
         """
-        written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
-
-        def cancel(current: Task) -> TaskStatusUpdateEvent | None:
-            written.clear()
-            if current.status.state in TERMINAL_TASK_STATES:
-                return None
-            from_state = current.status.state
-            if current.status.HasField('message'):
-                current.history.append(current.status.message)
-            status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            current.status.CopyFrom(status)
-            if self._versioned_store.tracks_generations:
-                current.generation += 1
-            else:
-                current.generation = 0
-            event = TaskStatusUpdateEvent(
-                task_id=task_id,
-                context_id=current.context_id,
-                status=current.status,
-                generation=current.generation,
-            )
-            written.append((from_state, event))
-            return event
-
         try:
-            stored = await self._versioned_store.update(
-                task_id, cancel, context=context
+            stored, transition = await update_non_terminal_status(
+                self._versioned_store,
+                task_id,
+                lambda _current: TaskStatus(
+                    state=TaskState.TASK_STATE_CANCELED
+                ),
+                context=context,
             )
         except ConcurrentTaskModificationError as e:
             raise InternalError(
@@ -758,18 +738,19 @@ class DefaultRequestHandlerV2(RequestHandler):
             ) from e
         if stored is None:
             raise TaskNotFoundError
-        if not written:
+        if transition is None:
             local = await self._active_task_registry.get(task_id)
             if local is not None:
                 await local.finish_from_remote(stored.task, stored.task)
             if stored.task.status.state == TaskState.TASK_STATE_CANCELED:
                 return stored.task
             raise TaskNotCancelableError
-        from_state, event = written[0]
-        await self._publish_remote_write(stored, from_state, event, context)
+        await self._publish_remote_write(
+            stored, transition.from_state, transition.event, context
+        )
         local = await self._active_task_registry.get(task_id)
         if local is not None:
-            await local.finish_from_remote(event, stored.task)
+            await local.finish_from_remote(transition.event, stored.task)
         return stored.task
 
     async def _publish_remote_write(
@@ -793,19 +774,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                     context=context,
                 )
             )
-        if self._event_stream is not None:
-            versioned_event = VersionedEvent(
-                event=event, version=stored.version
-            )
-            if _stream_accepts_context(self._event_stream, 'publish'):
-                # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-                await self._event_stream.publish(
-                    task_id,
-                    versioned_event,
-                    context=context,  # ty:ignore[unknown-argument]
-                )
-            else:
-                await self._event_stream.publish(task_id, versioned_event)
+        await publish_event(
+            self._event_stream, task_id, event, stored.version, context
+        )
         await send_push_notification(self._push_sender, task_id, event)
 
     async def _validate_send(

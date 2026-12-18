@@ -45,7 +45,6 @@ import warnings
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 
-from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution.context import RequestContext
 
 
@@ -62,10 +61,7 @@ if TYPE_CHECKING:
     )
     from a2a.server.tasks.task_manager import TaskManager
 
-from a2a.server.cluster.event_stream import (
-    VersionedEvent,
-    _stream_accepts_context,
-)
+from a2a.server.cluster.event_stream import publish_event
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
@@ -78,6 +74,7 @@ from a2a.server.events.event_queue_v2 import (
 )
 from a2a.server.tasks import PushNotificationEvent
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
@@ -1640,36 +1637,16 @@ class ActiveTask:
         await self._claim.ensure_active()
         store = self._task_manager._versioned_store
         call_context = self._task_manager._call_context
-        written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
 
-        def cancel(current: Task) -> TaskStatusUpdateEvent | None:
-            written.clear()
-            if current.status.state in TERMINAL_TASK_STATES:
-                return None
-            from_state = current.status.state
-            if current.status.HasField('message'):
-                current.history.append(current.status.message)
+        def build_status(_current: Task) -> TaskStatus:
             status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
             if status_message is not None:
                 status.message.CopyFrom(status_message)
-            status.timestamp.FromDatetime(datetime.now(timezone.utc))
-            current.status.CopyFrom(status)
-            if store.tracks_generations:
-                current.generation += 1
-            else:
-                current.generation = 0
-            event = TaskStatusUpdateEvent(
-                task_id=self._task_id,
-                context_id=current.context_id,
-                status=current.status,
-                generation=current.generation,
-            )
-            written.append((from_state, event))
-            return event
+            return status
 
         try:
-            stored = await store.update(
-                self._task_id, cancel, context=call_context
+            stored, transition = await update_non_terminal_status(
+                store, self._task_id, build_status, context=call_context
             )
         except ConcurrentTaskModificationError as e:
             raise InternalError(
@@ -1680,31 +1657,21 @@ class ActiveTask:
             ) from e
         if stored is None:
             raise RuntimeError('Task should have been created')
-        if not written:
+        if transition is None:
             self._task_manager.invalidate()
             return stored.task, None
 
-        from_state, event = written[0]
-        self._task_manager._current_task = stored.task
-        self._task_manager._current_version = stored.version
-        self._task_manager._persisted_state = stored.task.status.state
-        self._task_manager._cache_epoch += 1
-        if self._task_manager._change_notifier is not None:
-            self._task_manager._change_notifier.notify(stored.task.id)
-        if self._task_manager._plugins is not None:
-            await self._task_manager._plugins.on_task_event(
-                TaskEventInfo(
-                    task_id=stored.task.id,
-                    from_state=from_state,
-                    to_state=stored.task.status.state,
-                    event=event,
-                    task=stored.task,
-                    context=call_context,
-                )
-            )
-        await self._publish(event)
-        await send_push_notification(self._push_sender, stored.task.id, event)
-        return stored.task, event
+        await self._task_manager.adopt_external_write(
+            stored,
+            transition.from_state,
+            transition.event,
+            context=call_context,
+        )
+        await self._publish(transition.event)
+        await send_push_notification(
+            self._push_sender, stored.task.id, transition.event
+        )
+        return stored.task, transition.event
 
     async def append_client_message(
         self,
@@ -1788,21 +1755,13 @@ class ActiveTask:
 
     async def _publish(self, event: StoredEvent) -> None:
         """Sends a saved event to other replicas."""
-        stream = self._event_stream
-        if stream is None:
-            return
-        versioned_event = VersionedEvent(
-            event=event, version=self._task_manager.current_version
+        await publish_event(
+            self._event_stream,
+            self._task_id,
+            event,
+            self._task_manager.current_version,
+            self._task_manager._call_context,
         )
-        if _stream_accepts_context(stream, 'publish'):
-            # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            await stream.publish(
-                self._task_id,
-                versioned_event,
-                context=self._task_manager._call_context,  # ty:ignore[unknown-argument]
-            )
-        else:
-            await stream.publish(self._task_id, versioned_event)
 
     async def aclose(self) -> None:
         """Force-closes the task's queues and drains its background tasks.

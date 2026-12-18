@@ -4,9 +4,15 @@ import pytest
 
 from a2a import plugins
 from a2a.plugins import TaskEventInfo, TaskObserverPlugin
-from a2a.server.cluster.task_store import ConcurrentTaskModificationError
+from a2a.server.cluster.task_store import (
+    ConcurrentTaskModificationError,
+    StoredTask,
+)
+from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskManager
+from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     Artifact,
     Part,
@@ -16,6 +22,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from tests.server.cluster.conftest import VersionedInMemoryTaskStore
 
 
 class Collect(TaskObserverPlugin):
@@ -157,3 +164,114 @@ async def test_no_plugins_or_no_task_hooks_reports_nothing():
         )
         assert tm._plugins is None
         await tm.save_task_event(status('t-1', TaskState.TASK_STATE_WORKING))
+
+
+@pytest.mark.asyncio
+async def test_adopt_external_write_updates_cache_notifier_and_plugins():
+    store = VersionedInMemoryTaskStore()
+    notifier = TaskChangeNotifier()
+    manager_context = ServerCallContext()
+    write_context = ServerCallContext()
+    notifier_set_before_plugin: list[bool] = []
+
+    class OrderCheckingCollect(Collect):
+        def __init__(self, watched_event) -> None:
+            super().__init__()
+            self._watched_event = watched_event
+
+        async def on_task_event(self, info: TaskEventInfo) -> None:
+            notifier_set_before_plugin.append(self._watched_event.is_set())
+            await super().on_task_event(info)
+
+    with notifier.watch('t-1') as changed:
+        collect = OrderCheckingCollect(changed)
+        tm = TaskManager(
+            task_store=store,
+            context=manager_context,
+            task_id='t-1',
+            context_id='c-1',
+            initial_message=None,
+            plugins=plugins.sequential(collect),
+            change_notifier=notifier,
+        )
+        await tm.save_task_event(status('t-1', TaskState.TASK_STATE_WORKING))
+        changed.clear()
+        collect.infos.clear()
+        notifier_set_before_plugin.clear()
+        epoch_before = tm._cache_epoch
+
+        stored, transition = await update_non_terminal_status(
+            store,
+            't-1',
+            lambda _current: TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+            context=write_context,
+        )
+        assert stored is not None
+        assert transition is not None
+
+        await tm.adopt_external_write(
+            stored,
+            transition.from_state,
+            transition.event,
+            context=write_context,
+        )
+
+        assert tm._current_task is stored.task
+        assert tm.current_version == stored.version
+        assert tm._persisted_state == TaskState.TASK_STATE_CANCELED
+        assert tm._cache_epoch == epoch_before + 1
+        assert changed.is_set()
+        assert notifier_set_before_plugin == [True]
+        assert len(collect.infos) == 1
+        info = collect.infos[0]
+        assert info.task_id == 't-1'
+        assert info.from_state == TaskState.TASK_STATE_WORKING
+        assert info.to_state == TaskState.TASK_STATE_CANCELED
+        assert info.event == transition.event
+        assert info.task is stored.task
+        assert info.context is write_context
+        assert await tm.get_task() is stored.task
+
+
+@pytest.mark.asyncio
+async def test_adopt_external_write_defaults_context_and_allows_no_sinks():
+    collect = Collect()
+    manager_context = ServerCallContext()
+    tm_with_plugins = TaskManager(
+        task_store=InMemoryTaskStore(),
+        context=manager_context,
+        task_id='t-1',
+        context_id='c-1',
+        initial_message=None,
+        plugins=plugins.sequential(collect),
+    )
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        generation=2,
+    )
+    event = status('t-1', TaskState.TASK_STATE_CANCELED)
+    stored = StoredTask(task=task, version=TaskVersion(2))
+
+    await tm_with_plugins.adopt_external_write(
+        stored, TaskState.TASK_STATE_WORKING, event
+    )
+
+    assert len(collect.infos) == 1
+    assert collect.infos[0].context is manager_context
+
+    tm_no_sinks = TaskManager(
+        task_store=InMemoryTaskStore(),
+        context=manager_context,
+        task_id='t-1',
+        context_id='c-1',
+        initial_message=None,
+    )
+    await tm_no_sinks.adopt_external_write(
+        stored, TaskState.TASK_STATE_WORKING, event
+    )
+    assert tm_no_sinks._current_task is task
+    assert tm_no_sinks.current_version == TaskVersion(2)
+    assert tm_no_sinks._persisted_state == TaskState.TASK_STATE_CANCELED
+    assert tm_no_sinks._cache_epoch == 1

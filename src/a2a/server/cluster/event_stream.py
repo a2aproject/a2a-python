@@ -103,3 +103,25 @@ def _stream_accepts_context(stream: TaskEventStream, method_name: str) -> bool:
         logger.warning(message)
 
     return accepts
+
+
+async def publish_event(
+    stream: TaskEventStream | None,
+    task_id: str,
+    event: StoredEvent,
+    version: TaskVersion,
+    context: ServerCallContext,
+) -> None:
+    """Publishes `event` with `version` to `stream`, if one is configured."""
+    if stream is None:
+        return
+    versioned = VersionedEvent(event=event, version=version)
+    if _stream_accepts_context(stream, 'publish'):
+        # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
+        await stream.publish(
+            task_id,
+            versioned,
+            context=context,  # ty:ignore[unknown-argument]
+        )
+    else:
+        await stream.publish(task_id, versioned)
