@@ -53,7 +53,10 @@ from a2a.server.cluster.work_queue import (
 )
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers._task_streams import TaskStreams
-from a2a.server.request_handlers.live_session import LiveStreamHandler
+from a2a.server.request_handlers.live_session import (
+    LiveStreamHandler,
+    LiveStreamHost,
+)
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
     _refuse_unsupported_send_fields,
@@ -331,15 +334,6 @@ class DefaultRequestHandlerV2(RequestHandler):
     def agent_card(self) -> AgentCard:
         """The agent card served by this handler."""
         return self._agent_card
-
-    @property
-    def task_streams(self) -> TaskStreams:
-        """Internal task stream helper shared with `LiveStreamHandler`."""
-        return self._task_streams
-
-    async def submit_work(self, item: WorkItem) -> Admission:
-        """Submits one work item to the configured work queue."""
-        return await self._submit_work(item)
 
     async def _submit_work(
         self,
@@ -891,23 +885,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
         await send_push_notification(self._push_sender, task_id, event)
 
-    async def validate_send_request(
-        self,
-        params: SendMessageRequest,
-        call_context: ServerCallContext,
-        *,
-        strict_push_config: bool = False,
-    ) -> str:
-        """Checks a send request and returns the ID of the task it targets.
-
-        For a new task, `params` is left as the routing request: an empty
-        `message.task_id` and the generated `message.context_id`.
-        """
-        task_id, _ = await self._validate_send_request(
-            params, call_context, strict_push_config=strict_push_config
-        )
-        return task_id
-
     async def _validate_send_request(
         self,
         params: SendMessageRequest,
@@ -916,11 +893,14 @@ class DefaultRequestHandlerV2(RequestHandler):
         strict_push_config: bool = False,
         live: bool = False,
     ) -> tuple[str, RequestContext | None]:
-        """Like `validate_send_request`, also returning a new task's context.
+        """Checks a send request and returns its task ID and new-task context.
 
-        Pass the context to `_submit_work` with the same `params` object so
-        the agent sees it; it is `None` for an existing task. With `live`,
-        also rejects live input this replica cannot deliver to the task.
+        For a new task, `params` is left as the routing request (empty
+        `message.task_id` and generated `message.context_id`) and the returned
+        context should be passed to `_submit_work` with the same `params`
+        object so the agent sees it; the context is `None` for an existing
+        task. With `live`, also rejects live input this replica cannot deliver
+        to the task.
         """
         # The context built for a new task refers to the request it was
         # built from, which must keep the generated `message.task_id`.
@@ -1478,34 +1458,29 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             raise _ended_before_turn(task_id)
 
+    def _live_host(self) -> LiveStreamHost:
+        return LiveStreamHost(
+            plugins=self._plugins,
+            agent_card=self._agent_card,
+            validate_required_extensions=self._validate_required_extensions,
+            task_streams=self._task_streams,
+            validate_send=self._validate_send_request,
+            submit_work=self._submit_work,
+            forwarded_new_task_events=lambda task_id, admission, ctx: (
+                self._forwarded_events(
+                    task_id, TaskVersion.MISSING, admission, ctx, live=True
+                )
+            ),
+        )
+
     async def on_send_live_message(
         self,
         requests: AsyncIterator[StreamRequest],
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent | StreamError, None]:
         """Serves a `SendLiveMessage` stream; see `LiveStreamHandler`."""
-        stream = LiveStreamHandler(self, context)
+        stream = LiveStreamHandler(self._live_host(), context)
         async with aclosing(stream.run(requests)) as events:
-            async for event in events:
-                yield event
-
-    async def forwarded_live_new_task_events(
-        self,
-        task_id: str,
-        admission: Admission,
-        context: ServerCallContext,
-    ) -> AsyncGenerator[TaskEvent, None]:
-        """Streams a forwarded live new task continuously across all turns.
-
-        Uses one `TaskEventStream` subscription from `TaskVersion.MISSING` so
-        there is never a duplicate mid-stream `Task` snapshot or a gap between
-        Turn 1 and subsequent turns.
-        """
-        async with aclosing(
-            self._forwarded_events(
-                task_id, TaskVersion.MISSING, admission, context, live=True
-            )
-        ) as events:
             async for event in events:
                 yield event
 

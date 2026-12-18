@@ -6,6 +6,7 @@ import asyncio
 import logging
 
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.struct_pb2 import Struct
@@ -34,16 +35,20 @@ from a2a.utils.task import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+    )
 
+    from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution import RequestContext
     from a2a.server.cluster.work_queue import Admission, Outcome
     from a2a.server.context import ServerCallContext
     from a2a.server.events import TaskEvent
-    from a2a.server.request_handlers.default_request_handler_v2 import (
-        DefaultRequestHandlerV2,
-    )
-    from a2a.types.a2a_pb2 import SendMessageConfiguration
+    from a2a.server.request_handlers._task_streams import TaskStreams
+    from a2a.types.a2a_pb2 import AgentCard, SendMessageConfiguration
 
 
 logger = logging.getLogger(__name__)
@@ -58,6 +63,24 @@ _BUFFER = 64
 _ERROR_BUFFER = 128
 # Seconds a stream whose task ended waits to report input still on its way.
 _SETTLE_TIMEOUT = 10.0
+
+
+@dataclass(frozen=True)
+class LiveStreamHost:
+    """What `LiveStreamHandler` uses of the request handler that serves it."""
+
+    plugins: PluginManager
+    agent_card: AgentCard
+    validate_required_extensions: bool
+    task_streams: TaskStreams
+    validate_send: Callable[..., Awaitable[tuple[str, RequestContext | None]]]
+    submit_work: Callable[
+        [WorkItem, RequestContext | None], Awaitable[Admission]
+    ]
+    forwarded_new_task_events: Callable[
+        [str, Admission, ServerCallContext],
+        AsyncGenerator[TaskEvent, None],
+    ]
 
 
 class LiveStreamHandler:
@@ -77,9 +100,9 @@ class LiveStreamHandler:
     """
 
     def __init__(
-        self, handler: DefaultRequestHandlerV2, context: ServerCallContext
+        self, host: LiveStreamHost, context: ServerCallContext
     ) -> None:
-        self._handler = handler
+        self._host = host
         self._context = context
         self._task_id = ''
         self._tenant = ''
@@ -97,13 +120,13 @@ class LiveStreamHandler:
     ) -> AsyncGenerator[TaskEvent | StreamError, None]:
         """Yields what the stream sends, reading `requests` as they come."""
         # Spec §3.3.4: check streaming capability before waiting for requests.
-        if not self._handler.agent_card.capabilities.streaming:
+        if not self._host.agent_card.capabilities.streaming:
             raise UnsupportedOperationError(
                 message='Streaming is not supported by the agent'
             )
-        if getattr(self._handler, '_validate_required_extensions', False):
+        if self._host.validate_required_extensions:
             validate_required_extensions(
-                self._context.requested_extensions, self._handler.agent_card
+                self._context.requested_extensions, self._host.agent_card
             )
         requests = aiter(requests)
         first: StreamRequest | None = None
@@ -127,7 +150,7 @@ class LiveStreamHandler:
 
         async with aclosing(
             run_server_stream_hooks(
-                self._handler,
+                self._host,
                 _METHOD,
                 first,
                 self._context,
@@ -335,7 +358,7 @@ class LiveStreamHandler:
         (
             self._task_id,
             prepared,
-        ) = await self._handler._validate_send_request(  # noqa: SLF001
+        ) = await self._host.validate_send(
             params, self._context, strict_push_config=True, live=True
         )
         admission = await self._submit(
@@ -351,9 +374,7 @@ class LiveStreamHandler:
             return admission.events, config, True
         self._opening_error = await self._until_saved(admission, reference)
         return (
-            self._handler.task_streams.attach_live(
-                self._task_id, self._context
-            ),
+            self._host.task_streams.attach_live(self._task_id, self._context),
             config,
             True,
         )
@@ -363,26 +384,24 @@ class LiveStreamHandler:
     ) -> tuple[AsyncGenerator[TaskEvent, None], bool]:
         params = first.subscribe
         validate_proto_required_fields(params)
-        task, _ = await self._handler.task_streams.get_non_terminal(
+        task, _ = await self._host.task_streams.get_non_terminal(
             params.id, self._context
         )
         self._task_id = params.id
         if (
             params.HasField('last_seen_generation')
-            and self._handler.task_streams.tracks_generations
+            and self._host.task_streams.tracks_generations
             and 0 < params.last_seen_generation <= task.generation
         ):
             # Resume after last_seen_generation with no initial snapshot.
             return (
-                self._handler.task_streams.resume_live_from_generation(
+                self._host.task_streams.resume_live_from_generation(
                     self._task_id, params.last_seen_generation, self._context
                 ),
                 False,
             )
         return (
-            self._handler.task_streams.attach_live(
-                self._task_id, self._context
-            ),
+            self._host.task_streams.attach_live(self._task_id, self._context),
             True,
         )
 
@@ -398,7 +417,7 @@ class LiveStreamHandler:
         # subscription open across turns so no mid-stream Task snapshot is
         # duplicated and no events between Turn 1 and Turn 2 are dropped.
         async with aclosing(
-            self._handler.forwarded_live_new_task_events(
+            self._host.forwarded_new_task_events(
                 self._task_id, admission, self._context
             )
         ) as events:
@@ -500,7 +519,7 @@ class LiveStreamHandler:
             params.message.task_id = self._task_id
             validate_supported_send_fields(params)
             validate_proto_required_fields(params)
-            await self._handler._validate_send_request(  # noqa: SLF001
+            await self._host.validate_send(
                 params, self._context, strict_push_config=True, live=True
             )
             admission = await self._submit(params)
@@ -516,7 +535,7 @@ class LiveStreamHandler:
         streaming: bool = False,
         prepared: RequestContext | None = None,
     ) -> Admission:
-        return await self._handler._submit_work(  # noqa: SLF001
+        return await self._host.submit_work(
             WorkItem(
                 task_id=self._task_id,
                 request=params,
