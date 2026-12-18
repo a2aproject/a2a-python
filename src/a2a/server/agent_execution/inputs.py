@@ -41,10 +41,10 @@ class InputInterrupt:
 class TaskInputs:
     """`RequestContext.inputs`: client input accepted while this turn runs.
 
-    Input arrives only when the request handler is created with
-    `live_input=True`. Otherwise the inbox is closed and stays empty, so an
-    agent can use it either way. Input the agent does not read before the
-    turn ends starts the next turn.
+    Input arrives only when the agent executor's `supports_live_input`
+    property returns `True`. Otherwise the inbox is closed and stays empty,
+    so an agent can use it either way. Input the agent does not read before
+    the turn ends starts the next turn.
     """
 
     def __init__(self, *, closed: bool = False) -> None:

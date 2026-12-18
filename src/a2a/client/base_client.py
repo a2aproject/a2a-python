@@ -1,3 +1,5 @@
+import asyncio
+
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Any
@@ -13,7 +15,8 @@ from a2a.client.interceptors import (
     BeforeArgs,
     ClientCallInterceptor,
 )
-from a2a.client.transports.base import ClientTransport
+from a2a.client.live_session import LiveSession
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.plugins._sentinels import STREAM_END, StreamEnd
 from a2a.plugins.manager import PluginManager, get_global
 from a2a.plugins.types import ClientRequest, ClientResponse
@@ -30,12 +33,16 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     ListTasksResponse,
     SendMessageRequest,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
+
+
+_LIVE = 'send_live_message'
 
 
 class BaseClient(Client):
@@ -136,8 +143,11 @@ class BaseClient(Client):
             async for event in events:
                 yield event
 
-    def _apply_client_config(self, request: SendMessageRequest) -> None:
-        request.configuration.return_immediately |= self._config.polling
+    def _apply_client_config(
+        self, request: SendMessageRequest, *, apply_polling: bool = True
+    ) -> None:
+        if apply_polling:
+            request.configuration.return_immediately |= self._config.polling
         if (
             not request.configuration.HasField('task_push_notification_config')
             and self._config.push_notification_config
@@ -159,6 +169,9 @@ class BaseClient(Client):
         before_args: BeforeArgs,
     ) -> AsyncGenerator[StreamResponse, None]:
         async for stream_response in stream:
+            if stream_response.WhichOneof('payload') is None:
+                # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
+                continue
             after_args = AfterArgs(
                 result=stream_response,
                 method=before_args.method,
@@ -372,6 +385,119 @@ class BaseClient(Client):
         ) as events:
             async for event in events:
                 yield event
+
+    async def send_live_message(
+        self,
+        request: SendMessageRequest | SubscribeToTaskRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveSession:
+        """Opens a `SendLiveMessage` stream, bound to one task.
+
+        Needs streaming on both sides and a transport that supports
+        `SendLiveMessage` (gRPC). Client interceptors and `before_client_request`
+        plugin hooks run once when the stream opens.
+
+        Args:
+            request: The first request: a message that starts or continues
+                a task, or a subscription to an existing task.
+            context: Optional client call context, used for the whole stream.
+
+        Returns:
+            An open `LiveSession`. Server-side rejections during stream open
+            (such as `TaskNotFoundError` or `UnsupportedOperationError`)
+            surface when iterating the returned session.
+
+        Raises:
+            NotImplementedError: If the client, agent, or transport does not
+                support live streaming, or an interceptor returns early.
+            A2AClientError: If the negotiated agent interface uses a protocol
+                version older than 1.1.
+        """
+        if not self._config.streaming or not self._card.capabilities.streaming:
+            raise NotImplementedError(
+                'client and/or server do not support streaming.'
+            )
+        self._feature_guard.check(_LIVE, request)
+        first = StreamRequest()
+        if isinstance(request, SubscribeToTaskRequest):
+            first.subscribe.CopyFrom(request)
+        else:
+            first.request.CopyFrom(request)
+            self._apply_client_config(first.request, apply_polling=False)
+        stream = await self._open_live(first, context)
+        return LiveSession(
+            stream,
+            to_request=self._live_request,
+        )
+
+    def _live_request(self, request: SendMessageRequest) -> StreamRequest:
+        """Wraps a follow-up `SendMessageRequest` as a `StreamRequest`.
+
+        Only `accepted_output_modes` defaults apply here.
+        `push_notification_config` applies only to the opening request, and
+        `polling` does not apply to live streams.
+        """
+        live = StreamRequest()
+        live.request.CopyFrom(request)
+        if (
+            not live.request.configuration.accepted_output_modes
+            and self._config.accepted_output_modes
+        ):
+            live.request.configuration.accepted_output_modes.extend(
+                self._config.accepted_output_modes
+            )
+        return live
+
+    async def _open_live(
+        self, first: StreamRequest, context: ClientCallContext | None
+    ) -> LiveStream:
+        plugins = self._plugins
+        request = self._client_request(first, _LIVE, context)
+        if plugins.has_client_hooks:
+            await plugins.before_client_request(request)
+        before_args = BeforeArgs(
+            input=request.payload,
+            method=_LIVE,
+            agent_card=self._card,
+            context=request.context,
+        )
+        try:
+            stream = await plugins.wrap_client_call(
+                request, lambda: self._connect_live(before_args)
+            )
+        except (Exception, asyncio.CancelledError) as e:
+            if plugins.has_client_hooks:
+                await plugins.after_client_request(
+                    ClientResponse(_LIVE, None, request.context, error=e)
+                )
+            raise
+
+        async def intercept_after(response: StreamResponse) -> StreamResponse:
+            after_args = AfterArgs(
+                result=response,
+                method=_LIVE,
+                agent_card=self._card,
+                context=before_args.context,
+            )
+            await self._intercept_after(after_args)
+            return after_args.result
+
+        return _InterceptedLiveStream(
+            stream,
+            plugins=plugins,
+            intercept_after=intercept_after,
+            request=request,
+        )
+
+    async def _connect_live(self, before_args: BeforeArgs) -> LiveStream:
+        if await self._intercept_before(before_args) is not None:
+            raise NotImplementedError(
+                'An interceptor cannot answer a live stream itself'
+            )
+        return await self._transport.send_live_message(
+            before_args.input, context=before_args.context
+        )
 
     async def get_extended_agent_card(
         self,
@@ -632,3 +758,80 @@ class BaseClient(Client):
             await interceptor.after(args)
             if args.early_return:
                 return
+
+
+class _InterceptedLiveStream(LiveStream):
+    """A `LiveStream` whose responses pass through client interceptors and plugins."""
+
+    def __init__(
+        self,
+        stream: LiveStream,
+        *,
+        plugins: PluginManager,
+        intercept_after: Callable[[StreamResponse], Awaitable[StreamResponse]],
+        request: ClientRequest,
+    ) -> None:
+        self._stream = stream
+        self._plugins = plugins
+        self._intercept_after = intercept_after
+        self._request = request
+        self._reading = False
+        self._finished = False
+
+    async def send(self, request: StreamRequest) -> None:
+        await self._stream.send(request)
+
+    async def done_sending(self) -> None:
+        await self._stream.done_sending()
+
+    async def responses(self) -> AsyncIterator[StreamResponse]:
+        self._reading = True
+        plugins = self._plugins
+        responses = aiter(self._stream.responses())
+        error: BaseException | None = None
+        try:
+            while True:
+                response = await plugins.wrap_client_call(
+                    self._request, lambda: anext(responses, STREAM_END)
+                )
+                if isinstance(response, StreamEnd):
+                    break
+                if response.WhichOneof('payload') is None:
+                    # Spec §3.2.3: ignore unrecognized StreamResponse payloads.
+                    continue
+                result = await self._intercept_after(response)
+                if plugins.has_client_hooks:
+                    await plugins.after_client_request(
+                        ClientResponse(
+                            _LIVE,
+                            result,
+                            self._request.context,
+                            is_stream_event=True,
+                            is_final=False,
+                        )
+                    )
+                yield result
+        except (Exception, asyncio.CancelledError) as e:
+            error = e
+            raise
+        finally:
+            aclose = getattr(responses, 'aclose', None)
+            if aclose is not None:
+                await aclose()
+            await self._finish(error)
+
+    async def close(self) -> None:
+        try:
+            await self._stream.close()
+        finally:
+            if not self._reading:
+                await self._finish()
+
+    async def _finish(self, error: BaseException | None = None) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self._plugins.has_client_hooks:
+            await self._plugins.after_client_request(
+                ClientResponse(_LIVE, None, self._request.context, error=error)
+            )

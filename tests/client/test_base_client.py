@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
+    TaskStatusUpdateEvent,
 )
 
 
@@ -103,6 +104,18 @@ def _request_with_artifact_updates(message: Message) -> SendMessageRequest:
 
 async def _stream_of_task(*args, **kwargs):
     yield StreamResponse(task=Task(id='task-1'))
+
+
+async def _stream_with_unknown_payload(*args, **kwargs):
+    yield StreamResponse(task=Task(id='task-1'))
+    # A payload kind this client does not know arrives with no field set.
+    yield StreamResponse()
+    yield StreamResponse(
+        status_update=TaskStatusUpdateEvent(
+            task_id='task-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        )
+    )
 
 
 class TestClientTransport:
@@ -494,6 +507,47 @@ class TestFeatureGuard:
 
         assert len(events) == 1
         mock_transport.subscribe.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+    async def test_stream_skips_unknown_payload(
+        self,
+        sample_agent_card: AgentCard,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        method: str,
+    ) -> None:
+        interceptor = AsyncMock(spec=ClientCallInterceptor)
+        client = BaseClient(
+            card=sample_agent_card,
+            config=ClientConfig(streaming=True),
+            transport=mock_transport,
+            interceptors=[interceptor],
+        )
+        if method == 'send_message':
+            mock_transport.send_message_streaming.return_value = (
+                _stream_with_unknown_payload()
+            )
+            stream = client.send_message(
+                SendMessageRequest(message=sample_message)
+            )
+        else:
+            mock_transport.subscribe.return_value = (
+                _stream_with_unknown_payload()
+            )
+            stream = client.subscribe(SubscribeToTaskRequest(id='task-1'))
+
+        events = [event async for event in stream]
+
+        assert [e.WhichOneof('payload') for e in events] == [
+            'task',
+            'status_update',
+        ]
+        seen = [
+            call.args[0].result.WhichOneof('payload')
+            for call in interceptor.after.call_args_list
+        ]
+        assert seen == ['task', 'status_update']
 
     @pytest.mark.asyncio
     async def test_1_0_client_rejects_push_protocol_version(
