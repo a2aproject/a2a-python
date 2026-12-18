@@ -567,6 +567,236 @@ async def test_task_of_a_crashed_replica_is_failed_after_takeover(
     assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_crash_before_a_queued_turn_starts_fails_the_task(
+    cluster,  # noqa: ANN001
+) -> None:
+    """A follow-up answered before its turn ran is not stranded when the
+    owner dies after the turn ahead of it ended."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    claim = a.queue._claims[r1.id]  # noqa: SLF001
+    turn_started = claim.turn_started
+    next_turn_starting = asyncio.Event()
+
+    async def hold_next_turn() -> None:
+        next_turn_starting.set()
+        await asyncio.Event().wait()
+        await turn_started()
+
+    request = _send('m3', r1)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+    result = await asyncio.wait_for(
+        a.handler.on_message_send(request, _ctx()), 5
+    )
+    assert result.history[-1].message_id == 'm3'
+    claim.turn_started = hold_next_turn
+    state['gate'].set()
+    await running
+    await asyncio.wait_for(next_turn_starting.wait(), 5)
+
+    await _crash(a, b)
+
+    await _wait_for(
+        lambda: _is_state(b, r1.id, TaskState.TASK_STATE_FAILED), 10
+    )
+    stored = await b.store.get(r1.id, _ctx())
+    assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_crash_when_return_immediately_queues_during_turn_ended_does_not_strand(
+    cluster,  # noqa: ANN001
+) -> None:
+    """A returnImmediately follow-up entering _attach while turn_ended() is in
+    flight is neither answered before turn_running is restored nor stranded on
+    a crash before its turn starts."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    active = await a.handler._active_task_registry.get(r1.id)  # noqa: SLF001
+    assert active is not None
+    claim = a.queue._claims[r1.id]  # noqa: SLF001
+
+    m3_saved = asyncio.Event()
+    m3_enter_attach = asyncio.Event()
+    real_attach = active.attach
+
+    async def _gated_attach(*args, **kwargs):  # noqa: ANN002, ANN003
+        m3_saved.set()
+        await m3_enter_attach.wait()
+        return await real_attach(*args, **kwargs)
+
+    active.attach = _gated_attach  # type: ignore[method-assign]
+    request = _send('m3', r1)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+    m3_task = asyncio.create_task(a.handler.on_message_send(request, _ctx()))
+    await asyncio.wait_for(m3_saved.wait(), 5)
+
+    in_turn_ended = asyncio.Event()
+    finish_turn_ended = asyncio.Event()
+    real_turn_ended = claim.turn_ended
+
+    async def _gated_turn_ended() -> None:
+        in_turn_ended.set()
+        await finish_turn_ended.wait()
+        await real_turn_ended()
+
+    next_turn_starting = asyncio.Event()
+    real_turn_started = claim.turn_started
+
+    async def _gated_turn_started() -> None:
+        if not active._write_lock.locked():  # noqa: SLF001
+            next_turn_starting.set()
+            await asyncio.Event().wait()
+        await real_turn_started()
+
+    claim.turn_ended = _gated_turn_ended  # type: ignore[method-assign]
+    claim.turn_started = _gated_turn_started  # type: ignore[method-assign]
+
+    try:
+        state['gate'].set()
+        await asyncio.wait_for(in_turn_ended.wait(), 5)
+
+        # Let m3 enter _attach while Turn 2's turn_ended() is still in flight.
+        m3_enter_attach.set()
+
+        async def _m3_queued() -> bool:
+            return active._unfinished_turns >= 2  # noqa: SLF001
+
+        await _wait_for(_m3_queued, 5)
+        assert not m3_task.done()
+
+        finish_turn_ended.set()
+        await asyncio.wait_for(running, 5)
+        await asyncio.wait_for(next_turn_starting.wait(), 5)
+
+        row = await _claim_row(a.queue, r1.id)
+        assert row is not None and row.turn_running
+
+        await _crash(a, b)
+    finally:
+        state['gate'].set()
+        m3_enter_attach.set()
+        finish_turn_ended.set()
+        m3_task.cancel()
+        await asyncio.gather(m3_task, running, return_exceptions=True)
+
+    await _wait_for(
+        lambda: _is_state(b, r1.id, TaskState.TASK_STATE_FAILED), 10
+    )
+    stored = await b.store.get(r1.id, _ctx())
+    assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_finish_stale_after_turn_handoff_releases_claim(
+    cluster,  # noqa: ANN001
+) -> None:
+    """When hand_off kept turn_running=True and a follow-up observes a
+    terminal state written elsewhere (_finish_stale), the consumer still ends
+    the turn so the claim is released."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    active = await a.handler._active_task_registry.get(r1.id)  # noqa: SLF001
+    assert active is not None
+    claim = a.queue._claims[r1.id]  # noqa: SLF001
+
+    # Queue Turn 3 behind Turn 2 so Turn 2's _RequestCompleted takes hand_off
+    # and keeps claim.turn_running=True across the handoff.
+    m3_req = _send('m3', r1)
+    m3_req.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+    await asyncio.wait_for(a.handler.on_message_send(m3_req, _ctx()), 5)
+
+    # Pause the producer right after it acquires _request_lock for Turn 3,
+    # before it checks _is_finished.
+    handed_off = asyncio.Event()
+    resume_producer = asyncio.Event()
+    real_acquire = active._request_lock.acquire  # noqa: SLF001
+
+    async def _gated_acquire() -> bool:
+        acquired = await real_acquire()
+        handed_off.set()
+        await resume_producer.wait()
+        return acquired
+
+    active._request_lock.acquire = _gated_acquire  # type: ignore[method-assign]  # noqa: SLF001
+
+    m4_in_activate = asyncio.Event()
+    m4_run_append = asyncio.Event()
+    real_append = active.append_client_message
+
+    async def _gated_append(*args, **kwargs):  # noqa: ANN002, ANN003
+        m4_in_activate.set()
+        await m4_run_append.wait()
+        return await real_append(*args, **kwargs)
+
+    active.append_client_message = _gated_append  # type: ignore[method-assign]
+
+    try:
+        state['gate'].set()
+        await asyncio.wait_for(running, 5)
+        await asyncio.wait_for(handed_off.wait(), 5)
+        assert claim.turn_running is True
+
+        # m4 passes _validate_send while the task is still non-terminal, then
+        # another writer marks it terminal before append_client_message runs,
+        # so append_client_message hits _finish_stale().
+        m4_task = asyncio.create_task(
+            a.handler.on_message_send(_send('m4', r1), _ctx())
+        )
+        await asyncio.wait_for(m4_in_activate.wait(), 5)
+
+        stored = await b.store.get(r1.id, _ctx())
+        assert stored is not None
+        terminal = Task()
+        terminal.CopyFrom(stored.task)
+        terminal.status.state = TaskState.TASK_STATE_CANCELED
+        await b.store.save(
+            terminal, prev_version=stored.version, context=_ctx()
+        )
+
+        m4_run_append.set()
+        with pytest.raises(UnsupportedOperationError, match='terminal state'):
+            await asyncio.wait_for(m4_task, 5)
+        assert active.is_finished
+    finally:
+        state['gate'].set()
+        m4_run_append.set()
+        resume_producer.set()
+
+    assert active._consumer_task is not None  # noqa: SLF001
+    await asyncio.wait_for(asyncio.shield(active._consumer_task), 5)  # noqa: SLF001
+    assert claim.turn_running is False
+    assert await _claim_row(a.queue, r1.id) is None
+
+
 async def _is_state(replica: Replica, task_id: str, state: TaskState) -> bool:
     return await _state(replica, task_id) == state
 
@@ -788,6 +1018,41 @@ async def test_forwarded_return_immediately_returns_when_its_turn_starts(
     assert result.id == r1.id
     assert result.status.state == TaskState.TASK_STATE_WORKING
     state['gate'].set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_forwarded_return_immediately_behind_a_running_turn_returns_at_once(
+    cluster,  # noqa: ANN001
+) -> None:
+    """The follow-up gets the task with its message while the turn ahead of
+    it still runs; its own turn runs afterwards on the owner."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    before = await a.store.get(r1.id, _ctx())
+    request = _send('m3', r1)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+
+    result = await asyncio.wait_for(
+        b.handler.on_message_send(request, _ctx()), 5
+    )
+
+    assert not running.done()
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+    assert result.generation == before.task.generation + 1
+    assert result.history[-1].message_id == 'm3'
+    state['gate'].set()
+    await running
+    await _wait_for(lambda: _turns(state, 3))
+    assert state['turns'][-1] == ('replica-a', 'm3')
 
 
 @pytest.mark.asyncio
