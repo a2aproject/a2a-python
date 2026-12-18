@@ -1995,8 +1995,8 @@ class ActiveTask:
         With `request`, the stream opens with the reply to it, a `Task` or a
         `Message`. Otherwise it opens with the task: right after `opening`
         is saved, or as it is now. If `opening` is declined, its `outcome`
-        says why. Unlike `subscribe`, the stream includes the
-        `TaskMessageUpdateEvent` of each live input.
+        says why. The stream includes the `TaskMessageUpdateEvent` of each
+        live message, whatever protocol version the caller declared.
         """
         stream = self._follow(request=request, opening=opening, in_use=in_use)
         async with contextlib.aclosing(stream):
