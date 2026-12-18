@@ -13,6 +13,7 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -146,6 +147,7 @@ DEFAULT_LONG_POLL_TIMEOUT_S = 30.0
 # A held GetTask answers this long before the caller's gRPC deadline, so the
 # caller gets the task instead of DEADLINE_EXCEEDED.
 _DEADLINE_MARGIN_S = 0.5
+_NOT_TAKEN_MESSAGE = 'The input was not taken'
 
 
 def _long_poll_done(task: Task, generation: int) -> bool:
@@ -733,7 +735,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     opening=queued, in_use=guard.take()
                 )
             except BaseException as e:
-                queued.drop('CANCELLED', 'The input was not taken')
+                queued.drop(StreamErrorCode.CANCELLED, _NOT_TAKEN_MESSAGE)
                 guard.release()
                 await active_task.release_if_idle()
                 if isinstance(e, ClaimLostError):
@@ -757,7 +759,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             queued.drop(e.stream_error.code, e.stream_error.message)
             return Admission(outcome=outcome)
         except BaseException:
-            queued.drop('CANCELLED', 'The input was not taken')
+            queued.drop(StreamErrorCode.CANCELLED, _NOT_TAKEN_MESSAGE)
             raise
         finally:
             if guard.release():

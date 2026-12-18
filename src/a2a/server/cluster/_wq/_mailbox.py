@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import DBAPIError
 
+from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.cluster._wq._codec import (
     abandon_accepted_items,
     decode_outcome,
@@ -245,7 +246,8 @@ class MailboxManager:
                     if decline_on_timeout:
                         return Outcome(
                             stream_error=StreamError(
-                                code='UNAVAILABLE', message=UNAVAILABLE_MESSAGE
+                                code=StreamErrorCode.UNAVAILABLE,
+                                message=UNAVAILABLE_MESSAGE,
                             )
                         )
                     raise InternalError(message=UNAVAILABLE_MESSAGE)
