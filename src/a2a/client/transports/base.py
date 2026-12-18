@@ -106,7 +106,7 @@ class ClientTransport(ABC):
         custom transport that does not raises `NotImplementedError`. On
         JSON-RPC and REST each request is a separate HTTP call, and
         `LiveStream.send()` raises if its follow-up call fails; over gRPC a
-        declined message arrives as a `StreamError` among the responses.
+        declined message arrives as a `StreamResponse` with `error` set.
         """
         raise NotImplementedError(
             f'{type(self).__name__} does not support SendLiveMessage'

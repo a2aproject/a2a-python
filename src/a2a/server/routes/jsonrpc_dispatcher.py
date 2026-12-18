@@ -388,7 +388,10 @@ class JsonRpcDispatcher:
         request_obj: Any,
         context: ServerCallContext,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Processes streaming requests (SendStreamingMessage, SubscribeToTask, or a SendLiveMessage that is not a follow-up).
+        """Processes a streaming JSON-RPC request.
+
+        Handles `SendStreamingMessage`, `SubscribeToTask`, and non-follow-up
+        `SendLiveMessage` calls.
 
         Args:
             request_id: The ID of the request.
