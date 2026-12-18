@@ -410,7 +410,7 @@ class BaseClient(Client):
 
         Raises:
             NotImplementedError: If the client, agent, or transport does not
-                support live streaming.
+                support live streaming, or an interceptor returns early.
             A2AClientError: If the negotiated agent interface uses a protocol
                 version older than 1.1.
         """
@@ -432,10 +432,11 @@ class BaseClient(Client):
         )
 
     def _live_request(self, request: SendMessageRequest) -> StreamRequest:
-        """A later request on a live stream.
+        """Wraps a follow-up `SendMessageRequest` as a `StreamRequest`.
 
-        Only `accepted_output_modes` defaults apply to follow-up live inputs;
-        `polling` and `push_notification_config` belong to the opening request.
+        Only `accepted_output_modes` defaults apply here.
+        `push_notification_config` applies only to the opening request, and
+        `polling` does not apply to live streams.
         """
         live = StreamRequest()
         live.request.CopyFrom(request)
