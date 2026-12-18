@@ -1012,7 +1012,7 @@ class EventConsumer:
             await self._reject_client_message(
                 event,
                 task,
-                'INVALID_ARGUMENT',
+                StreamErrorCode.INVALID_ARGUMENT,
                 e.message,
                 progress=progress,
             )
@@ -1109,7 +1109,9 @@ class EventConsumer:
                     ),
                 )
                 return True, finished_elsewhere
-            event.queued.drop('FAILED_PRECONDITION', ENDED_MESSAGE)
+            event.queued.drop(
+                StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE
+            )
             await self._fence_on_terminal(reloaded)
             return True, True
         return False, False
@@ -1129,7 +1131,10 @@ class EventConsumer:
                 f'giving up after {_MAX_APPEND_ATTEMPTS} conflicts mid-live-input',
             )
         await self._reject_client_message(
-            event, latest, 'INTERNAL', 'The input could not be saved'
+            event,
+            latest,
+            StreamErrorCode.INTERNAL,
+            'The input could not be saved',
         )
         return False
 
@@ -1188,7 +1193,9 @@ class EventConsumer:
                 await self._clear_marked_turn(progress)
         finally:
             if not isinstance(error, ClaimLostError | asyncio.CancelledError):
-                event.queued.drop('INTERNAL', 'The input could not be saved')
+                event.queued.drop(
+                    StreamErrorCode.INTERNAL, 'The input could not be saved'
+                )
 
     async def _save_client_message_with_context(
         self, event: _ClientMessage
