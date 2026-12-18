@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import StoredEvent
+from a2a.server.events.event_queue import TaskEvent
 
 
 logger = logging.getLogger(__name__)
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class VersionedEvent:
     """An event together with the task version produced by applying it."""
 
-    event: StoredEvent
+    event: TaskEvent
     version: TaskVersion
 
 
@@ -108,7 +108,7 @@ def _stream_accepts_context(stream: TaskEventStream, method_name: str) -> bool:
 async def publish_event(
     stream: TaskEventStream | None,
     task_id: str,
-    event: StoredEvent,
+    event: TaskEvent,
     version: TaskVersion,
     context: ServerCallContext,
 ) -> None:

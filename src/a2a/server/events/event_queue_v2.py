@@ -107,6 +107,7 @@ class EventQueueSource(EventQueue):
                 'continues.',
                 sink,
             )
+            sink.evicted = True
             await sink.close(immediate=True)
             return
         await sink._put_internal(event)  # noqa: SLF001
@@ -384,6 +385,8 @@ class EventQueueSink(EventQueue):
         )
         self._is_closed = False
         self._lock = asyncio.Lock()
+        # Set when the dispatcher dropped this sink for falling behind.
+        self.evicted = False
 
         logger.debug('EventQueueSink initialized.')
 

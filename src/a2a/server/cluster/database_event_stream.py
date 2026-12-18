@@ -28,7 +28,7 @@ from a2a.server.cluster._task_isolation import run_in_isolated_task
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import StoredEvent
+from a2a.server.events.event_queue import TaskEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
@@ -57,8 +57,8 @@ def _as_int(version: TaskVersion) -> int:
     return value
 
 
-def stream_response_to_event(response: StreamResponse) -> StoredEvent:
-    """Converts a `StreamResponse` proto back to an internal `Event`."""
+def stream_response_to_event(response: StreamResponse) -> TaskEvent:
+    """Converts a `StreamResponse` proto back to an internal `TaskEvent`."""
     which = response.WhichOneof('payload')
     if which == 'task':
         return response.task
@@ -78,7 +78,7 @@ def _logged_event(
     generation: int | None,
     *,
     clear_generation: bool = False,
-) -> StoredEvent:
+) -> TaskEvent:
     """Parses a logged event, taking the generation from its column.
 
     Events logged before `generation` existed carry 0 in their payload; the
@@ -343,12 +343,22 @@ class DatabaseTaskEventStream(TaskEventStream):
                     seq, task_version, event_data = row
                     generation = None
                 cursor = seq
-                yield VersionedEvent(
-                    event=_logged_event(
+                try:
+                    event = _logged_event(
                         event_data,
                         generation,
                         clear_generation=not self._has_generation_column,
-                    ),
+                    )
+                except ValueError:
+                    # Forward-compatibility (A2A 1.1 §3.2.3): skip payloads
+                    # written by newer replicas that this server does not know.
+                    logger.debug(
+                        'Skipping unrecognized StreamResponse payload for task %s',
+                        task_id,
+                    )
+                    continue
+                yield VersionedEvent(
+                    event=event,
                     version=TaskVersion(task_version),
                 )
 

@@ -7,9 +7,14 @@ from base64 import b64decode, b64encode, urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
-from a2a.types.a2a_pb2 import Task
-from a2a.utils.constants import MAX_LIST_TASKS_PAGE_SIZE
-from a2a.utils.errors import InvalidParamsError
+from a2a.types.a2a_pb2 import (
+    Message,
+    SendMessageRequest,
+    Task,
+    TaskStatusUpdateEvent,
+)
+from a2a.utils.constants import MAX_LIST_TASKS_PAGE_SIZE, TERMINAL_TASK_STATES
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 
 
 @runtime_checkable
@@ -26,10 +31,26 @@ class HistoryLengthConfig(Protocol):
         ...
 
 
+def is_final_event(event: object) -> bool:
+    """Whether a stream ends with `event`: a Message or a terminal state."""
+    return isinstance(event, Message) or (
+        isinstance(event, TaskStatusUpdateEvent | Task)
+        and event.status.state in TERMINAL_TASK_STATES
+    )
+
+
 def validate_history_length(config: HistoryLengthConfig | None) -> None:
     """Validates that history_length is non-negative."""
     if config and config.history_length < 0:
         raise InvalidParamsError(message='history length must be non-negative')
+
+
+def validate_supported_send_fields(params: SendMessageRequest) -> None:
+    """Rejects A2A 1.1 send fields this SDK does not support yet."""
+    if params.artifact_updates:
+        raise UnsupportedOperationError(
+            message='Client-written artifact updates are not supported'
+        )
 
 
 def apply_history_length(
