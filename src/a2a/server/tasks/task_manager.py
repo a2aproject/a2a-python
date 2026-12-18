@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 
@@ -30,7 +31,7 @@ from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
@@ -463,15 +464,29 @@ class TaskManager:
         )
         if not self._record_timeline:
             return await self._apply_and_save(event)
-        # The server-owned fields are set on `event` itself. If the write
-        # fails, the event is restored so a retry with the same object does
-        # not take them for values the agent supplied.
+        with self._restore_on_failure(event):
+            return await self._apply_and_save(event)
+
+    @contextlib.contextmanager
+    def _restore_on_failure(
+        self,
+        event: Task
+        | TaskStatusUpdateEvent
+        | TaskArtifactUpdateEvent
+        | TaskMessageUpdateEvent,
+    ) -> Iterator[None]:
+        """Restores `event` if the write fails before the store accepts it.
+
+        The server-owned fields are set on `event` itself. If the write fails,
+        the event is restored so a retry with the same object does not take
+        them for values the agent supplied.
+        """
         original = type(event)()
         original.CopyFrom(event)
         marker = _WriteMarker(self, event)
         token = _current_write.set(marker)
         try:
-            return await self._apply_and_save(event)
+            yield
         except BaseException:
             if not marker.accepted:
                 self._restore_event(event, original)
@@ -641,38 +656,27 @@ class TaskManager:
                 task_id=task.id, context_id=task.context_id, message=message
             )
         )
-        original: TaskMessageUpdateEvent | None = None
-        if self._record_timeline:
-            if event is not None:
-                original = TaskMessageUpdateEvent()
-                original.CopyFrom(event)
-            ts = mutation_time(current)
-            if self._timeline_tracked():
-                task.timeline.append(
-                    timeline_entry(
-                        next_generation(current), ts, message=message
+        restore_ctx = (
+            self._restore_on_failure(update)
+            if self._record_timeline and event is not None
+            else contextlib.nullcontext()
+        )
+        with restore_ctx:
+            if self._record_timeline:
+                ts = mutation_time(current)
+                if self._timeline_tracked():
+                    task.timeline.append(
+                        timeline_entry(
+                            next_generation(current), ts, message=message
+                        )
                     )
-                )
-                task.updated_at.CopyFrom(ts)
-            update.timestamp.CopyFrom(ts)
-        self._pending_event = update
-        marker: _WriteMarker | None = None
-        token: contextvars.Token[_WriteMarker | None] | None = None
-        if original is not None:
-            marker = _WriteMarker(self, update)
-            token = _current_write.set(marker)
-        try:
-            await self._save_task(task)
-        except BaseException:
-            if original is not None and marker and not marker.accepted:
-                self._restore_event(update, original)
-            raise
-        finally:
-            self._pending_event = None
-            if token is not None:
-                _current_write.reset(token)
-            if marker is not None:
-                marker.release()
+                    task.updated_at.CopyFrom(ts)
+                update.timestamp.CopyFrom(ts)
+            self._pending_event = update
+            try:
+                await self._save_task(task)
+            finally:
+                self._pending_event = None
         return task
 
     async def ensure_task_id(self, task_id: str, context_id: str) -> Task:
