@@ -3505,10 +3505,12 @@ class _InterruptingAgent(AgentExecutor):
         state: TaskState = TaskState.TASK_STATE_INPUT_REQUIRED,
         complete_on_follow_up: bool = True,
         linger: float = 0,
+        release: asyncio.Event | None = None,
     ) -> None:
         self.state = state
         self.complete_on_follow_up = complete_on_follow_up
         self.linger = linger
+        self.release = release
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -3525,7 +3527,10 @@ class _InterruptingAgent(AgentExecutor):
             return
         await updater.update_status(self.state)
         # Keeps the request running after the interruption was delivered.
-        await asyncio.sleep(self.linger)
+        if self.release is not None:
+            await self.release.wait()
+        else:
+            await asyncio.sleep(self.linger)
 
     async def cancel(
         self, context: RequestContext, event_queue: EventQueue
@@ -3844,12 +3849,17 @@ async def test_subscriber_keeps_interrupted_task_active() -> None:
 @pytest.mark.asyncio
 async def test_running_request_keeps_interrupted_task_active() -> None:
     """A task is not released while its executor is still running."""
-    handler = _interrupting_handler(_InterruptingAgent(linger=0.4))
-    task = await _send(handler, 'book a flight')
+    release = asyncio.Event()
+    handler = _interrupting_handler(_InterruptingAgent(release=release))
+    try:
+        task = await _send(handler, 'book a flight')
 
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    assert await _wait_for_release(handler, task.id)
-    await handler.aclose()
+        assert not await _wait_for_release(handler, task.id, timeout=0.2)
+        release.set()
+        assert await _wait_for_release(handler, task.id)
+    finally:
+        release.set()
+        await handler.aclose()
 
 
 @pytest.mark.asyncio

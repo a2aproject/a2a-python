@@ -2717,10 +2717,10 @@ async def test_lock_ending_use_cancel_while_waiting_releases_idle_task_and_claim
         active._lock.release()
         await asyncio.wait_for(claim.released_event.wait(), timeout=2.0)
         await asyncio.wait_for(active._is_finished.wait(), timeout=2.0)
-        for _ in range(50):
-            if await registry.get(tid) is None:
-                break
-            await asyncio.sleep(0)
+        if registry._cleanup_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
+            )
 
         assert active._pending_users == 0
         assert active.is_finished
@@ -2876,10 +2876,10 @@ async def test_lock_ending_use_cancel_while_waiting_cleans_up_finished_task_and_
         active_done._lock.release()
 
         await asyncio.wait_for(done_claim.released_event.wait(), timeout=2.0)
-        for _ in range(50):
-            if await registry.get(tid_done) is None:
-                break
-            await asyncio.sleep(0)
+        if registry._cleanup_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
+            )
         assert active_done._pending_users == 0
         assert await registry.get(tid_done) is None
         assert done_claim.released == 1

@@ -337,10 +337,10 @@ async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() ->
         assert claim.released == 1
 
         # Let any scheduled registry removal tasks finish before checking leaks.
-        for _ in range(10):
-            if not registry._cleanup_tasks:
-                break
-            await asyncio.sleep(0)
+        if registry._cleanup_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
+            )
         leaked = [
             task
             for task in (asyncio.all_tasks() - baseline - {current})

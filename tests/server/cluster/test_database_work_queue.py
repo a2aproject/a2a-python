@@ -2525,6 +2525,16 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
     await q.start()
 
     peer_locked = asyncio.Event()
+    lock_hit = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _on_error(context: Any) -> None:
+        if not isinstance(context.sqlalchemy_exception, OperationalError):
+            return
+        if q._closed and all(t.done() for t in q._loops):  # noqa: SLF001
+            loop.call_soon_threadsafe(lock_hit.set)
+
+    event.listen(eng.sync_engine, 'handle_error', _on_error)
 
     async def _peer_holds_lock() -> None:
         async with eng_peer.begin() as conn:
@@ -2534,14 +2544,14 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
                 )
             )
             peer_locked.set()
-            # Real-time hold exceeding SQLite's 100ms busy_timeout to trigger
-            # real `database is locked` contention during aclose().
-            await asyncio.sleep(0.25)
+            # Hold the SQLite write lock until aclose() hits contention.
+            await asyncio.wait_for(lock_hit.wait(), timeout=5.0)
 
     peer_task = asyncio.create_task(_peer_holds_lock())
     try:
         await asyncio.wait_for(peer_locked.wait(), timeout=5.0)
         await asyncio.wait_for(q.aclose(), timeout=5.0)
+        assert lock_hit.is_set()
         await peer_task
 
         async with eng_peer.connect() as conn:
@@ -2554,6 +2564,8 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
             ).scalar_one()
         assert dead is True
     finally:
+        event.remove(eng.sync_engine, 'handle_error', _on_error)
+        lock_hit.set()
         if not peer_task.done():
             peer_task.cancel()
             with contextlib.suppress(BaseException):
