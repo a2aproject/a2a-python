@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import logging
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from google.protobuf.json_format import MessageToDict, ParseDict
-from sqlalchemy import update
+from sqlalchemy import and_, update
 
-from a2a.server.cluster._wq._common import WorkItemState
+from a2a.server.cluster._wq._common import WorkItemKind, WorkItemState
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import Outcome
 from a2a.types.a2a_pb2 import Message, StreamError, Task
@@ -19,6 +19,10 @@ from a2a.utils.errors import (
     A2AError,
     InternalError,
 )
+
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 logger = logging.getLogger(__name__)
@@ -95,26 +99,39 @@ def decode_outcome(data: dict[str, Any]) -> Outcome:
     )
 
 
-def fail_items_stmt(item_model: Any, condition: Any, reason: str) -> Any:
-    """Builds an UPDATE statement that fails matching work items."""
-    return (
+async def abandon_accepted_items(
+    session: AsyncSession,
+    item_model: Any,
+    task_filter: Any,
+    reason: str,
+) -> None:
+    """Settles saved live items, then fails remaining accepted items.
+
+    Per A2A 1.1 §3.1.12, a `StreamError` must not follow a live message that
+    already mutated task history (`turn_start IS NOT NULL`).
+    """
+    await session.execute(
         update(item_model)
-        .where(condition)
+        .where(
+            and_(
+                item_model.state == WorkItemState.ACCEPTED.value,
+                task_filter,
+                item_model.kind == WorkItemKind.LIVE.value,
+                item_model.turn_start.is_not(None),
+            )
+        )
+        .values(state=WorkItemState.DONE.value, result={})
+    )
+    await session.execute(
+        update(item_model)
+        .where(
+            and_(
+                item_model.state == WorkItemState.ACCEPTED.value,
+                task_filter,
+            )
+        )
         .values(
             state=WorkItemState.DONE.value,
             result=encode_error(InternalError(message=reason)),
         )
-    )
-
-
-def settle_saved_live_items_stmt(item_model: Any, condition: Any) -> Any:
-    """Settles accepted live items whose message was already saved (`turn_start IS NOT NULL`).
-
-    Per A2A 1.1 §3.1.12, a `StreamError` must not follow a message that already
-    mutated task history.
-    """
-    return (
-        update(item_model)
-        .where(condition)
-        .values(state=WorkItemState.DONE.value, result={})
     )

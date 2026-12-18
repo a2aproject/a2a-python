@@ -13,11 +13,10 @@ from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import DBAPIError
 
 from a2a.server.cluster._wq._codec import (
+    abandon_accepted_items,
     decode_outcome,
     encode_error,
     encode_outcome,
-    fail_items_stmt,
-    settle_saved_live_items_stmt,
 )
 from a2a.server.cluster._wq._common import (
     UNAVAILABLE_MESSAGE,
@@ -304,26 +303,8 @@ class MailboxManager:
 
         async def write() -> None:
             async with self._rt.transaction() as session:
-                await session.execute(
-                    settle_saved_live_items_stmt(
-                        item_model,
-                        and_(
-                            item_model.state == WorkItemState.ACCEPTED.value,
-                            item_model.task_id.in_(owned),
-                            item_model.kind == WorkItemKind.LIVE.value,
-                            item_model.turn_start.is_not(None),
-                        ),
-                    )
-                )
-                await session.execute(
-                    fail_items_stmt(
-                        item_model,
-                        and_(
-                            item_model.state == WorkItemState.ACCEPTED.value,
-                            item_model.task_id.in_(owned),
-                        ),
-                        reason,
-                    )
+                await abandon_accepted_items(
+                    session, item_model, item_model.task_id.in_(owned), reason
                 )
 
         await self._rt.retry(write)
