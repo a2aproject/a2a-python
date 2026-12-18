@@ -1,7 +1,12 @@
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 from a2a.server.context import ServerCallContext
 from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
+
+
+if TYPE_CHECKING:
+    from a2a.server.cluster.task_store import VersionedTaskStore
 
 
 class TaskStore(ABC):
@@ -34,6 +39,9 @@ class TaskStore(ABC):
         """
         return self.tracks_generations
 
+    async def _ensure_tracking_ready(self) -> None:  # noqa: B027
+        """Initializes built-in lazy stores so tracking flags are reliable."""
+
     @abstractmethod
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves or updates a task in the store."""
@@ -55,3 +63,12 @@ class TaskStore(ABC):
     @abstractmethod
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         """Deletes a task from the store by ID."""
+
+
+async def ensure_store_tracking_ready(
+    store: 'TaskStore | VersionedTaskStore',
+) -> None:
+    """Initializes built-in lazy stores so tracking flags are reliable."""
+    hook = getattr(store, '_ensure_tracking_ready', None)
+    if hook is not None:
+        await hook()

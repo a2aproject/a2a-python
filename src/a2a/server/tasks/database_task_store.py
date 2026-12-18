@@ -221,6 +221,10 @@ class DatabaseTaskStore(TaskStore):
         if not self._initialized:
             await self.initialize()
 
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the schema so tracking flags are reliable."""
+        await self._ensure_initialized()
+
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:

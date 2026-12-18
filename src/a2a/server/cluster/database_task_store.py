@@ -197,6 +197,10 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         if not self._initialized:
             await self.initialize()
 
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the schema so tracking flags are reliable."""
+        await self._ensure_initialized()
+
     async def _ensure_cluster_tables(self) -> bool | None:
         event_table_name = self._event_model.__tablename__
         event_schema = class_mapper(self._event_model).local_table.schema

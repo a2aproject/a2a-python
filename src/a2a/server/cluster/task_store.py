@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import TaskEvent
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks.task_store import (
+    TaskStore,
+    ensure_store_tracking_ready,
+)
 from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
 
 
@@ -53,6 +56,9 @@ class VersionedTaskStore(ABC):
         this property to the wrapped store.
         """
         return self.tracks_generations
+
+    async def _ensure_tracking_ready(self) -> None:  # noqa: B027
+        """Initializes built-in lazy stores so tracking flags are reliable."""
 
     @abstractmethod
     async def save(
@@ -169,6 +175,10 @@ class LegacyTaskStoreAdapter(VersionedTaskStore):
         return self.tracks_generations and bool(
             getattr(self._store, 'tracks_timeline', True)
         )
+
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the wrapped store when it prepares tracking lazily."""
+        await ensure_store_tracking_ready(self._store)
 
     async def save(
         self,
