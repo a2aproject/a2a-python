@@ -38,7 +38,7 @@ from a2a.server.cluster import (
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.server.events.event_queue import StoredEvent
+from a2a.server.events.event_queue import TaskEvent
 from a2a.server.models import (
     Base,
     TaskEventModel,
@@ -1342,7 +1342,7 @@ async def test_custom_subclasses_keep_working_and_get_generations() -> None:
             self,
             task: Task,
             *,
-            event: StoredEvent | None,
+            event: TaskEvent | None,
             prev: Task | None,
             prev_version: TaskVersion,
             context: ServerCallContext,

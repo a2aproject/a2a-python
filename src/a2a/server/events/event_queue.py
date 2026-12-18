@@ -35,9 +35,6 @@ TaskEvent = Event | TaskMessageUpdateEvent
 The events agents enqueue, plus the client messages added to the task.
 """
 
-StoredEvent = TaskEvent
-"""Alias for `TaskEvent`: events recorded by a task store."""
-
 DEFAULT_MAX_QUEUE_SIZE = 1024
 
 
