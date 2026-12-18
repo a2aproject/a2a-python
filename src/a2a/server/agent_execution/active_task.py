@@ -210,8 +210,8 @@ class _Snapshot:
     """Asks the consumer to pass the current task to subscribers."""
 
 
-class _RejectedMarker:
-    """Wakes an opening live stream once the consumer has declined or saved its input."""
+class _LiveInputDone:
+    """Wakes an opening live stream once the consumer has finished handling its input."""
 
     def __init__(self, target: TaskMessageUpdateEvent) -> None:
         self.target = target
@@ -861,7 +861,7 @@ class EventConsumer:
             await self._clear_marked_turn()
         event.queued.drop(code, message, metadata=metadata)
         await self._enqueue_to_subscribers(
-            cast('Event', _RejectedMarker(event.update)),
+            cast('Event', _LiveInputDone(event.update)),
             task,
             publish=False,
         )
@@ -991,7 +991,7 @@ class EventConsumer:
             event.queued.mark_saved(task_manager.current_version)
             event.queued.settle()
             await self._enqueue_to_subscribers(
-                cast('Event', _RejectedMarker(event.update)),
+                cast('Event', _LiveInputDone(event.update)),
                 task,
                 publish=False,
             )
@@ -1016,7 +1016,7 @@ class EventConsumer:
         )
         # Wakes an opening live stream; each saved change was already sent.
         await self._enqueue_to_subscribers(
-            cast('Event', _RejectedMarker(event.update)),
+            cast('Event', _LiveInputDone(event.update)),
             await task_manager.get_task(),
             publish=False,
         )
@@ -1051,7 +1051,7 @@ class EventConsumer:
             await self._fence_on_terminal(task)
             return True
         await self._enqueue_to_subscribers(
-            cast('Event', _RejectedMarker(event.update)),
+            cast('Event', _LiveInputDone(event.update)),
             task,
             publish=False,
         )
@@ -2236,7 +2236,7 @@ class ActiveTask:
         # Live-stream payloads, which 1.0 clients do not know, and events the
         # initial snapshot already includes are skipped.
         if (
-            isinstance(event, _Snapshot | _RejectedMarker | _InputTaken)
+            isinstance(event, _Snapshot | _LiveInputDone | _InputTaken)
             or not feature_guard.allows(MESSAGE_UPDATE, event)
             or _included_in_snapshot(event, snapshot_generation)
         ):
@@ -2542,7 +2542,7 @@ class ActiveTask:
                     _RequestStarted
                     | _RequestCompleted
                     | _Snapshot
-                    | _RejectedMarker
+                    | _LiveInputDone
                     | _InputTaken,
                 ):
                     yield event
@@ -2566,7 +2566,7 @@ class ActiveTask:
         """
         async for event, task in events:
             if event is marker or (
-                isinstance(event, _RejectedMarker) and event.target is marker
+                isinstance(event, _LiveInputDone) and event.target is marker
             ):
                 return True, task
             if (
@@ -2725,20 +2725,14 @@ class ActiveTask:
         queued: QueuedInput,
         marker: TaskMessageUpdateEvent,
     ) -> tuple[Task, bool]:
-        """Waits for `queued` to settle and returns `(opening_task, duplicate)`."""
+        """Waits for `queued` to settle and returns `(opening_task, not_delivered)`."""
         opening: Task | None = None
-        duplicate = False
         try:
             async for event, task in events:
-                if event is marker:
-                    opening = task
-                    break
-                if (
-                    isinstance(event, _RejectedMarker)
-                    and event.target is marker
+                if event is marker or (
+                    isinstance(event, _LiveInputDone) and event.target is marker
                 ):
                     opening = task
-                    duplicate = True
                     break
         except Exception:
             # `_drain` raises here only when the sink was evicted or when
@@ -2760,7 +2754,7 @@ class ActiveTask:
             if self._claim_lost:
                 raise ClaimLostError(self._task_id)
             raise InternalError(message=STREAM_INTERRUPTED_MESSAGE)
-        return opening, duplicate
+        return opening, not queued.delivered
 
     async def _tail_input(
         self,
@@ -2788,7 +2782,7 @@ class ActiveTask:
                         yield latest_task
                     return
                 continue
-            if isinstance(event, _RequestStarted | _Snapshot | _RejectedMarker):
+            if isinstance(event, _RequestStarted | _Snapshot | _LiveInputDone):
                 continue
             if updated_task is not None:
                 latest_task = updated_task
@@ -3672,7 +3666,7 @@ async def _first_reply(
     reflects it.
     """
     async for event, task in events:
-        if isinstance(event, _Snapshot | _RejectedMarker | _InputTaken):
+        if isinstance(event, _Snapshot | _LiveInputDone | _InputTaken):
             continue
         if isinstance(event, Task | Message):
             return event
