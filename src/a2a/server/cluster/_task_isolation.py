@@ -52,6 +52,8 @@ async def run_in_isolated_task(
     try:
         return await waiter
     except BaseException:
+        # Cancellation can hit after `_on_done` resolved `waiter` and before
+        # `await waiter` resumed, so `_on_done` did not run `on_abandoned`.
         if (
             waiter.done()
             and not waiter.cancelled()
