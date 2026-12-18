@@ -95,15 +95,22 @@ def parse_lenient(
 
 def to_stream_response(
     event: Event | TaskMessageUpdateEvent | StreamError,
+    *,
+    strict: bool = False,
 ) -> StreamResponse:
     """Convert internal Event to StreamResponse proto.
 
     Args:
         event: The event (Task, Message, TaskStatusUpdateEvent,
             TaskArtifactUpdateEvent, TaskMessageUpdateEvent or StreamError)
+        strict: If True, raise TypeError for unsupported event types instead
+            of returning an empty StreamResponse.
 
     Returns:
         A StreamResponse proto with the appropriate field set.
+
+    Raises:
+        TypeError: If strict is True and event is not a supported type.
     """
     response = StreamResponse()
     if isinstance(event, Task):
@@ -118,26 +125,9 @@ def to_stream_response(
         response.message_update.CopyFrom(event)
     elif isinstance(event, StreamError):
         response.error.CopyFrom(event)
-    return response
-
-
-def _to_stream_response_strict(
-    event: Event | TaskMessageUpdateEvent | StreamError,
-) -> StreamResponse:
-    """Like `to_stream_response`, but raises `TypeError` for other types."""
-    if not isinstance(
-        event,
-        (
-            Task,
-            Message,
-            TaskStatusUpdateEvent,
-            TaskArtifactUpdateEvent,
-            TaskMessageUpdateEvent,
-            StreamError,
-        ),
-    ):
+    elif strict:
         raise TypeError(f'Unsupported stream response event: {type(event)!r}')
-    return to_stream_response(event)
+    return response
 
 
 def make_dict_serializable(value: Any) -> Any:
