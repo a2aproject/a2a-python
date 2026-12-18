@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.struct_pb2 import Struct
 
-from a2a.plugins._sentinels import STREAM_END, StreamEnd
-from a2a.plugins.types import ServerRequest, ServerResponse
 from a2a.server.cluster.work_queue import WorkItem
+from a2a.server.request_handlers._plugin_hooks import run_server_stream_hooks
 from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     StreamError,
@@ -126,42 +125,17 @@ class LiveStreamHandler:
         # plugins observe the resolved tenant on `self._context`.
         self._bind_opening_tenant(first)
 
-        plugins = self._handler.plugins
-        if not plugins.has_server_hooks:
-            async with aclosing(self._serve(first, requests)) as items:
-                async for item in items:
-                    yield item
-            return
-        request = ServerRequest(
-            _METHOD, first, self._context, self._handler.agent_card
-        )
-        await plugins.before_handler_run(request)
-        error: BaseException | None = None
-        try:
-            async with aclosing(self._serve(first, requests)) as items:
-                while True:
-                    item = await plugins.wrap_server_call(
-                        request, lambda: anext(items, STREAM_END)
-                    )
-                    if isinstance(item, StreamEnd):
-                        break
-                    await plugins.after_handler_run(
-                        ServerResponse(
-                            _METHOD,
-                            item,
-                            self._context,
-                            is_stream_event=True,
-                            is_final=False,
-                        )
-                    )
-                    yield item
-        except (Exception, asyncio.CancelledError) as e:
-            error = e
-            raise
-        finally:
-            await plugins.after_handler_run(
-                ServerResponse(_METHOD, None, self._context, error=error)
+        async with aclosing(
+            run_server_stream_hooks(
+                self._handler,
+                _METHOD,
+                first,
+                self._context,
+                lambda: self._serve(first, requests),
             )
+        ) as items:
+            async for item in items:
+                yield item
 
     def _bind_opening_tenant(self, first: StreamRequest) -> None:
         payload_tenant = (
