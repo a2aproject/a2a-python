@@ -1289,7 +1289,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         self._check_user_artifacts_supported(req)
         task_id, context_id = get_task_context_id(req)
         if not task_id and not req.HasField('message'):
-            # message MUST be present when creating a new task.
             raise InvalidParamsError(
                 message='message is required to create a task'
             )
@@ -1402,6 +1401,8 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     @server_plugin_hooks('send_message')
+    # Run before `validate_request_params` so unsupported `artifact_updates`
+    # raise `UnsupportedOperationError` even with missing required fields.
     @_check_request_params(
         lambda self, params: self._check_user_artifacts_supported(params)
     )
@@ -1610,6 +1611,8 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
     @server_plugin_hooks('send_message_streaming')
+    # Run before `validate_request_params` so unsupported `artifact_updates`
+    # raise `UnsupportedOperationError` even with missing required fields.
     @_check_request_params(
         lambda self, params: self._check_user_artifacts_supported(params)
     )

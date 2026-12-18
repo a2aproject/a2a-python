@@ -363,11 +363,10 @@ def _check_request_params(
 def _refuse_unsupported_send_fields(method: Callable) -> Callable:
     """Rejects `artifact_updates` for handlers that do not accept them.
 
-    For the SDK's own handlers only; apply outside `validate_request_params`
-    so that a request with unsupported `artifact_updates` gets
-    UnsupportedOperationError even when an update omits the ids the
-    required-field check asks for. Custom handlers that use
-    `validate_request_params` are not affected.
+    Used by `LegacyRequestHandler`; apply outside `validate_request_params`
+    so a request with `artifact_updates` gets `UnsupportedOperationError`
+    even when an update omits the IDs the required-field check requires.
+    Custom handlers using `validate_request_params` are not affected.
     """
     return _check_request_params(
         lambda _self, params: validate_supported_send_fields(params)

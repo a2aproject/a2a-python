@@ -342,14 +342,15 @@ class TaskManager:
             change_notifier: Signaled after every successful task write.
             allow_artifact_collaboration: Whether an artifact update may
                 target an artifact created with a different `role`.
-            record_timeline: Whether to record the task timeline and the
-                write times: `timeline`, `created_at` and `updated_at` on the
-                task, generation bounds, `updated_at` and `role` on artifacts,
-                event timestamps, and `status.timestamp` of a status update or
-                a replacement `Task` (set to the write time), or of a new task
-                when the agent leaves it unset. With ``False`` none of them
-                is set, and `allow_artifact_collaboration` is not checked
-                because no artifact role is recorded.
+            record_timeline: Whether to populate timeline and write-time
+                fields: `timeline`, `created_at`, and `updated_at` on the
+                task; `start_generation`, `end_generation`, `updated_at`, and
+                `role` on artifacts; event `timestamp`; and `status.timestamp`
+                (always set to the write time on status updates and
+                replacement `Task` events, and set on a new task only when
+                unset). When ``False``, none of these fields are written and
+                `allow_artifact_collaboration` is skipped because no artifact
+                role is recorded.
         """
         if task_id is not None and not (isinstance(task_id, str) and task_id):
             raise ValueError('Task ID must be a non-empty string')

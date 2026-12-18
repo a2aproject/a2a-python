@@ -631,7 +631,7 @@ def new_client_artifact_update(
 
     Args:
         artifact: The artifact to send, e.g. from `new_text_artifact`.
-            Its `role` is overwritten.
+            Copied into the returned event with `role` set to `Role.ROLE_USER`.
         task_id: The task to update.
         context_id: The task's context ID.
         append: Whether to append the parts to the existing artifact with
