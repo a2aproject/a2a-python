@@ -46,7 +46,7 @@ def validate_history_length(config: HistoryLengthConfig | None) -> None:
 
 
 def validate_supported_send_fields(params: SendMessageRequest) -> None:
-    """Rejects A2A 1.1 send fields this SDK does not support yet."""
+    """Rejects `artifact_updates`, for a handler that does not take user artifacts."""
     if params.artifact_updates:
         raise UnsupportedOperationError(
             message='Client-written artifact updates are not supported'
