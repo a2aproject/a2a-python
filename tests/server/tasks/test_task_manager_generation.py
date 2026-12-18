@@ -13,6 +13,7 @@ from a2a.server.cluster import (
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskManager
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     Artifact,
     Message,
@@ -25,6 +26,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from tests.server.cluster.conftest import VersionedInMemoryTaskStore
 
 
 def _manager(store=None, **kwargs) -> TaskManager:
@@ -311,3 +313,289 @@ def test_notify_ignores_a_waiter_whose_loop_closed() -> None:
     loop.run_until_complete(register())
     loop.close()
     notifier.notify('t-1')
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_missing_task() -> None:
+    store = VersionedInMemoryTaskStore()
+    stored, transition = await update_non_terminal_status(
+        store,
+        'missing',
+        lambda _current: TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        context=ServerCallContext(),
+    )
+    assert stored is None
+    assert transition is None
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_terminal_task_writes_nothing() -> (
+    None
+):
+    store = VersionedInMemoryTaskStore()
+    ctx = ServerCallContext()
+    v1 = await store.save(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            generation=2,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    called = 0
+
+    def build_status(_current: Task) -> TaskStatus:
+        nonlocal called
+        called += 1
+        return TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+
+    stored, transition = await update_non_terminal_status(
+        store, 't-1', build_status, context=ctx
+    )
+
+    assert called == 0
+    assert transition is None
+    assert stored is not None
+    assert stored.version == v1
+    assert stored.task.status.state == TaskState.TASK_STATE_COMPLETED
+    assert stored.task.generation == 2
+    persisted = await store.get('t-1', ctx)
+    assert persisted is not None
+    assert persisted.version == v1
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_writes_status_and_archives_message() -> (
+    None
+):
+    store = VersionedInMemoryTaskStore()
+    ctx = ServerCallContext()
+    prior_message = Message(
+        message_id='m-prev',
+        role=Role.ROLE_AGENT,
+        task_id='t-1',
+        context_id='c-1',
+        parts=[Part(text='working')],
+    )
+    await store.save(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(
+                state=TaskState.TASK_STATE_WORKING, message=prior_message
+            ),
+            generation=2,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    failure_message = Message(
+        message_id='m-fail',
+        role=Role.ROLE_AGENT,
+        task_id='t-1',
+        context_id='c-1',
+        parts=[Part(text='stopped')],
+    )
+
+    stored, transition = await update_non_terminal_status(
+        store,
+        't-1',
+        lambda _current: TaskStatus(
+            state=TaskState.TASK_STATE_FAILED, message=failure_message
+        ),
+        context=ctx,
+    )
+
+    assert stored is not None
+    assert transition is not None
+    assert transition.stored == stored
+    assert transition.from_state == TaskState.TASK_STATE_WORKING
+    assert stored.version == TaskVersion(2)
+    assert stored.task.status.state == TaskState.TASK_STATE_FAILED
+    assert stored.task.status.message == failure_message
+    assert stored.task.status.HasField('timestamp')
+    assert list(stored.task.history) == [prior_message]
+    assert stored.task.generation == 3
+    assert transition.event.task_id == 't-1'
+    assert transition.event.context_id == 'c-1'
+    assert transition.event.status == stored.task.status
+    assert transition.event.generation == 3
+    persisted = await store.get('t-1', ctx)
+    assert persisted is not None
+    assert persisted.task == stored.task
+    assert persisted.version == stored.version
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_stamps_zero_generation_when_untracked() -> (
+    None
+):
+    class _UntrackedStore(VersionedInMemoryTaskStore):
+        @property
+        def tracks_generations(self) -> bool:
+            return False
+
+    store = _UntrackedStore()
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=2,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+
+    stored, transition = await update_non_terminal_status(
+        store,
+        't-1',
+        lambda _current: TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        context=ctx,
+    )
+
+    assert stored is not None
+    assert transition is not None
+    assert stored.task.generation == 0
+    assert transition.event.generation == 0
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_resets_result_on_retry_to_terminal() -> (
+    None
+):
+    class _RacingToTerminalStore(VersionedInMemoryTaskStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._raced = False
+
+        async def save(
+            self, task, *, event, prev, prev_version, context
+        ) -> TaskVersion:
+            if not self._raced and not prev_version.is_missing:
+                self._raced = True
+                completed = Task()
+                completed.CopyFrom(prev)
+                completed.status.state = TaskState.TASK_STATE_COMPLETED
+                completed.generation += 1
+                await super().save(
+                    completed,
+                    event=None,
+                    prev=prev,
+                    prev_version=prev_version,
+                    context=context,
+                )
+            return await super().save(
+                task,
+                event=event,
+                prev=prev,
+                prev_version=prev_version,
+                context=context,
+            )
+
+    store = _RacingToTerminalStore()
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=1,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    calls = 0
+
+    def build_status(_current: Task) -> TaskStatus:
+        nonlocal calls
+        calls += 1
+        return TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+
+    stored, transition = await update_non_terminal_status(
+        store, 't-1', build_status, context=ctx
+    )
+
+    assert calls == 1
+    assert transition is None
+    assert stored is not None
+    assert stored.task.status.state == TaskState.TASK_STATE_COMPLETED
+    assert stored.task.generation == 2
+
+
+@pytest.mark.asyncio
+async def test_update_non_terminal_status_resets_result_on_retry_to_non_terminal() -> (
+    None
+):
+    class _RacingNonTerminalStore(VersionedInMemoryTaskStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._raced = False
+
+        async def save(
+            self, task, *, event, prev, prev_version, context
+        ) -> TaskVersion:
+            if not self._raced and not prev_version.is_missing:
+                self._raced = True
+                interrupted = Task()
+                interrupted.CopyFrom(prev)
+                interrupted.status.state = TaskState.TASK_STATE_INPUT_REQUIRED
+                interrupted.generation += 1
+                await super().save(
+                    interrupted,
+                    event=None,
+                    prev=prev,
+                    prev_version=prev_version,
+                    context=context,
+                )
+            return await super().save(
+                task,
+                event=event,
+                prev=prev,
+                prev_version=prev_version,
+                context=context,
+            )
+
+    store = _RacingNonTerminalStore()
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=1,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    calls = 0
+
+    def build_status(_current: Task) -> TaskStatus:
+        nonlocal calls
+        calls += 1
+        return TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+
+    stored, transition = await update_non_terminal_status(
+        store, 't-1', build_status, context=ctx
+    )
+
+    assert calls == 2
+    assert stored is not None
+    assert transition is not None
+    assert transition.from_state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert stored.task.status.state == TaskState.TASK_STATE_CANCELED
+    assert stored.task.generation == 3
+    assert transition.event.generation == 3

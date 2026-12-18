@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from a2a.plugins.types import TaskEventInfo
@@ -15,13 +17,16 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.errors import InvalidAgentResponseError, InvalidParamsError
 from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from a2a.plugins.manager import PluginManager
-    from a2a.server.cluster.task_store import VersionedTaskStore
+    from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
     from a2a.server.cluster.version import TaskVersion
     from a2a.server.context import ServerCallContext
     from a2a.server.events.event_queue import Event, StoredEvent
@@ -98,6 +103,70 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
             f'in task {task.id!r}. The artifact must be created (append=False) '
             f'before appending parts to it.'
         )
+
+
+@dataclass(frozen=True)
+class StatusTransition:
+    """The result of writing a new status to a non-terminal task."""
+
+    stored: StoredTask
+    from_state: TaskState
+    event: TaskStatusUpdateEvent
+
+
+async def update_non_terminal_status(
+    store: VersionedTaskStore,
+    task_id: str,
+    build_status: Callable[[Task], TaskStatus],
+    *,
+    context: ServerCallContext,
+) -> tuple[StoredTask | None, StatusTransition | None]:
+    """Transitions a non-terminal task's status through `store.update()`.
+
+    Leaves terminal tasks untouched. When the task is non-terminal, moves any
+    existing status message into `history`, applies the status returned by
+    `build_status` with a UTC timestamp, advances `generation` when
+    `store.tracks_generations` is enabled (or stamps 0 otherwise), and records
+    the matching `TaskStatusUpdateEvent`.
+
+    Returns:
+        `(None, None)` if the task does not exist;
+        `(stored, None)` if the task was already in a terminal state;
+        `(stored, transition)` when the status write was committed.
+    """
+    written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
+
+    def apply(current: Task) -> TaskStatusUpdateEvent | None:
+        written.clear()
+        if current.status.state in TERMINAL_TASK_STATES:
+            return None
+        from_state = current.status.state
+        if current.status.HasField('message'):
+            current.history.append(current.status.message)
+        status = build_status(current)
+        current.status.CopyFrom(status)
+        if not current.status.HasField('timestamp'):
+            current.status.timestamp.FromDatetime(datetime.now(timezone.utc))
+        if store.tracks_generations:
+            current.generation += 1
+        else:
+            current.generation = 0
+        event = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id=current.context_id,
+            status=current.status,
+            generation=current.generation,
+        )
+        written.append((from_state, event))
+        return event
+
+    stored = await store.update(task_id, apply, context=context)
+    if stored is None:
+        return None, None
+    if not written:
+        return stored, None
+    from_state, event = written[0]
+    return stored, StatusTransition(stored, from_state, event)
 
 
 class TaskManager:
@@ -192,6 +261,37 @@ class TaskManager:
     def current_version(self) -> TaskVersion:
         """The version of the most recently read/written task snapshot."""
         return self._current_version
+
+    async def adopt_external_write(
+        self,
+        stored: StoredTask,
+        from_state: TaskState | None,
+        event: StoredEvent | None,
+        *,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        """Adopts a task write made directly against the store.
+
+        Updates the cached snapshot, bumps the cache epoch, notifies change
+        waiters, and awaits task observer plugins with the resulting event.
+        """
+        self._current_task = stored.task
+        self._current_version = stored.version
+        self._persisted_state = stored.task.status.state
+        self._cache_epoch += 1
+        if self._change_notifier is not None:
+            self._change_notifier.notify(stored.task.id)
+        if self._plugins is not None:
+            await self._plugins.on_task_event(
+                TaskEventInfo(
+                    task_id=stored.task.id,
+                    from_state=from_state,
+                    to_state=stored.task.status.state,
+                    event=event,
+                    task=stored.task,
+                    context=self._call_context if context is None else context,
+                )
+            )
 
     async def get_task(self) -> Task | None:
         """Retrieves the current task object, either from memory or the store.

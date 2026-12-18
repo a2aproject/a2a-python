@@ -31,6 +31,10 @@ class TaskVersion:
             return 'TaskVersion.MISSING'
         return f'TaskVersion({self._value!r})'
 
+    def to_json(self) -> int | str:
+        """The wrapped value, for storing a version; `TaskVersion(v)` reads it."""
+        return self._value
+
     @property
     def is_missing(self) -> bool:
         """Whether this token means "versioning is not tracked"."""

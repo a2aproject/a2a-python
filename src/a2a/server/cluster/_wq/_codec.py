@@ -1,0 +1,99 @@
+"""Outcome and error serialization for `DatabaseWorkQueue` work items."""
+
+from __future__ import annotations
+
+import logging
+
+from typing import Any
+
+from google.protobuf.json_format import MessageToDict, ParseDict
+from sqlalchemy import update
+
+from a2a.server.cluster._wq._common import WorkItemState
+from a2a.server.cluster.version import TaskVersion
+from a2a.server.cluster.work_queue import Outcome
+from a2a.types.a2a_pb2 import Message, Task
+from a2a.utils.errors import (
+    A2A_ERROR_REASONS,
+    A2A_REASON_TO_ERROR,
+    A2AError,
+    InternalError,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+def _version(value: int | str | None) -> TaskVersion | None:
+    return None if value is None else TaskVersion(value)
+
+
+def _error_reason(error: A2AError) -> str:
+    for cls in type(error).__mro__:
+        if issubclass(cls, A2AError):
+            reason = A2A_ERROR_REASONS.get(cls)
+            if reason is not None:
+                return reason
+    return 'INTERNAL_ERROR'
+
+
+def encode_error(error: Exception) -> dict[str, Any]:
+    """Serializes an exception for storage in `WorkItemModel.result`."""
+    if isinstance(error, A2AError):
+        return {
+            'error': {
+                'reason': _error_reason(error),
+                'message': error.message,
+                'data': error.data,
+            }
+        }
+    logger.error('Forwarded work item failed', exc_info=error)
+    return {'error': {'reason': 'INTERNAL_ERROR', 'message': 'Internal error'}}
+
+
+def encode_outcome(outcome: Outcome) -> dict[str, Any]:
+    """Serializes an `Outcome` for storage in `WorkItemModel.result`."""
+    data: dict[str, Any] = {}
+    if isinstance(outcome.result, Task):
+        data['task'] = MessageToDict(outcome.result)
+    elif isinstance(outcome.result, Message):
+        data['message'] = MessageToDict(outcome.result)
+    if outcome.start_version is not None:
+        data['start_version'] = outcome.start_version.to_json()
+    if outcome.end_version is not None:
+        data['end_version'] = outcome.end_version.to_json()
+    return data
+
+
+def decode_outcome(data: dict[str, Any]) -> Outcome:
+    """Deserializes an `Outcome` or re-raises the encoded error."""
+    if 'error' in data:
+        error = data['error']
+        error_type = A2A_REASON_TO_ERROR.get(error['reason'])
+        if error_type is None:
+            raise InternalError(message=error['message'])
+        raise error_type(message=error['message'], data=error.get('data'))
+    result: Task | Message | None = None
+    if 'task' in data:
+        result = ParseDict(data['task'], Task(), ignore_unknown_fields=True)
+    elif 'message' in data:
+        result = ParseDict(
+            data['message'], Message(), ignore_unknown_fields=True
+        )
+    return Outcome(
+        result=result,
+        start_version=_version(data.get('start_version')),
+        end_version=_version(data.get('end_version')),
+    )
+
+
+def fail_items_stmt(item_model: Any, condition: Any, reason: str) -> Any:
+    """Builds an UPDATE statement that fails matching work items."""
+    return (
+        update(item_model)
+        .where(condition)
+        .values(
+            state=WorkItemState.DONE.value,
+            result=encode_error(InternalError(message=reason)),
+        )
+    )
