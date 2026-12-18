@@ -143,11 +143,10 @@ class TaskStreams:
         task_id: str,
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Attaches a live stream to an existing task locally or via the log.
+        """Attaches a live stream locally or over `TaskEventStream`.
 
-        Remote tailing reads the latest stored snapshot and subscribes to the
-        event stream anchored at `stored.version` so events already reflected
-        in the snapshot are not duplicated.
+        When tailing remotely, reads the latest stored snapshot and subscribes
+        from its version so events already in the snapshot are not duplicated.
         """
         local = await self._registry.get(task_id)
         if local is not None and local.try_use():

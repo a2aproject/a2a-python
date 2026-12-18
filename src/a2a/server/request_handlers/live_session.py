@@ -593,7 +593,7 @@ class LiveStreamHandler:
         reference: str,
         outcome: asyncio.Future[Any] | None = None,
     ) -> None:
-        """Sends the error, if the agent never gets the input."""
+        """Watches `admission.outcome` and sends a `StreamError` if it fails."""
         if outcome is None:
             outcome = asyncio.ensure_future(_await_present(admission.outcome))
 

@@ -296,7 +296,11 @@ class MailboxManager:
             )
 
     async def fail_accepted_items(self, replica_id: str, reason: str) -> None:
-        """Answers with an error the items `replica_id` admitted but left."""
+        """Resolves accepted items for tasks `replica_id` still owns.
+
+        Saved live items (`turn_start` set) settle without an error; all other
+        accepted items are answered with an `InternalError` carrying `reason`.
+        """
         claim_model = self._rt.models.claim
         item_model = self._rt.models.item
         owned = select(claim_model.task_id).where(

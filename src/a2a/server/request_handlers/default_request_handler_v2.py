@@ -1093,12 +1093,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         saved: Task | None = None
         try:
             if is_followup and not item.live:
-                # A follow-up is saved before its turn starts, so the
-                # precondition and the terminal check see the task as it is now,
-                # and a rejected message changes nothing. ifGenerationMatch is
-                # ignored for a new task. Live inputs are checked and saved
-                # atomically by EventConsumer._save_client_message (so declined
-                # inputs never mutate task history or generation).
+                # Save a non-live follow-up before its turn starts so the
+                # precondition and terminal checks see the current task and a
+                # rejected follow-up changes nothing. `ifGenerationMatch` is
+                # ignored for a new task. `EventConsumer._save_client_message`
+                # checks live inputs before the first write, so declined
+                # inputs do not mutate the task.
                 config = params.configuration
                 saved = Task()
                 saved.CopyFrom(
