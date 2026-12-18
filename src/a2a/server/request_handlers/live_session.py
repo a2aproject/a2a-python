@@ -626,11 +626,12 @@ class LiveStreamHandler:
         *,
         follow_up: bool = False,
     ) -> StreamError | None:
-        """Waits until the message is saved; returns the error if declined.
+        """Waits until the input is saved; returns the error if declined.
 
-        On a stream, an input saved but never read is reported on the stream
-        later. For a follow-up call nothing is reported after the save, and
-        an `A2AError` the outcome raises is raised as it is.
+        On a stream, the outcome is still watched after the save
+        (`_report_unread`), and an error it ends with is sent on the stream.
+        For a follow-up call nothing is reported after the save, and an
+        `A2AError` the outcome raises is raised as it is.
         """
         outcome = asyncio.ensure_future(_await_present(admission.outcome))
         saved = (
@@ -774,6 +775,8 @@ def _raise_decline(error: StreamError) -> NoReturn:
         data = (
             MessageToDict(error.metadata) if error.HasField('metadata') else {}
         )
+        # `reason` is in the metadata only for the `StreamError`; the raised
+        # error names its own reason.
         data.pop('reason', None)
         raise TaskGenerationMismatchError(
             message=error.message or None, data=data or None

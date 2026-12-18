@@ -395,8 +395,10 @@ class BaseClient(Client):
         """Opens a `SendLiveMessage` stream, bound to one task.
 
         Needs streaming on both sides and a transport that supports
-        `SendLiveMessage` (gRPC, JSON-RPC or REST). Client interceptors and
-        `before_client_request` plugin hooks run once when the stream opens.
+        `SendLiveMessage` (gRPC, JSON-RPC or REST).
+        `ClientCallInterceptor.before` and `before_client_request` run once
+        when the stream opens; `ClientCallInterceptor.after` and
+        `after_client_request` run on each response.
 
         On JSON-RPC and REST each request is a separate HTTP call. An
         opening message for an existing task is a follow-up call: the
@@ -404,7 +406,7 @@ class BaseClient(Client):
         events, open the session with a `SubscribeToTaskRequest` and
         `send()` the message. Over HTTP `send()` raises if the follow-up
         call fails, while over gRPC a declined message arrives as a
-        `StreamError` among the responses.
+        `StreamResponse` whose `error` is set.
 
         Args:
             request: The first request: a message that starts or continues
