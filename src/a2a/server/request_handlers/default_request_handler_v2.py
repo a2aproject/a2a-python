@@ -1143,22 +1143,14 @@ class DefaultRequestHandlerV2(RequestHandler):
                     )
                 )
 
-            if (
-                not item.live
-                and self._push_config_store is not None
-                and params.configuration.HasField(
-                    'task_push_notification_config'
-                )
-            ):
+            if not item.live:
                 # Saved after append so a rejected follow-up leaves push
                 # configs untouched. The two stores are not atomic: if
                 # saving the push config fails, the follow-up is already
                 # part of the task, no turn starts, and the caller gets
                 # the error.
-                await self._push_config_store.set_info(
-                    item.task_id,
-                    params.configuration.task_push_notification_config,
-                    item.call_context,
+                await self._save_push_config(
+                    item.task_id, params, item.call_context
                 )
         except BaseException:
             active_task.stop_using()
@@ -1173,8 +1165,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         params: SendMessageRequest,
         call_context: ServerCallContext,
     ) -> None:
-        if self._push_config_store and params.configuration.HasField(
-            'task_push_notification_config'
+        if (
+            self._push_config_store is not None
+            and params.configuration.HasField('task_push_notification_config')
         ):
             await self._push_config_store.set_info(
                 task_id,
