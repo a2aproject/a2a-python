@@ -48,9 +48,12 @@ class TaskStreams:
         self._store = versioned_store
         self._event_stream = event_stream
 
-    @property
-    def has_remote_stream(self) -> bool:
-        return self._event_stream is not None
+    async def get(self, task_id: str, context: ServerCallContext) -> Task:
+        """Reads `task_id`, raising `TaskNotFoundError` if missing."""
+        stored = await self._store.get(task_id, context)
+        if stored is None:
+            raise TaskNotFoundError
+        return stored.task
 
     async def get_non_terminal(
         self, task_id: str, context: ServerCallContext
@@ -96,13 +99,6 @@ class TaskStreams:
             and self._event_stream.tracks_generations
         )
 
-    async def can_resume_from_generation(self) -> bool:
-        """Whether both store and event stream track generations."""
-        stream = self._event_stream
-        if not self._store.tracks_generations or stream is None:
-            return False
-        return stream.tracks_generations
-
     async def resume_live_from_generation(
         self,
         task_id: str,
@@ -110,14 +106,9 @@ class TaskStreams:
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Resumes a live stream after `after_generation` with no initial snapshot."""
-        stream = self._event_stream
-        if stream is None or not await self.can_resume_from_generation():
-            raise UnsupportedOperationError(
-                message='Resuming by generation requires a generation-tracking event_stream'
-            )
         async with aclosing(
-            self._subscribe_after_generation_raw(
-                stream, task_id, after_generation, context
+            self.subscribe_after_generation_raw(
+                task_id, after_generation, context
             )
         ) as subscription:
             async for versioned in subscription:
@@ -125,13 +116,18 @@ class TaskStreams:
                 if is_final_event(versioned.event):
                     return
 
-    def _subscribe_after_generation_raw(
+    def subscribe_after_generation_raw(
         self,
-        stream: TaskEventStream,
         task_id: str,
         after_generation: int,
         context: ServerCallContext,
     ) -> AsyncGenerator[VersionedEvent, None]:
+        """Subscribes directly to the event stream after `after_generation`."""
+        stream = self._event_stream
+        if stream is None or not self.tracks_generations:
+            raise UnsupportedOperationError(
+                message='Resuming by generation requires a generation-tracking event_stream'
+            )
         if _stream_accepts_context(stream, 'subscribe_after_generation'):
             return stream.subscribe_after_generation(
                 task_id,
