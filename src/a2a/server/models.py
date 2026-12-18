@@ -318,7 +318,7 @@ class _LegacyTaskMixin:
     @declared_attr
     @classmethod
     def task_metadata(cls) -> Mapped[dict[str, Any] | None]:
-        """Define the 'metadata' column, avoiding name conflicts with Pydantic."""
+        """Defines the `metadata` column (SQLAlchemy reserves `metadata`)."""
         return mapped_column(JSON, nullable=True, name='metadata')
 
     @property

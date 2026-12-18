@@ -328,6 +328,8 @@ class TaskManager:
         task = Task()
         task.CopyFrom(current)
         self.update_with_message(message, task)
+        # `update_with_message` caches `task`; restore `current` so `_save_task`
+        # sees the stored `prev` and a failed save does not dirty the cache.
         self._current_task = current
         self._pending_event = TaskMessageUpdateEvent(
             task_id=task.id, context_id=task.context_id, message=message

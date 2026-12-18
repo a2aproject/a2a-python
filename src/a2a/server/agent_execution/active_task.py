@@ -93,8 +93,8 @@ from a2a.utils.errors import (
 
 logger = logging.getLogger(__name__)
 
-# Attempts to append a client message before giving up on a task that keeps
-# changing underneath it.
+# How many times a task write is tried when it keeps hitting
+# `ConcurrentTaskModificationError`.
 _MAX_APPEND_ATTEMPTS = 3
 
 

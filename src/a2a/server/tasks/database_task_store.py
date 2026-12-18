@@ -176,6 +176,8 @@ class DatabaseTaskStore(TaskStore):
                     _table_has_column, table_name, 'generation', schema
                 )
         if has_generation is None:
+            # Table does not exist yet; keep `_initialized` False to re-check
+            # on the next operation instead of disabling tracking permanently.
             return
         self._tasks_has_generation_column = has_generation
         if not has_generation:
