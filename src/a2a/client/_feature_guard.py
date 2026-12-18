@@ -8,6 +8,7 @@ from a2a.client.errors import A2AClientError
 from a2a.types.a2a_pb2 import (
     GetTaskRequest,
     SendMessageRequest,
+    SubscribeToTaskRequest,
     TaskPushNotificationConfig,
 )
 from a2a.utils.versions import major_minor
@@ -66,6 +67,14 @@ CURRENT_GENERATION = FeatureRule(
     ),
     min_version='1.1',
 )
+LAST_SEEN_GENERATION = FeatureRule(
+    name='lastSeenGeneration',
+    is_used=lambda request: (
+        isinstance(request, SubscribeToTaskRequest)
+        and request.HasField('last_seen_generation')
+    ),
+    min_version='1.1',
+)
 PUSH_PROTOCOL_VERSION = FeatureRule(
     name='protocolVersion',
     is_used=lambda request: (
@@ -85,6 +94,7 @@ DEFAULT_RULES: Mapping[str, Sequence[FeatureRule]] = {
     'send_message': _SEND_MESSAGE_RULES,
     'send_message_streaming': _SEND_MESSAGE_RULES,
     'get_task': (CURRENT_GENERATION,),
+    'subscribe': (LAST_SEEN_GENERATION,),
     'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),
 }
 

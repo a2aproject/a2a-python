@@ -2,15 +2,15 @@ import asyncio
 import logging
 import threading
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine, Sequence
+from typing import Any, TypeVar
 
 
 try:
-    from sqlalchemy import ColumnElement, Table, and_, select
+    from sqlalchemy import ColumnElement, Row, Table, and_, select
     from sqlalchemy.exc import OperationalError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
-        AsyncSession,
         async_sessionmaker,
     )
     from sqlalchemy.orm import class_mapper
@@ -24,6 +24,7 @@ except ImportError as e:
         "or 'pip install a2a-sdk[sql]'"
     ) from e
 
+from a2a.server.cluster._task_isolation import run_in_isolated_task
 from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
@@ -42,6 +43,7 @@ from a2a.types.a2a_pb2 import Message, StreamResponse
 logger = logging.getLogger(__name__)
 
 _DEFAULT_POLL_INTERVAL_S = 0.5
+_T = TypeVar('_T')
 
 
 def _as_int(version: TaskVersion) -> int:
@@ -118,6 +120,8 @@ class DatabaseTaskEventStream(TaskEventStream):
         self._has_generation_column = True
         self._missing_generation_warned = False
         self._warn_lock = threading.Lock()
+        self._in_flight_queries: set[asyncio.Task[Any]] = set()
+        self._in_flight_lock = threading.Lock()
         self.owner_resolver = owner_resolver
         self._event_model = (  # ty:ignore[invalid-assignment]
             TaskEventModel
@@ -165,9 +169,30 @@ class DatabaseTaskEventStream(TaskEventStream):
                 _log_missing_generation_warning([table_name], logger)
         self._initialized = True
 
+    def _spawn_query(self, coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+        task: asyncio.Task[_T] = asyncio.create_task(coro)
+        with self._in_flight_lock:
+            self._in_flight_queries.add(task)
+
+        def _discard(completed: asyncio.Task[_T]) -> None:
+            with self._in_flight_lock:
+                self._in_flight_queries.discard(completed)
+
+        task.add_done_callback(_discard)
+        return task
+
+    async def _run_in_task(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Runs a short DB round-trip in its own task outside caller cancel scopes."""
+        return await run_in_isolated_task(
+            coro,
+            spawn=self._spawn_query,
+            abandoned_log='Abandoned event-stream DB query failed',
+            log=logger,
+        )
+
     async def _ensure_initialized(self) -> None:
         if not self._initialized:
-            await self.initialize()
+            await self._run_in_task(self.initialize())
 
     async def publish(
         self,
@@ -180,7 +205,6 @@ class DatabaseTaskEventStream(TaskEventStream):
 
     async def _seq_at_or_before_version(
         self,
-        session: AsyncSession,
         task_id: str,
         after: TaskVersion,
         owner: str | None,
@@ -200,8 +224,48 @@ class DatabaseTaskEventStream(TaskEventStream):
             .order_by(self._event_model.seq.desc())
             .limit(1)
         )
-        result = (await session.execute(stmt)).scalar_one_or_none()
+        async with self._session_maker() as session:
+            result = (await session.execute(stmt)).scalar_one_or_none()
         return result or 0
+
+    async def _fetch_rows(
+        self,
+        task_id: str,
+        owner: str | None,
+        cursor: int,
+        *extra_conditions: ColumnElement[bool],
+    ) -> Sequence[Row[Any]]:
+        """Executes one poll query inside a self-contained session."""
+        conditions = [
+            self._event_model.task_id == task_id,
+            self._event_model.seq > cursor,
+            *extra_conditions,
+        ]
+        if owner is not None:
+            conditions.append(self._event_model.owner == owner)
+        if self._has_generation_column:
+            stmt = (
+                select(
+                    self._event_model.seq,
+                    self._event_model.task_version,
+                    self._event_model.generation,
+                    self._event_model.event_data,
+                )
+                .where(and_(*conditions))
+                .order_by(self._event_model.seq.asc())
+            )
+        else:
+            stmt = (
+                select(
+                    self._event_model.seq,
+                    self._event_model.task_version,
+                    self._event_model.event_data,
+                )
+                .where(and_(*conditions))
+                .order_by(self._event_model.seq.asc())
+            )
+        async with self._session_maker() as session:
+            return (await session.execute(stmt)).all()
 
     def _owner(self, context: ServerCallContext | None) -> str | None:
         if self.owner_resolver is None:
@@ -218,10 +282,13 @@ class DatabaseTaskEventStream(TaskEventStream):
         """Polls the log for events of `task_id` newer than `after`."""
         await self._ensure_initialized()
         owner = self._owner(context)
-        async with self._session_maker() as session:
-            cursor = await self._seq_at_or_before_version(
-                session, task_id, after, owner
+        cursor = (
+            0
+            if after.is_missing
+            else await self._run_in_task(
+                self._seq_at_or_before_version(task_id, after, owner)
             )
+        )
         async for versioned in self._poll(task_id, owner, cursor):
             if versioned.version.is_after(after):
                 yield versioned
@@ -257,36 +324,9 @@ class DatabaseTaskEventStream(TaskEventStream):
     ) -> AsyncGenerator[VersionedEvent, None]:
         while True:
             try:
-                async with self._session_maker() as session:
-                    conditions = [
-                        self._event_model.task_id == task_id,
-                        self._event_model.seq > cursor,
-                        *extra_conditions,
-                    ]
-                    if owner is not None:
-                        conditions.append(self._event_model.owner == owner)
-                    if self._has_generation_column:
-                        stmt = (
-                            select(
-                                self._event_model.seq,
-                                self._event_model.task_version,
-                                self._event_model.generation,
-                                self._event_model.event_data,
-                            )
-                            .where(and_(*conditions))
-                            .order_by(self._event_model.seq.asc())
-                        )
-                    else:
-                        stmt = (
-                            select(
-                                self._event_model.seq,
-                                self._event_model.task_version,
-                                self._event_model.event_data,
-                            )
-                            .where(and_(*conditions))
-                            .order_by(self._event_model.seq.asc())
-                        )
-                    rows = (await session.execute(stmt)).all()
+                rows = await self._run_in_task(
+                    self._fetch_rows(task_id, owner, cursor, *extra_conditions)
+                )
             except OperationalError:
                 logger.debug(
                     'Transient DB error polling events for %s; retrying',
