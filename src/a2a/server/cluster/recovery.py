@@ -5,14 +5,11 @@ from __future__ import annotations
 import uuid
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from a2a.server.cluster.event_stream import (
-    VersionedEvent,
-    _stream_accepts_context,
-)
+from a2a.server.cluster.event_stream import publish_event
 from a2a.server.tasks.push_notification_sender import send_push_notification
+from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
     Message,
     Part,
@@ -22,7 +19,6 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
-from a2a.utils.constants import TERMINAL_TASK_STATES
 
 
 if TYPE_CHECKING:
@@ -73,16 +69,9 @@ async def fail_task(  # noqa: PLR0913
     stops at its next save.
     Returns what was written, or None if nothing was.
     """
-    written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
 
-    def fail(current: Task) -> TaskStatusUpdateEvent | None:
-        written.clear()
-        if current.status.state in TERMINAL_TASK_STATES:
-            return None
-        previous_state = current.status.state
-        if current.status.HasField('message'):
-            current.history.append(current.status.message)
-        status = TaskStatus(
+    def build_status(current: Task) -> TaskStatus:
+        return TaskStatus(
             state=TaskState.TASK_STATE_FAILED,
             message=Message(
                 message_id=str(uuid.uuid4()),
@@ -92,35 +81,20 @@ async def fail_task(  # noqa: PLR0913
                 parts=[Part(text=reason)],
             ),
         )
-        status.timestamp.FromDatetime(datetime.now(timezone.utc))
-        current.status.CopyFrom(status)
-        if task_store.tracks_generations:
-            current.generation += 1
-        else:
-            current.generation = 0
-        event = TaskStatusUpdateEvent(
-            task_id=task_id,
-            context_id=current.context_id,
-            status=status,
-            generation=current.generation,
-        )
-        written.append((previous_state, event))
-        return event
 
-    stored = await task_store.update(task_id, fail, context=context)
-    if stored is None or not written:
+    _, transition = await update_non_terminal_status(
+        task_store, task_id, build_status, context=context
+    )
+    if transition is None:
         return None
-    previous_state, event = written[0]
-    if event_stream is not None:
-        versioned = VersionedEvent(event=event, version=stored.version)
-        if _stream_accepts_context(event_stream, 'publish'):
-            # TODO(ISSUE #1374): remove this check once ServerCallContext is a required parameter on TaskEventStream.
-            await event_stream.publish(
-                task_id,
-                versioned,
-                context=context,  # ty:ignore[unknown-argument]
-            )
-        else:
-            await event_stream.publish(task_id, versioned)
-    await send_push_notification(push_sender, task_id, event)
-    return FailedTask(stored.task, event, previous_state, stored.version)
+    stored = transition.stored
+    await publish_event(
+        event_stream, task_id, transition.event, stored.version, context
+    )
+    await send_push_notification(push_sender, task_id, transition.event)
+    return FailedTask(
+        stored.task,
+        transition.event,
+        transition.from_state,
+        stored.version,
+    )
