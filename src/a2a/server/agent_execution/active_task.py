@@ -155,6 +155,40 @@ class _ClientSaveProgress:
     def dropped_updates(self) -> int:
         return self.total_updates - self.next_update
 
+    def record_message_saved(self, version: TaskVersion) -> None:
+        self.message_saved = True
+        self.attempts = 0
+        self.last_saved_version = version
+
+    def record_artifact_saved(self, version: TaskVersion) -> None:
+        self.next_update += 1
+        self.attempts = 0
+        self.last_saved_version = version
+
+
+def _log_partial_client_save(
+    prefix: str,
+    task_id: str,
+    task: Task | None,
+    progress: _ClientSaveProgress,
+    reason: str,
+) -> None:
+    """Logs a partially saved client request at INFO (terminal) or WARNING."""
+    terminal = task is not None and task.status.state in TERMINAL_TASK_STATES
+    level = logging.INFO if terminal else logging.WARNING
+    logger.log(
+        level,
+        '%s[%s]: %s; saved message=%s, saved_artifacts=%d/%d, '
+        'dropped_artifacts=%d',
+        prefix,
+        task_id,
+        reason,
+        progress.message_saved,
+        progress.next_update,
+        progress.total_updates,
+        progress.dropped_updates,
+    )
+
 
 def _included_in_snapshot(event: object, snapshot_generation: int) -> bool:
     return (
@@ -958,16 +992,17 @@ class EventConsumer:
 
     async def _prepare_live_input(
         self, event: _ClientMessage, progress: _ClientSaveProgress
-    ) -> bool:
+    ) -> Task | None:
         """Validates `event` and checks for duplicates before its first write.
 
-        Returns True when the request is ready to persist; False when it has
-        already been declined or settled as an idempotent duplicate.
+        Returns the current `Task` when the request is ready to persist, or
+        `None` when it has already been declined or settled as an idempotent
+        duplicate.
         """
         task_manager = self.active_task._task_manager
         task = await self._check_live_message_preconditions(event, progress)
         if task is None:
-            return False
+            return None
         try:
             # A StreamError must not change the task, so check all updates first.
             task_manager.check_client_artifacts(
@@ -981,7 +1016,7 @@ class EventConsumer:
                 e.message,
                 progress=progress,
             )
-            return False
+            return None
         if _is_duplicate_live_message(task, event):
             # Duplicate message_id already in history: idempotent no-op.
             await self._clear_marked_turn(progress)
@@ -992,8 +1027,8 @@ class EventConsumer:
                 task,
                 publish=False,
             )
-            return False
-        return True
+            return None
+        return task
 
     async def _finish_live_input(self, event: _ClientMessage) -> None:
         """Completes a fully saved live input: marks saved, runs hook, delivers."""
@@ -1027,24 +1062,12 @@ class EventConsumer:
     ) -> bool:
         """Settles a partially saved live input without emitting StreamError."""
         task_manager = self.active_task._task_manager
-        terminal = (
-            task is not None and task.status.state in TERMINAL_TASK_STATES
-        )
-        level = logging.INFO if terminal else logging.WARNING
-        logger.log(
-            level,
-            'Consumer[%s]: %s; saved message=%s, saved_artifacts=%d/%d, '
-            'dropped_artifacts=%d',
-            self.active_task._task_id,
-            reason,
-            progress.message_saved,
-            progress.next_update,
-            progress.total_updates,
-            progress.dropped_updates,
+        _log_partial_client_save(
+            'Consumer', self.active_task._task_id, task, progress, reason
         )
         event.queued.mark_saved(task_manager.current_version)
         event.queued.settle()
-        if terminal and task is not None:
+        if task is not None and task.status.state in TERMINAL_TASK_STATES:
             await self._fence_on_terminal(task)
             return True
         await self._enqueue_to_subscribers(
@@ -1053,53 +1076,6 @@ class EventConsumer:
             publish=False,
         )
         return False
-
-    async def _save_live_steps(
-        self, event: _ClientMessage, progress: _ClientSaveProgress
-    ) -> None:
-        """Persists and announces each remaining step of a live input."""
-        active_task = self.active_task
-        task_manager = active_task._task_manager
-        if event.update.HasField('message') and not progress.message_saved:
-            writes_before = task_manager.writes_accepted
-            try:
-                updated_task = await task_manager.append_client_message(
-                    event.update.message,
-                    event=event.update,
-                )
-            except asyncio.CancelledError:
-                # `PluginManager.on_task_event` isolates plugin exceptions via
-                # `_run_safely`, so only cancellation can interrupt a save after
-                # the store accepted its write.
-                if task_manager.writes_accepted != writes_before:
-                    progress.message_saved = True
-                    progress.attempts = 0
-                    progress.last_saved_version = task_manager.current_version
-                raise
-            progress.message_saved = True
-            progress.attempts = 0
-            progress.last_saved_version = task_manager.current_version
-            # A copy, so an opening stream waits for the marker sent below.
-            message_event = TaskMessageUpdateEvent()
-            message_event.CopyFrom(event.update)
-            await active_task._fan_out(message_event, updated_task)
-        artifact_updates = event.queued.input.artifact_updates
-        while progress.next_update < len(artifact_updates):
-            writes_before = task_manager.writes_accepted
-            try:
-                saved_event, saved = await task_manager.save_client_artifact(
-                    artifact_updates[progress.next_update]
-                )
-            except asyncio.CancelledError:
-                if task_manager.writes_accepted != writes_before:
-                    progress.next_update += 1
-                    progress.attempts = 0
-                    progress.last_saved_version = task_manager.current_version
-                raise
-            progress.next_update += 1
-            progress.attempts = 0
-            progress.last_saved_version = task_manager.current_version
-            await active_task._fan_out(saved_event, saved)
 
     async def _handle_live_conflict(
         self,
@@ -1176,16 +1152,17 @@ class EventConsumer:
 
     async def _prepare_and_mark_live_input(
         self, event: _ClientMessage, progress: _ClientSaveProgress
-    ) -> bool:
+    ) -> Task | None:
         """Validates before the first write and marks `turn_running` when idle."""
-        if not await self._prepare_live_input(event, progress):
-            return False
+        task = await self._prepare_live_input(event, progress)
+        if task is None:
+            return None
         # If no turn is running or queued yet, record `turn_running=True`
         # durably BEFORE persisting so a crash or shutdown before
         # `_run_producer` dequeues `_LIVE_TURN` triggers recovery instead of
         # stranding an unanswered input.
         await self._mark_turn(progress)
-        return True
+        return task
 
     async def _settle_failed_live_input(
         self,
@@ -1221,17 +1198,22 @@ class EventConsumer:
         progress = _ClientSaveProgress(
             total_updates=len(event.queued.input.artifact_updates)
         )
+        task: Task | None = None
         try:
             while progress.attempts < _MAX_APPEND_ATTEMPTS:
-                if (
-                    not progress.any_saved
-                    and not await self._prepare_and_mark_live_input(
+                if not progress.any_saved or task is None:
+                    task = await self._prepare_and_mark_live_input(
                         event, progress
                     )
-                ):
-                    return False
+                    if task is None:
+                        return False
                 try:
-                    await self._save_live_steps(event, progress)
+                    await self.active_task._save_client_steps(
+                        task,
+                        event.queued.input.message,
+                        event.queued.input.artifact_updates,
+                        progress,
+                    )
                 except ConcurrentTaskModificationError:
                     progress.attempts += 1
                     done, finished_elsewhere = await self._handle_live_conflict(
@@ -3139,33 +3121,46 @@ class ActiveTask:
         # Rejects a bad update before anything is saved.
         self._task_manager.check_client_artifacts(task, artifact_updates)
 
-    async def _append_steps(
+    async def _save_client_steps(
         self,
         task: Task,
         message: Message | None,
         artifact_updates: Sequence[TaskArtifactUpdateEvent],
         progress: _ClientSaveProgress,
     ) -> Task:
-        """Persists and announces each remaining step of a follow-up request."""
+        """Persists and announces each remaining step of a client request."""
+        task_manager = self._task_manager
         saved = task
         if message is not None and not progress.message_saved:
+            # Fresh event per call so an opening live stream never matches its
+            # marker prematurely before artifact updates finish.
             update = TaskMessageUpdateEvent(
                 task_id=task.id,
                 context_id=task.context_id,
                 message=message,
             )
-            saved = await self._task_manager.append_client_message(
-                message, event=update
-            )
-            progress.message_saved = True
-            progress.attempts = 0
+            writes_before = task_manager.writes_accepted
+            try:
+                saved = await task_manager.append_client_message(
+                    message, event=update
+                )
+            except BaseException:
+                if task_manager.writes_accepted != writes_before:
+                    progress.record_message_saved(task_manager.current_version)
+                raise
+            progress.record_message_saved(task_manager.current_version)
             await self._fan_out(update, saved)
         while progress.next_update < len(artifact_updates):
-            event, saved = await self._task_manager.save_client_artifact(
-                artifact_updates[progress.next_update]
-            )
-            progress.next_update += 1
-            progress.attempts = 0
+            writes_before = task_manager.writes_accepted
+            try:
+                event, saved = await task_manager.save_client_artifact(
+                    artifact_updates[progress.next_update]
+                )
+            except BaseException:
+                if task_manager.writes_accepted != writes_before:
+                    progress.record_artifact_saved(task_manager.current_version)
+                raise
+            progress.record_artifact_saved(task_manager.current_version)
             await self._fan_out(event, saved)
         return saved
 
@@ -3176,21 +3171,8 @@ class ActiveTask:
         reason: str,
     ) -> tuple[Task, bool]:
         """Logs a partial follow-up save and returns `(task, True)`."""
-        level = (
-            logging.INFO
-            if task.status.state in TERMINAL_TASK_STATES
-            else logging.WARNING
-        )
-        logger.log(
-            level,
-            'ActiveTask[%s]: %s; saved message=%s, saved_artifacts=%d/%d, '
-            'dropped_artifacts=%d',
-            self._task_id,
-            reason,
-            progress.message_saved,
-            progress.next_update,
-            progress.total_updates,
-            progress.dropped_updates,
+        _log_partial_client_save(
+            'ActiveTask', self._task_id, task, progress, reason
         )
         return task, True
 
@@ -3267,7 +3249,7 @@ class ActiveTask:
                                 task, if_generation_match, artifact_updates
                             )
                         try:
-                            saved = await self._append_steps(
+                            saved = await self._save_client_steps(
                                 task, message, artifact_updates, progress
                             )
                         except ConcurrentTaskModificationError:
