@@ -1024,15 +1024,15 @@ class TaskManager:
             task.generation = _next_generation(prev) if prev is not None else 1
         else:
             task.generation = 0
+        event = self._pending_event
         if isinstance(
-            self._pending_event,
+            event,
             TaskStatusUpdateEvent
             | TaskArtifactUpdateEvent
             | TaskMessageUpdateEvent,
         ):
-            self._pending_event.generation = task.generation
-        self._clear_untracked_fields(task)
-        event = self._pending_event
+            event.generation = task.generation
+        self._clear_untracked_fields(task, event)
         self._current_version = await self._versioned_store.save(
             task,
             event=event,
@@ -1050,7 +1050,7 @@ class TaskManager:
         # Stores that initialize lazily (e.g. database stores on a first write
         # with no prior read) finalize tracks_generations and tracks_timeline
         # during save().
-        self._clear_untracked_fields(task)
+        self._clear_untracked_fields(task, event)
         self._current_task = task
         self._cache_epoch += 1
         if not self.task_id:
@@ -1067,14 +1067,16 @@ class TaskManager:
                     task_id=task.id,
                     from_state=from_state,
                     to_state=task.status.state,
-                    event=self._pending_event,
+                    event=event,
                     task=task,
                     context=self._call_context,
                 )
             )
 
-    def _clear_untracked_fields(self, task: Task) -> None:
-        """Clears what the store does not track from `task` and the pending event.
+    def _clear_untracked_fields(
+        self, task: Task, event: TaskEvent | None
+    ) -> None:
+        """Clears what the store does not track from `task` and `event`.
 
         Without generation tracking, `generation` is 0. Without timeline
         tracking, the fields of the timeline feature are unset (see
@@ -1082,10 +1084,10 @@ class TaskManager:
         handled, as this manager sets none of the other fields.
         """
         store = self._versioned_store
-        event = self._pending_event
         if self._record_timeline:
             self._clear_untracked(task)
-            self._clear_untracked(event)
+            if event is not task:
+                self._clear_untracked(event)
         elif not store.tracks_generations:
             task.generation = 0
             if event is not None and not isinstance(event, Message):
