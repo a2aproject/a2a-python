@@ -173,7 +173,7 @@ class TaskStreams:
         elif self._event_stream is None:
             try:
                 active = await self._registry.get_or_create(
-                    task_id, call_context=context
+                    task_id, call_context=context, in_use=True
                 )
             except UnsupportedOperationError:
                 stored = await self._store.get(task_id, context)
