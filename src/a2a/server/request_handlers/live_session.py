@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.struct_pb2 import Struct
 
+from a2a.server._stream_errors import StreamErrorCode
 from a2a.server.cluster.work_queue import WorkItem
 from a2a.server.request_handlers._plugin_hooks import run_server_stream_hooks
 from a2a.types.a2a_pb2 import (
@@ -63,6 +64,8 @@ _BUFFER = 64
 _ERROR_BUFFER = 128
 # Seconds a stream whose task ended waits to report input still on its way.
 _SETTLE_TIMEOUT = 10.0
+_UNKNOWN_PAYLOAD_MESSAGE = 'Unknown request payload'
+_TENANT_MISMATCH_MESSAGE = 'The request and its payload name different tenants'
 
 
 @dataclass(frozen=True)
@@ -138,8 +141,8 @@ class LiveStreamHandler:
             # terminating the stream.
             yield StreamError(
                 task_id='',
-                code='INVALID_ARGUMENT',
-                message='Unknown request payload',
+                code=StreamErrorCode.INVALID_ARGUMENT,
+                message=_UNKNOWN_PAYLOAD_MESSAGE,
             )
         if first is None:
             return
@@ -168,9 +171,7 @@ class LiveStreamHandler:
         )
         tenant = _request_tenant(first, payload_tenant)
         if tenant is None:
-            raise InvalidParamsError(
-                message='The request and its payload name different tenants'
-            )
+            raise InvalidParamsError(message=_TENANT_MISMATCH_MESSAGE)
         existing = self._context.tenant
         if existing and tenant and tenant != existing:
             raise InvalidParamsError(
@@ -235,7 +236,10 @@ class LiveStreamHandler:
             return None
         if is_final_event(opening):
             rejected = await self._opening_rejection()
-            if rejected is not None and rejected.code == 'FAILED_PRECONDITION':
+            if (
+                rejected is not None
+                and rejected.code == StreamErrorCode.FAILED_PRECONDITION
+            ):
                 # The task ended before it took the opening message.
                 raise UnsupportedOperationError(message=rejected.message)
         if isinstance(opening, Task):
@@ -457,11 +461,13 @@ class LiveStreamHandler:
         kind = request.WhichOneof('payload')
         if kind == 'subscribe':
             return self._error(
-                'INVALID_ARGUMENT',
+                StreamErrorCode.INVALID_ARGUMENT,
                 'subscribe is only valid as the first request of a stream',
             )
         if kind != 'request':
-            return self._error('INVALID_ARGUMENT', 'Unknown request payload')
+            return self._error(
+                StreamErrorCode.INVALID_ARGUMENT, _UNKNOWN_PAYLOAD_MESSAGE
+            )
         params = SendMessageRequest()
         params.CopyFrom(request.request)
         reference = params.message.message_id
@@ -479,14 +485,14 @@ class LiveStreamHandler:
         tenant = _request_tenant(request, params.tenant)
         if tenant is None:
             return self._error(
-                'INVALID_ARGUMENT',
-                'The request and its payload name different tenants',
+                StreamErrorCode.INVALID_ARGUMENT,
+                _TENANT_MISMATCH_MESSAGE,
                 reference,
             )
         # Empty tenant on a later message inherits the stream's bound tenant.
         if tenant and tenant != self._tenant:
             return self._error(
-                'INVALID_ARGUMENT',
+                StreamErrorCode.INVALID_ARGUMENT,
                 f'This stream is bound to tenant {self._tenant!r}',
                 reference,
             )
@@ -498,12 +504,14 @@ class LiveStreamHandler:
             )
         if not params.HasField('message'):
             return self._error(
-                'INVALID_ARGUMENT', 'Message is required', reference
+                StreamErrorCode.INVALID_ARGUMENT,
+                'Message is required',
+                reference,
             )
         task_id = params.message.task_id
         if task_id and task_id != self._task_id:
             return self._error(
-                'INVALID_ARGUMENT',
+                StreamErrorCode.INVALID_ARGUMENT,
                 f'This stream is bound to task {self._task_id}',
                 reference,
             )
@@ -629,7 +637,9 @@ class LiveStreamHandler:
                 _grpc_code(error), error.message, reference, metadata=metadata
             )
         logger.error('Live input failed', exc_info=error)
-        return self._error('INTERNAL', 'Internal error', reference)
+        return self._error(
+            StreamErrorCode.INTERNAL, 'Internal error', reference
+        )
 
     def _error(
         self,
@@ -665,7 +675,7 @@ def _grpc_code(error: A2AError) -> str:
         mapping = A2A_ERROR_MAPPING.get(cast('type[A2AError]', error_type))
         if mapping is not None:
             return mapping.grpc_status
-    return 'INTERNAL'
+    return StreamErrorCode.INTERNAL
 
 
 async def _await_present(awaitable: Awaitable[Any] | None) -> Any:
