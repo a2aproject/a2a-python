@@ -150,8 +150,8 @@ class LiveInbox:
         return any(not q.outcome.done() for q in self._unread)
 
     @property
-    def is_busy_for_non_live(self) -> bool:
-        """Whether live input state itself is active/pending (for `live_input=False`)."""
+    def has_active_state(self) -> bool:
+        """Whether an inbox, pending turn/input, or unread input is held."""
         return (
             self._inbox is not None
             or self._live_turn_queued
@@ -176,7 +176,7 @@ class LiveInbox:
             raise InputRejectedError(
                 StreamErrorCode.UNAVAILABLE, NOT_CREATED_MESSAGE
             )
-        if not self._live_input and (turn_busy or self.is_busy_for_non_live):
+        if not self._live_input and (turn_busy or self.has_active_state):
             raise InputRejectedError(StreamErrorCode.UNAVAILABLE, BUSY_MESSAGE)
         if len(self._unread) >= _MAX_UNREAD_INPUTS:
             raise InputRejectedError(
