@@ -152,7 +152,7 @@ class LiveStreamHandler:
 
         # Bind the opening request's tenant before plugin hooks run so
         # plugins observe the resolved tenant on `self._context`.
-        self._bind_opening_tenant(first)
+        self._bind_tenant(first)
 
         async with aclosing(
             run_server_stream_hooks(
@@ -206,18 +206,7 @@ class LiveStreamHandler:
                 message='A follow-up call needs a message with a task ID'
             )
         self._task_id = params.message.task_id
-        tenant = _request_tenant(request, params.tenant)
-        if tenant is None:
-            raise InvalidParamsError(
-                message='The request and its payload name different tenants'
-            )
-        existing = self._context.tenant
-        if existing and tenant and tenant != existing:
-            raise InvalidParamsError(
-                message='The request tenant does not match the call context tenant'
-            )
-        self._tenant = existing or tenant
-        self._context.tenant = self._tenant
+        self._bind_tenant(request)
 
     async def _serve_input(self, request: StreamRequest) -> Task:
         validated = self._validate_followup(request)
@@ -231,13 +220,13 @@ class LiveStreamHandler:
         task = await self._host.task_streams.get(self._task_id, self._context)
         return apply_history_length(task, params.configuration)
 
-    def _bind_opening_tenant(self, first: StreamRequest) -> None:
+    def _bind_tenant(self, request: StreamRequest) -> None:
         payload_tenant = (
-            first.subscribe.tenant
-            if first.WhichOneof('payload') == 'subscribe'
-            else first.request.tenant
+            request.subscribe.tenant
+            if request.WhichOneof('payload') == 'subscribe'
+            else request.request.tenant
         )
-        tenant = _request_tenant(first, payload_tenant)
+        tenant = _request_tenant(request, payload_tenant)
         if tenant is None:
             raise InvalidParamsError(message=_TENANT_MISMATCH_MESSAGE)
         existing = self._context.tenant
