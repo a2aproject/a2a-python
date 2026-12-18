@@ -105,8 +105,9 @@ class TestToStreamResponse:
     def test_strict_stream_response_rejects_unknown_event(self):
         """The strict conversion raises TypeError for an unknown type."""
         with pytest.raises(TypeError, match='Unsupported stream response'):
-            proto_utils._to_stream_response_strict(
-                cast('Any', AgentSkill(id='skill-1'))
+            proto_utils.to_stream_response(
+                cast('Any', AgentSkill(id='skill-1')),
+                strict=True,
             )
 
     def test_strict_stream_response_converts_known_events(self):
@@ -120,8 +121,8 @@ class TestToStreamResponse:
             StreamError(message='failed'),
         ]
         for event in events:
-            assert proto_utils._to_stream_response_strict(
-                event
+            assert proto_utils.to_stream_response(
+                event, strict=True
             ) == proto_utils.to_stream_response(event)
 
 
