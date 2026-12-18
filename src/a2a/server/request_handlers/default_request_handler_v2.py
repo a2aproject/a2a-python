@@ -1463,11 +1463,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         params = cast('SendMessageRequest', item.request)
         saved: Task | None = None
         incomplete = False
-
-        def _mark_incomplete() -> None:
-            nonlocal incomplete
-            incomplete = True
-
         try:
             if is_followup and not item.live:
                 # Save a non-live follow-up before its turn starts so the
@@ -1477,18 +1472,16 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # checks live inputs before the first write, so declined
                 # inputs do not mutate the task.
                 config = params.configuration
-                saved = Task()
-                saved.CopyFrom(
-                    await active_task.append_client_message(
-                        request_context.message,
-                        config.if_generation_match
-                        if config.HasField('if_generation_match')
-                        else None,
-                        item.call_context,
-                        artifact_updates=params.artifact_updates,
-                        on_incomplete=_mark_incomplete,
-                    )
+                appended, incomplete = await active_task.append_client_message(
+                    request_context.message,
+                    config.if_generation_match
+                    if config.HasField('if_generation_match')
+                    else None,
+                    item.call_context,
+                    artifact_updates=params.artifact_updates,
                 )
+                saved = Task()
+                saved.CopyFrom(appended)
 
             if not item.live and not incomplete:
                 # Saved after append so a rejected follow-up leaves push

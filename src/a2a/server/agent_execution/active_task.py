@@ -3178,9 +3178,8 @@ class ActiveTask:
         task: Task,
         progress: _ClientSaveProgress,
         reason: str,
-        on_incomplete: Callable[[], None] | None,
-    ) -> Task:
-        """Logs a partial follow-up save, invokes `on_incomplete`, and returns `task`."""
+    ) -> tuple[Task, bool]:
+        """Logs a partial follow-up save and returns `(task, True)`."""
         level = (
             logging.INFO
             if task.status.state in TERMINAL_TASK_STATES
@@ -3197,16 +3196,13 @@ class ActiveTask:
             progress.total_updates,
             progress.dropped_updates,
         )
-        if on_incomplete is not None:
-            on_incomplete()
-        return task
+        return task, True
 
     async def _finish_exhausted_append(
         self,
         progress: _ClientSaveProgress,
         call_context: ServerCallContext,
-        on_incomplete: Callable[[], None] | None,
-    ) -> Task:
+    ) -> tuple[Task, bool]:
         """Handles exhausted conflicts in `append_client_message`."""
         if not progress.any_saved:
             raise InternalError(
@@ -3231,13 +3227,11 @@ class ActiveTask:
                     'task reached terminal state '
                     f'{TaskState.Name(latest.status.state)} mid-request'
                 ),
-                on_incomplete,
             )
         return self._stop_partial_append(
             latest,
             progress,
             f'giving up after {_MAX_APPEND_ATTEMPTS} conflicts mid-request',
-            on_incomplete,
         )
 
     async def append_client_message(
@@ -3246,9 +3240,7 @@ class ActiveTask:
         if_generation_match: int | None,
         call_context: ServerCallContext,
         artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
-        *,
-        on_incomplete: Callable[[], None] | None = None,
-    ) -> Task:
+    ) -> tuple[Task, bool]:
         """Adds follow-up client input to the task before its turn starts.
 
         `message` (if any) is saved first, then each artifact update in
@@ -3257,10 +3249,11 @@ class ActiveTask:
         differs from the task's generation, and `UnsupportedOperationError`
         if the task is terminal before anything is saved; in both cases
         nothing is saved. On a concurrent modification conflict, reloads and
-        resumes from the failed step without replaying saved steps. If part of
-        the request was already saved and the task reaches a terminal state or
-        conflicts exhaust retries, stops without error, invokes `on_incomplete`
-        if provided, and returns the reloaded task.
+        resumes from the failed step without replaying saved steps. Returns
+        `(task, incomplete)`: when part of the request was already saved and
+        the task reaches a terminal state, a remaining update becomes invalid,
+        or conflicts exhaust retries, stops without error and returns the
+        reloaded task with `incomplete=True`; otherwise returns `(saved, False)`.
         """
         progress = _ClientSaveProgress(total_updates=len(artifact_updates))
         while progress.attempts < _MAX_APPEND_ATTEMPTS:
@@ -3284,7 +3277,7 @@ class ActiveTask:
                                 task, if_generation_match, artifact_updates
                             )
                         try:
-                            return await self._append_steps(
+                            saved = await self._append_steps(
                                 task, message, artifact_updates, progress
                             )
                         except ConcurrentTaskModificationError:
@@ -3301,8 +3294,9 @@ class ActiveTask:
                                 progress,
                                 'remaining artifact update became invalid '
                                 'after concurrent modification',
-                                on_incomplete,
                             )
+                        else:
+                            return saved, False
                 finally:
                     self._task_manager._call_context = request_context
             # Finished elsewhere: this copy has nothing left to run.
@@ -3317,15 +3311,12 @@ class ActiveTask:
                         f'{TaskState.Name(terminal_task.status.state)} '
                         'mid-request'
                     ),
-                    on_incomplete,
                 )
             raise UnsupportedOperationError(
                 message=f'Task {terminal_task.id} is in terminal state: '
                 f'{TaskState.Name(terminal_task.status.state)}'
             )
-        return await self._finish_exhausted_append(
-            progress, call_context, on_incomplete
-        )
+        return await self._finish_exhausted_append(progress, call_context)
 
     async def _fan_out(self, event: TaskEvent, saved: Task) -> None:
         """Sends a saved client change to subscribers, other replicas and push."""
