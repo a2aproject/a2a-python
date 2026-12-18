@@ -299,7 +299,8 @@ class LiveStreamHandler:
                 # The task ended before it took the opening message.
                 raise UnsupportedOperationError(message=rejected.message)
         if isinstance(opening, Task):
-            # The opening request's historyLength and taskView apply to it alone.
+            # The opening request's `history_length` and `task_view` apply
+            # only to this opening `Task`.
             opening = apply_send_configuration(opening, config)
         return opening
 
