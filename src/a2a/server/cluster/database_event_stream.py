@@ -79,7 +79,6 @@ def _logged_event(
     generation: int | None,
     *,
     clear_generation: bool = False,
-    clear_timeline: bool = False,
 ) -> TaskEvent:
     """Parses a logged event, taking the generation from its column.
 
@@ -98,7 +97,7 @@ def _logged_event(
     clear_untracked(
         event,
         tracks_generations=not clear_generation,
-        tracks_timeline=not clear_timeline,
+        tracks_timeline=not clear_generation,
     )
     return event
 
