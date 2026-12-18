@@ -29,7 +29,7 @@ from a2a.server.events import EventQueue
 from a2a.server.id_generator import IDGenerator, IDGeneratorContext
 from a2a.server.models import Base
 from a2a.server.request_handlers import DefaultRequestHandlerV2
-from a2a.server.tasks import TaskUpdater
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -677,3 +677,93 @@ async def test_live_opening_for_a_working_task_is_taken_locally(
             await call.close()
             owner.requests.put_nowait(StreamRequest(request=_send('done')))
             await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_single_process_attach_live_cleans_up_active_task() -> None:
+    """Attaching a live stream to an idle task in single-process mode cleans up."""
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_AskThenFinishAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=_agent_card(),
+        live_input=True,
+    )
+    context = ServerCallContext()
+    try:
+        task = cast(
+            'Task', await handler.on_message_send(_send('ask'), context)
+        )
+        deadline = asyncio.get_running_loop().time() + TIMEOUT
+        while await handler._active_task_registry.get(task.id) is not None:  # noqa: SLF001
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+        requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        requests.put_nowait(
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id))
+        )
+        pending_users_after_attach: int | None = None
+        async for ev in handler.on_send_live_message(
+            _queued(requests), context
+        ):
+            if isinstance(ev, Task):
+                active = await handler._active_task_registry.get(task.id)  # noqa: SLF001
+                assert active is not None
+                pending_users_after_attach = active._pending_users  # noqa: SLF001
+                requests.put_nowait(
+                    StreamRequest(request=_send('finish', task.id))
+                )
+        requests.put_nowait(None)
+
+        assert pending_users_after_attach == 0
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while await handler._active_task_registry.get(task.id) is not None:  # noqa: SLF001
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.01)
+        assert await handler._active_task_registry.get(task.id) is None  # noqa: SLF001
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_single_process_attach_live_releases_when_idle_after_disconnect() -> (
+    None
+):
+    """Disconnecting a single-process live subscribe releases the idle task."""
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_AskThenFinishAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=_agent_card(),
+        live_input=True,
+    )
+    context = ServerCallContext()
+    try:
+        task = cast(
+            'Task', await handler.on_message_send(_send('ask'), context)
+        )
+        deadline = asyncio.get_running_loop().time() + TIMEOUT
+        while await handler._active_task_registry.get(task.id) is not None:  # noqa: SLF001
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.01)
+
+        requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        requests.put_nowait(
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id))
+        )
+        stream = handler.on_send_live_message(_queued(requests), context)
+        first = await anext(stream)
+        assert isinstance(first, Task)
+        await stream.aclose()
+        requests.put_nowait(None)
+
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while await handler._active_task_registry.get(task.id) is not None:  # noqa: SLF001
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.01)
+        assert await handler._active_task_registry.get(task.id) is None  # noqa: SLF001
+    finally:
+        await handler.aclose()
