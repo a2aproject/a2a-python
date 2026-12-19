@@ -1,12 +1,14 @@
 import contextlib
 import multiprocessing
 import socket
-import sys
 import time
+
+from collections.abc import Callable, Iterator
 
 import uvicorn
 
 from a2a.utils._httpx_compat import httpx_lib
+from starlette.types import ASGIApp
 
 
 def find_free_port():
@@ -16,13 +18,17 @@ def find_free_port():
         return s.getsockname()[1]
 
 
-def run_server(app, host, port) -> None:
-    """Runs a uvicorn server."""
-    uvicorn.run(app, host=host, port=port, log_level='warning')
+def run_server(
+    app_factory: Callable[..., ASGIApp], args: tuple[str, ...], port: int
+) -> None:
+    """Builds the application and runs it in a uvicorn server."""
+    uvicorn.run(
+        app_factory(*args), host='127.0.0.1', port=port, log_level='warning'
+    )
 
 
 def wait_for_server_ready(
-    url: str, timeout: int = 10, headers: dict | None = None
+    url: str, timeout: float = 30, headers: dict | None = None
 ) -> None:
     """Polls the provided URL endpoint until the server is up."""
     start_time = time.time()
@@ -39,20 +45,39 @@ def wait_for_server_ready(
         time.sleep(0.1)
 
 
-def create_app_process(app, host, port) -> 'Any':  # type: ignore[name-defined]
-    """Creates a separate process for a given application.
+@contextlib.contextmanager
+def serve_app(
+    app_factory: Callable[..., ASGIApp],
+    *args: str,
+    port: int,
+    ready_path: str,
+    ready_headers: dict[str, str] | None = None,
+    ready_timeout: float = 30,
+    stop_timeout: float = 5,
+) -> Iterator[str]:
+    """Serves ``app_factory(*args)`` from a separate process and yields its URL.
 
-    Uses 'fork' context on non-Windows platforms to avoid pickle issues
-    with FastAPI apps (which have closures that can't be pickled).
+    The process is spawned, not forked: pytest has other threads by now (gRPC,
+    database drivers), and a forked child can deadlock on a lock one of them
+    held. The factory must be importable by the child, as apps can't be pickled.
+
+    The process is always gone on exit. A uvicorn server that is stuck ignores
+    SIGTERM, and multiprocessing would then wait for it forever when pytest
+    exits, so it is killed after ``stop_timeout``.
     """
-    # Use fork on Unix-like systems to avoid pickle issues with FastAPI
-    if sys.platform != 'win32':
-        ctx = multiprocessing.get_context('fork')
-    else:
-        ctx = multiprocessing.get_context('spawn')
-
-    return ctx.Process(
-        target=run_server,
-        args=(app, host, port),
-        daemon=True,
+    process = multiprocessing.get_context('spawn').Process(
+        target=run_server, args=(app_factory, args, port), daemon=True
     )
+    process.start()
+    url = f'http://127.0.0.1:{port}'
+    try:
+        wait_for_server_ready(
+            f'{url}{ready_path}', timeout=ready_timeout, headers=ready_headers
+        )
+        yield url
+    finally:
+        process.terminate()
+        process.join(stop_timeout)
+        if process.is_alive():
+            process.kill()
+            process.join()
