@@ -4,8 +4,10 @@
 It provides utilities for converting between legacy v0.3 Pydantic models and legacy v0.3 Protobuf definitions.
 """
 
+import base64
 import json
 import logging
+import math
 import re
 
 from typing import Any
@@ -60,7 +62,23 @@ def make_dict_serializable(value: Any) -> Any:
     Returns:
         A serializable value.
     """
-    if isinstance(value, str | int | float | bool) or value is None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f'{value} has no JSON representation and cannot be '
+                'stored in a Struct'
+            )
+        return value
+    if isinstance(value, bytes | bytearray):
+        # str(b"hello") would give the repr "b'hello'", which corrupts the
+        # value. Decode text bytes as UTF-8 and fall back to base64, the
+        # encoding ProtoJSON uses for bytes, for binary data.
+        raw = bytes(value)
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return base64.b64encode(raw).decode('ascii')
+    if isinstance(value, str | int | bool) or value is None:
         return value
     if isinstance(value, dict):
         return {k: make_dict_serializable(v) for k, v in value.items()}

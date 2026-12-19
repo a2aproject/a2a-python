@@ -16,4 +16,6 @@ def dumps(obj: Any) -> str:
     characters (CJK, emoji, etc.) reach clients as raw UTF-8 rather than
     escape sequences.
     """
-    return json.dumps(obj, ensure_ascii=False)
+    # allow_nan=False so NaN and Infinity raise instead of being written
+    # to the wire as tokens that are not valid JSON.
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
