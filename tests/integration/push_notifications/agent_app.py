@@ -136,9 +136,7 @@ class TestAgentExecutor(AgentExecutor):
         raise NotImplementedError('cancel not supported')
 
 
-def create_agent_app(
-    url: str, notification_client: httpx_lib.AsyncClient
-) -> Starlette:
+def create_agent_app(url: str) -> Starlette:
     """Creates a new HTTP+REST Starlette application for the test agent."""
     push_config_store = InMemoryPushNotificationConfigStore()
     card = test_agent_card(url)
@@ -151,7 +149,7 @@ def create_agent_app(
         extended_agent_card=extended_card,
         push_config_store=push_config_store,
         push_sender=BasePushNotificationSender(
-            httpx_client=notification_client,
+            httpx_client=httpx_lib.AsyncClient(),
             config_store=push_config_store,
         ),
         # e2e webhooks are real local test servers (loopback).
@@ -189,9 +187,7 @@ class _HeaderUserContextBuilder(DefaultServerCallContextBuilder):
         return UnauthenticatedUser()
 
 
-def create_multi_user_agent_app(
-    url: str, notification_client: httpx_lib.AsyncClient
-) -> Starlette:
+def create_multi_user_agent_app(url: str) -> Starlette:
     """Creates a multi-user variant of the test agent app.
 
     Differences from create_agent_app:
@@ -224,7 +220,7 @@ def create_multi_user_agent_app(
         extended_agent_card=extended_card,
         push_config_store=push_config_store,
         push_sender=BasePushNotificationSender(
-            httpx_client=notification_client,
+            httpx_client=httpx_lib.AsyncClient(),
             config_store=push_config_store,
         ),
         # e2e webhooks are real local test servers (loopback).

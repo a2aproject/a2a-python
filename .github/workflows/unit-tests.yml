@@ -21,6 +21,7 @@ jobs:
   test:
     name: Test with Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     if: github.repository == 'a2aproject/a2a-python'
     services:
@@ -141,6 +142,7 @@ jobs:
   httpx2:
     name: Test with httpx2 (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     if: github.repository == 'a2aproject/a2a-python'
 
