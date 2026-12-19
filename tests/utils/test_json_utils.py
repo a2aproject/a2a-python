@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from a2a.utils import json_utils
 
 
@@ -22,3 +24,10 @@ def test_dumps_round_trips_through_json_loads() -> None:
     """Wrapper output must remain a valid JSON document."""
     payload = {'msg': '你好', 'list': ['a', 'é', '日本語'], 'n': 1}
     assert json.loads(json_utils.dumps(payload)) == payload
+
+
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), float('-inf')])
+def test_dumps_rejects_non_finite_numbers(value: float) -> None:
+    """NaN and Infinity are not valid JSON and must not reach the wire."""
+    with pytest.raises(ValueError, match='Out of range float values'):
+        json_utils.dumps({'x': value})

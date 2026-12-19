@@ -126,6 +126,25 @@ class TestDictSerialization:
         assert result['nested']['inner_custom'] == 'custom_str'
         assert result['nested']['inner_normal'] == 'value'
 
+    def test_make_dict_serializable_bytes(self):
+        """Bytes become text, not the repr of a bytes object."""
+        result = proto_utils.make_dict_serializable(
+            {
+                'text': b'hello',
+                'binary': b'\xff\x00',
+                'nested': [bytearray(b'hi')],
+            }
+        )
+        assert result == {'text': 'hello', 'binary': '/wA=', 'nested': ['hi']}
+
+    @pytest.mark.parametrize(
+        'value', [float('nan'), float('inf'), float('-inf')]
+    )
+    def test_make_dict_serializable_rejects_non_finite_numbers(self, value):
+        """NaN and Infinity have no JSON or Struct representation."""
+        with pytest.raises(ValueError, match='no JSON representation'):
+            proto_utils.make_dict_serializable({'x': value})
+
     def test_normalize_large_integers_to_strings(self):
         """Test the normalize_large_integers_to_strings utility function."""
 
