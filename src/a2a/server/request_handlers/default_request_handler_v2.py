@@ -580,17 +580,16 @@ class DefaultRequestHandlerV2(RequestHandler):
         outcome = await cast('Awaitable[Outcome]', admission.outcome)
         return cast('Task', outcome.result)
 
-    async def _handle(  # noqa: PLR0911, PLR0912
-        self, item: WorkItem, claim: TaskClaim
-    ) -> Admission:
+    async def _handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
         """Runs one work item on the replica that owns its task.
 
         Returns once the item is queued on its `ActiveTask`, so an item
         handled later cannot overtake it.
         """
-        loop = asyncio.get_running_loop()
-        queued: asyncio.Future[None] = loop.create_future()
         if isinstance(item.request, CancelTaskRequest):
+            queued: asyncio.Future[None] = (
+                asyncio.get_running_loop().create_future()
+            )
             try:
                 active_task = await self._active_task_registry.get_or_create(
                     item.task_id,
@@ -635,6 +634,20 @@ class DefaultRequestHandlerV2(RequestHandler):
             return await self._admit_joined_send(
                 item, active_task, request_context, guard
             )
+        return await self._admit_ordinary_send(
+            item, request_context, guard, is_followup=is_followup
+        )
+
+    async def _admit_ordinary_send(
+        self,
+        item: WorkItem,
+        request_context: RequestContext,
+        guard: _UseGuard,
+        *,
+        is_followup: bool,
+    ) -> Admission:
+        """Admits a non-joining send or live request on its owning replica."""
+        active_task = guard.active_task
         try:
             saved, incomplete = await self._save_followup(
                 item,
@@ -647,6 +660,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise InternalError(
                 message='Task ownership was lost during execution'
             ) from e
+        loop = asyncio.get_running_loop()
         if incomplete:
             if guard.release():
                 await active_task.release_if_idle()
@@ -662,49 +676,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         if item.live:
             await self._save_push_config(
                 item.task_id,
-                item.request,
+                cast('SendMessageRequest', item.request),
                 item.call_context,
             )
         if item.streaming and not item.forwarded:
-            started: list[TaskVersion] = []
-            try:
-                subscription: AsyncGenerator[Any, None] = (
-                    await active_task.attach_follow(
-                        request=request_context, in_use=guard.take()
-                    )
-                    if item.live
-                    else await active_task.attach(
-                        request=request_context,
-                        include_initial_task=False,
-                        in_use=guard.take(),
-                        on_turn_start=started.append,
-                        context=item.call_context,
-                        follow_task=True,
-                    )
-                )
-            except BaseException as e:
-                guard.release()
-                await active_task.release_if_idle()
-                if isinstance(e, ClaimLostError):
-                    raise InternalError(
-                        message='Task ownership was lost during execution'
-                    ) from e
-                raise
-            inner: AsyncGenerator[Any, None] = (
-                self._live_events(
-                    active_task, request_context, guard, subscription
-                )
-                if item.live
-                else self._send_events(
-                    active_task,
-                    request_context,
-                    item.request,
-                    guard,
-                    subscription,
-                    started,
-                )
-            )
-            return Admission(events=_GuardedStream(guard, inner, subscription))
+            return await self._admit_local_stream(item, request_context, guard)
+        queued: asyncio.Future[None] = loop.create_future()
         if not item.streaming:
             return Admission(
                 outcome=await self._admit(
@@ -731,6 +708,52 @@ class DefaultRequestHandlerV2(RequestHandler):
             ),
             turn_start=turn_start,
         )
+
+    async def _admit_local_stream(
+        self,
+        item: WorkItem,
+        request_context: RequestContext,
+        guard: _UseGuard,
+    ) -> Admission:
+        """Attaches a local streaming or live send to its owning `ActiveTask`."""
+        active_task = guard.active_task
+        started: list[TaskVersion] = []
+        try:
+            subscription: AsyncGenerator[Any, None] = (
+                await active_task.attach_follow(
+                    request=request_context, in_use=guard.take()
+                )
+                if item.live
+                else await active_task.attach(
+                    request=request_context,
+                    include_initial_task=False,
+                    in_use=guard.take(),
+                    on_turn_start=started.append,
+                    context=item.call_context,
+                    follow_task=True,
+                )
+            )
+        except BaseException as e:
+            guard.release()
+            await active_task.release_if_idle()
+            if isinstance(e, ClaimLostError):
+                raise InternalError(
+                    message='Task ownership was lost during execution'
+                ) from e
+            raise
+        inner: AsyncGenerator[Any, None] = (
+            self._live_events(active_task, request_context, guard, subscription)
+            if item.live
+            else self._send_events(
+                active_task,
+                request_context,
+                cast('SendMessageRequest', item.request),
+                guard,
+                subscription,
+                started,
+            )
+        )
+        return Admission(events=_GuardedStream(guard, inner, subscription))
 
     def _partial_save_admission(
         self,
