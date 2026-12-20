@@ -777,6 +777,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     queued_input,
                     in_use=guard.take(),
                     context=item.call_context,
+                    follow_task=True,
                 )
             except InputRejectedError as e:
                 guard.release()
@@ -912,8 +913,8 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         self._validate_task_id_match(item.task_id, first.id)
         saved_version = await asyncio.shield(queued_input.saved)
-        # A deduplicated input or already-terminal snapshot has no further
-        # events to tail from the shared log.
+        # A deduplicated input ends right after the snapshot on 1.0 streams;
+        # 1.1 streams ignore end_version and follow the task until terminal.
         end_version = (
             saved_version
             if not queued_input.delivered or is_final_event(first)
@@ -2130,11 +2131,13 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed
-    after `start_version`. Because the shared log carries no turn boundaries
-    or input-taken markers, a forwarded joined stream ends at the first
-    interrupted or terminal state after its input was saved, whereas a stream
-    on the owning replica waits until the turn that took the input reaches an
-    interrupted or terminal state or finishes.
+    after `start_version`. For a 1.0 or undeclared caller, because the shared
+    log carries no turn boundaries or input-taken markers, a forwarded joined
+    stream ends at the first interrupted or terminal state after its input was
+    saved, whereas a stream on the owning replica waits until the turn that
+    took the input reaches an interrupted or terminal state or finishes. For a
+    caller declaring protocol 1.1 or later, both stay open until a terminal
+    state.
     """
     feature_guard = server_feature_guard(context)
     # Whether the stream ends at a terminal event, not at the turn's end.

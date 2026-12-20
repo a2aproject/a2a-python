@@ -2280,18 +2280,22 @@ class ActiveTask:
         in_use: bool = False,
         replace_status_update_with_task: bool = False,
         context: ServerCallContext | None = None,
+        follow_task: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Admits `queued` and returns its event stream, attaching before it returns.
 
         When this returns, the subscriber tap exists and `queued` is admitted,
         so a request handled later cannot overtake it. The returned stream
         yields the `Task` as saved with `queued`, then the task's subsequent
-        events until a terminal event, an interrupted state or turn completion
-        after the agent took `queued`, or right after the first item when
-        `queued` was deduplicated. `TaskMessageUpdateEvent` is yielded only to
-        clients on A2A 1.1 or later, read from `context`, or else from
-        `queued.input.call_context`. The stream must be closed, even if it is
-        never iterated.
+        events. Payloads newer than the declared protocol version in `context`
+        (or else `queued.input.call_context`), such as `TaskMessageUpdateEvent`
+        for a 1.0 or undeclared caller, are withheld. With `follow_task=True`
+        for a caller on protocol 1.1 or later, the stream stays open across
+        interrupted states, turn completion, and deduplicated inputs until a
+        terminal state (A2A 1.1 section 3.1.2). Otherwise it ends at a
+        terminal event, an interrupted state or turn completion after the agent
+        took `queued`, or right after the first item when `queued` was
+        deduplicated. The stream must be closed, even if it is never iterated.
 
         Raises:
             ActiveTaskReleasedError: The task was released while idle.
@@ -2302,6 +2306,7 @@ class ActiveTask:
             in_use=in_use,
             replace_status_update_with_task=replace_status_update_with_task,
             context=context,
+            follow_task=follow_task,
         )
         try:
             await anext(stream)
@@ -2317,8 +2322,13 @@ class ActiveTask:
         in_use: bool,
         replace_status_update_with_task: bool,
         context: ServerCallContext | None = None,
+        follow_task: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached and admitted, then `attach_input` events."""
+        if context is None:
+            context = queued.input.call_context
+        feature_guard = server_feature_guard(context)
+        open_stream = follow_task and feature_guard.allows(OPEN_STREAM, None)
         try:
             tapped_queue, _ = await self._attach(
                 None, in_use, evict_on_full=True
@@ -2346,9 +2356,29 @@ class ActiveTask:
                 opening, duplicate = await self._await_input_opening(
                     tapped_queue, events, queued, marker
                 )
-                yield opening
-                if duplicate or is_final_event(opening):
-                    return
+            yield opening
+            if open_stream:
+                if self._can_continue_observing(
+                    open_stream=open_stream,
+                    replied=False,
+                    last_task=opening,
+                ):
+                    async with contextlib.aclosing(
+                        self._observe_after_turn(
+                            tapped_queue,
+                            feature_guard,
+                            replace_status_update_with_task=(
+                                replace_status_update_with_task
+                            ),
+                            snapshot_generation=0,
+                        )
+                    ) as followed:
+                        async for item in followed:
+                            yield item
+                return
+            if duplicate or is_final_event(opening):
+                return
+            async with contextlib.aclosing(_drain(tapped_queue)) as events:
                 async for item in self._tail_input(
                     events,
                     queued,
@@ -2356,7 +2386,7 @@ class ActiveTask:
                     replace_status_update_with_task=(
                         replace_status_update_with_task
                     ),
-                    context=context,
+                    feature_guard=feature_guard,
                 ):
                     yield item
         finally:
@@ -2413,12 +2443,9 @@ class ActiveTask:
         opening: Task,
         *,
         replace_status_update_with_task: bool,
-        context: ServerCallContext | None = None,
+        feature_guard: FeatureGuard,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields task events after `opening` until the turn taking `queued` stops."""
-        if context is None:
-            context = queued.input.call_context
-        feature_guard = server_feature_guard(context)
         taken = False
         latest_task: Task = opening
         last_yielded_task: Task = opening
