@@ -894,7 +894,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                 async for event in subscription:
                     if isinstance(event, Task):
                         self._validate_task_id_match(item.task_id, event.id)
-                        yield apply_history_length(event, params.configuration)
+                        yield apply_send_configuration(
+                            event, params.configuration
+                        )
                     else:
                         yield event
         except InputRejectedError as e:
@@ -952,7 +954,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task stream ended before producing a task'
             )
         return Outcome(
-            result=apply_history_length(result, params.configuration)
+            result=apply_send_configuration(result, params.configuration)
         )
 
     async def _joined_stream_opening(

@@ -32,7 +32,6 @@ from a2a.utils.errors import (
 from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.proto_utils import validate_proto_required_fields
 from a2a.utils.task import (
-    apply_history_length,
     apply_send_configuration,
     get_task_context_id,
     is_final_event,
@@ -228,7 +227,9 @@ class LiveStreamHandler:
                 if opening is None:
                     return
                 if isinstance(opening, Task):
-                    opening = apply_history_length(opening, config)
+                    # The opening request's `history_length` and `task_view`
+                    # apply only to this opening `Task`.
+                    opening = apply_send_configuration(opening, config)
                 yield opening
                 if is_final_event(opening):
                     return
