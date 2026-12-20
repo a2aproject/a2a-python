@@ -104,8 +104,9 @@ class ClientTransport(ABC):
 
         The built-in gRPC, JSON-RPC and REST transports implement it; a
         custom transport that does not raises `NotImplementedError`. On
-        JSON-RPC and REST each request is a separate HTTP call, and
-        `LiveStream.send()` raises if its follow-up call fails; over gRPC a
+        JSON-RPC and REST the opening request opens an SSE stream and each
+        later `LiveStream.send()` makes a `SendMessage` call with
+        `returnImmediately: true`, raising if that call fails; over gRPC a
         declined message arrives as a `StreamResponse` with `error` set.
         """
         raise NotImplementedError(

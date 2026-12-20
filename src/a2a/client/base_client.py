@@ -400,12 +400,11 @@ class BaseClient(Client):
         when the stream opens; `ClientCallInterceptor.after` and
         `after_client_request` run on each response.
 
-        On JSON-RPC and REST each request is a separate HTTP call. An
-        opening message for an existing task is a follow-up call: the
-        session yields the task and ends. To continue a task and watch its
-        events, open the session with a `SubscribeToTaskRequest` and
-        `send()` the message. Over HTTP `send()` raises if the follow-up
-        call fails, while over gRPC a declined message arrives as a
+        On JSON-RPC and REST the opening request always opens an SSE stream
+        (whether creating a task, continuing an existing task, or subscribing
+        to one). Each later `LiveSession.send()` sends a `SendMessage` call
+        with `returnImmediately: true` using the opening call's context, and
+        raises if that call fails; over gRPC a declined message arrives as a
         `StreamResponse` whose `error` is set.
 
         Args:
@@ -442,7 +441,7 @@ class BaseClient(Client):
         )
 
     def _live_request(self, request: SendMessageRequest) -> StreamRequest:
-        """Wraps a follow-up `SendMessageRequest` as a `StreamRequest`.
+        """Wraps a later `SendMessageRequest` as a `StreamRequest`.
 
         Only `accepted_output_modes` defaults apply here.
         `push_notification_config` applies only to the opening request, and

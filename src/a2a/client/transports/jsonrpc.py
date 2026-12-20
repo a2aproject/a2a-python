@@ -124,12 +124,12 @@ class JsonRpcTransport(ClientTransport):
         *,
         context: ClientCallContext | None = None,
     ) -> LiveStream:
-        """Opens a `SendLiveMessage` stream with its first request.
+        """Opens a `SendLiveMessage` stream with its first request (A2A 1.1 section 9.4.9).
 
-        Each request is its own `SendLiveMessage` call. A message with a
-        task ID is a follow-up call, sent like every other unary call and
-        answered with the task; a failed call raises the mapped error. A
-        stream opened with such a message yields the task and ends.
+        The opening request opens an SSE stream via `SendLiveMessage`. Each
+        later `LiveStream.send()` sends a `SendMessageRequest` via
+        `SendMessage` with `returnImmediately: true` using the opening call's
+        context, raising the mapped error if the call fails.
         """
 
         def open_stream(
@@ -142,23 +142,12 @@ class JsonRpcTransport(ClientTransport):
             )
             return self._send_stream_request(dict(rpc_request.data), context)
 
-        async def send_follow_up(
-            live_request: StreamRequest,
-        ) -> StreamResponse:
-            rpc_request = JSONRPC20Request(
-                method='SendLiveMessage',
-                params=json_format.MessageToDict(live_request),
-                _id=str(uuid4()),
-            )
-            response_data = await self._send_request(
-                dict(rpc_request.data), context
-            )
-            response: StreamResponse = parse_lenient(
-                response_data['result'], StreamResponse()
-            )
-            return response
+        async def send_message(
+            message_request: SendMessageRequest,
+        ) -> SendMessageResponse:
+            return await self.send_message(message_request, context=context)
 
-        return HttpLiveStream(request, open_stream, send_follow_up)
+        return HttpLiveStream(request, open_stream, send_message)
 
     async def get_task(
         self,

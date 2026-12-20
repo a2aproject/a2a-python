@@ -64,8 +64,22 @@ class LiveSession:
     async def send(self, request: SendMessageRequest) -> None:
         """Sends a message to the task the stream is bound to.
 
-        The message's `task_id` may be left empty. Over JSON-RPC and REST
-        this is one HTTP call, and it raises if the call fails.
+        The message's `task_id` may be left empty.
+
+        Over JSON-RPC and REST each call sends a `SendMessage` request with
+        `returnImmediately: true`, reuses the opening call's context without
+        running client interceptors or plugins of its own, and raises if the
+        call fails. Known differences from gRPC on those bindings:
+
+        - When no turn is running on the task, `SendMessage` with
+          `returnImmediately: true` answers at the agent's first event, so
+          `send()` returns at that event.
+        - When a turn is running on an agent that does not accept live input,
+          `send()` is handled as `SendMessage` and queued as the next turn
+          rather than declined with a `StreamError`.
+        - A push notification config on a later `send()` follows the
+          `SendMessage` rule (ignored when push notifications are unsupported)
+          rather than the live stream's strict check.
         """
         if self._closed:
             raise A2AClientError('The live session is closed')

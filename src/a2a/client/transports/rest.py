@@ -179,12 +179,12 @@ class RestTransport(ClientTransport):
         *,
         context: ClientCallContext | None = None,
     ) -> LiveStream:
-        """Opens a `SendLiveMessage` stream with its first request.
+        """Opens a `SendLiveMessage` stream with its first request (A2A 1.1 section 11.3.1).
 
-        Each request is its own ``POST /message:live`` call. A message with
-        a task ID is a follow-up call, sent like every other unary call and
-        answered with the task; a failed call raises the mapped error. A
-        stream opened with such a message yields the task and ends.
+        The opening request opens an SSE stream via ``POST /message:live``.
+        Each later `LiveStream.send()` sends a `SendMessageRequest` via
+        ``POST /message:send`` with `returnImmediately: true` using the
+        opening call's context, raising the mapped error if the call fails.
         """
 
         def open_stream(
@@ -198,22 +198,12 @@ class RestTransport(ClientTransport):
                 json=MessageToDict(live_request),
             )
 
-        async def send_follow_up(
-            live_request: StreamRequest,
-        ) -> StreamResponse:
-            response_data = await self._execute_request(
-                'POST',
-                '/message:live',
-                stream_request_tenant(live_request),
-                context=context,
-                json=MessageToDict(live_request),
-            )
-            response: StreamResponse = parse_lenient(
-                response_data, StreamResponse()
-            )
-            return response
+        async def send_message(
+            message_request: SendMessageRequest,
+        ) -> SendMessageResponse:
+            return await self.send_message(message_request, context=context)
 
-        return HttpLiveStream(request, open_stream, send_follow_up)
+        return HttpLiveStream(request, open_stream, send_message)
 
     async def get_task(
         self,
