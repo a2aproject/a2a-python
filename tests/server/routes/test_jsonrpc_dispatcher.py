@@ -940,6 +940,38 @@ class TestUnavailableErrorHandling:
         assert len(records) == 1
         assert records[0].levelno == logging.ERROR
 
+    def test_send_live_message_delegates_to_on_open_live_stream(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+    ) -> None:
+        async def open_stream(*args: Any, **kwargs: Any) -> AsyncGenerator:
+            yield Task(id='task-1')
+
+        mock_handler.on_open_live_stream.side_effect = open_stream
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request(
+                'SendLiveMessage',
+                {
+                    'request': {
+                        'message': {
+                            'messageId': 'm1',
+                            'taskId': 'task-1',
+                            'role': 'ROLE_USER',
+                            'parts': [{'text': 'hi'}],
+                        }
+                    }
+                },
+            ),
+        )
+
+        assert response.status_code == 200
+        assert response.headers['content-type'].startswith('text/event-stream')
+        mock_handler.on_open_live_stream.assert_called_once()
+        mock_handler.on_send_live_message.assert_not_called()
+
 
 if __name__ == '__main__':
     pytest.main([__file__])

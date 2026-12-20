@@ -153,36 +153,46 @@ class RequestHandler(ABC):
         raise UnsupportedOperationError
         yield
 
-    async def on_send_live_input(
+    async def on_open_live_stream(
         self,
         params: StreamRequest,
         context: ServerCallContext,
-    ) -> Task:
-        """Handles a 'SendLiveMessage' follow-up call for an existing task.
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Handles a single-request 'SendLiveMessage' call (A2A 1.1 sections 5.9, 9.4.9, 11.3.1, 11.7).
 
-        Used by the HTTP bindings, where each call carries one request. A
-        follow-up delivers a message to the task its message names and opens
-        no stream; it is valid with no stream open. Not supported unless a
-        handler overrides it.
-
-        The call answers once the message is saved. If the message is
-        dropped after that (for example, the task ends before the agent
-        reads it), the drop is not reported on this call.
+        Used by the HTTP bindings (REST and JSON-RPC), where each call carries
+        one `StreamRequest` and opens a server-sent event stream for the task
+        it creates, continues, or subscribes to. Unlike `on_send_live_message`,
+        this stream never yields `StreamError`; any rejection or failure to
+        admit or save the opening request raises before the first event is
+        yielded so the binding can return its ordinary error response without
+        opening a stream. Not supported unless a handler overrides it.
 
         Args:
-            params: The request, whose message names the task.
+            params: The single `StreamRequest` opening the stream.
             context: Context provided by the server.
 
-        Returns:
-            The task, once the message is saved.
+        Yields:
+            `TaskEvent` objects for the bound task until it reaches a terminal
+            state (or a direct `Message` reply).
 
         Raises:
-            A2AError: If the call fails for any reason, for example
-                `TaskNotFoundError` if the task does not exist, or
-                `UnsupportedOperationError` if the handler does not serve
-                live messages or the task cannot take the message.
+            InvalidParamsError: If the request payload is missing, unknown,
+                malformed, or fails validation.
+            TaskNotFoundError: If the named task does not exist.
+            TaskGenerationMismatchError: If `if_generation_match` does not
+                match the task's current generation.
+            UnavailableError: If the task cannot accept the opening input right
+                now (for example, the agent does not support live input while a
+                turn is running, the inbox is full, or the task is not created
+                yet).
+            UnsupportedOperationError: If the handler or agent does not support
+                streaming or live messages, or the task is in a terminal state.
+            A2AError: For any other protocol error raised while opening the
+                stream (including forwarded replica failures).
         """
         raise UnsupportedOperationError
+        yield
 
     @abstractmethod
     async def on_create_task_push_notification_config(

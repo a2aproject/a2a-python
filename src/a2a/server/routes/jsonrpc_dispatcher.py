@@ -26,9 +26,7 @@ from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
-    is_live_follow_up,
     serialize_list_tasks_response,
-    single_request,
 )
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
@@ -348,9 +346,10 @@ class JsonRpcDispatcher:
             handler_result: (
                 AsyncGenerator[dict[str, Any], None] | dict[str, Any]
             )
-            if method in ('SendStreamingMessage', 'SubscribeToTask') or (
-                method == 'SendLiveMessage'
-                and not is_live_follow_up(specific_request)
+            if method in (
+                'SendStreamingMessage',
+                'SubscribeToTask',
+                'SendLiveMessage',
             ):
                 handler_result = await self._process_streaming_request(
                     request_id, specific_request, call_context
@@ -393,8 +392,8 @@ class JsonRpcDispatcher:
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Processes a streaming JSON-RPC request.
 
-        Handles `SendStreamingMessage`, `SubscribeToTask`, and non-follow-up
-        `SendLiveMessage` calls.
+        Handles `SendStreamingMessage`, `SubscribeToTask`, and `SendLiveMessage`
+        calls.
 
         Args:
             request_id: The ID of the request.
@@ -457,23 +456,10 @@ class JsonRpcDispatcher:
         self, request_obj: StreamRequest, context: ServerCallContext
     ) -> AsyncGenerator[Any, None]:
         async with aclosing(
-            self.request_handler.on_send_live_message(
-                single_request(request_obj), context
-            )
+            self.request_handler.on_open_live_stream(request_obj, context)
         ) as events:
             async for event in events:
                 yield event
-
-    async def _handle_send_live_input(
-        self, request_obj: StreamRequest, context: ServerCallContext
-    ) -> dict[str, Any]:
-        """Answers a follow-up call with a `StreamResponse` holding the task."""
-        task = await self.request_handler.on_send_live_input(
-            request_obj, context
-        )
-        return MessageToDict(
-            StreamResponse(task=task), preserving_proto_field_name=False
-        )
 
     async def _handle_send_message(
         self, request_obj: SendMessageRequest, context: ServerCallContext
@@ -586,8 +572,6 @@ class JsonRpcDispatcher:
         match method:
             case 'SendMessage':
                 return await self._handle_send_message(request_obj, context)
-            case 'SendLiveMessage':
-                return await self._handle_send_live_input(request_obj, context)
             case 'CancelTask':
                 return await self._handle_cancel_task(request_obj, context)
             case 'GetTask':

@@ -99,7 +99,7 @@ Demonstrates:
 - Keeping one stream open across turns: the task asks for input after each reply, and the next message starts a turn on the same stream
 - Sending messages with `client.send_live_message(...)` and `LiveSession.send()` while reading responses
 
-`SendLiveMessage` is served over gRPC, REST (`POST /message:live`) and JSON-RPC. On REST and JSON-RPC each request is a separate HTTP call: a message for an existing task is a follow-up call that returns the task, so a session opened with one yields the task and ends. To continue a task and watch its events, open the session with a `SubscribeToTaskRequest` and call `send()`. Over HTTP `send()` raises if the follow-up call fails; over gRPC a declined message arrives as a `StreamError` among the responses.
+`SendLiveMessage` is served over gRPC, REST (`POST /message:live`) and JSON-RPC. On REST and JSON-RPC every `SendLiveMessage` call carries one request and opens a Server-Sent Events stream for the task (whether creating a task, continuing an existing task, or subscribing to one); a rejected request opens no stream and gets the binding's ordinary error response, and later input is sent with `SendMessage` (`returnImmediately: true`). Over HTTP `send()` raises if the `SendMessage` call fails; over gRPC a declined message arrives as a `StreamError` among the responses.
 
 **Run:**
 

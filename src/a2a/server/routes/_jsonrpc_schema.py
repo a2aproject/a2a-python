@@ -43,7 +43,7 @@ A2A JSON-RPC 2.0 endpoint. The `method` field selects the operation;
 
 - `SendMessage` — Send a message to the agent (returns a Task or response Message).
 - `SendStreamingMessage` — Send a message and receive a Server-Sent Events stream.
-- `SendLiveMessage` — Send a live message: a Server-Sent Events stream, or the task when the message is for an existing task.
+- `SendLiveMessage` — Open a Server-Sent Events stream for a live message or task subscription.
 - `GetTask` — Fetch a task by ID.
 - `ListTasks` — List tasks with pagination and filtering.
 - `CancelTask` — Cancel an in-progress task.

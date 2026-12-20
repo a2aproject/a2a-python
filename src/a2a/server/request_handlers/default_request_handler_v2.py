@@ -942,6 +942,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     subscription,
                 ),
                 outcome=outcome,
+                turn_start=_saved_version(queued),
             )
         try:
             await active_task.admit_input(queued)
@@ -1687,15 +1688,16 @@ class DefaultRequestHandlerV2(RequestHandler):
             async for event in events:
                 yield event
 
-    async def on_send_live_input(
+    async def on_open_live_stream(
         self,
         params: StreamRequest,
         context: ServerCallContext,
-    ) -> Task:
-        """Serves one follow-up call; see `LiveStreamHandler.send_input`."""
-        return await LiveStreamHandler(self._live_host(), context).send_input(
-            params
-        )
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Serves a single-request `SendLiveMessage` stream; see `LiveStreamHandler`."""
+        stream = LiveStreamHandler(self._live_host(), context)
+        async with aclosing(stream.run_single(params)) as events:
+            async for event in events:
+                yield event
 
     async def _forwarded_events(
         self,
