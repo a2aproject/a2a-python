@@ -8071,6 +8071,7 @@ class _ScriptedLiveAgent(AgentExecutor):
         self._live = live
         self.executions: list[str] = []
         self.inputs_read: list[str] = []
+        self.input_artifacts: list[list[str]] = []
         self.turn_artifacts: list[tuple[list[str], list[str]]] = []
         self.turn_started = asyncio.Event()
         self.read_gate = asyncio.Event()
@@ -8120,16 +8121,22 @@ class _ScriptedLiveAgent(AgentExecutor):
             if self.read_until_text is not None:
                 await self.read_gate.wait()
                 async for item in context.inputs:
-                    got = item.message.parts[0].text
+                    got = item.message.parts[0].text if item.message else ''
                     self.inputs_read.append(got)
+                    self.input_artifacts.append(
+                        [u.artifact.artifact_id for u in item.artifact_updates]
+                    )
                     self.input_received.set()
                     if got == self.read_until_text:
                         break
             elif self.read_count > 0:
                 await self.read_gate.wait()
                 async for item in context.inputs:
-                    got = item.message.parts[0].text
+                    got = item.message.parts[0].text if item.message else ''
                     self.inputs_read.append(got)
+                    self.input_artifacts.append(
+                        [u.artifact.artifact_id for u in item.artifact_updates]
+                    )
                     self.input_received.set()
                     if len(self.inputs_read) >= self.read_count:
                         break
@@ -8898,26 +8905,26 @@ async def test_joined_send_message_updates_follow_caller_context_not_builder() -
     ],
 )
 @pytest.mark.parametrize('mode', ['return_immediately', 'blocking', 'stream'])
-async def test_send_with_artifact_updates_does_not_join_running_turn(
+async def test_send_with_artifact_updates_joins_running_turn(
     with_message: bool, mode: str
 ) -> None:
-    """Sends carrying `artifact_updates` (with or without a message) save artifacts and queue a next turn."""
+    """Sends carrying `artifact_updates` (with or without a message) join a running live-input turn."""
     agent = _ScriptedLiveAgent(live=True)
     agent.read_until_text = 'stop'
-    agent.complete_on_turn = 2
+    agent.complete_on_turn = 1
     store = InMemoryTaskStore()
     handler = DefaultRequestHandlerV2(
         agent_executor=agent,
         task_store=store,
         agent_card=_user_artifacts_agent_card(),
     )
-    context = create_server_call_context()
+    context = ServerCallContext(protocol_version='1.1')
     try:
         task = await _start_running_turn(handler, agent, context)
         agent.read_gate.set()
         agent.finish_gate.set()
 
-        # Guard: a plain send without artifact_updates still joins turn 1.
+        # Guard: a plain send without artifact_updates joins turn 1.
         plain = await asyncio.wait_for(
             handler.on_message_send(
                 _live_send_request('plain', task, return_immediately=True),
@@ -8927,6 +8934,7 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
         )
         assert isinstance(plain, Task)
         await asyncio.wait_for(agent.input_received.wait(), timeout=5)
+        agent.input_received.clear()
         assert agent.executions == ['init']
         assert agent.inputs_read == ['plain']
 
@@ -8966,6 +8974,7 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
                 else ['init', 'plain']
             )
             assert [m.parts[0].text for m in ans.history] == expected_history
+            await asyncio.wait_for(agent.input_received.wait(), timeout=5)
             await asyncio.wait_for(
                 handler.on_message_send(
                     _live_send_request('stop', task, return_immediately=True),
@@ -8988,16 +8997,8 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
 
                 call = asyncio.create_task(_drain_stream())
 
-            # Wait until 'client-art' is persisted before ending turn 1.
-            with handler._change_notifier.watch(task.id) as changed:
-                while True:
-                    changed.clear()
-                    stored = await store.get(task.id, context)
-                    if stored is not None and any(
-                        a.artifact_id == 'client-art' for a in stored.artifacts
-                    ):
-                        break
-                    await asyncio.wait_for(changed.wait(), timeout=5)
+            # Wait until turn 1 reads the joined artifact update on context.inputs.
+            await asyncio.wait_for(agent.input_received.wait(), timeout=5)
 
             await asyncio.wait_for(
                 handler.on_message_send(
@@ -9014,6 +9015,15 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
                     'client-art'
                 ]
             else:
+                assert isinstance(result[0], Task)
+                assert [a.artifact_id for a in result[0].artifacts] == [
+                    'client-art'
+                ]
+                assert not any(
+                    isinstance(e, TaskArtifactUpdateEvent)
+                    and e.artifact.artifact_id == 'client-art'
+                    for e in result[1:]
+                )
                 assert isinstance(result[-1], TaskStatusUpdateEvent)
                 assert result[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
@@ -9023,15 +9033,518 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
         assert final.artifacts[0].role == Role.ROLE_USER
         assert [p.text for p in final.artifacts[0].parts] == ['draft']
 
-        # Took the ordinary queued-turn path: turn 1 never saw it on
-        # context.inputs, and turn 2 ran with the saved client artifact.
-        assert agent.executions == ['init', 'with-art' if with_message else '']
-        assert agent.inputs_read == ['plain', 'stop']
-        assert agent.turn_artifacts == [
-            ([], []),
-            (['client-art'], ['client-art']),
+        # Joined turn 1 directly: no second turn started; turn 1 received the
+        # updates on context.inputs and saved them once.
+        assert agent.executions == ['init']
+        assert agent.inputs_read == [
+            'plain',
+            'with-art' if with_message else '',
+            'stop',
         ]
+        assert agent.input_artifacts == [[], ['client-art'], []]
     finally:
         agent.read_gate.set()
         agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ('version', 'is_1_1'),
+    [
+        pytest.param('1.0', False, id='1.0'),
+        pytest.param(None, False, id='undeclared'),
+        pytest.param('1.1', True, id='1.1'),
+    ],
+)
+async def test_artifacts_only_joined_stream_framing_and_end_rules(
+    version: str | None, is_1_1: bool
+) -> None:
+    """Artifacts-only joined stream uses _InputTaken, emits artifact updates to all versions, and follows version end/message-update rules."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.emit_pre_take_interrupt = True
+    agent.emit_post_take_interrupt = True
+    agent.read_count = 1
+    agent.leave_working_on_turn = 1
+    agent.complete_on_turn = 2
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    caller_context = (
+        ServerCallContext(protocol_version=version)
+        if version is not None
+        else ServerCallContext()
+    )
+    reader: _StreamReader | None = None
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        art_req = SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=task.id,
+                    artifact=Artifact(
+                        artifact_id='own-art', parts=[Part(text='mine')]
+                    ),
+                )
+            ]
+        )
+        stream = handler.on_message_send_stream(art_req, caller_context)
+        first = await asyncio.wait_for(anext(stream), timeout=5)
+        assert isinstance(first, Task)
+        assert [(a.artifact_id, a.role) for a in first.artifacts] == [
+            ('own-art', Role.ROLE_USER)
+        ]
+
+        # Concurrent artifacts-only input (reaches BOTH 1.0 and 1.1) and
+        # concurrent message input (reaches ONLY 1.1; drives turn 2).
+        other_art = await asyncio.wait_for(
+            handler.on_message_send(
+                SendMessageRequest(
+                    artifact_updates=[
+                        TaskArtifactUpdateEvent(
+                            task_id=task.id,
+                            artifact=Artifact(
+                                artifact_id='other-art',
+                                parts=[Part(text='peer')],
+                            ),
+                        )
+                    ],
+                    configuration=SendMessageConfiguration(
+                        return_immediately=True
+                    ),
+                ),
+                context,
+            ),
+            timeout=5,
+        )
+        assert isinstance(other_art, Task)
+        other_msg = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('other-msg', task, return_immediately=True),
+                context,
+            ),
+            timeout=5,
+        )
+        assert isinstance(other_msg, Task)
+
+        reader = _StreamReader(stream)
+        agent.read_gate.set()
+
+        if not is_1_1:
+            rest = await reader.end()
+            assert [
+                e.artifact.artifact_id
+                for e in rest
+                if isinstance(e, TaskArtifactUpdateEvent)
+            ] == ['other-art']
+            assert not any(isinstance(e, TaskMessageUpdateEvent) for e in rest)
+            states = [
+                e.status.state
+                for e in rest
+                if isinstance(e, TaskStatusUpdateEvent)
+            ]
+            assert states == [
+                TaskState.TASK_STATE_INPUT_REQUIRED,
+                TaskState.TASK_STATE_WORKING,
+                TaskState.TASK_STATE_INPUT_REQUIRED,
+            ]
+            assert not agent.finish_gate.is_set()
+        else:
+            await asyncio.wait_for(
+                agent.post_take_interrupted.wait(), timeout=5
+            )
+            await reader.until(
+                lambda evs: (
+                    sum(
+                        isinstance(e, TaskStatusUpdateEvent)
+                        and e.status.state
+                        == TaskState.TASK_STATE_INPUT_REQUIRED
+                        for e in evs
+                    )
+                    >= 2
+                )
+            )
+            assert await reader.stays_open()
+            agent.finish_gate.set()
+            rest = await reader.end()
+            assert [
+                e.artifact.artifact_id
+                for e in rest
+                if isinstance(e, TaskArtifactUpdateEvent)
+            ] == ['other-art']
+            assert [
+                e.message.parts[0].text
+                for e in rest
+                if isinstance(e, TaskMessageUpdateEvent)
+            ] == ['other-msg']
+            assert isinstance(rest[-1], TaskStatusUpdateEvent)
+            assert rest[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+        assert agent.inputs_read == ['']
+        assert agent.input_artifacts == [['own-art']]
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        if reader is not None:
+            await reader.close()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ('mode', 'version'),
+    [
+        pytest.param('return_immediately', '1.1', id='unary_immediate_1_1'),
+        pytest.param('blocking', '1.1', id='unary_blocking_1_1'),
+        pytest.param('stream', '1.0', id='stream_1_0'),
+        pytest.param('stream', '1.1', id='stream_1_1'),
+    ],
+)
+@pytest.mark.parametrize('cause', ['exhausted', 'terminal'])
+async def test_joined_send_partial_save_matches_ordinary_path(
+    mode: str, version: str, cause: str
+) -> None:
+    """Partial save of a joined input ends immediately for every mode and caller version, matching `_partial_save_admission`."""
+    from tests.server._faulty_store import FaultInjectingVersionedStore
+
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_until_text = 'stop'
+    agent.complete_on_turn = 1
+    store = FaultInjectingVersionedStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    setup_ctx = ServerCallContext(protocol_version='1.1')
+    caller_ctx = ServerCallContext(protocol_version=version)
+    try:
+        task = await _start_running_turn(handler, agent, setup_ctx)
+        agent.read_gate.set()
+        agent.finish_gate.set()
+
+        if cause == 'exhausted':
+            store.always_fail_artifacts = {'lost-art'}
+        else:
+
+            async def _cancel_in_store() -> None:
+                stored = await store.get(task.id, setup_ctx)
+                assert stored is not None
+                canceled = Task()
+                canceled.CopyFrom(stored.task)
+                canceled.status.state = TaskState.TASK_STATE_CANCELED
+                canceled.generation += 1
+                await store.save(
+                    canceled,
+                    event=None,
+                    prev=stored.task,
+                    prev_version=stored.version,
+                    context=setup_ctx,
+                )
+
+            art_call = store.calls + 2
+            store.fail_on_calls = {art_call}
+            store.on_fail = {art_call: _cancel_in_store}
+
+        req = _live_send_request(
+            'partial-msg',
+            task,
+            return_immediately=(mode == 'return_immediately'),
+            history_length=1,
+        )
+        req.artifact_updates.append(
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(
+                    artifact_id='lost-art', parts=[Part(text='never')]
+                ),
+            )
+        )
+
+        if mode == 'stream':
+            stream = handler.on_message_send_stream(req, caller_ctx)
+
+            async def _collect_stream() -> list[Event]:
+                async with contextlib.aclosing(stream):
+                    return [e async for e in stream]
+
+            events = await asyncio.wait_for(_collect_stream(), timeout=5)
+            assert len(events) == 1
+            assert isinstance(events[0], Task)
+            ans = events[0]
+        else:
+            ans_raw = await asyncio.wait_for(
+                handler.on_message_send(req, caller_ctx), timeout=5
+            )
+            assert isinstance(ans_raw, Task)
+            ans = ans_raw
+
+        # Message saved, lost-art absent, shaped by history_length, never delivered.
+        assert [m.parts[0].text for m in ans.history] == ['partial-msg']
+        assert ans.artifacts == []
+        assert agent.inputs_read == []
+        if cause == 'terminal':
+            assert ans.status.state == TaskState.TASK_STATE_CANCELED
+        else:
+            assert ans.status.state == TaskState.TASK_STATE_WORKING
+            # Turn 1 is still running and accepts a normal stop input.
+            await asyncio.wait_for(
+                handler.on_message_send(
+                    _live_send_request('stop', task, return_immediately=True),
+                    setup_ctx,
+                ),
+                timeout=5,
+            )
+            assert await _wait_for_release(handler, task.id)
+            assert agent.inputs_read == ['stop']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_joined_send_conflict_mid_save_resumes_without_duplicate() -> (
+    None
+):
+    """A conflict mid-joined-input resumes cleanly, yielding one opening Task with complete artifacts and nothing saved twice."""
+    from tests.server._faulty_store import FaultInjectingVersionedStore
+
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_until_text = 'stop'
+    agent.complete_on_turn = 1
+    store = FaultInjectingVersionedStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    ctx = ServerCallContext(protocol_version='1.1')
+    try:
+        task = await _start_running_turn(handler, agent, ctx)
+        agent.read_gate.set()
+        agent.finish_gate.set()
+
+        # Seed a1 via an initial joined artifacts-only send so we can append to it.
+        seed = await asyncio.wait_for(
+            handler.on_message_send(
+                SendMessageRequest(
+                    artifact_updates=[
+                        TaskArtifactUpdateEvent(
+                            task_id=task.id,
+                            artifact=Artifact(
+                                artifact_id='a1', parts=[Part(text='base')]
+                            ),
+                        )
+                    ],
+                    configuration=SendMessageConfiguration(
+                        return_immediately=True
+                    ),
+                ),
+                ctx,
+            ),
+            timeout=5,
+        )
+        assert isinstance(seed, Task)
+        await asyncio.wait_for(agent.input_received.wait(), timeout=5)
+        agent.input_received.clear()
+
+        # Next joined streaming send writes: msg (calls+1), a1 append (calls+2 -> conflict),
+        # retry a1 append (calls+3), a2 (calls+4 -> conflict), retry a2 (calls+5).
+        base_calls = store.calls
+        store.fail_on_calls = {base_calls + 2, base_calls + 4}
+        req = _live_send_request('resumed', task)
+        req.configuration.if_generation_match = seed.generation
+        req.artifact_updates.extend(
+            [
+                TaskArtifactUpdateEvent(
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    append=True,
+                    artifact=Artifact(
+                        artifact_id='a1', parts=[Part(text='chunk')]
+                    ),
+                ),
+                TaskArtifactUpdateEvent(
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    artifact=Artifact(
+                        artifact_id='a2', parts=[Part(text='new')]
+                    ),
+                ),
+            ]
+        )
+
+        stream = handler.on_message_send_stream(req, ctx)
+        async with contextlib.aclosing(stream):
+            first = await asyncio.wait_for(anext(stream), timeout=5)
+            assert isinstance(first, Task)
+            assert [m.parts[0].text for m in first.history] == [
+                'init',
+                'resumed',
+            ]
+            by_id = {a.artifact_id: a for a in first.artifacts}
+            assert list(by_id) == ['a1', 'a2']
+            assert [p.text for p in by_id['a1'].parts] == ['base', 'chunk']
+            assert [p.text for p in by_id['a2'].parts] == ['new']
+
+            await asyncio.wait_for(agent.input_received.wait(), timeout=5)
+            await asyncio.wait_for(
+                handler.on_message_send(
+                    _live_send_request('stop', task, return_immediately=True),
+                    ctx,
+                ),
+                timeout=5,
+            )
+            rest = [e async for e in stream]
+
+        # Opening Task was yielded once; own artifact updates were not re-emitted.
+        assert not any(isinstance(e, Task) for e in rest)
+        assert not any(isinstance(e, TaskArtifactUpdateEvent) for e in rest)
+        assert isinstance(rest[-1], TaskStatusUpdateEvent)
+        assert rest[-1].status.state == TaskState.TASK_STATE_COMPLETED
+        assert agent.inputs_read == ['', 'resumed', 'stop']
+        assert agent.input_artifacts == [['a1'], ['a1', 'a2'], []]
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_joined_send_with_artifact_updates_does_not_overtake_earlier_unsaved_input() -> (
+    None
+):
+    """Without the artifact-updates guard, a send with artifact updates queues behind an earlier admitted-but-unsaved joined input."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 0
+    agent.complete_on_turn = 3
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=_user_artifacts_agent_card(),
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    holding_interrupted = asyncio.Event()
+    release_interrupted = asyncio.Event()
+    completed_enqueued = asyncio.Event()
+    holding_first = asyncio.Event()
+    release_first = asyncio.Event()
+    first_admitted = asyncio.Event()
+    second_admitted = asyncio.Event()
+    admitted_texts: list[str] = []
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+
+        real_enqueue = active._event_queue_agent.enqueue_event
+        real_admit = active.admit_input
+        real_process_event = EventConsumer._process_event
+
+        async def _spy_enqueue(event: Any) -> None:
+            await real_enqueue(event)
+            if type(event).__name__ == '_RequestCompleted':
+                completed_enqueued.set()
+
+        async def _spy_process_event(
+            consumer: EventConsumer, event: Any
+        ) -> None:
+            if consumer.active_task is active:
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state
+                    == TaskState.TASK_STATE_INPUT_REQUIRED
+                    and not holding_interrupted.is_set()
+                ):
+                    holding_interrupted.set()
+                    await release_interrupted.wait()
+                elif (
+                    type(event).__name__ == '_ClientMessage'
+                    and event.update.HasField('message')
+                    and event.update.message.parts[0].text == 'first'
+                ):
+                    holding_first.set()
+                    await release_first.wait()
+            await real_process_event(consumer, event)
+
+        async def _spy_admit(queued: Any) -> Any:
+            res = await real_admit(queued)
+            text = (
+                queued.input.message.parts[0].text
+                if queued.input.message
+                else ''
+            )
+            admitted_texts.append(text)
+            if text == 'first':
+                first_admitted.set()
+            elif text == 'second-art':
+                second_admitted.set()
+            return res
+
+        active._event_queue_agent.enqueue_event = _spy_enqueue  # type: ignore[method-assign]
+        active.admit_input = _spy_admit  # type: ignore[method-assign]
+
+        with patch.object(EventConsumer, '_process_event', _spy_process_event):
+            agent.finish_gate.set()
+            await asyncio.wait_for(holding_interrupted.wait(), timeout=5)
+            await asyncio.wait_for(completed_enqueued.wait(), timeout=5)
+
+            first_call = asyncio.create_task(
+                handler.on_message_send(
+                    _live_send_request('first', task, return_immediately=True),
+                    context,
+                )
+            )
+            await asyncio.wait_for(first_admitted.wait(), timeout=5)
+
+            release_interrupted.set()
+            await asyncio.wait_for(holding_first.wait(), timeout=5)
+
+            assert not active.has_active_turn
+            assert not active._write_lock.locked()
+            assert active.delivers_input_live
+
+            art_req = _live_send_request('second-art', task)
+            art_req.artifact_updates.append(
+                TaskArtifactUpdateEvent(
+                    task_id=task.id,
+                    context_id=task.context_id,
+                    artifact=Artifact(
+                        artifact_id='ordered-art', parts=[Part(text='after')]
+                    ),
+                )
+            )
+            second_call = asyncio.create_task(
+                handler.on_message_send(art_req, context)
+            )
+            await asyncio.wait_for(second_admitted.wait(), timeout=5)
+            release_first.set()
+
+            r1 = await asyncio.wait_for(first_call, timeout=5)
+            r2 = await asyncio.wait_for(second_call, timeout=5)
+
+        assert isinstance(r1, Task)
+        assert isinstance(r2, Task)
+        assert admitted_texts == ['first', 'second-art']
+        assert [m.parts[0].text for m in r1.history] == ['init', 'first']
+        assert [m.parts[0].text for m in r2.history] == [
+            'init',
+            'first',
+            'second-art',
+        ]
+        assert [a.artifact_id for a in r2.artifacts] == ['ordered-art']
+        assert agent.executions == ['init', 'first', 'second-art']
+    finally:
+        agent.finish_gate.set()
+        release_interrupted.set()
+        release_first.set()
         await handler.aclose()

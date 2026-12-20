@@ -14,6 +14,7 @@ from a2a.client.transports.jsonrpc import JsonRpcTransport
 from a2a.client.transports.rest import RestTransport
 from a2a.types.a2a_pb2 import (
     AgentCard,
+    Artifact,
     Message,
     Part,
     Role,
@@ -23,6 +24,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -570,3 +572,79 @@ async def test_unrecognized_first_response_does_not_unblock_send() -> None:
 
     assert len(sent) == 1
     assert got == [TASK, DONE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('binding', BINDINGS)
+async def test_http_live_opening_and_send_with_artifact_updates(
+    binding: str,
+) -> None:
+    """HTTP live stream learns task ID from artifact updates, binds later updates, and rejects wrong task IDs."""
+    agent = _Agent(binding)
+    agent.events.put_nowait(TASK)
+    agent.answers.extend([SEND_TASK, SEND_TASK])
+
+    def _art(artifact_id: str, task_id: str = '') -> TaskArtifactUpdateEvent:
+        return TaskArtifactUpdateEvent(
+            task_id=task_id,
+            artifact=Artifact(
+                artifact_id=artifact_id, parts=[Part(text=artifact_id)]
+            ),
+        )
+
+    opening = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('open', 't-1')])
+    )
+    msg_and_art = StreamRequest(
+        request=SendMessageRequest(
+            message=Message(
+                message_id='m-1',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hi')],
+            ),
+            artifact_updates=[_art('a-1')],
+        )
+    )
+    art_only = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('a-2')])
+    )
+    wrong_art_only = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('bad', 't-2')])
+    )
+    wrong_art_with_msg = StreamRequest(
+        request=SendMessageRequest(
+            message=Message(
+                message_id='m-2',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hi')],
+            ),
+            artifact_updates=[_art('bad2', 't-2')],
+        )
+    )
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(agent.handle)
+    ) as http:
+        stream = await _transport(binding, http).send_live_message(opening)
+        # Task ID is known right from the opening request's artifact updates,
+        # before even reading the first SSE event.
+        await stream.send(msg_and_art)
+        await stream.send(art_only)
+        with pytest.raises(A2AClientError, match='bound to task'):
+            await stream.send(wrong_art_only)
+        with pytest.raises(A2AClientError, match='bound to task'):
+            await stream.send(wrong_art_with_msg)
+        await stream.close()
+
+    assert len(agent.sends) == 2
+    sent1 = agent.send_body(agent.sends[0])
+    assert sent1.configuration.return_immediately is True
+    assert sent1.message.task_id == 't-1'
+    assert [u.task_id for u in sent1.artifact_updates] == ['t-1']
+
+    sent2 = agent.send_body(agent.sends[1])
+    assert sent2.configuration.return_immediately is True
+    assert not sent2.HasField('message')
+    assert [
+        (u.task_id, u.artifact.artifact_id) for u in sent2.artifact_updates
+    ] == [('t-1', 'a-2')]

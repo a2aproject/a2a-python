@@ -85,6 +85,9 @@ class QueuedInput:
     # duplicate message_id already in the history) ends its sender's wait at
     # once.
     delivered: bool = False
+    # True when part of the input was saved and the save stopped early
+    # without delivering to the agent or starting a turn.
+    partial_save: bool = False
     # True once the agent took this input via `take()`.
     taken: bool = False
 

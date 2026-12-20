@@ -1065,6 +1065,7 @@ class EventConsumer:
         _log_partial_client_save(
             'Consumer', self.active_task._task_id, task, progress, reason
         )
+        event.queued.partial_save = True
         event.queued.mark_saved(task_manager.current_version)
         event.queued.settle()
         if task is not None and task.status.state in TERMINAL_TASK_STATES:
@@ -1185,6 +1186,7 @@ class EventConsumer:
                 if not progress.last_saved_version.is_missing
                 else self.active_task._task_manager.current_version
             )
+            event.queued.partial_save = True
             event.queued.mark_saved(version)
             event.queued.settle()
             return
@@ -2594,13 +2596,15 @@ class ActiveTask:
         yields the `Task` as saved with `queued`, then the task's subsequent
         events. Payloads newer than the declared protocol version in `context`
         (or else `queued.input.call_context`), such as `TaskMessageUpdateEvent`
-        for a 1.0 or undeclared caller, are withheld. With `follow_task=True`
-        for a caller on protocol 1.1 or later, the stream stays open across
-        interrupted states, turn completion, and deduplicated inputs until a
-        terminal state (A2A 1.1 section 3.1.2). Otherwise it ends at a
-        terminal event, an interrupted state or turn completion after the agent
-        took `queued`, or right after the first item when `queued` was
-        deduplicated. The stream must be closed, even if it is never iterated.
+        for a 1.0 or undeclared caller, are withheld. If the save stopped after
+        a partial save, the stream ends right after the opening snapshot for
+        every caller version. Otherwise, with `follow_task=True` for a caller
+        on protocol 1.1 or later, the stream stays open across interrupted
+        states, turn completion, and deduplicated inputs until a terminal state
+        (A2A 1.1 section 3.1.2). For every other caller it ends at a terminal
+        event, an interrupted state or turn completion after the agent took
+        `queued`, or right after the first item when `queued` was deduplicated.
+        The stream must be closed, even if it is never iterated.
 
         Raises:
             ActiveTaskReleasedError: The task was released while idle.
@@ -2658,10 +2662,12 @@ class ActiveTask:
                 ) from None
             yield _ATTACHED
             async with contextlib.aclosing(_drain(tapped_queue)) as events:
-                opening, duplicate = await self._await_input_opening(
+                opening, not_delivered = await self._await_input_opening(
                     tapped_queue, events, queued, marker
                 )
             yield opening
+            if queued.partial_save:
+                return
             if open_stream:
                 if self._can_continue_observing(
                     open_stream=open_stream,
@@ -2681,7 +2687,7 @@ class ActiveTask:
                         async for item in followed:
                             yield item
                 return
-            if duplicate or is_final_event(opening):
+            if not_delivered or is_final_event(opening):
                 return
             async with contextlib.aclosing(_drain(tapped_queue)) as events:
                 async for item in self._tail_input(
@@ -2729,6 +2735,11 @@ class ActiveTask:
                     StreamErrorCode.UNAVAILABLE, NO_TURN_MESSAGE
                 )
             raise InputRejectedError.from_stream_error(error)
+        if opening is None and queued.partial_save:
+            reloaded = await self._task_manager.get_task()
+            if reloaded is not None:
+                opening = Task()
+                opening.CopyFrom(reloaded)
         if opening is None:
             if self._claim_lost:
                 raise ClaimLostError(self._task_id)

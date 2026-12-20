@@ -1,6 +1,7 @@
 """Unit and recovery tests for DefaultRequestHandlerV2 live message handling."""
 
 import asyncio
+import contextlib
 import contextvars
 
 from collections.abc import AsyncGenerator, Callable
@@ -180,9 +181,9 @@ async def test_live_handler_conflict_resumes_and_partial_stops_without_stream_er
         ready.clear()
         await asyncio.wait_for(ready.wait(), timeout=5)
 
-        # Partial save exhausting retries via on_send_live_input settles cleanly.
+        # Partial save exhausting retries via on_open_live_stream settles cleanly.
         store.always_fail_artifacts = {'a3'}
-        ack1 = await handler.on_send_live_input(
+        s1 = handler.on_open_live_stream(
             StreamRequest(
                 request=SendMessageRequest(
                     message=Message(
@@ -205,6 +206,9 @@ async def test_live_handler_conflict_resumes_and_partial_stops_without_stream_er
             ),
             ctx,
         )
+        async with contextlib.aclosing(s1):
+            ack1 = await asyncio.wait_for(anext(s1), timeout=5)
+        assert isinstance(ack1, Task)
         assert [m.message_id for m in ack1.history] == ['m1', 'm2', 'm3']
         assert [a.artifact_id for a in ack1.artifacts] == ['a1', 'a2']
 
@@ -227,7 +231,7 @@ async def test_live_handler_conflict_resumes_and_partial_stops_without_stream_er
         a4_call = store.calls + 2
         store.fail_on_calls = {a4_call}
         store.on_fail = {a4_call: _cancel_in_store}
-        ack2 = await handler.on_send_live_input(
+        s2 = handler.on_open_live_stream(
             StreamRequest(
                 request=SendMessageRequest(
                     message=Message(
@@ -250,6 +254,11 @@ async def test_live_handler_conflict_resumes_and_partial_stops_without_stream_er
             ),
             ctx,
         )
+        async with contextlib.aclosing(s2):
+            events2 = [ev async for ev in s2]
+        assert len(events2) == 1
+        assert isinstance(events2[0], Task)
+        ack2 = events2[0]
         assert ack2.status.state == TaskState.TASK_STATE_CANCELED
         assert [m.message_id for m in ack2.history] == ['m1', 'm2', 'm3', 'm4']
         assert [a.artifact_id for a in ack2.artifacts] == ['a1', 'a2']
@@ -339,8 +348,8 @@ async def test_live_artifacts_only_omitting_context_id_infers_task_context_id() 
         )
         assert isinstance(t1, Task)
 
-        # 1. Separate HTTP live input call omitting context_id
-        ack = await handler.on_send_live_input(
+        # 1. HTTP live opening omitting context_id
+        http_stream = handler.on_open_live_stream(
             StreamRequest(
                 request=SendMessageRequest(
                     artifact_updates=[
@@ -356,7 +365,16 @@ async def test_live_artifacts_only_omitting_context_id_infers_task_context_id() 
             ),
             ctx,
         )
-        assert ack.context_id == t1.context_id
+        async with contextlib.aclosing(http_stream):
+            ack = await asyncio.wait_for(anext(http_stream), timeout=5)
+            assert isinstance(ack, Task)
+            assert ack.context_id == t1.context_id
+            async for ev in http_stream:
+                if (
+                    isinstance(ev, TaskStatusUpdateEvent)
+                    and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    break
 
         # 2. Live opening with artifacts-only request omitting context_id,
         # followed by a later stream request omitting context_id.
@@ -456,7 +474,7 @@ async def test_live_artifacts_only_omitting_context_id_infers_task_context_id() 
 
 @pytest.mark.timeout(10)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('path', ['opening', 'http_followup', 'later_request'])
+@pytest.mark.parametrize('path', ['opening', 'http_opening', 'later_request'])
 async def test_live_rejects_artifact_updates_before_required_field_validation(
     path: str,
 ) -> None:
@@ -566,16 +584,17 @@ async def test_live_rejects_artifact_updates_before_required_field_validation(
             bad_later = TaskArtifactUpdateEvent(
                 task_id=task_id, artifact=Artifact(artifact_id='a1')
             )
-            if path == 'http_followup':
+            if path == 'http_opening':
                 with pytest.raises(UnsupportedOperationError):
-                    await handler.on_send_live_input(
+                    async for _ in handler.on_open_live_stream(
                         StreamRequest(
                             request=SendMessageRequest(
                                 artifact_updates=[bad_later]
                             )
                         ),
                         ctx,
-                    )
+                    ):
+                        pass
             else:
                 requests.put_nowait(
                     StreamRequest(
@@ -754,8 +773,8 @@ async def test_live_input_aclose_during_database_claim_turn_started_clears_turn_
         assert claim.turn_running is False
         gate_next_start = True
 
-        input_task = asyncio.create_task(
-            handler.on_send_live_input(
+        async def _open_first() -> None:
+            stream = handler.on_open_live_stream(
                 StreamRequest(
                     request=SendMessageRequest(
                         message=Message(
@@ -768,7 +787,10 @@ async def test_live_input_aclose_during_database_claim_turn_started_clears_turn_
                 ),
                 ctx,
             )
-        )
+            async with contextlib.aclosing(stream):
+                await anext(stream)
+
+        input_task = asyncio.create_task(_open_first())
         await asyncio.wait_for(gate_entered.wait(), timeout=5)
 
         active = await handler._active_task_registry.get(task_id)  # noqa: SLF001

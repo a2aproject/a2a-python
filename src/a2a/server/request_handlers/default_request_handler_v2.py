@@ -628,14 +628,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
-        # Live input cannot carry artifact updates yet, so sends with
-        # `artifact_updates` take the ordinary path (saved and queued as a
-        # next turn) instead of joining.
         joins = (
-            is_followup
-            and not item.live
-            and not item.request.artifact_updates
-            and active_task.delivers_input_live
+            is_followup and not item.live and active_task.delivers_input_live
         )
         if joins:
             return await self._admit_joined_send(
@@ -974,6 +968,10 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task stream ended before producing a task'
             )
         self._validate_task_id_match(item.task_id, first.id)
+        if queued_input.partial_save:
+            # Match `_partial_save_admission`: no turn started, so the caller's
+            # replica yields the partially saved task and ends for every version.
+            return Outcome(result=first)
         saved_version = await asyncio.shield(queued_input.saved)
         # A deduplicated input ends right after the snapshot on 1.0 streams;
         # 1.1 streams ignore end_version and follow the task until terminal.

@@ -145,10 +145,14 @@ class HttpLiveStream(LiveStream):
     def _build_send_request(self, request: StreamRequest) -> SendMessageRequest:
         """Validates `request` and builds a fresh `SendMessageRequest` for it."""
         if request.WhichOneof('payload') != 'request':
-            raise A2AClientError("send() needs a message for the stream's task")
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         inner = request.request
         if not inner.HasField('message') and not inner.artifact_updates:
-            raise A2AClientError("send() needs a message for the stream's task")
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         if request.tenant and inner.tenant and request.tenant != inner.tenant:
             raise A2AClientError(
                 'The request and its payload name different tenants'
@@ -176,9 +180,13 @@ class HttpLiveStream(LiveStream):
             raise A2AClientError(
                 f'The live stream is bound to task {self._task_id!r}'
             )
+        if len(named_tasks) > 1:
+            raise A2AClientError('The request names more than one task')
         resolved_task_id = self._task_id or get_task_context_id(inner)[0]
         if not resolved_task_id:
-            raise A2AClientError("send() needs a message for the stream's task")
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         bound = SendMessageRequest()
         bound.CopyFrom(inner)
         bound.configuration.return_immediately = True
