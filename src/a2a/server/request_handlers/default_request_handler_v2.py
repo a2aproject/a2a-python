@@ -620,8 +620,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
+        # Live input cannot carry artifact updates yet; let sends carrying
+        # `artifact_updates` take the ordinary save-and-queue path instead.
         joins = (
-            is_followup and not item.live and active_task.delivers_input_live
+            is_followup
+            and not item.live
+            and not item.request.artifact_updates
+            and active_task.delivers_input_live
         )
         if joins:
             return await self._admit_joined_send(
