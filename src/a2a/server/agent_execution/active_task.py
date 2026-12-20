@@ -2128,6 +2128,7 @@ class ActiveTask:
         *,
         in_use: bool = False,
         replace_status_update_with_task: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Admits `queued` and returns its event stream, attaching before it returns.
 
@@ -2136,7 +2137,9 @@ class ActiveTask:
         yields the `Task` as saved with `queued`, then the task's subsequent
         events until a terminal event, an interrupted state or turn completion
         after the agent took `queued`, or right after the first item when
-        `queued` was deduplicated. The stream must be closed, even if it is
+        `queued` was deduplicated. `TaskMessageUpdateEvent` is yielded only to
+        clients on A2A 1.1 or later, read from `context`, or else from
+        `queued.input.call_context`. The stream must be closed, even if it is
         never iterated.
 
         Raises:
@@ -2147,6 +2150,7 @@ class ActiveTask:
             queued,
             in_use=in_use,
             replace_status_update_with_task=replace_status_update_with_task,
+            context=context,
         )
         try:
             await anext(stream)
@@ -2161,6 +2165,7 @@ class ActiveTask:
         *,
         in_use: bool,
         replace_status_update_with_task: bool,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached and admitted, then `attach_input` events."""
         try:
@@ -2200,6 +2205,7 @@ class ActiveTask:
                     replace_status_update_with_task=(
                         replace_status_update_with_task
                     ),
+                    context=context,
                 ):
                     yield item
         finally:
@@ -2256,8 +2262,15 @@ class ActiveTask:
         opening: Task,
         *,
         replace_status_update_with_task: bool,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields task events after `opening` until the turn taking `queued` stops."""
+        if context is None:
+            context = queued.input.call_context
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         taken = False
         latest_task: Task = opening
         last_yielded_task: Task = opening
@@ -2278,6 +2291,11 @@ class ActiveTask:
                 continue
             if updated_task is not None:
                 latest_task = updated_task
+            if (
+                isinstance(event, TaskMessageUpdateEvent)
+                and not supports_message_updates
+            ):
+                continue
             out: TaskEvent = (
                 updated_task
                 if (

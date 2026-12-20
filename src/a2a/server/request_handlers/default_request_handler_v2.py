@@ -770,7 +770,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         if item.streaming and not item.forwarded:
             try:
                 subscription = await active_task.attach_input(
-                    queued_input, in_use=guard.take()
+                    queued_input,
+                    in_use=guard.take(),
+                    context=item.call_context,
                 )
             except InputRejectedError as e:
                 guard.release()
@@ -809,8 +811,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         try:
             async with aclosing(subscription):
                 async for event in subscription:
-                    if isinstance(event, TaskMessageUpdateEvent):
-                        continue
                     if isinstance(event, Task):
                         self._validate_task_id_match(item.task_id, event.id)
                         yield apply_history_length(event, params.configuration)
@@ -842,6 +842,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 queued_input,
                 in_use=guard.take(),
                 replace_status_update_with_task=True,
+                context=item.call_context,
             )
             admitted.set_result(None)
             async with aclosing(events):
@@ -884,7 +885,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         active_task = guard.active_task
         try:
             events = await active_task.attach_input(
-                queued_input, in_use=guard.take()
+                queued_input,
+                in_use=guard.take(),
+                context=item.call_context,
             )
             admitted.set_result(None)
             async with aclosing(events):
