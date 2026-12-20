@@ -50,8 +50,10 @@ def _handle_connection_fields_compatibility(
 ) -> None:
     """Map legacy connection and transport fields to supportedInterfaces."""
     main_url = agent_card_data.pop('url', None)
-    main_transport = agent_card_data.pop('preferredTransport', 'JSONRPC')
-    version = agent_card_data.pop('protocolVersion', '0.3.0')
+    main_transport = (
+        agent_card_data.pop('preferredTransport', None) or 'JSONRPC'
+    )
+    version = agent_card_data.pop('protocolVersion', None) or '0.3.0'
     additional_interfaces = (
         agent_card_data.pop('additionalInterfaces', None) or []
     )
