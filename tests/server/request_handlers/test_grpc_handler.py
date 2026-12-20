@@ -356,6 +356,11 @@ async def test_list_tasks_success(
             grpc.StatusCode.INTERNAL,
             'InvalidAgentResponseError',
         ),
+        (
+            types.UnavailableError(),
+            grpc.StatusCode.UNAVAILABLE,
+            'UnavailableError',
+        ),
     ],
 )
 async def test_abort_context_error_mapping(
@@ -409,6 +414,37 @@ async def test_abort_context_rich_error_format(
     status.details[0].Unpack(error_info)
 
     assert error_info.reason == 'TASK_NOT_FOUND'
+    assert error_info.domain == 'a2a-protocol.org'
+
+
+@pytest.mark.asyncio
+async def test_abort_context_unavailable_rich_error_format(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    error = types.UnavailableError('Agent busy')
+    mock_request_handler.on_get_task.side_effect = error
+    request_proto = a2a_pb2.GetTaskRequest(id='any')
+    await grpc_handler.GetTask(request_proto, mock_grpc_context)
+
+    mock_grpc_context.abort.assert_awaited_once()
+    call_args, _ = mock_grpc_context.abort.call_args
+    assert call_args[0] == grpc.StatusCode.UNAVAILABLE
+
+    mock_grpc_context.set_trailing_metadata.assert_called_once()
+    metadata = mock_grpc_context.set_trailing_metadata.call_args[0][0]
+    bin_values = [v for k, v in metadata if k == 'grpc-status-details-bin']
+    assert len(bin_values) == 1
+
+    status = status_pb2.Status.FromString(bin_values[0])
+    assert status.code == grpc.StatusCode.UNAVAILABLE.value[0]
+    assert status.message == 'Agent busy'
+    assert len(status.details) == 1
+
+    error_info = error_details_pb2.ErrorInfo()
+    status.details[0].Unpack(error_info)
+    assert error_info.reason == 'UNAVAILABLE'
     assert error_info.domain == 'a2a-protocol.org'
 
 

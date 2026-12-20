@@ -46,6 +46,7 @@ from a2a.utils.errors import (
     A2A_ERROR_MAPPING,
     MethodNotFoundError,
     TaskNotFoundError,
+    UnavailableError,
 )
 from google.protobuf import json_format
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -213,6 +214,70 @@ class TestRestTransport:
 
         with pytest.raises(expected_error):
             client._handle_http_error(error)
+
+    def test_rest_503_with_unavailable_reason_raises_unavailable_error(
+        self,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+    ) -> None:
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = MagicMock(spec=httpx_lib.Response)
+        mock_response.status_code = 503
+        mock_response.json.return_value = {
+            'error': {
+                'code': 503,
+                'status': 'UNAVAILABLE',
+                'message': 'Busy right now',
+                'details': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'UNAVAILABLE',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {'retry': '1'},
+                    }
+                ],
+            }
+        }
+        error = httpx_lib.HTTPStatusError(
+            'Service Unavailable',
+            request=httpx_lib.Request('POST', 'http://test.url'),
+            response=mock_response,
+        )
+
+        with pytest.raises(UnavailableError) as exc_info:
+            client._handle_http_error(error)
+
+        assert type(exc_info.value) is UnavailableError
+        assert exc_info.value.message == 'Busy right now'
+        assert exc_info.value.data == {'retry': '1'}
+
+    def test_rest_bare_503_without_error_info_stays_client_error(
+        self,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+    ) -> None:
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = MagicMock(spec=httpx_lib.Response)
+        mock_response.status_code = 503
+        mock_response.json.side_effect = ValueError('not json')
+        error = httpx_lib.HTTPStatusError(
+            'Service Unavailable',
+            request=httpx_lib.Request('POST', 'http://test.url'),
+            response=mock_response,
+        )
+
+        with pytest.raises(A2AClientError) as exc_info:
+            client._handle_http_error(error)
+
+        assert type(exc_info.value) is A2AClientError
 
     @pytest.mark.asyncio
     async def test_send_message_with_timeout_context(

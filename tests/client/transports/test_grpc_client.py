@@ -31,7 +31,11 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
-from a2a.utils.errors import A2A_ERROR_REASONS, UnsupportedOperationError
+from a2a.utils.errors import (
+    A2A_ERROR_REASONS,
+    UnavailableError,
+    UnsupportedOperationError,
+)
 from google.protobuf import any_pb2
 from google.rpc import error_details_pb2, status_pb2
 
@@ -742,3 +746,55 @@ async def test_get_task_bare_unimplemented_raises_client_error(
 
     assert not isinstance(excinfo.value, UnsupportedOperationError)
     assert str(excinfo.value) == 'gRPC Error UNIMPLEMENTED: Method not found'
+
+
+@pytest.mark.asyncio
+async def test_get_task_unavailable_with_error_info_raises_unavailable_error(
+    grpc_transport: GrpcTransport, mock_grpc_stub: AsyncMock
+) -> None:
+    error_info = error_details_pb2.ErrorInfo(
+        reason='UNAVAILABLE',
+        domain='a2a-protocol.org',
+        metadata={'retry': '1'},
+    )
+    status = status_pb2.Status(
+        code=grpc.StatusCode.UNAVAILABLE.value[0],
+        message='Not accepting input',
+    )
+    detail = any_pb2.Any()
+    detail.Pack(error_info)
+    status.details.append(detail)
+    mock_grpc_stub.GetTask.side_effect = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.UNAVAILABLE,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(
+            ('grpc-status-details-bin', status.SerializeToString()),
+        ),
+        details='Not accepting input',
+    )
+
+    with pytest.raises(UnavailableError) as excinfo:
+        await grpc_transport.get_task(GetTaskRequest(id='task-1'))
+
+    assert type(excinfo.value) is UnavailableError
+    assert str(excinfo.value) == 'Not accepting input'
+    assert excinfo.value.data == {'retry': '1'}
+
+
+@pytest.mark.asyncio
+async def test_get_task_bare_unavailable_stays_client_error(
+    grpc_transport: GrpcTransport, mock_grpc_stub: AsyncMock
+) -> None:
+    """A bare gRPC UNAVAILABLE without ErrorInfo stays an A2AClientError."""
+    mock_grpc_stub.GetTask.side_effect = grpc.aio.AioRpcError(
+        code=grpc.StatusCode.UNAVAILABLE,
+        initial_metadata=grpc.aio.Metadata(),
+        trailing_metadata=grpc.aio.Metadata(),
+        details='upstream down',
+    )
+
+    with pytest.raises(A2AClientError) as excinfo:
+        await grpc_transport.get_task(GetTaskRequest(id='task-1'))
+
+    assert type(excinfo.value) is A2AClientError
+    assert str(excinfo.value) == 'gRPC Error UNAVAILABLE: upstream down'

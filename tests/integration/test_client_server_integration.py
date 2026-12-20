@@ -73,6 +73,7 @@ from a2a.utils.errors import (
     TaskGenerationMismatchError,
     TaskNotCancelableError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
     VersionNotSupportedError,
 )
@@ -949,6 +950,7 @@ async def test_client_get_signed_base_and_extended_cards(
         ExtensionSupportRequiredError,
         VersionNotSupportedError,
         TaskGenerationMismatchError,
+        UnavailableError,
     ],
 )
 async def test_client_handles_a2a_errors(transport_setups, error_cls) -> None:
@@ -1017,6 +1019,7 @@ async def test_generation_mismatch_metadata_reaches_client(
         ExtendedAgentCardNotConfiguredError,
         ExtensionSupportRequiredError,
         VersionNotSupportedError,
+        UnavailableError,
     ],
 )
 @pytest.mark.parametrize(
@@ -1417,6 +1420,7 @@ async def test_validate_streaming_disabled(
         ExtendedAgentCardNotConfiguredError,
         ExtensionSupportRequiredError,
         VersionNotSupportedError,
+        UnavailableError,
     ],
 )
 @pytest.mark.parametrize(

@@ -535,3 +535,26 @@ async def test_get_agent_card_with_device_code_oauth_flow(
             flows=a2a_v0_3_pb2.OAuthFlows(),
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_abort_context_unavailable_error(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    from a2a.utils.errors import UnavailableError
+
+    mock_request_handler.on_get_task.side_effect = UnavailableError(
+        'Agent busy'
+    )
+
+    await handler.GetTask(
+        a2a_v0_3_pb2.GetTaskRequest(name='tasks/task-1'),
+        mock_grpc_context,
+    )
+
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.UNAVAILABLE,
+        'UnavailableError: Agent busy',
+    )

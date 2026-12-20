@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.errors import (
+    UnavailableError,
     UnsupportedOperationError,
 )
 from starlette.applications import Starlette
@@ -179,6 +180,22 @@ class TestRestDispatcherEndpoints:
         data = json.loads(response.body)
         assert 'task' in data
         assert data['task']['id'] == 'new_task'
+
+    async def test_on_message_send_unavailable_error_returns_503(
+        self, rest_dispatcher_instance, mock_handler
+    ):
+        mock_handler.on_message_send.side_effect = UnavailableError(
+            message='Not accepting input'
+        )
+        req = make_mock_request(method='POST')
+
+        response = await rest_dispatcher_instance.on_message_send(req)
+        assert response.status_code == 503
+        data = json.loads(response.body)
+        assert data['error']['code'] == 503
+        assert data['error']['status'] == 'UNAVAILABLE'
+        assert data['error']['message'] == 'Not accepting input'
+        assert data['error']['details'][0]['reason'] == 'UNAVAILABLE'
 
     async def test_on_cancel_task_success(
         self, rest_dispatcher_instance, mock_handler

@@ -52,6 +52,7 @@ from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -212,7 +213,9 @@ class JsonRpcDispatcher:
         data = error_info.get('data')
 
         log_level = logging.WARNING
-        if code == INTERNAL_ERROR_CODE:
+        if code == INTERNAL_ERROR_CODE and not isinstance(
+            error, UnavailableError
+        ):
             log_level = logging.ERROR
 
         logger.log(

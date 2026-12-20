@@ -38,15 +38,24 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
+from a2a.utils.errors import (
+    JSON_RPC_ERROR_CODE_MAP,
+    A2AError,
+    InternalError,
+)
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
 
-_JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
+_JSON_RPC_ERROR_CODE_TO_A2A_ERROR: dict[int, type[A2AError]] = {
     code: error_type for error_type, code in JSON_RPC_ERROR_CODE_MAP.items()
 }
+# Multiple errors share -32603 (InternalError and UnavailableError); v0.3
+# JSON-RPC has no ErrorInfo reason, so -32603 maps to InternalError.
+_JSON_RPC_ERROR_CODE_TO_A2A_ERROR[JSON_RPC_ERROR_CODE_MAP[InternalError]] = (
+    InternalError
+)
 
 
 @trace_class(kind=SpanKind.CLIENT)

@@ -842,5 +842,104 @@ class TestJsonRpcDispatcherMethodRouting:
         assert b'\\u4f60\\u597d' not in content
 
 
+class TestUnavailableErrorHandling:
+    def test_unary_unavailable_error_carries_error_info_reason(
+        self, client: TestClient, mock_handler: AsyncMock
+    ) -> None:
+        from a2a.utils.errors import UnavailableError
+
+        mock_handler.on_get_task.side_effect = UnavailableError(
+            message='Agent busy'
+        )
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request('GetTask', {'id': 'task-1'}),
+        )
+
+        assert response.status_code == 200
+        err = response.json()['error']
+        assert err['code'] == -32603
+        assert err['message'] == 'Agent busy'
+        assert err['data'] == [
+            {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                'reason': 'UNAVAILABLE',
+                'domain': 'a2a-protocol.org',
+                'metadata': {},
+            }
+        ]
+
+    def test_stream_upfront_unavailable_error_logs_warning_without_traceback(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import logging
+
+        from a2a.utils.errors import UnavailableError
+
+        async def failing_stream(*args: Any, **kwargs: Any):
+            raise UnavailableError(message='Agent busy')
+            yield
+
+        mock_handler.on_subscribe_to_task = failing_stream
+
+        with caplog.at_level(
+            logging.WARNING, logger=jsonrpc_dispatcher.__name__
+        ):
+            response = client.post(
+                '/',
+                json=_make_jsonrpc_request('SubscribeToTask', {'id': 'task-1'}),
+            )
+
+        assert response.status_code == 200
+        err = response.json()['error']
+        assert err['code'] == -32603
+        assert err['data'][0]['reason'] == 'UNAVAILABLE'
+
+        records = [
+            r for r in caplog.records if r.name == jsonrpc_dispatcher.__name__
+        ]
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].exc_info is None
+
+    def test_stream_upfront_internal_error_still_logs_error(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import logging
+
+        from a2a.utils.errors import InternalError
+
+        async def failing_stream(*args: Any, **kwargs: Any):
+            raise InternalError(message='Broken server')
+            yield
+
+        mock_handler.on_subscribe_to_task = failing_stream
+
+        with caplog.at_level(
+            logging.WARNING, logger=jsonrpc_dispatcher.__name__
+        ):
+            response = client.post(
+                '/',
+                json=_make_jsonrpc_request('SubscribeToTask', {'id': 'task-1'}),
+            )
+
+        assert response.status_code == 200
+        err = response.json()['error']
+        assert err['code'] == -32603
+        assert err['data'][0]['reason'] == 'INTERNAL_ERROR'
+
+        records = [
+            r for r in caplog.records if r.name == jsonrpc_dispatcher.__name__
+        ]
+        assert len(records) == 1
+        assert records[0].levelno == logging.ERROR
+
+
 if __name__ == '__main__':
     pytest.main([__file__])

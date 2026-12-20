@@ -35,6 +35,7 @@ from a2a.utils.errors import (
     JSON_RPC_ERROR_CODE_MAP,
     InternalError,
     TaskNotFoundError,
+    UnavailableError,
 )
 from google.protobuf import json_format
 
@@ -167,7 +168,12 @@ class TestSendMessage:
         assert payload['method'] == 'SendMessage'
 
     @pytest.mark.parametrize(
-        'error_cls, error_code', JSON_RPC_ERROR_CODE_MAP.items()
+        'error_cls, error_code',
+        [
+            item
+            for item in JSON_RPC_ERROR_CODE_MAP.items()
+            if item[0] is not UnavailableError
+        ],
     )
     @pytest.mark.asyncio
     async def test_send_message_jsonrpc_error(
@@ -187,8 +193,9 @@ class TestSendMessage:
         request = create_send_message_request()
 
         # The transport raises the specific A2AError mapped from code
-        with pytest.raises(error_cls):
+        with pytest.raises(error_cls) as exc_info:
             await transport.send_message(request)
+        assert type(exc_info.value) is error_cls
 
     @pytest.mark.asyncio
     async def test_send_message_timeout(self, transport, mock_httpx_client):
@@ -764,6 +771,111 @@ class TestCreateJsonRpcError:
         assert isinstance(exc, JSONParseError)
         assert exc.message == 'Invalid JSON payload'
 
+    def test_unavailable_reason_disambiguates_minus_32603(
+        self, transport
+    ) -> None:
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32603,
+                'message': 'Agent busy',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'UNAVAILABLE',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {'retry': '1'},
+                    }
+                ],
+            }
+        )
+        assert type(exc) is UnavailableError
+        assert exc.message == 'Agent busy'
+        assert exc.data == {'retry': '1'}
+
+    def test_bare_minus_32603_maps_to_internal_error(self, transport) -> None:
+        exc = transport._create_jsonrpc_error(
+            {'code': -32603, 'message': 'Server broke'}
+        )
+        assert type(exc) is InternalError
+        assert exc.message == 'Server broke'
+
+    def test_minus_32603_with_internal_error_reason_maps_to_internal_error(
+        self, transport
+    ) -> None:
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32603,
+                'message': 'Server broke',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'INTERNAL_ERROR',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {},
+                    }
+                ],
+            }
+        )
+        assert type(exc) is InternalError
+
+    def test_mismatched_reason_and_code_uses_code_lookup(
+        self, transport
+    ) -> None:
+        """An ErrorInfo reason whose code differs from the received code does not override code lookup."""
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32001,
+                'message': 'Task not found',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'UNAVAILABLE',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {},
+                    }
+                ],
+            }
+        )
+        assert type(exc) is TaskNotFoundError
+
+    def test_unknown_code_with_unavailable_reason_stays_client_error(
+        self, transport
+    ) -> None:
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -99999,
+                'message': 'Unknown',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'UNAVAILABLE',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {},
+                    }
+                ],
+            }
+        )
+        assert type(exc) is A2AClientError
+
+    def test_minus_32603_with_unknown_reason_maps_to_internal_error(
+        self, transport
+    ) -> None:
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32603,
+                'message': 'Something failed',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'CUSTOM_UNKNOWN_REASON',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {},
+                    }
+                ],
+            }
+        )
+        assert type(exc) is InternalError
+
 
 class TestUnrecognizedResponseFields:
     """Spec 5.7: unrecognized response fields are ignored (issue #1341)."""
@@ -1028,6 +1140,56 @@ class TestJsonRpcErrorWithNonSuccessStatus:
             )
             with pytest.raises(expected_error, match='server says why'):
                 await transport.get_task(GetTaskRequest(id='task-1'))
+
+    @pytest.mark.asyncio
+    async def test_unary_503_with_unavailable_reason_raises_unavailable_error(
+        self, agent_card: AgentCard
+    ) -> None:
+        body = {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {
+                'code': -32603,
+                'message': 'Busy right now',
+                'data': [
+                    {
+                        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                        'reason': 'UNAVAILABLE',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {},
+                    }
+                ],
+            },
+        }
+        mock_transport = httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(503, json=body)
+        )
+        async with httpx_lib.AsyncClient(
+            transport=mock_transport
+        ) as http_client:
+            transport = JsonRpcTransport(
+                http_client, agent_card, 'http://agent.example.com'
+            )
+            with pytest.raises(UnavailableError, match='Busy right now') as exc:
+                await transport.get_task(GetTaskRequest(id='task-1'))
+            assert type(exc.value) is UnavailableError
+
+    @pytest.mark.asyncio
+    async def test_unary_bare_503_stays_client_error(
+        self, agent_card: AgentCard
+    ) -> None:
+        mock_transport = httpx_lib.MockTransport(
+            lambda request: httpx_lib.Response(503, content=b'Service Down')
+        )
+        async with httpx_lib.AsyncClient(
+            transport=mock_transport
+        ) as http_client:
+            transport = JsonRpcTransport(
+                http_client, agent_card, 'http://agent.example.com'
+            )
+            with pytest.raises(A2AClientError) as exc:
+                await transport.get_task(GetTaskRequest(id='task-1'))
+            assert type(exc.value) is A2AClientError
 
     @pytest.mark.asyncio
     async def test_streaming_maps_error_body(

@@ -792,3 +792,25 @@ async def test_keyed_async_locks_rejects_other_event_loop() -> None:
     assert not thread_errors
     assert 'k1' not in locks
     assert not locks
+
+
+def test_wq_codec_round_trips_unavailable_error() -> None:
+    from a2a.server.cluster._wq._codec import decode_outcome, encode_error
+    from a2a.utils.errors import UnavailableError
+
+    encoded = encode_error(
+        UnavailableError(message='Not accepting input', data={'retry': '1'})
+    )
+    assert encoded == {
+        'error': {
+            'reason': 'UNAVAILABLE',
+            'message': 'Not accepting input',
+            'data': {'retry': '1'},
+        }
+    }
+
+    with pytest.raises(UnavailableError) as exc_info:
+        decode_outcome(encoded)
+
+    assert exc_info.value.message == 'Not accepting input'
+    assert exc_info.value.data == {'retry': '1'}
