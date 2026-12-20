@@ -272,6 +272,22 @@ class SlowAgent(AgentExecutor):
         pass
 
 
+class WorkingAgent(AgentExecutor):
+    """Stays in WORKING, with an artifact between two status updates."""
+
+    async def execute(self, context, event_queue):
+        task = new_task_from_user_message(context.message)
+        task.status.state = TaskState.TASK_STATE_WORKING
+        await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        await updater.add_artifact([Part(text='draft')])
+        await updater.start_work()
+
+    async def cancel(self, context, event_queue):
+        pass
+
+
 def only_span(exporter):
     (span,) = exporter.get_finished_spans()
     return span
@@ -481,10 +497,17 @@ async def test_stream_reports_ids_and_single_state(
         assert_absent(span, _semconv.A2A_TASK_ID)
 
 
+@pytest.mark.parametrize(
+    ('executor', 'expected_state'),
+    [(TaskAgent(), None), (WorkingAgent(), 'TASK_STATE_WORKING')],
+    ids=['state-changes', 'single-state'],
+)
 @pytest.mark.asyncio
-async def test_server_stream_reports_ids_but_not_state(exporter, make_handler):
-    """A server stream moving through states reports IDs but not the state."""
-    handler = await make_handler()
+async def test_server_stream_reports_ids_and_single_state(
+    exporter, make_handler, executor, expected_state
+):
+    """A server stream reports the task state only when it never changes."""
+    handler = await make_handler(executor=executor)
 
     events = [
         event
@@ -496,7 +519,7 @@ async def test_server_stream_reports_ids_but_not_state(exporter, make_handler):
     span = only_span(exporter)
     assert len(events) > 1
     assert span.kind is SpanKind.SERVER
-    assert_absent(span, _semconv.A2A_TASK_STATE)
+    assert span.attributes.get(_semconv.A2A_TASK_STATE) == expected_state
     assert span.attributes[_semconv.A2A_TASK_ID] == events[0].id
     assert span.attributes[_semconv.GEN_AI_CONVERSATION_ID]
 
