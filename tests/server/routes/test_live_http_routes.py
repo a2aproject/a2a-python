@@ -356,10 +356,10 @@ async def test_follow_up_while_the_agent_works_fails_without_live_input(
     )
 
     if binding == 'rest':
-        assert status == 400
-        assert _rest_reason(error) == 'UNSUPPORTED_OPERATION'
+        assert status == 503
+        assert _rest_reason(error) == 'UNAVAILABLE'
     else:
-        assert status == -32004
+        assert status == -32603
     assert queued.agent.seen == ['hold']
 
 

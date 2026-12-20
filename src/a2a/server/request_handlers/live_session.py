@@ -7,12 +7,14 @@ import logging
 
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
-from a2a.server._stream_errors import StreamErrorCode
+from a2a.server._stream_errors import (
+    StreamErrorCode,
+    error_for_stream_error,
+)
 from a2a.server.cluster.work_queue import WorkItem
 from a2a.server.request_handlers._plugin_hooks import (
     run_server_stream_hooks,
@@ -27,9 +29,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils.errors import (
     A2A_ERROR_MAPPING,
     A2AError,
-    InternalError,
     InvalidParamsError,
-    TaskGenerationMismatchError,
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
@@ -68,14 +68,6 @@ _BUFFER = 64
 # Bounds queued StreamError responses to prevent unbounded memory growth if a
 # slow client floods invalid requests without reading responses.
 _ERROR_BUFFER = 128
-# Decline codes a follow-up call reports as `UnsupportedOperationError`.
-_UNSUPPORTED_CODES = frozenset(
-    {
-        StreamErrorCode.FAILED_PRECONDITION,
-        StreamErrorCode.UNAVAILABLE,
-        StreamErrorCode.RESOURCE_EXHAUSTED,
-    }
-)
 # Seconds a stream whose task ended waits to report input still on its way.
 _SETTLE_TIMEOUT = 10.0
 _UNKNOWN_PAYLOAD_MESSAGE = 'Unknown request payload'
@@ -215,12 +207,12 @@ class LiveStreamHandler:
     async def _serve_input(self, request: StreamRequest) -> Task:
         validated = self._validate_followup(request)
         if isinstance(validated, StreamError):
-            _raise_decline(validated)
+            raise error_for_stream_error(validated)
         params, reference = validated
         admission = await self._submit_followup(params)
         error = await self._until_saved(admission, reference, follow_up=True)
         if error is not None:
-            _raise_decline(error)
+            raise error_for_stream_error(error)
         task = await self._host.task_streams.get(self._task_id, self._context)
         return apply_history_length(task, params.configuration)
 
@@ -765,25 +757,6 @@ def _raise_a2a_error(outcome: asyncio.Future[Any]) -> None:
     exception = outcome.exception()
     if isinstance(exception, A2AError):
         raise exception
-
-
-def _raise_decline(error: StreamError) -> NoReturn:
-    """Raises the exception a follow-up call reports for a declined message."""
-    if error.code == StreamErrorCode.INVALID_ARGUMENT:
-        raise InvalidParamsError(message=error.message)
-    if error.code == StreamErrorCode.ABORTED:
-        data = (
-            MessageToDict(error.metadata) if error.HasField('metadata') else {}
-        )
-        # `reason` is in the metadata only for the `StreamError`; the raised
-        # error names its own reason.
-        data.pop('reason', None)
-        raise TaskGenerationMismatchError(
-            message=error.message or None, data=data or None
-        )
-    if error.code in _UNSUPPORTED_CODES:
-        raise UnsupportedOperationError(message=error.message)
-    raise InternalError
 
 
 async def _await_present(awaitable: Awaitable[Any] | None) -> Any:
