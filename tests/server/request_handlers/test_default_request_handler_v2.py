@@ -6920,6 +6920,7 @@ class _ScriptedLiveAgent(AgentExecutor):
         self._live = live
         self.executions: list[str] = []
         self.inputs_read: list[str] = []
+        self.turn_artifacts: list[tuple[list[str], list[str]]] = []
         self.turn_started = asyncio.Event()
         self.read_gate = asyncio.Event()
         self.finish_gate = asyncio.Event()
@@ -6942,14 +6943,20 @@ class _ScriptedLiveAgent(AgentExecutor):
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
-        assert context.message is not None
         text = context.get_user_input()
         self.executions.append(text)
         turn = len(self.executions)
         task = context.current_task
         if task is None:
+            assert context.message is not None
             task = new_task_from_user_message(context.message)
             await event_queue.enqueue_event(task)
+        self.turn_artifacts.append(
+            (
+                [u.artifact.artifact_id for u in context.artifact_updates],
+                [a.artifact_id for a in task.artifacts],
+            )
+        )
         updater = TaskUpdater(event_queue, task.id, task.context_id)
         await updater.start_work()
         self.turn_started.set()
@@ -7732,11 +7739,18 @@ async def test_joined_send_message_updates_follow_caller_context_not_builder() -
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'with_message',
+    [
+        pytest.param(True, id='message_and_artifacts'),
+        pytest.param(False, id='artifacts_only'),
+    ],
+)
 @pytest.mark.parametrize('mode', ['return_immediately', 'blocking', 'stream'])
 async def test_send_with_artifact_updates_does_not_join_running_turn(
-    mode: str,
+    with_message: bool, mode: str
 ) -> None:
-    """A send carrying `artifact_updates` takes the ordinary queued-turn path instead of joining."""
+    """Sends carrying `artifact_updates` (with or without a message) save artifacts and queue a next turn."""
     agent = _ScriptedLiveAgent(live=True)
     agent.read_until_text = 'stop'
     agent.complete_on_turn = 2
@@ -7765,31 +7779,42 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
         assert agent.executions == ['init']
         assert agent.inputs_read == ['plain']
 
-        req = _live_send_request(
-            'with-art',
-            task,
-            return_immediately=(mode == 'return_immediately'),
+        update = TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='client-art', parts=[Part(text='draft')]
+            ),
         )
-        req.artifact_updates.append(
-            TaskArtifactUpdateEvent(
-                task_id=task.id,
-                context_id=task.context_id,
-                artifact=Artifact(
-                    artifact_id='client-art', parts=[Part(text='draft')]
+        if with_message:
+            req = _live_send_request(
+                'with-art',
+                task,
+                return_immediately=(mode == 'return_immediately'),
+            )
+            req.artifact_updates.append(update)
+        else:
+            req = SendMessageRequest(
+                artifact_updates=[update],
+                configuration=SendMessageConfiguration(
+                    return_immediately=(mode == 'return_immediately')
                 ),
             )
-        )
 
         if mode == 'return_immediately':
             ans = await asyncio.wait_for(
                 handler.on_message_send(req, context), timeout=5
             )
             assert isinstance(ans, Task)
-            assert [m.parts[0].text for m in ans.history] == [
-                'init',
-                'plain',
-                'with-art',
-            ]
+            assert [a.artifact_id for a in ans.artifacts] == ['client-art']
+            assert ans.artifacts[0].role == Role.ROLE_USER
+            assert [p.text for p in ans.artifacts[0].parts] == ['draft']
+            expected_history = (
+                ['init', 'plain', 'with-art']
+                if with_message
+                else ['init', 'plain']
+            )
+            assert [m.parts[0].text for m in ans.history] == expected_history
             await asyncio.wait_for(
                 handler.on_message_send(
                     _live_send_request('stop', task, return_immediately=True),
@@ -7812,13 +7837,13 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
 
                 call = asyncio.create_task(_drain_stream())
 
-            # Wait until 'with-art' is persisted before ending turn 1.
+            # Wait until 'client-art' is persisted before ending turn 1.
             with handler._change_notifier.watch(task.id) as changed:
                 while True:
                     changed.clear()
                     stored = await store.get(task.id, context)
                     if stored is not None and any(
-                        m.parts[0].text == 'with-art' for m in stored.history
+                        a.artifact_id == 'client-art' for a in stored.artifacts
                     ):
                         break
                     await asyncio.wait_for(changed.wait(), timeout=5)
@@ -7834,14 +7859,27 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
             if mode == 'blocking':
                 assert isinstance(result, Task)
                 assert result.status.state == TaskState.TASK_STATE_COMPLETED
+                assert [a.artifact_id for a in result.artifacts] == [
+                    'client-art'
+                ]
             else:
                 assert isinstance(result[-1], TaskStatusUpdateEvent)
                 assert result[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
-        # Took the ordinary queued-turn path: turn 1 never saw 'with-art' on
-        # context.inputs, and turn 2 ran for 'with-art'.
-        assert agent.executions == ['init', 'with-art']
+        final = await store.get(task.id, context)
+        assert final is not None
+        assert [a.artifact_id for a in final.artifacts] == ['client-art']
+        assert final.artifacts[0].role == Role.ROLE_USER
+        assert [p.text for p in final.artifacts[0].parts] == ['draft']
+
+        # Took the ordinary queued-turn path: turn 1 never saw it on
+        # context.inputs, and turn 2 ran with the saved client artifact.
+        assert agent.executions == ['init', 'with-art' if with_message else '']
         assert agent.inputs_read == ['plain', 'stop']
+        assert agent.turn_artifacts == [
+            ([], []),
+            (['client-art'], ['client-art']),
+        ]
     finally:
         agent.read_gate.set()
         agent.finish_gate.set()

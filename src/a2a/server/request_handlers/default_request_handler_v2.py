@@ -621,8 +621,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
-        # Live input cannot carry artifact updates yet; let sends carrying
-        # `artifact_updates` take the ordinary save-and-queue path instead.
+        # Live input cannot carry artifact updates yet, so sends with
+        # `artifact_updates` take the ordinary path (saved and queued as a
+        # next turn) instead of joining.
         joins = (
             is_followup
             and not item.live
