@@ -505,9 +505,13 @@ async def test_send_carries_opening_tenant_and_rejects_other_tenant(
         await stream.send(_message('omitted'))
         await stream.send(_message('with-task', task_id='t-1'))
         await stream.send(_message('same-tenant', tenant='acme'))
-        with pytest.raises(A2AClientError, match='bound to tenant'):
+        with pytest.raises(
+            A2AClientError, match="bound to tenant 'acme', not 'other'"
+        ):
             await stream.send(explicit_other)
-        with pytest.raises(A2AClientError, match='bound to tenant'):
+        with pytest.raises(
+            A2AClientError, match="bound to tenant 'acme', not 'other'"
+        ):
             await stream.send(inner_other)
         with pytest.raises(A2AClientError, match='different tenants'):
             await stream.send(disagreeing_tenants)
@@ -534,7 +538,10 @@ async def test_send_rejects_tenant_on_tenantless_session(binding: str) -> None:
         )
         responses = aiter(stream.responses())
         assert await anext(responses) == TASK
-        with pytest.raises(A2AClientError, match='bound to tenant'):
+        with pytest.raises(
+            A2AClientError,
+            match="has no tenant; cannot send for tenant 'acme'",
+        ):
             await stream.send(_message('stray', tenant='acme'))
         await stream.close()
 

@@ -154,8 +154,14 @@ class HttpLiveStream(LiveStream):
             )
         tenant = request.tenant or inner.tenant
         if tenant and tenant != self._tenant:
+            if self._tenant:
+                raise A2AClientError(
+                    f'The live stream is bound to tenant {self._tenant!r}, '
+                    f'not {tenant!r}'
+                )
             raise A2AClientError(
-                f'The live stream is bound to tenant {self._tenant!r}'
+                f'The live stream has no tenant; cannot send for tenant '
+                f'{tenant!r}'
             )
         task_id = inner.message.task_id
         if task_id and self._task_id and task_id != self._task_id:
