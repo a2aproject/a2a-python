@@ -612,10 +612,15 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         # Read before `_activate`: building a `RequestContext` for a forwarded
         # new task populates `item.request.message.task_id` in place.
-        task_id, _ = get_task_context_id(item.request)
+        task_id, context_id = get_task_context_id(item.request)
         is_followup = bool(task_id)
         try:
-            active_task, request_context = await self._activate(item, claim)
+            active_task, request_context = await self._activate(
+                item,
+                claim,
+                context_id=context_id or None,
+                is_followup=is_followup,
+            )
         except ClaimLostError as e:
             raise InternalError(
                 message='Task ownership was lost during execution'
@@ -1338,12 +1343,15 @@ class DefaultRequestHandlerV2(RequestHandler):
             created.add(update.artifact.artifact_id)
 
     async def _activate(
-        self, item: WorkItem, claim: TaskClaim
+        self,
+        item: WorkItem,
+        claim: TaskClaim,
+        *,
+        context_id: str | None,
+        is_followup: bool,
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
-        task_id, context_id = get_task_context_id(params)
-        is_followup = bool(task_id)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1353,7 +1361,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request_context = await self._request_context_builder.build(
                 params=params,
                 task_id=item.task_id,
-                context_id=context_id or None,
+                context_id=context_id,
                 # We will get the task when we have to process the request to avoid concurrent read/write issues.
                 task=None,
                 context=item.call_context,
