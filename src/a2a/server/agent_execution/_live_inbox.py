@@ -50,6 +50,13 @@ class InputRejectedError(Exception):
         super().__init__(message)
         self.stream_error = StreamError(code=code, message=message)
 
+    @classmethod
+    def from_stream_error(cls, error: StreamError) -> InputRejectedError:
+        """Wraps an existing `StreamError`, preserving any metadata."""
+        rejected = cls(error.code, error.message)
+        rejected.stream_error = error
+        return rejected
+
 
 def _future() -> asyncio.Future[Any]:
     return asyncio.get_running_loop().create_future()
@@ -73,6 +80,13 @@ class QueuedInput:
     saved: asyncio.Future[TaskVersion | None] = field(default_factory=_future)
     # None once the agent has the input, or the reason it never will.
     outcome: asyncio.Future[StreamError | None] = field(default_factory=_future)
+    # True once `LiveInbox.deliver` handed this input to an inbox or pending
+    # queue. An input that was saved but never delivered (for example, a
+    # duplicate message_id already in the history) ends its sender's wait at
+    # once.
+    delivered: bool = False
+    # True once the agent took this input via `take()`.
+    taken: bool = False
 
     def mark_saved(self, version: TaskVersion) -> None:
         """Records the task `version` once this input has been saved."""
@@ -81,6 +95,7 @@ class QueuedInput:
 
     def take(self) -> ClientInput:
         """Hands the input to the agent."""
+        self.taken = True
         if not self.outcome.done():
             self.outcome.set_result(None)
         return self.input
@@ -131,6 +146,8 @@ class LiveInbox:
         self._live_turn_queued = False
         # Admitted inputs whose outcome has not resolved yet.
         self._unread: set[QueuedInput] = set()
+        # Delivered inputs whose in-band taken marker has not been emitted yet.
+        self._delivered: list[QueuedInput] = []
 
     @property
     def admission_lock(self) -> asyncio.Lock:
@@ -200,10 +217,23 @@ class LiveInbox:
         """Delivers a saved input to the running turn or queues a new turn."""
         if finished:
             return
+        queued.delivered = True
+        self._delivered.append(queued)
         if self._inbox is None or not self._inbox._put(queued):  # noqa: SLF001
             self._pending.append(queued)
         if self._inbox is None:
             self._queue_live_turn()
+
+    def pop_next_taken(self) -> QueuedInput | None:
+        """Pops the oldest delivered input that the agent has taken."""
+        for index, queued in enumerate(self._delivered):
+            if queued.taken:
+                return self._delivered.pop(index)
+        return None
+
+    def requeue_taken(self, queued: QueuedInput) -> None:
+        """Restores a popped taken input when emitting its marker did not finish."""
+        self._delivered.insert(0, queued)
 
     def _queue_live_turn(self) -> None:
         if self._live_turn_queued or not self._pending:
@@ -264,6 +294,7 @@ class LiveInbox:
         `FAILED_PRECONDITION` (if terminal) or `UNAVAILABLE` (retryable).
         """
         self._pending.clear()
+        self._delivered.clear()
         if self._inbox is not None:
             with contextlib.suppress(Exception):
                 self._inbox._close_and_drain()  # noqa: SLF001

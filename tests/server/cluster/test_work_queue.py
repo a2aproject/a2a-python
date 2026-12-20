@@ -814,3 +814,49 @@ def test_wq_codec_round_trips_unavailable_error() -> None:
 
     assert exc_info.value.message == 'Not accepting input'
     assert exc_info.value.data == {'retry': '1'}
+
+
+def test_wq_codec_round_trips_outcome_opening() -> None:
+    from a2a.server.cluster._wq._codec import decode_outcome, encode_outcome
+    from a2a.server.cluster.version import TaskVersion
+    from a2a.server.cluster.work_queue import Outcome
+    from a2a.types.a2a_pb2 import (
+        Message,
+        Part,
+        Role,
+        Task,
+        TaskState,
+        TaskStatus,
+    )
+
+    opening = Task(
+        id='task-opening',
+        context_id='ctx-opening',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=4,
+        history=[
+            Message(
+                message_id='m-1',
+                role=Role.ROLE_USER,
+                task_id='task-opening',
+                context_id='ctx-opening',
+                parts=[Part(text='hello')],
+            )
+        ],
+    )
+    encoded = encode_outcome(
+        Outcome(opening=opening, start_version=TaskVersion(7))
+    )
+    assert 'opening' in encoded
+    assert 'task' not in encoded
+    assert encoded['start_version'] == 7
+
+    decoded = decode_outcome(encoded)
+    assert decoded.opening == opening
+    assert decoded.start_version == TaskVersion(7)
+    assert decoded.end_version is None
+    assert decoded.result is None
+
+    plain = encode_outcome(Outcome(start_version=TaskVersion(2)))
+    assert 'opening' not in plain
+    assert decode_outcome(plain).opening is None

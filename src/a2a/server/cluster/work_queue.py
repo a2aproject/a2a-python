@@ -72,6 +72,9 @@ class Outcome:
     end_version: TaskVersion | None = None
     # For live input, why the agent did not get it, if it did not.
     stream_error: StreamError | None = None
+    # For a forwarded streaming send that joined a running turn, the task
+    # snapshot as saved with the input, yielded before tailing the log.
+    opening: Task | None = None
 
 
 @dataclass(frozen=True)
