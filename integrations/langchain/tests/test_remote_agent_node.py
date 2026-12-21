@@ -13,17 +13,24 @@ import pytest
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.types import Command, interrupt
 
 from a2a.client import ClientCallInterceptor
 from a2a_sdk_langchain import (
     A2AClientConfig,
     A2ARemoteAgentNode,
     RemoteAgentState,
+    to_a2a,
 )
 from a2a_sdk_langchain.client import node as node_module
-from tests.remote_agent import AGENT_URL, RemoteAgent, agent_card, thread
+from tests.remote_agent import (
+    AGENT_URL,
+    RemoteAgent,
+    StreamingASGITransport,
+    agent_card,
+    thread,
+)
 
 
 if TYPE_CHECKING:
@@ -107,6 +114,46 @@ async def test_non_text_answer_is_sent_as_resume_data(
     await graph.ainvoke(Command(resume={'dates': 'May 3'}), thread())
 
     assert remote.executor.received[-1] == {'resume': {'dates': 'May 3'}}
+
+
+@pytest.mark.parametrize('streaming', [True, False])
+async def test_repeated_interrupts_drop_earlier_pauses(
+    streaming: bool,
+) -> None:
+    def ask_twice(state: MessagesState) -> dict[str, Any]:
+        first = interrupt('First question?')
+        second = interrupt('Second question?')
+        return {'messages': [AIMessage(f'{first}+{second}')]}
+
+    server_graph = (
+        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
+        .add_node('ask', ask_twice)
+        .add_edge(START, 'ask')
+        .add_edge('ask', END)
+        .compile(checkpointer=InMemorySaver())
+    )
+    app = to_a2a(server_graph, url=AGENT_URL, name='two', description='Asks')
+
+    async with httpx.AsyncClient(
+        transport=StreamingASGITransport(app), base_url=AGENT_URL
+    ) as http:
+        node = A2ARemoteAgentNode(
+            AGENT_URL,
+            A2AClientConfig(httpx_client=http, streaming=streaming),
+            name='two',
+        )
+        graph = compile_node(node)
+        cfg = thread()
+
+        await graph.ainvoke(user('go'), cfg)
+        await graph.ainvoke(Command(resume='one'), cfg)
+        [pending] = (await graph.aget_state(cfg)).interrupts
+        result = await graph.ainvoke(Command(resume='two'), cfg)
+
+    assert [item['value'] for item in pending.value['interrupts']] == [
+        'Second question?'
+    ]
+    assert result['messages'][-1].text == 'one+two'
 
 
 @pytest.mark.parametrize(

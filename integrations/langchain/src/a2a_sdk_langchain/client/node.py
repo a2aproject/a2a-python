@@ -484,13 +484,14 @@ class _RemoteRun:
         return [b for p in parts if (b := part_to_content_block(p)) is not None]
 
     def _interrupts(self) -> list[Any]:
-        return [
-            json_format.MessageToDict(p.data)
-            for a in self._task.artifacts
-            if a.name == INTERRUPT_ARTIFACT_NAME
-            for p in a.parts
-            if p.HasField('data')
-        ]
+        for artifact in reversed(self._task.artifacts):
+            if artifact.name == INTERRUPT_ARTIFACT_NAME:
+                return [
+                    json_format.MessageToDict(p.data)
+                    for p in artifact.parts
+                    if p.HasField('data')
+                ]
+        return []
 
 
 def _wrap_verifier(
