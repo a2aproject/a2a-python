@@ -37,6 +37,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -422,5 +423,69 @@ async def test_publish_is_noop(db_url: str) -> None:
             'task-abc', VersionedEvent(create_task(), TaskVersion(1))
         )
         await stream.destroy('task-abc')  # also a no-op
+    finally:
+        await stream_engine.dispose()
+
+
+def test_stream_response_to_event_roundtrips_message_update() -> None:
+    from a2a.utils.proto_utils import to_stream_response
+
+    event = TaskMessageUpdateEvent(
+        task_id='task-abc',
+        context_id='ctx',
+        message=Message(message_id='m1', role=Role.ROLE_USER),
+        generation=4,
+    )
+    parsed = StreamResponse()
+    parsed.ParseFromString(to_stream_response(event).SerializeToString())
+    assert stream_response_to_event(parsed) == event
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_events_logged_before_generation_take_it_from_the_column(
+    db_url: str,
+) -> None:
+    """The migration backfills only the column; replay applies it."""
+    from a2a.utils.proto_utils import to_stream_response
+    from sqlalchemy import insert
+
+    owner = resolve_user_scope(TEST_CONTEXT)
+    task_id = str(uuid.uuid4())
+    stream_engine = create_async_engine(db_url)
+    try:
+        stream = DatabaseTaskEventStream(
+            engine=stream_engine, create_table=False, poll_interval_s=0.05
+        )
+        await stream.initialize()
+        logged = [
+            (1, 1, status_event(task_id, TaskState.TASK_STATE_WORKING)),
+            (2, 2, status_event(task_id, TaskState.TASK_STATE_INPUT_REQUIRED)),
+        ]
+        current = status_event(task_id, TaskState.TASK_STATE_COMPLETED)
+        current.generation = 4
+        logged.append((3, 3, current))
+        async with stream._session_maker.begin() as session:  # noqa: SLF001
+            for version, generation, ev in logged:
+                await session.execute(
+                    insert(stream._event_model).values(  # noqa: SLF001
+                        task_id=task_id,
+                        owner=owner,
+                        task_version=version,
+                        generation=generation,
+                        event_data=to_stream_response(ev).SerializeToString(),
+                    )
+                )
+
+        received: list[int] = []
+        async for ve in stream.subscribe(
+            task_id, after=TaskVersion.MISSING, context=TEST_CONTEXT
+        ):
+            received.append(ve.event.generation)
+            if len(received) == len(logged):
+                break
+
+        # A payload that already has a generation keeps it.
+        assert received == [1, 2, 4]
     finally:
         await stream_engine.dispose()

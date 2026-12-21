@@ -1,8 +1,10 @@
 """Regression tests: in-memory server singletons are safe across event loops."""
 
 import asyncio
+import logging
 import threading
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -258,3 +260,85 @@ def test_on_message_send_across_event_loops(two_loops) -> None:
     task_b = fut_b.result(timeout=15)
     assert task_a.status.state == TaskState.TASK_STATE_COMPLETED
     assert task_b.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+def _warmed_sqlite_engine(tmp_path: Path, name: str, loop: _PersistentLoop):
+    """Create a NullPool SQLite engine and run SQLAlchemy's one-time dialect check."""
+    pytest.importorskip(
+        'sqlalchemy', reason='Database tests require SQLAlchemy'
+    )
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / name}', poolclass=NullPool
+    )
+
+    async def _warm() -> None:
+        async with engine.connect() as conn:
+            await conn.execute(text('SELECT 1'))
+
+    loop.run(_warm())
+    return engine
+
+
+def test_database_store_and_stream_initialize_across_event_loops(
+    two_loops, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Concurrent initialize() from two event loops completes with one warning each."""
+    loop_a, loop_b = two_loops
+    engine = _warmed_sqlite_engine(tmp_path, 'cross_loop.db', loop_a)
+
+    from a2a.server.cluster.database_event_stream import (
+        DatabaseTaskEventStream,
+    )
+    from a2a.server.cluster.database_task_store import (
+        VersionedDatabaseTaskStore,
+    )
+    from a2a.server.models import Base
+    from a2a.server.tasks.database_task_store import DatabaseTaskStore
+    from sqlalchemy import text
+
+    async def _setup() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text('ALTER TABLE tasks DROP COLUMN generation'))
+            await conn.execute(
+                text('ALTER TABLE task_events DROP COLUMN generation')
+            )
+
+    try:
+        loop_a.run(_setup())
+
+        targets = (
+            DatabaseTaskStore(engine=engine, create_table=False),
+            VersionedDatabaseTaskStore(engine=engine, create_table=False),
+            DatabaseTaskEventStream(engine=engine, create_table=False),
+        )
+        barrier = threading.Barrier(2)
+
+        async def _init_all() -> None:
+            await asyncio.get_running_loop().run_in_executor(
+                None, barrier.wait, 5.0
+            )
+            await asyncio.gather(*(t.initialize() for t in targets))
+
+        with caplog.at_level(logging.WARNING):
+            fut_a = asyncio.run_coroutine_threadsafe(_init_all(), loop_a._loop)
+            fut_b = asyncio.run_coroutine_threadsafe(_init_all(), loop_b._loop)
+            fut_a.result(timeout=10)
+            fut_b.result(timeout=10)
+
+        for target in targets:
+            assert target.tracks_generations is False
+
+        migration_warnings = [
+            rec
+            for rec in caplog.records
+            if rec.levelno == logging.WARNING
+            and '4e8b1f6a2c9d' in rec.getMessage()
+        ]
+        assert len(migration_warnings) == 3
+    finally:
+        loop_a.run(engine.dispose())

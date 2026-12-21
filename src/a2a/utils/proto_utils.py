@@ -43,6 +43,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskStatusUpdateEvent,
 )
 
@@ -90,11 +91,12 @@ def parse_lenient(
     return ParseDict(data, message, ignore_unknown_fields=True)
 
 
-def to_stream_response(event: Event) -> StreamResponse:
+def to_stream_response(event: Event | TaskMessageUpdateEvent) -> StreamResponse:
     """Convert internal Event to StreamResponse proto.
 
     Args:
-        event: The event (Task, Message, TaskStatusUpdateEvent, TaskArtifactUpdateEvent)
+        event: The event (Task, Message, TaskStatusUpdateEvent,
+            TaskArtifactUpdateEvent, TaskMessageUpdateEvent)
 
     Returns:
         A StreamResponse proto with the appropriate field set.
@@ -108,6 +110,8 @@ def to_stream_response(event: Event) -> StreamResponse:
         response.status_update.CopyFrom(event)
     elif isinstance(event, TaskArtifactUpdateEvent):
         response.artifact_update.CopyFrom(event)
+    elif isinstance(event, TaskMessageUpdateEvent):
+        response.message_update.CopyFrom(event)
     return response
 
 

@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from a2a.server.cluster.version import TaskVersion
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import StoredEvent
 
 
 logger = logging.getLogger(__name__)
@@ -17,12 +17,22 @@ logger = logging.getLogger(__name__)
 class VersionedEvent:
     """An event together with the task version produced by applying it."""
 
-    event: Event
+    event: StoredEvent
     version: TaskVersion
 
 
 class TaskEventStream(ABC):
     """Delivers task events across replicas."""
+
+    @property
+    def tracks_generations(self) -> bool:
+        """Whether this stream tracks task generations.
+
+        Streams that initialize lazily report a reliable value once
+        initialized. A stream that wraps another stream should forward this
+        property.
+        """
+        return False
 
     @abstractmethod
     async def publish(self, task_id: str, event: VersionedEvent) -> None:
