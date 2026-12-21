@@ -166,7 +166,7 @@ def test_stream_response_to_event_roundtrips_all_kinds() -> None:
     status = status_event()
     artifact = TaskArtifactUpdateEvent(task_id='task-abc', context_id='ctx')
     message_update = TaskMessageUpdateEvent(
-        task_id='task-abc', context_id='ctx', message=msg
+        task_id='task-abc', context_id='ctx', message=msg, generation=4
     )
 
     for event in (task, msg, status, artifact, message_update):
@@ -430,20 +430,6 @@ async def test_publish_is_noop(db_url: str) -> None:
         await stream.destroy('task-abc')  # also a no-op
     finally:
         await stream_engine.dispose()
-
-
-def test_stream_response_to_event_roundtrips_message_update() -> None:
-    from a2a.utils.proto_utils import to_stream_response
-
-    event = TaskMessageUpdateEvent(
-        task_id='task-abc',
-        context_id='ctx',
-        message=Message(message_id='m1', role=Role.ROLE_USER),
-        generation=4,
-    )
-    parsed = StreamResponse()
-    parsed.ParseFromString(to_stream_response(event).SerializeToString())
-    assert stream_response_to_event(parsed) == event
 
 
 @pytest_asyncio.fixture

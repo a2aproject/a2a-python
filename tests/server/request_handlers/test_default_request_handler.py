@@ -3695,66 +3695,6 @@ class _RecordingAgent(AgentExecutor):
         pass
 
 
-def _artifact_update_requests() -> list[SendMessageRequest]:
-    update = TaskArtifactUpdateEvent(
-        task_id='task-artifacts',
-        context_id='ctx-artifacts',
-        artifact=Artifact(artifact_id='a1', parts=[Part(text='draft')]),
-    )
-    return [
-        SendMessageRequest(artifact_updates=[update]),
-        SendMessageRequest(
-            message=Message(
-                message_id='msg-with-artifacts',
-                role=Role.ROLE_USER,
-                parts=[Part(text='hello')],
-            ),
-            artifact_updates=[update],
-        ),
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('request_index', [0, 1])
-async def test_on_message_send_rejects_artifact_updates(
-    agent_card, request_index
-):
-    agent = _RecordingAgent()
-    handler = DefaultRequestHandler(
-        agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=agent_card,
-    )
-    params = _artifact_update_requests()[request_index]
-
-    with pytest.raises(UnsupportedOperationError):
-        await handler.on_message_send(params, create_server_call_context())
-
-    assert agent.executions == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('request_index', [0, 1])
-async def test_on_message_send_stream_rejects_artifact_updates(
-    agent_card, request_index
-):
-    agent = _RecordingAgent()
-    handler = DefaultRequestHandler(
-        agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=agent_card,
-    )
-    params = _artifact_update_requests()[request_index]
-
-    with pytest.raises(UnsupportedOperationError):
-        async for _ in handler.on_message_send_stream(
-            params, create_server_call_context()
-        ):
-            pass
-
-    assert agent.executions == 0
-
-
 def _task_creating_request(
     *, update_ids: bool, include_message: bool = True
 ) -> SendMessageRequest:
@@ -3785,10 +3725,11 @@ _BOTH_HANDLERS = pytest.mark.parametrize(
 
 @pytest.mark.asyncio
 @_BOTH_HANDLERS
+@pytest.mark.parametrize('streaming', [False, True], ids=['send', 'stream'])
 @pytest.mark.parametrize('update_ids', [False, True])
 @pytest.mark.parametrize('include_message', [True, False])
-async def test_on_message_send_artifact_updates_unsupported_before_required_fields(
-    agent_card, handler_cls, update_ids, include_message
+async def test_send_artifact_updates_unsupported_before_required_fields(
+    agent_card, handler_cls, streaming, update_ids, include_message
 ):
     agent = _RecordingAgent()
     handler = handler_cls(
@@ -3801,33 +3742,13 @@ async def test_on_message_send_artifact_updates_unsupported_before_required_fiel
     )
 
     with pytest.raises(UnsupportedOperationError):
-        await handler.on_message_send(params, create_server_call_context())
-
-    assert agent.executions == 0
-
-
-@pytest.mark.asyncio
-@_BOTH_HANDLERS
-@pytest.mark.parametrize('update_ids', [False, True])
-@pytest.mark.parametrize('include_message', [True, False])
-async def test_on_message_send_stream_artifact_updates_unsupported_before_required_fields(
-    agent_card, handler_cls, update_ids, include_message
-):
-    agent = _RecordingAgent()
-    handler = handler_cls(
-        agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=agent_card,
-    )
-    params = _task_creating_request(
-        update_ids=update_ids, include_message=include_message
-    )
-
-    with pytest.raises(UnsupportedOperationError):
-        async for _ in handler.on_message_send_stream(
-            params, create_server_call_context()
-        ):
-            pass
+        if streaming:
+            async for _ in handler.on_message_send_stream(
+                params, create_server_call_context()
+            ):
+                pass
+        else:
+            await handler.on_message_send(params, create_server_call_context())
 
     assert agent.executions == 0
 

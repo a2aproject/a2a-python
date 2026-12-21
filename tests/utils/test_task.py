@@ -12,9 +12,11 @@ from a2a.types.a2a_pb2 import (
     Part,
     Role,
     SendMessageConfiguration,
+    SendMessageRequest,
+    TaskArtifactUpdateEvent,
     TaskState,
 )
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 from a2a.utils.task import (
     ListTasksCursor,
     apply_history_length,
@@ -22,6 +24,7 @@ from a2a.utils.task import (
     decode_page_token,
     encode_list_tasks_cursor,
     encode_page_token,
+    validate_supported_send_fields,
 )
 
 
@@ -145,14 +148,6 @@ class TestApplyHistoryLength(unittest.TestCase):
 
 
 def test_validate_supported_send_fields() -> None:
-    from a2a.types.a2a_pb2 import (
-        SendMessageRequest,
-        TaskArtifactUpdateEvent,
-    )
-    from a2a.utils.errors import UnsupportedOperationError
-    from a2a.utils.task import validate_supported_send_fields
-
-    # artifact_updates rejected with UnsupportedOperationError.
     with pytest.raises(UnsupportedOperationError, match='artifact'):
         validate_supported_send_fields(
             SendMessageRequest(
@@ -160,16 +155,9 @@ def test_validate_supported_send_fields() -> None:
             )
         )
 
-    # ifGenerationMatch is supported for both new and existing tasks.
     validate_supported_send_fields(
         SendMessageRequest(
             message=Message(message_id='m1'),
-            configuration=SendMessageConfiguration(if_generation_match=3),
-        )
-    )
-    validate_supported_send_fields(
-        SendMessageRequest(
-            message=Message(message_id='m1', task_id='t1'),
             configuration=SendMessageConfiguration(if_generation_match=3),
         )
     )

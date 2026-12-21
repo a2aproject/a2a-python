@@ -111,19 +111,26 @@ class TestToStreamResponse:
             )
 
     def test_strict_stream_response_converts_known_events(self):
-        """The strict conversion matches to_stream_response for known types."""
-        events = [
-            Task(id='task-1'),
-            Message(message_id='msg-1'),
-            TaskStatusUpdateEvent(task_id='task-1'),
-            TaskArtifactUpdateEvent(task_id='task-1'),
-            TaskMessageUpdateEvent(task_id='task-1'),
-            StreamError(message='failed'),
+        """Strict and non-strict conversions wrap each known event type."""
+        task = Task(id='task-1')
+        msg = Message(message_id='msg-1')
+        status = TaskStatusUpdateEvent(task_id='task-1')
+        artifact = TaskArtifactUpdateEvent(task_id='task-1')
+        msg_update = TaskMessageUpdateEvent(task_id='task-1')
+        err = StreamError(message='failed')
+        cases = [
+            (task, StreamResponse(task=task)),
+            (msg, StreamResponse(message=msg)),
+            (status, StreamResponse(status_update=status)),
+            (artifact, StreamResponse(artifact_update=artifact)),
+            (msg_update, StreamResponse(message_update=msg_update)),
+            (err, StreamResponse(error=err)),
         ]
-        for event in events:
-            assert proto_utils.to_stream_response(
-                event, strict=True
-            ) == proto_utils.to_stream_response(event)
+        for event, expected in cases:
+            assert proto_utils.to_stream_response(event) == expected
+            assert (
+                proto_utils.to_stream_response(event, strict=True) == expected
+            )
 
 
 class TestDictSerialization:
