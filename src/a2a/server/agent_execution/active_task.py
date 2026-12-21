@@ -109,6 +109,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.task import is_final_event
+from a2a.utils.versions import version_supports_message_updates
 
 
 # INTERRUPTED_TASK_STATES and TERMINAL_TASK_STATES stay importable from here.
@@ -132,7 +133,11 @@ def _included_in_snapshot(event: object, snapshot_generation: int) -> bool:
     return (
         snapshot_generation > 0
         and isinstance(
-            event, Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+            event,
+            Task
+            | TaskStatusUpdateEvent
+            | TaskArtifactUpdateEvent
+            | TaskMessageUpdateEvent,
         )
         and 0 < event.generation <= snapshot_generation
     )
@@ -1757,13 +1762,16 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
-    ) -> AsyncGenerator[Event, None]:
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Creates a queue tap and yields events as they are produced.
 
         With `in_use`, the caller's `try_use` ends once the subscription is
         attached. `on_turn_start` gets the task version before the first
         saved event of `request`'s turn, and `on_turn_end` the version after
         its last one, just before the subscription ends.
+        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
+        later, read from `context`, or else from `request`.
 
         Concurrency Guarantee:
         Uses `_lock` to safely increment and decrement `_reference_count`.
@@ -1777,11 +1785,12 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
+            context=context,
         )
         async with contextlib.aclosing(subscription):
             async for event in subscription:
                 if event is not _ATTACHED:
-                    yield cast('Event', event)
+                    yield cast('TaskEvent', event)
 
     async def attach(  # noqa: PLR0913
         self,
@@ -1792,8 +1801,9 @@ class ActiveTask:
         in_use: bool = False,
         on_turn_start: Callable[[TaskVersion], None] | None = None,
         on_turn_end: Callable[[TaskVersion], None] | None = None,
+        context: ServerCallContext | None = None,
         queue_behind_turn: bool = False,
-    ) -> AsyncGenerator[Event, None]:
+    ) -> AsyncGenerator[TaskEvent, None]:
         """Subscribes like `subscribe`, attaching before it returns.
 
         Used by the request handler, which must know a request is queued
@@ -1812,6 +1822,8 @@ class ActiveTask:
                 saved event of `request`'s turn.
             on_turn_end: Called with the task version after the last saved
                 event of `request`'s turn.
+            context: The call context whose protocol version decides whether
+                `TaskMessageUpdateEvent` is yielded; defaults to `request`'s.
             queue_behind_turn: Whether to queue `request` without a stream
                 when a turn is running or queued ahead of it.
 
@@ -1832,6 +1844,7 @@ class ActiveTask:
             in_use=in_use,
             on_turn_start=on_turn_start,
             on_turn_end=on_turn_end,
+            context=context,
             queue_behind_turn=queue_behind_turn,
         )
         try:
@@ -1839,7 +1852,7 @@ class ActiveTask:
         except BaseException:
             await subscription.aclose()
             raise
-        return cast('AsyncGenerator[Event, None]', subscription)
+        return cast('AsyncGenerator[TaskEvent, None]', subscription)
 
     async def _subscription(  # noqa: PLR0912, PLR0913, PLR0915
         self,
@@ -1851,9 +1864,16 @@ class ActiveTask:
         on_turn_start: Callable[[TaskVersion], None] | None,
         on_turn_end: Callable[[TaskVersion], None] | None,
         queue_behind_turn: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached, then the events of `subscribe`."""
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
+        if context is None and request is not None:
+            context = request.call_context
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
 
         # Passive observers (request is None) can be evicted if they fall
         # behind so they cannot wedge dispatch. Request-driving subscriptions
@@ -1937,12 +1957,15 @@ class ActiveTask:
                                 on_turn_start(event.version)
                         continue
                     # Live-stream payloads, which 1.0 clients do not know.
-                    if not own_turn_started or isinstance(
-                        event,
-                        _Snapshot
-                        | _RejectedMarker
-                        | _InputTaken
-                        | TaskMessageUpdateEvent,
+                    if (
+                        not own_turn_started
+                        or isinstance(
+                            event, _Snapshot | _RejectedMarker | _InputTaken
+                        )
+                        or (
+                            isinstance(event, TaskMessageUpdateEvent)
+                            and not supports_message_updates
+                        )
                     ):
                         tapped_queue.task_done()
                         continue
@@ -1950,7 +1973,7 @@ class ActiveTask:
                         tapped_queue.task_done()
                         continue
                     try:
-                        yield cast('Event', event)
+                        yield cast('TaskEvent', event)
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
@@ -1972,8 +1995,8 @@ class ActiveTask:
         With `request`, the stream opens with the reply to it, a `Task` or a
         `Message`. Otherwise it opens with the task: right after `opening`
         is saved, or as it is now. If `opening` is declined, its `outcome`
-        says why. Unlike `subscribe`, the stream includes the
-        `TaskMessageUpdateEvent` of each live input.
+        says why. The stream includes the `TaskMessageUpdateEvent` of each
+        live message, whatever protocol version the caller declared.
         """
         stream = self._follow(request=request, opening=opening, in_use=in_use)
         async with contextlib.aclosing(stream):
@@ -2105,6 +2128,7 @@ class ActiveTask:
         *,
         in_use: bool = False,
         replace_status_update_with_task: bool = False,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Admits `queued` and returns its event stream, attaching before it returns.
 
@@ -2113,7 +2137,9 @@ class ActiveTask:
         yields the `Task` as saved with `queued`, then the task's subsequent
         events until a terminal event, an interrupted state or turn completion
         after the agent took `queued`, or right after the first item when
-        `queued` was deduplicated. The stream must be closed, even if it is
+        `queued` was deduplicated. `TaskMessageUpdateEvent` is yielded only to
+        clients on A2A 1.1 or later, read from `context`, or else from
+        `queued.input.call_context`. The stream must be closed, even if it is
         never iterated.
 
         Raises:
@@ -2124,6 +2150,7 @@ class ActiveTask:
             queued,
             in_use=in_use,
             replace_status_update_with_task=replace_status_update_with_task,
+            context=context,
         )
         try:
             await anext(stream)
@@ -2138,6 +2165,7 @@ class ActiveTask:
         *,
         in_use: bool,
         replace_status_update_with_task: bool,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[object, None]:
         """Yields `_ATTACHED` once attached and admitted, then `attach_input` events."""
         try:
@@ -2177,6 +2205,7 @@ class ActiveTask:
                     replace_status_update_with_task=(
                         replace_status_update_with_task
                     ),
+                    context=context,
                 ):
                     yield item
         finally:
@@ -2233,8 +2262,15 @@ class ActiveTask:
         opening: Task,
         *,
         replace_status_update_with_task: bool,
+        context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields task events after `opening` until the turn taking `queued` stops."""
+        if context is None:
+            context = queued.input.call_context
+        supports_message_updates = (
+            context is not None
+            and version_supports_message_updates(context.protocol_version)
+        )
         taken = False
         latest_task: Task = opening
         last_yielded_task: Task = opening
@@ -2255,6 +2291,11 @@ class ActiveTask:
                 continue
             if updated_task is not None:
                 latest_task = updated_task
+            if (
+                isinstance(event, TaskMessageUpdateEvent)
+                and not supports_message_updates
+            ):
+                continue
             out: TaskEvent = (
                 updated_task
                 if (

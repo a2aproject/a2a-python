@@ -577,9 +577,10 @@ async def test_invalid_requests_are_declined_and_the_stream_stays_open(
 
 
 @pytest.mark.asyncio
-async def test_errors_and_message_updates_reach_only_live_streams(
+async def test_live_errors_reach_only_sender_while_message_updates_reach_plain_subscribe(
     live: Server,
 ) -> None:
+    """Live errors reach only the sender; message updates reach live and plain 1.1 SubscribeToTask streams."""
     task_id = await _waiting_task(live)
     async with (
         await live.client.send_live_message(
@@ -608,10 +609,10 @@ async def test_errors_and_message_updates_reach_only_live_streams(
     assert not reader_b.errors()
     assert any(_update_for('finish')(e) for e in reader_a.events)
     assert any(_update_for('finish')(e) for e in reader_b.events)
-    assert not any(
-        e.HasField('error') or e.HasField('message_update')
-        for e in plain_events
-    )
+    # The client speaks A2A 1.1, so it gets message updates; live errors
+    # stay on the live stream.
+    assert not any(e.HasField('error') for e in plain_events)
+    assert any(_update_for('finish')(e) for e in plain_events)
     assert plain_events[-1].status_update.status.state == (
         TaskState.TASK_STATE_COMPLETED
     )
@@ -1762,10 +1763,10 @@ async def test_minimal_custom_request_handler_subclass_still_works() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_streaming_message_never_delivers_message_update_or_error(
+async def test_send_streaming_message_never_delivers_live_error(
     live: Server,
 ) -> None:
-    """SendStreamingMessage on the running replica never delivers messageUpdate or error payloads."""
+    """SendStreamingMessage on the running replica never delivers live error payloads."""
     streaming_events: list[StreamResponse] = []
     working = asyncio.Event()
 
@@ -1797,10 +1798,9 @@ async def test_send_streaming_message_never_delivers_message_update_or_error(
 
     await asyncio.wait_for(stream_task, TIMEOUT)
     assert streaming_events
-    assert not any(
-        e.HasField('message_update') or e.HasField('error')
-        for e in streaming_events
-    )
+    # The client speaks A2A 1.1, so it gets message updates; live errors
+    # stay on the live stream.
+    assert not any(e.HasField('error') for e in streaming_events)
     assert (
         streaming_events[-1].status_update.status.state
         == TaskState.TASK_STATE_INPUT_REQUIRED
@@ -2546,7 +2546,7 @@ async def test_send_message_modes_join_running_turn(
             stale_events.append(ev)
     assert stale_events == []
 
-    # 3. Streaming send joins the running turn: opening snapshot shaped, then events without messageUpdate.
+    # 3. Streaming send joins the running turn: opening snapshot shaped, then events (1.1 gets message updates, never live errors).
     stream_req = _send('stream-in', task_id)
     stream_req.configuration.history_length = 1
     joined_stream = Reader(streamer.send_message(stream_req))
@@ -2576,10 +2576,13 @@ async def test_send_message_modes_join_running_turn(
     stream_events = await joined_stream.end()
     await opening.end()
 
-    assert not any(
-        e.HasField('message_update') or e.HasField('error')
+    # The client speaks A2A 1.1, so it gets message updates; live errors stay on the live stream.
+    assert not any(e.HasField('error') for e in stream_events)
+    assert [
+        _text(e.message_update.message)
         for e in stream_events
-    )
+        if e.HasField('message_update')
+    ] == ['done']
     assert stream_events[-1].status_update.status.state == (
         TaskState.TASK_STATE_COMPLETED
     )
@@ -2588,10 +2591,17 @@ async def test_send_message_modes_join_running_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+)
 async def test_send_message_joining_running_turn_ends_at_input_required(
     any_live: BoundServer,
+    version: str,
+    sees_update: bool,
 ) -> None:
-    """Blocking and streaming joined sends end when the turn reaches INPUT_REQUIRED."""
+    """Blocking and streaming joined sends end when the turn reaches INPUT_REQUIRED, with message updates only on 1.1+."""
+    from a2a.client.client import ClientCallContext
+
     streamer = any_live.client(streaming=True)
     sender = any_live.client(streaming=False)
 
@@ -2599,7 +2609,14 @@ async def test_send_message_joining_running_turn_ends_at_input_required(
     task_id = (await opening.until(lambda e: True)).task.id
     await opening.until(_state(TaskState.TASK_STATE_WORKING))
 
-    joined_stream = Reader(streamer.send_message(_send('mid', task_id)))
+    joined_stream = Reader(
+        streamer.send_message(
+            _send('mid', task_id),
+            context=ClientCallContext(
+                service_parameters={'A2A-Version': version}
+            ),
+        )
+    )
     await joined_stream.until(lambda e: e.HasField('task'))
     await joined_stream.until(
         lambda e: (
@@ -2620,7 +2637,13 @@ async def test_send_message_joining_running_turn_ends_at_input_required(
     assert stream_events[-1].status_update.status.state == (
         TaskState.TASK_STATE_INPUT_REQUIRED
     )
-    assert not any(e.HasField('message_update') for e in stream_events)
+    assert not any(e.HasField('error') for e in stream_events)
+    updates = [
+        _text(e.message_update.message)
+        for e in stream_events
+        if e.HasField('message_update')
+    ]
+    assert updates == (['done'] if sees_update else [])
     assert any_live.agent.executions == ['read']
     assert any_live.agent.seen == ['read', 'mid', 'done']
 

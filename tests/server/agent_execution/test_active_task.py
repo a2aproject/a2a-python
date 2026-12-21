@@ -111,7 +111,9 @@ class TestActiveTask:
 
     @pytest.fixture
     def request_context(self) -> Mock:
-        return Mock(spec=RequestContext)
+        request_context = Mock(spec=RequestContext)
+        request_context.call_context = ServerCallContext()
+        return request_context
 
     @pytest_asyncio.fixture
     async def active_task(
@@ -1276,6 +1278,7 @@ async def test_active_task_subscribe_request_parameter():
     agent_executor = Mock()
     task_manager = Mock()
     request_context = Mock(spec=RequestContext)
+    request_context.call_context = ServerCallContext()
 
     active_task = ActiveTask(
         agent_executor=agent_executor,
@@ -1310,6 +1313,152 @@ async def test_active_task_subscribe_request_parameter():
     assert len(events) == 0
 
     await active_task.cancel(request_context)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_subscribe_skips_message_update_covered_by_the_snapshot():
+    """A message update already in the snapshot is not sent again."""
+    task_manager = Mock()
+    task_manager.get_task = AsyncMock(
+        return_value=Task(
+            id='test-task-id',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=3,
+        )
+    )
+    active_task = ActiveTask(
+        agent_executor=Mock(),
+        task_id='test-task-id',
+        task_manager=task_manager,
+        push_sender=Mock(),
+    )
+    active_task._task_created.set()
+
+    def update(message_id: str, generation: int) -> TaskMessageUpdateEvent:
+        return TaskMessageUpdateEvent(
+            task_id='test-task-id',
+            message=Message(message_id=message_id),
+            generation=generation,
+        )
+
+    events = active_task.subscribe(
+        include_initial_task=True,
+        context=ServerCallContext(protocol_version='1.1'),
+    )
+    try:
+        assert isinstance(await anext(events), Task)
+        for event in (update('covered', 3), update('later', 4)):
+            await active_task._event_queue_subscribers.enqueue_event(
+                (event, None)  # type: ignore[arg-type]
+            )
+        following = await asyncio.wait_for(anext(events), timeout=2)
+    finally:
+        await events.aclose()
+
+    assert isinstance(following, TaskMessageUpdateEvent)
+    assert following.message.message_id == 'later'
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('mode', 'req_ver', 'ctx_ver', 'sees_update'),
+    [
+        ('passive', None, None, False),
+        ('passive', None, '1.0', False),
+        ('passive', None, '1.1', True),
+        ('request', '1.0', None, False),
+        ('request', '1.1', None, True),
+        ('request', '1.1', '1.0', False),
+        ('request', '1.0', '1.1', True),
+    ],
+)
+async def test_attach_with_and_without_context_for_message_updates(
+    mode: str,
+    req_ver: str | None,
+    ctx_ver: str | None,
+    sees_update: bool,
+) -> None:
+    """`attach` gates message updates by explicit `context`, falling back to
+    `request.call_context` for request streams and withholding on passive ones.
+    """
+    ctx_kwargs: dict[str, Any] = (
+        {}
+        if ctx_ver is None
+        else {'context': ServerCallContext(protocol_version=ctx_ver)}
+    )
+    task_manager = Mock()
+    task_manager.get_task = AsyncMock(
+        return_value=Task(
+            id='test-task-id',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=3 if mode == 'passive' else 0,
+        )
+    )
+    task_manager.save_task_event = AsyncMock()
+    task_manager.process = AsyncMock(side_effect=lambda x: x)
+
+    async def _emit(_req: RequestContext, queue: EventQueue) -> None:
+        await queue.enqueue_event(
+            TaskMessageUpdateEvent(
+                task_id='test-task-id',
+                message=Message(message_id='msg-1'),
+            )
+        )
+
+    agent_executor = Mock(
+        execute=AsyncMock(side_effect=_emit), cancel=AsyncMock()
+    )
+    active_task = ActiveTask(
+        agent_executor=agent_executor,
+        task_id='test-task-id',
+        task_manager=task_manager,
+        push_sender=AsyncMock(),
+    )
+
+    if mode == 'passive':
+        active_task._task_created.set()
+        events = await active_task.attach(
+            include_initial_task=True, **ctx_kwargs
+        )
+        try:
+            assert isinstance(await anext(events), Task)
+            for event in (
+                TaskMessageUpdateEvent(
+                    task_id='test-task-id',
+                    message=Message(message_id='msg-1'),
+                    generation=4,
+                ),
+                TaskStatusUpdateEvent(
+                    task_id='test-task-id',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                    generation=5,
+                ),
+            ):
+                await active_task._event_queue_subscribers.enqueue_event(
+                    (event, None)  # type: ignore[arg-type]
+                )
+            nxt = await asyncio.wait_for(anext(events), timeout=2)
+        finally:
+            await events.aclose()
+        expected_type: type[object] = (
+            TaskMessageUpdateEvent if sees_update else TaskStatusUpdateEvent
+        )
+        assert isinstance(nxt, expected_type)
+        return
+
+    assert req_ver is not None
+    request_context = Mock(spec=RequestContext)
+    request_context.call_context = ServerCallContext(protocol_version=req_ver)
+    await active_task.start(
+        call_context=ServerCallContext(), create_task_if_missing=True
+    )
+    stream = await active_task.attach(request=request_context, **ctx_kwargs)
+    collected = [event async for event in stream]
+    await active_task.cancel(request_context)
+    expected = [TaskMessageUpdateEvent] if sees_update else []
+    assert [type(e) for e in collected] == expected
 
 
 @pytest.mark.timeout(5)
@@ -3138,6 +3287,7 @@ def _queued_input(
     *,
     message_id: str | None = None,
     if_generation_match: int | None = None,
+    protocol_version: str | None = None,
 ) -> QueuedInput:
     msg = Message(
         message_id=message_id or f'msg-{text}',
@@ -3146,7 +3296,11 @@ def _queued_input(
         context_id=context_id,
         parts=[Part(text=text)],
     )
-    ctx = ServerCallContext()
+    ctx = (
+        ServerCallContext(protocol_version=protocol_version)
+        if protocol_version is not None
+        else ServerCallContext()
+    )
     req_ctx = RequestContext(
         call_context=ctx,
         request=SendMessageRequest(message=msg),
@@ -3582,3 +3736,93 @@ async def test_concurrent_agent_tasks_emit_one_input_taken_marker_before_post_ta
     finally:
         release_marker.set()
         await active.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('queued_ver', 'explicit_ver', 'sees_update', 'unary_rest'),
+    [
+        ('1.0', None, False, False),
+        ('1.1', None, True, False),
+        ('1.1', '1.0', False, False),
+        ('1.0', '1.1', True, False),
+        ('1.1', '1.0', False, True),
+    ],
+)
+async def test_attach_input_message_updates_follow_context(
+    queued_ver: str,
+    explicit_ver: str | None,
+    sees_update: bool,
+    unary_rest: bool,
+) -> None:
+    """`attach_input` filters message updates by explicit `context`, falling back to `queued.input.call_context`."""
+    ready = asyncio.Event()
+    read_gate = asyncio.Event()
+
+    async def _execute(
+        context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        await event_queue.enqueue_event(
+            Task(
+                id='t-ctx',
+                context_id='c-ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        ready.set()
+        await read_gate.wait()
+        await anext(aiter(context.inputs))
+        if not unary_rest:
+            await event_queue.enqueue_event(
+                TaskStatusUpdateEvent(
+                    task_id='t-ctx',
+                    context_id='c-ctx',
+                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                )
+            )
+
+    ctx_kwargs: dict[str, Any] = (
+        {}
+        if explicit_ver is None
+        else {'context': ServerCallContext(protocol_version=explicit_ver)}
+    )
+    async with _turns_task(
+        _FuncExecutor(_execute),
+        task_id='t-ctx',
+        context_id='c-ctx',
+        ready=ready,
+        release=(read_gate,),
+    ) as active:
+        q1 = _queued_input(
+            't-ctx', 'c-ctx', 'first', protocol_version=queued_ver
+        )
+        stream = await active.attach_input(
+            q1,
+            replace_status_update_with_task=unary_rest,
+            **ctx_kwargs,
+        )
+        async with contextlib.aclosing(stream):
+            opening = await asyncio.wait_for(anext(stream), timeout=5)
+            assert isinstance(opening, Task)
+
+            q2 = _queued_input('t-ctx', 'c-ctx', 'second')
+            await active.admit_input(q2)
+            await asyncio.wait_for(asyncio.shield(q2.saved), timeout=5)
+
+            read_gate.set()
+            events = await asyncio.wait_for(_collect(stream), timeout=5)
+
+    expected = ['msg-second'] if sees_update else []
+    assert [
+        e.message.message_id
+        for e in events
+        if isinstance(e, TaskMessageUpdateEvent)
+    ] == expected
+    if unary_rest:
+        tasks = [e for e in events if isinstance(e, Task)]
+        assert tasks
+        assert [m.message_id for m in tasks[-1].history] == [
+            'msg-first',
+            'msg-second',
+        ]

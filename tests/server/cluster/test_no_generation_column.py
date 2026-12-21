@@ -2925,9 +2925,13 @@ async def test_forwarded_new_task_stream_on_an_untouched_store(
         logged.status.state = TaskState.TASK_STATE_COMPLETED
 
         async def _fake_turn_events(
-            subscription: object, admission: object, *, live: bool = False
+            subscription: object,
+            admission: object,
+            *,
+            live: bool = False,
+            context: object = None,
         ) -> AsyncGenerator[TaskEvent, None]:
-            del subscription, admission, live
+            del subscription, admission, live, context
             yield logged
 
         with warnings.catch_warnings():
