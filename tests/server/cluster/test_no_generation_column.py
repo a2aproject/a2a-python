@@ -74,6 +74,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     StreamResponse,
     SubscribeToTaskRequest,
@@ -84,6 +85,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
+from a2a.utils.errors import UnsupportedOperationError
 from a2a.utils.proto_utils import to_stream_response
 from sqlalchemy import Table, insert, inspect, select, text
 from sqlalchemy.engine import Connection
@@ -1885,3 +1887,44 @@ async def test_long_poll_tolerates_stream_watch_errors_and_logs_unexpected(
         if rec.levelno == logging.WARNING and 'we-1' in rec.getMessage()
     ]
     assert len(watch_warnings) == int(expect_warning)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_if_generation_match_without_generation_column() -> None:
+    """Follow-ups with ifGenerationMatch fail with UnsupportedOperationError when untracked."""
+    store = _UntrackedStore()
+    agent = _TwoTurnGatedAgent()
+    ctx = ServerCallContext()
+    task = _task('igm-1', state=TaskState.TASK_STATE_INPUT_REQUIRED)
+    await store.save(task, ctx)
+    match = 'generation is not tracked.*migration'
+    async with _open_handler(store, agent) as handler:
+        for expected_gen in (0, 1):
+            req = SendMessageRequest(
+                message=_message(f'igm-rej-{expected_gen}', task),
+                configuration=SendMessageConfiguration(
+                    if_generation_match=expected_gen
+                ),
+            )
+            with pytest.raises(UnsupportedOperationError, match=match):
+                await handler.on_message_send(req, ctx)
+
+        stream_req = SendMessageRequest(
+            message=_message('igm-stream-rej', task),
+            configuration=SendMessageConfiguration(if_generation_match=0),
+        )
+        with pytest.raises(UnsupportedOperationError, match=match):
+            await _collect(handler.on_message_send_stream(stream_req, ctx))
+
+        still = await handler.on_get_task(GetTaskRequest(id=task.id), ctx)
+        assert still is not None and not still.history
+        assert still.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert still.generation == 0
+
+        agent.release.set()
+        done = await handler.on_message_send(
+            SendMessageRequest(message=_message('igm-ok', task)), ctx
+        )
+        assert isinstance(done, Task) and done.generation == 0
+        assert done.status.state == TaskState.TASK_STATE_COMPLETED
