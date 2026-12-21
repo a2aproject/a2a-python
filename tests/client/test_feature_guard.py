@@ -19,7 +19,6 @@ from a2a.utils._request_features import (
     IF_GENERATION_MATCH,
     LAST_SEEN_GENERATION,
     PUSH_PROTOCOL_VERSION,
-    REQUEST_RULES,
     SEND_LIVE_MESSAGE,
     SEND_PUSH_PROTOCOL_VERSION,
 )
@@ -163,6 +162,8 @@ def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
         ('send_message', _with_send_push_protocol_version),
         ('send_live_message', SendMessageRequest),
         ('send_live_message', lambda: SubscribeToTaskRequest(id='t')),
+        ('send_live_message', _with_if_generation_match),
+        ('send_live_message', _with_last_seen_generation),
         ('get_task', _with_current_generation),
         ('subscribe', _with_last_seen_generation),
         ('create_task_push_notification_config', _with_push_protocol_version),
@@ -172,7 +173,12 @@ def test_feature_guard_enforces_default_rules(
     method: str, make_request
 ) -> None:
     """Verify every guarded method rejects its 1.1-only field by default."""
-    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+    match = (
+        'SendLiveMessage requires A2A 1.1'
+        if method == 'send_live_message'
+        else 'requires A2A 1.1'
+    )
+    with pytest.raises(A2AClientError, match=match):
         ClientFeatureGuard('1.0').check(method, make_request())
 
 
@@ -225,26 +231,3 @@ def test_feature_guard_reports_first_failing_rule() -> None:
 
     with pytest.raises(A2AClientError, match='first requires A2A 1.1'):
         guard.check('send_message', SendMessageRequest())
-
-
-def test_send_live_message_default_rules_include_send_and_subscribe_rules() -> (
-    None
-):
-    """Verify send_live_message checks SendLiveMessage first, then send and subscribe rules."""
-    assert REQUEST_RULES['send_live_message'] == (
-        SEND_LIVE_MESSAGE,
-        *REQUEST_RULES['send_message'],
-        *REQUEST_RULES['subscribe'],
-    )
-    with pytest.raises(
-        A2AClientError, match='SendLiveMessage requires A2A 1.1'
-    ):
-        ClientFeatureGuard('1.0').check(
-            'send_live_message', _with_if_generation_match()
-        )
-    with pytest.raises(
-        A2AClientError, match='SendLiveMessage requires A2A 1.1'
-    ):
-        ClientFeatureGuard('1.0').check(
-            'send_live_message', _with_last_seen_generation()
-        )

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -569,48 +570,38 @@ def test_append_artifact_to_task_without_timeline_sets_no_role() -> None:
     assert task.artifacts[1].role == Role.ROLE_UNSPECIFIED
 
 
-def test_append_artifact_to_task_collaboration_needs_recorded_roles() -> None:
-    # With record_timeline=True collaboration is enforced; without recorded
-    # roles there is nothing to check against and the check is skipped.
-    tracked = create_minimal_task()
+@pytest.mark.parametrize('record_timeline', [True, False])
+def test_append_artifact_to_task_collaboration_needs_recorded_roles(
+    record_timeline: bool,
+) -> None:
+    task = create_minimal_task()
     append_artifact_to_task(
-        tracked,
+        task,
         _role_update(append=False),
         sender_role=Role.ROLE_USER,
         allow_collaboration=False,
-        record_timeline=True,
+        record_timeline=record_timeline,
     )
-    assert tracked.artifacts[0].role == Role.ROLE_USER
-    with pytest.raises(
-        InvalidAgentResponseError, match='collaboration is disabled'
-    ):
+    expected_role = Role.ROLE_USER if record_timeline else Role.ROLE_UNSPECIFIED
+    assert task.artifacts[0].role == expected_role
+
+    expectation = (
+        pytest.raises(
+            InvalidAgentResponseError, match='collaboration is disabled'
+        )
+        if record_timeline
+        else nullcontext()
+    )
+    with expectation:
         append_artifact_to_task(
-            tracked,
+            task,
             _role_update(append=True),
             sender_role=Role.ROLE_AGENT,
             allow_collaboration=False,
-            record_timeline=True,
+            record_timeline=record_timeline,
         )
-    assert len(tracked.artifacts[0].parts) == 1
-
-    untracked = create_minimal_task()
-    append_artifact_to_task(
-        untracked,
-        _role_update(append=False),
-        sender_role=Role.ROLE_USER,
-        allow_collaboration=False,
-        record_timeline=False,
-    )
-    assert untracked.artifacts[0].role == Role.ROLE_UNSPECIFIED
-    append_artifact_to_task(
-        untracked,
-        _role_update(append=True),
-        sender_role=Role.ROLE_AGENT,
-        allow_collaboration=False,
-        record_timeline=False,
-    )
-    assert len(untracked.artifacts[0].parts) == 2
-    assert untracked.artifacts[0].role == Role.ROLE_UNSPECIFIED
+    assert len(task.artifacts[0].parts) == (1 if record_timeline else 2)
+    assert task.artifacts[0].role == expected_role
 
 
 def test_append_artifact_to_task_nonexistent_append_leaves_role_unset() -> None:
