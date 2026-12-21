@@ -86,6 +86,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.push_url_validator import (
@@ -1245,6 +1246,86 @@ async def test_on_message_send_stream_limit_history(agent_card):
     task = await task_store.get(tasks[0].id, context)
     assert task is not None
     assert len(task.history) > 0
+
+
+@pytest.mark.asyncio
+async def test_task_view_summary_on_send_stream_and_get(agent_card):
+    task_store = InMemoryTaskStore()
+    request_handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=task_store,
+        agent_card=agent_card,
+    )
+    summary = SendMessageConfiguration(task_view=TaskView.TASK_VIEW_SUMMARY)
+    context = create_server_call_context()
+
+    result = await request_handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER, message_id='m1', parts=[Part(text='Hi')]
+            ),
+            configuration=summary,
+        ),
+        context,
+    )
+    assert isinstance(result, Task)
+    assert not result.history and not result.artifacts
+
+    streamed = [
+        event
+        async for event in request_handler.on_message_send_stream(
+            SendMessageRequest(
+                message=Message(
+                    role=Role.ROLE_USER,
+                    message_id='m2',
+                    parts=[Part(text='Hi')],
+                ),
+                configuration=summary,
+            ),
+            context,
+        )
+        if isinstance(event, Task)
+    ]
+    assert streamed
+    assert all(not task.history and not task.artifacts for task in streamed)
+
+    full = await request_handler.on_get_task(
+        GetTaskRequest(id=result.id), context
+    )
+    assert full is not None and full.history and full.artifacts
+    viewed = await request_handler.on_get_task(
+        GetTaskRequest(id=result.id, view=TaskView.TASK_VIEW_SUMMARY), context
+    )
+    assert viewed is not None
+    assert not viewed.history and not viewed.artifacts
+
+
+@pytest.mark.asyncio
+async def test_on_list_tasks_view(agent_card):
+    task = create_sample_task(task_id='task1')
+    task.artifacts.append(Artifact(artifact_id='a1', parts=[Part(text='a')]))
+    task.timeline.add(status=task.status, generation=1)
+    mock_task_store = AsyncMock(spec=TaskStore)
+    request_handler = DefaultRequestHandler(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    context = create_server_call_context()
+
+    mock_task_store.list.return_value = ListTasksResponse(tasks=[task])
+    unset = await request_handler.on_list_tasks(
+        ListTasksRequest(include_artifacts=True), context
+    )
+    assert unset.tasks[0].artifacts
+    assert not unset.tasks[0].timeline
+
+    mock_task_store.list.return_value = ListTasksResponse(tasks=[task])
+    full = await request_handler.on_list_tasks(
+        ListTasksRequest(view=TaskView.TASK_VIEW_FULL), context
+    )
+    assert full.tasks[0].artifacts
+    assert full.tasks[0].timeline
 
 
 @pytest.mark.asyncio
@@ -4210,9 +4291,7 @@ def _capture_legacy_warnings(
         if r.name == _WARN_LOGGER and r.levelno == logging.WARNING
     ]
     deps[:] = [
-        str(w.message)
-        for w in caught
-        if issubclass(w.category, DeprecationWarning)
+        str(w.message) for w in caught if w.category is DeprecationWarning
     ]
 
 
@@ -4243,6 +4322,7 @@ _PUSH_V11 = TaskPushNotificationConfig(
     url='https://example.com/hook',
     protocol_version='1.1',
 )
+_SUMMARY = TaskView.TASK_VIEW_SUMMARY
 _SEND_CASES = (
     (
         'configuration.ifGenerationMatch',
@@ -4255,6 +4335,11 @@ _SEND_CASES = (
         None,
     ),
     ('artifactUpdates', None, [TaskArtifactUpdateEvent(task_id='t')]),
+    (
+        'configuration.taskView',
+        SendMessageConfiguration(task_view=_SUMMARY),
+        None,
+    ),
 )
 _DECORATED_CASES = [
     ('on_message_send', _send_req(), None),
@@ -4268,6 +4353,8 @@ _DECORATED_CASES = [
         GetTaskRequest(id='task-1', current_generation=0),
         'currentGeneration',
     ),
+    ('on_get_task', GetTaskRequest(id='task-1', view=_SUMMARY), 'view'),
+    ('on_list_tasks', ListTasksRequest(view=_SUMMARY), 'view'),
     (
         'on_subscribe_to_task',
         SubscribeToTaskRequest(id='task-1', last_seen_generation=1),
@@ -4330,7 +4417,7 @@ async def test_legacy_feature_warning_preserves_result(
 async def test_legacy_feature_warning_once_per_handler_instance(
     agent_card: AgentCard, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Each feature warns once per handler instance, and again on a fresh one."""
+    """Warnings fire once per feature per handler, including shared `view`, and again on a fresh instance."""
     handler, context, task = await _make_legacy_handler(agent_card)
     fresh, _, _ = await _make_legacy_handler(
         agent_card, task_store=handler.task_store
@@ -4343,6 +4430,15 @@ async def test_legacy_feature_warning_once_per_handler_instance(
             await target.on_get_task(req, context)
         assert logs == deps == want
 
+    with _capture_legacy_warnings(caplog) as (view_logs, view_deps):
+        await handler.on_get_task(
+            GetTaskRequest(id=task.id, view=_SUMMARY), context
+        )
+    assert view_logs == view_deps == [_expected_1_1_warning('view')]
+    with _capture_legacy_warnings(caplog) as (list_logs, list_deps):
+        await handler.on_list_tasks(ListTasksRequest(view=_SUMMARY), context)
+    assert list_logs == list_deps == []
+
 
 @pytest.mark.asyncio
 async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
@@ -4352,7 +4448,9 @@ async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
     handler, context, _ = await _make_legacy_handler(agent_card)
     request = _send_req(
         SendMessageConfiguration(
-            if_generation_match=1, task_push_notification_config=_PUSH_V11
+            if_generation_match=1,
+            task_push_notification_config=_PUSH_V11,
+            task_view=_SUMMARY,
         ),
         updates=[TaskArtifactUpdateEvent(task_id='t')],
     )
@@ -4362,6 +4460,7 @@ async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
             'configuration.ifGenerationMatch',
             'artifactUpdates',
             'configuration.taskPushNotificationConfig.protocolVersion',
+            'configuration.taskView',
         )
     ]
     with (

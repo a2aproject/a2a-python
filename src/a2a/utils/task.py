@@ -8,13 +8,18 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 from a2a.types.a2a_pb2 import (
+    GetTaskRequest,
+    ListTasksRequest,
     Message,
+    SendMessageConfiguration,
     SendMessageRequest,
     Task,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils.constants import MAX_LIST_TASKS_PAGE_SIZE, TERMINAL_TASK_STATES
 from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
+from a2a.utils.proto_utils import _field_is_repeated
 
 
 @runtime_checkable
@@ -99,6 +104,85 @@ def apply_history_length(
         return task_copy
 
     return task
+
+
+_SUMMARY_DROPPED_FIELDS = frozenset({'artifacts', 'history', 'timeline'})
+
+
+def _known_view(view: TaskView) -> TaskView:
+    if view in (TaskView.TASK_VIEW_FULL, TaskView.TASK_VIEW_SUMMARY):
+        return view
+    return TaskView.TASK_VIEW_UNSPECIFIED
+
+
+def _trim_history_in_place(task: Task, config: HistoryLengthConfig) -> None:
+    if not config.HasField('history_length') or not task.history:
+        return
+    history_length = config.history_length
+    if history_length == 0:
+        task.ClearField('history')
+    elif history_length > 0 and len(task.history) > history_length:
+        del task.history[:-history_length]
+
+
+def apply_task_view(task: Task, view: TaskView) -> Task:
+    """Drops artifacts, history, and timeline for `TASK_VIEW_SUMMARY`."""
+    if _known_view(view) != TaskView.TASK_VIEW_SUMMARY:
+        return task
+    if not (task.artifacts or task.history or task.timeline):
+        return task
+    summary = Task()
+    for field, value in task.ListFields():
+        if field.name in _SUMMARY_DROPPED_FIELDS:
+            continue
+        if _field_is_repeated(field):
+            getattr(summary, field.name).extend(value)
+        elif field.message_type is not None:
+            getattr(summary, field.name).CopyFrom(value)
+        else:
+            setattr(summary, field.name, value)
+    return summary
+
+
+def apply_get_task_view(task: Task, params: GetTaskRequest) -> Task:
+    """Applies `GetTask` view and `history_length` to `task`."""
+    if _known_view(params.view) == TaskView.TASK_VIEW_SUMMARY:
+        return apply_task_view(task, params.view)
+    return apply_history_length(task, params)
+
+
+def apply_send_configuration(
+    task: Task, config: SendMessageConfiguration | None
+) -> Task:
+    """Applies `task_view` and `history_length` to `task`."""
+    if config is None:
+        return task
+    if _known_view(config.task_view) == TaskView.TASK_VIEW_SUMMARY:
+        return apply_task_view(task, config.task_view)
+    return apply_history_length(task, config)
+
+
+def list_tasks_include_artifacts(params: ListTasksRequest) -> bool:
+    """Returns whether `ListTasks` includes artifacts."""
+    view = _known_view(params.view)
+    if view == TaskView.TASK_VIEW_UNSPECIFIED:
+        return params.include_artifacts
+    return view == TaskView.TASK_VIEW_FULL
+
+
+def apply_list_tasks_view(task: Task, params: ListTasksRequest) -> None:
+    """Applies `ListTasks` view and `history_length` to `task` in place."""
+    view = _known_view(params.view)
+    if view == TaskView.TASK_VIEW_SUMMARY:
+        task.ClearField('artifacts')
+        task.ClearField('history')
+        task.ClearField('timeline')
+        return
+    if view == TaskView.TASK_VIEW_UNSPECIFIED:
+        if not params.include_artifacts:
+            task.ClearField('artifacts')
+        task.ClearField('timeline')
+    _trim_history_in_place(task, params)
 
 
 def validate_page_size(page_size: int) -> None:

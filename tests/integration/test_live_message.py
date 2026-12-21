@@ -78,6 +78,7 @@ from a2a.types import (
     TaskStatusUpdateEvent,
     a2a_pb2_grpc,
 )
+from a2a.types.a2a_pb2 import TaskView
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import AsyncClient, httpx_lib
 from a2a.utils.constants import VERSION_HEADER
@@ -3139,5 +3140,81 @@ async def test_live_session_with_artifact_updates_across_bindings(
         await existing_session.send(_send('finish'))
         existing_events = await existing_reader.end()
     assert existing_events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+
+
+@pytest.mark.asyncio
+async def test_joined_send_and_live_opening_apply_task_view_across_bindings(
+    any_live: BoundServer,
+) -> None:
+    """Joined SendMessage/SendStreamingMessage and SendLiveMessage openings apply `TASK_VIEW_SUMMARY` across all 3 bindings."""
+
+    def _art(artifact_id: str, text: str) -> TaskArtifactUpdateEvent:
+        return TaskArtifactUpdateEvent(
+            artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text)])
+        )
+
+    def _assert_summary(task: Task, task_id: str) -> None:
+        assert task.id == task_id
+        assert not task.history
+        assert not task.artifacts
+        assert not task.timeline
+
+    streamer = any_live.client()
+    unary_client = any_live.client(streaming=False)
+
+    # 1. Joined unary & streaming SendMessage with TASK_VIEW_SUMMARY.
+    open_req = _send('read finish')
+    open_req.artifact_updates.append(_art('seed-1', 'v0'))
+    opening = Reader(streamer.send_message(open_req))
+    try:
+        first = await opening.until(lambda e: e.HasField('task'))
+        task_id = first.task.id
+        await opening.until(_state(TaskState.TASK_STATE_WORKING))
+
+        imm_req = _send('imm', task_id)
+        imm_req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+        imm_res = await _send_immediate(unary_client, imm_req)
+        assert imm_res.HasField('task')
+        _assert_summary(imm_res.task, task_id)
+
+        stream_req = _send('mid', task_id)
+        stream_req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+        joined = Reader(streamer.send_message(stream_req))
+        try:
+            j_first = await joined.until(lambda e: e.HasField('task'))
+            _assert_summary(j_first.task, task_id)
+
+            await asyncio.wait_for(
+                _collect(unary_client.send_message(_send('done', task_id))),
+                TIMEOUT,
+            )
+            j_events = await joined.end()
+            await opening.end()
+        finally:
+            await joined.close()
+        assert j_events[-1].status_update.status.state == (
+            TaskState.TASK_STATE_COMPLETED
+        )
+    finally:
+        await opening.close()
+
+    # 2. Live opening (`SendLiveMessage`) with TASK_VIEW_SUMMARY.
+    wait_req = _send('start')
+    wait_req.artifact_updates.append(_art('seed-2', 'v0'))
+    wait_res = await asyncio.wait_for(
+        _collect(unary_client.send_message(wait_req)), TIMEOUT
+    )
+    waiting_id = wait_res[0].task.id
+
+    live_open_req = _send('finish', waiting_id)
+    live_open_req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+    async with await streamer.send_live_message(live_open_req) as session:
+        reader = Reader(session)
+        snap = await reader.until(lambda e: e.HasField('task'))
+        _assert_summary(snap.task, waiting_id)
+        live_events = await reader.end()
+    assert live_events[-1].status_update.status.state == (
         TaskState.TASK_STATE_COMPLETED
     )

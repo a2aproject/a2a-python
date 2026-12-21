@@ -49,6 +49,7 @@ from a2a.types.a2a_pb2 import (
     TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils.errors import (
     TaskGenerationMismatchError,
@@ -1428,4 +1429,120 @@ async def test_forwarded_joined_send_artifacts_only_and_partial_save(
             if tail_task is not None and not tail_task.done():
                 tail_task.cancel()
                 await asyncio.gather(tail_task, return_exceptions=True)
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_joined_send_applies_task_view_summary(
+    tmp_path: Path,
+) -> None:
+    """Forwarded joined sends (unary, stream, duplicate, partial save) apply `TASK_VIEW_SUMMARY`."""
+    fail_art_id: set[str] = set()
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(
+        tmp_path,
+        agent_a,
+        agent_b,
+        work_queue='database',
+        user_artifacts=True,
+        fail_artifacts_a=fail_art_id,
+    ) as (replica_a, replica_b):
+        ctx = ServerCallContext(protocol_version='1.1')
+        owner, task_id = await _working_on_a(replica_a, agent_a, ctx)
+        try:
+            await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
+            seed_art = SendMessageRequest(
+                artifact_updates=[
+                    _artifact_update('seed-art', 'seed', task_id=task_id)
+                ],
+                configuration=SendMessageConfiguration(return_immediately=True),
+            )
+            await asyncio.wait_for(
+                replica_b.on_message_send(seed_art, ctx), TIMEOUT
+            )
+
+            def _summary(
+                text_: str, *, return_immediately: bool = False
+            ) -> SendMessageRequest:
+                req = _send(text_, task_id)
+                req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+                if return_immediately:
+                    req.configuration.return_immediately = True
+                return req
+
+            def _assert_summary(t: object) -> None:
+                assert isinstance(t, Task)
+                assert t.id == task_id
+                assert not t.history
+                assert not t.artifacts
+                assert not t.timeline
+
+            # 1. Forwarded unary returnImmediately.
+            _assert_summary(
+                await asyncio.wait_for(
+                    replica_b.on_message_send(
+                        _summary('imm', return_immediately=True), ctx
+                    ),
+                    TIMEOUT,
+                )
+            )
+
+            # 2. Forwarded duplicate unary & streaming.
+            dup_u = _summary('read')
+            _assert_summary(
+                await asyncio.wait_for(
+                    replica_b.on_message_send(dup_u, ctx), TIMEOUT
+                )
+            )
+            dup_s = replica_b.on_message_send_stream(dup_u, ctx)
+            async with contextlib.aclosing(dup_s):
+                _assert_summary(await asyncio.wait_for(anext(dup_s), TIMEOUT))
+
+            # 3. Forwarded partial save unary & streaming.
+            fail_art_id.add('lost-art')
+            for idx, is_stream in enumerate((False, True)):
+                p_req = _summary(f'partial-{idx}')
+                p_req.artifact_updates.append(
+                    _artifact_update('lost-art', 'lost', task_id=task_id)
+                )
+                if not is_stream:
+                    _assert_summary(
+                        await asyncio.wait_for(
+                            replica_b.on_message_send(p_req, ctx), TIMEOUT
+                        )
+                    )
+                else:
+                    p_events = await asyncio.wait_for(
+                        _collect_rest(
+                            replica_b.on_message_send_stream(p_req, ctx)
+                        ),
+                        TIMEOUT,
+                    )
+                    assert len(p_events) == 1
+                    _assert_summary(p_events[0])
+            fail_art_id.clear()
+
+            # 4 & 5. Forwarded streaming joined send + blocking unary completion.
+            s_stream = replica_b.on_message_send_stream(
+                _summary('stream-mid'), ctx
+            )
+            _assert_summary(await asyncio.wait_for(anext(s_stream), TIMEOUT))
+            _assert_summary(
+                await asyncio.wait_for(
+                    replica_b.on_message_send(_summary('done'), ctx), TIMEOUT
+                )
+            )
+            tail = await asyncio.wait_for(_collect_rest(s_stream), TIMEOUT)
+            assert isinstance(tail[-1], TaskStatusUpdateEvent)
+            assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+            stored = await replica_a._versioned_store.get(task_id, ctx)
+            assert stored is not None
+            assert stored.task.history
+            assert [a.artifact_id for a in stored.task.artifacts] == [
+                'seed-art'
+            ]
+            assert stored.task.timeline
+        finally:
             await owner.close()

@@ -12,6 +12,7 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
+    TaskView,
 )
 from a2a.utils._request_features import (
     ARTIFACT_UPDATES,
@@ -21,6 +22,8 @@ from a2a.utils._request_features import (
     PUSH_PROTOCOL_VERSION,
     SEND_LIVE_MESSAGE,
     SEND_PUSH_PROTOCOL_VERSION,
+    SEND_TASK_VIEW,
+    TASK_VIEW,
 )
 from a2a.utils.feature_guard import FeatureRule
 
@@ -55,6 +58,22 @@ def _with_last_seen_generation() -> SubscribeToTaskRequest:
     return SubscribeToTaskRequest(id='t', last_seen_generation=3)
 
 
+def _with_send_task_view() -> SendMessageRequest:
+    return SendMessageRequest(
+        configuration=SendMessageConfiguration(
+            task_view=TaskView.TASK_VIEW_SUMMARY
+        )
+    )
+
+
+def _with_get_task_view() -> GetTaskRequest:
+    return GetTaskRequest(id='t', view=TaskView.TASK_VIEW_FULL)
+
+
+def _with_list_tasks_view() -> ListTasksRequest:
+    return ListTasksRequest(view=TaskView.TASK_VIEW_SUMMARY)
+
+
 def _with_push_protocol_version() -> TaskPushNotificationConfig:
     return TaskPushNotificationConfig(
         url='https://example.com/hook', protocol_version='1.1'
@@ -86,6 +105,9 @@ def _with_push_protocol_version() -> TaskPushNotificationConfig:
             _with_push_protocol_version,
             lambda: TaskPushNotificationConfig(url='https://example.com/hook'),
         ),
+        (SEND_TASK_VIEW, _with_send_task_view, SendMessageRequest),
+        (TASK_VIEW, _with_get_task_view, lambda: GetTaskRequest(id='t')),
+        (TASK_VIEW, _with_list_tasks_view, ListTasksRequest),
     ],
     ids=[
         'if_generation_match',
@@ -94,6 +116,9 @@ def _with_push_protocol_version() -> TaskPushNotificationConfig:
         'current_generation',
         'last_seen_generation',
         'push_protocol_version',
+        'send_task_view',
+        'get_task_view',
+        'list_tasks_view',
     ],
 )
 @pytest.mark.parametrize(
@@ -147,6 +172,7 @@ def test_last_seen_generation_zero_counts_as_set() -> None:
         CURRENT_GENERATION,
         LAST_SEEN_GENERATION,
         PUSH_PROTOCOL_VERSION,
+        SEND_TASK_VIEW,
     ],
 )
 def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
@@ -165,6 +191,10 @@ def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
         ('send_live_message', _with_if_generation_match),
         ('send_live_message', _with_last_seen_generation),
         ('get_task', _with_current_generation),
+        ('send_message', _with_send_task_view),
+        ('send_message_streaming', _with_send_task_view),
+        ('get_task', _with_get_task_view),
+        ('list_tasks', _with_list_tasks_view),
         ('subscribe', _with_last_seen_generation),
         ('create_task_push_notification_config', _with_push_protocol_version),
     ],
@@ -198,7 +228,7 @@ def test_send_live_message_rule_requires_1_1(
 
 def test_feature_guard_unknown_method_is_noop() -> None:
     """Verify methods without rules are not checked."""
-    ClientFeatureGuard('1.0').check('list_tasks', _with_if_generation_match())
+    ClientFeatureGuard('1.0').check('cancel_task', _with_if_generation_match())
 
 
 def test_feature_guard_custom_rules_replace_defaults() -> None:

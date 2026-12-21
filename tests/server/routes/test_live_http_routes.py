@@ -48,10 +48,12 @@ from a2a.types.a2a_pb2 import (
     StreamError,
     StreamRequest,
     StreamResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
+    TaskView,
 )
 from a2a.utils import constants
 from a2a.utils._httpx_compat import httpx_lib
@@ -709,7 +711,7 @@ async def test_open_live_stream_runs_plugin_hooks_after_tenant_binding() -> (
 async def test_open_live_stream_shapes_opening_task_and_validates_request(
     live: Server,
 ) -> None:
-    ctx = ServerCallContext()
+    ctx = ServerCallContext(protocol_version='1.1')
     task = await live.handler.on_message_send(_send('first'), ctx)
     assert isinstance(task, Task)
 
@@ -723,17 +725,62 @@ async def test_open_live_stream_shapes_opening_task_and_validates_request(
 
     request = _send('finish', task.id)
     request.configuration.history_length = 1
-    events = [
-        event
-        async for event in live.handler.on_open_live_stream(
-            StreamRequest(request=request), ctx
-        )
-    ]
-
+    events = await _collect(
+        live.handler.on_open_live_stream(StreamRequest(request=request), ctx)
+    )
     assert isinstance(events[0], Task)
     assert events[0].id == task.id
     assert [m.parts[0].text for m in events[0].history] == ['finish']
     assert not [e for e in events if isinstance(e, StreamError)]
+
+    # `subscribe` opening stays unshaped; `request` with TASK_VIEW_SUMMARY drops history/artifacts/timeline.
+    async for srv in _serve(user_artifacts=True):
+        seed_req = _send('start')
+        seed_req.artifact_updates.append(
+            TaskArtifactUpdateEvent(
+                artifact=Artifact(
+                    artifact_id='seed-art', parts=[Part(text='seed')]
+                )
+            )
+        )
+        seeded = await srv.handler.on_message_send(seed_req, ctx)
+        assert isinstance(seeded, Task)
+
+        srv.handler.streaming.clear()
+        sub_call = asyncio.create_task(
+            _collect(
+                srv.handler.on_open_live_stream(
+                    StreamRequest(
+                        subscribe=SubscribeToTaskRequest(id=seeded.id)
+                    ),
+                    ctx,
+                )
+            )
+        )
+        await asyncio.wait_for(srv.handler.streaming.wait(), timeout=TIMEOUT)
+
+        summary_req = _send('finish', seeded.id)
+        summary_req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+        req_events = await asyncio.wait_for(
+            _collect(
+                srv.handler.on_open_live_stream(
+                    StreamRequest(request=summary_req), ctx
+                )
+            ),
+            TIMEOUT,
+        )
+        assert isinstance(req_events[0], Task)
+        assert req_events[0].id == seeded.id
+        assert not req_events[0].history
+        assert not req_events[0].artifacts
+        assert not req_events[0].timeline
+        assert isinstance(req_events[-1], TaskStatusUpdateEvent)
+        assert req_events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+        sub_events = await asyncio.wait_for(sub_call, timeout=TIMEOUT)
+        assert isinstance(sub_events[0], Task)
+        assert sub_events[0].history
+        assert [a.artifact_id for a in sub_events[0].artifacts] == ['seed-art']
 
 
 @pytest.mark.asyncio

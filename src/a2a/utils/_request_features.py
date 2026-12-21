@@ -11,9 +11,11 @@ from collections.abc import Mapping, Sequence
 
 from a2a.types.a2a_pb2 import (
     GetTaskRequest,
+    ListTasksRequest,
     SendMessageRequest,
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
+    TaskView,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_1_1
 from a2a.utils.feature_guard import FeatureRule
@@ -74,11 +76,28 @@ SEND_LIVE_MESSAGE = FeatureRule(
     is_used=lambda _request: True,
     min_version=PROTOCOL_VERSION_1_1,
 )
+SEND_TASK_VIEW = FeatureRule(
+    name='configuration.taskView',
+    is_used=lambda request: (
+        isinstance(request, SendMessageRequest)
+        and request.configuration.task_view != TaskView.TASK_VIEW_UNSPECIFIED
+    ),
+    min_version=PROTOCOL_VERSION_1_1,
+)
+TASK_VIEW = FeatureRule(
+    name='view',
+    is_used=lambda request: (
+        isinstance(request, GetTaskRequest | ListTasksRequest)
+        and request.view != TaskView.TASK_VIEW_UNSPECIFIED
+    ),
+    min_version=PROTOCOL_VERSION_1_1,
+)
 
 _SEND_MESSAGE_RULES = (
     IF_GENERATION_MATCH,
     ARTIFACT_UPDATES,
     SEND_PUSH_PROTOCOL_VERSION,
+    SEND_TASK_VIEW,
 )
 
 REQUEST_RULES: Mapping[str, Sequence[FeatureRule]] = {
@@ -89,7 +108,8 @@ REQUEST_RULES: Mapping[str, Sequence[FeatureRule]] = {
         *_SEND_MESSAGE_RULES,
         LAST_SEEN_GENERATION,
     ),
-    'get_task': (CURRENT_GENERATION,),
+    'get_task': (CURRENT_GENERATION, TASK_VIEW),
+    'list_tasks': (TASK_VIEW,),
     'subscribe': (LAST_SEEN_GENERATION,),
     'create_task_push_notification_config': (PUSH_PROTOCOL_VERSION,),
 }

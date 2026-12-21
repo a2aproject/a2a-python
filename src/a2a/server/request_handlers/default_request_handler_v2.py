@@ -120,7 +120,9 @@ from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
-    apply_history_length,
+    apply_get_task_view,
+    apply_list_tasks_view,
+    apply_send_configuration,
     get_task_context_id,
     is_final_event,
     validate_history_length,
@@ -424,14 +426,14 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         if not params.HasField('current_generation'):
             task = await self._task_streams.get(params.id, context)
-            return apply_history_length(task, params)
+            return apply_get_task_view(task, params)
 
         # Long-polling: return once the task moves past current_generation,
         # or with the current state when the wait times out.
         task = await self._wait_for_generation(
             params.id, params.current_generation, context
         )
-        return apply_history_length(task, params)
+        return apply_get_task_view(task, params)
 
     async def _wait_for_generation(
         self, task_id: str, generation: int, context: ServerCallContext
@@ -535,12 +537,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         page = await self._versioned_store.list(params, context)
         for task in page.tasks:
-            if not params.include_artifacts:
-                task.ClearField('artifacts')
-
-            updated_task = apply_history_length(task, params)
-            if updated_task is not task:
-                task.CopyFrom(updated_task)
+            apply_list_tasks_view(task, params)
 
         return page
 
@@ -767,7 +764,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         reloaded after the partial save.
         """
         params = cast('SendMessageRequest', item.request)
-        trimmed = apply_history_length(saved, params.configuration)
+        trimmed = apply_send_configuration(saved, params.configuration)
         if item.streaming and not item.forwarded:
 
             async def _partial_stream() -> AsyncGenerator[TaskEvent, None]:
@@ -777,7 +774,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         done_outcome: asyncio.Future[Outcome] = loop.create_future()
         if item.streaming:
             # The receiving replica cleans the forwarded events for its store
-            # (`_forwarded_events`) and applies `history_length` itself.
+            # (`_forwarded_events`) and applies the send configuration itself.
             done_outcome.set_result(Outcome(result=saved))
             cancelled_start: asyncio.Future[TaskVersion] = loop.create_future()
             cancelled_start.cancel()
@@ -897,7 +894,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                 async for event in subscription:
                     if isinstance(event, Task):
                         self._validate_task_id_match(item.task_id, event.id)
-                        yield apply_history_length(event, params.configuration)
+                        yield apply_send_configuration(
+                            event, params.configuration
+                        )
                     else:
                         yield event
         except InputRejectedError as e:
@@ -955,7 +954,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task stream ended before producing a task'
             )
         return Outcome(
-            result=apply_history_length(result, params.configuration)
+            result=apply_send_configuration(result, params.configuration)
         )
 
     async def _joined_stream_opening(
@@ -1632,7 +1631,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         except QueuedBehindTurnError:
             queued.set_result(None)
             return Outcome(
-                result=apply_history_length(
+                result=apply_send_configuration(
                     cast('Task', saved), params.configuration
                 )
             )
@@ -1663,7 +1662,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             result = task
 
         if isinstance(result, Task):
-            result = apply_history_length(result, params.configuration)
+            result = apply_send_configuration(result, params.configuration)
 
         logger.debug('Returning result for task %s: %s', task_id, result)
         return Outcome(result=result)
@@ -1787,7 +1786,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_id, snapshot_version, admission, context
         ):
             if isinstance(event, Task):
-                yield apply_history_length(event, params.configuration)
+                yield apply_send_configuration(event, params.configuration)
             else:
                 yield event
 
@@ -1817,7 +1816,9 @@ class DefaultRequestHandlerV2(RequestHandler):
                     #   - an event after a terminal state
                     if isinstance(event, Task):
                         self._validate_task_id_match(task_id, event.id)
-                        yield apply_history_length(event, params.configuration)
+                        yield apply_send_configuration(
+                            event, params.configuration
+                        )
                     else:
                         yield event
         except ClaimLostError as e:
@@ -1919,7 +1920,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         With `live`, the stream follows the task across its later turns too.
 
         The events are not shaped for a request: the caller applies its
-        `historyLength` to the `Task` snapshots it wants shaped.
+        send configuration to the `Task` snapshots it wants shaped.
         """
         subscription = self._task_streams.subscribe_raw(
             task_id, snapshot_version, context
