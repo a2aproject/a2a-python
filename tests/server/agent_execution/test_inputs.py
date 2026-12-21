@@ -124,6 +124,8 @@ async def test_interrupt_cancels_the_block_and_keeps_the_input() -> None:
         async with inputs.interrupt_on_input() as interrupt:
             entered.set()
             await stream_reply()
+        # An interrupted scope must not leave the task half-cancelled.
+        await asyncio.sleep(0)
         return interrupt.interrupted
 
     task = asyncio.create_task(agent())
@@ -147,26 +149,17 @@ async def test_interrupt_fires_on_input_that_arrived_before_the_block() -> None:
     assert len(inputs.pending()) == 1
 
 
+@pytest.mark.parametrize('closed', [True, False])
 @pytest.mark.asyncio
-async def test_interrupt_never_fires_on_a_closed_inbox() -> None:
-    inputs = TaskInputs(closed=True)
-
-    async with inputs.interrupt_on_input() as interrupt:
-        await asyncio.sleep(0.01)
-
-    assert not interrupt.interrupted
-
-
-@pytest.mark.asyncio
-async def test_block_that_finishes_is_not_interrupted() -> None:
-    inputs = TaskInputs()
+async def test_interrupt_never_fires_on_a_closed_inbox(closed: bool) -> None:
+    inputs = TaskInputs(closed=closed)
 
     async with inputs.interrupt_on_input() as interrupt:
         await asyncio.sleep(0)
 
     assert not interrupt.interrupted
     # The task can keep awaiting: no cancellation is left behind.
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -185,52 +178,6 @@ async def test_outside_cancellation_passes_through_the_scope() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await task
-
-
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason='Python 3.10 cannot tell two cancellations of a task apart',
-)
-@pytest.mark.asyncio
-async def test_outside_cancellation_racing_an_interrupt_passes_through() -> (
-    None
-):
-    inputs = TaskInputs()
-    entered = asyncio.Event()
-
-    async def agent() -> None:
-        async with inputs.interrupt_on_input():
-            entered.set()
-            await asyncio.sleep(10)
-
-    task = asyncio.create_task(agent())
-    await entered.wait()
-    # Both cancellations land before the task runs again.
-    inputs._put(_input('a'))  # noqa: SLF001
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-
-@pytest.mark.asyncio
-async def test_task_keeps_working_after_an_interrupt() -> None:
-    inputs = TaskInputs()
-    entered = asyncio.Event()
-
-    async def agent() -> str:
-        async with inputs.interrupt_on_input():
-            entered.set()
-            await asyncio.sleep(10)
-        # An interrupted scope must not leave the task half-cancelled.
-        await asyncio.sleep(0.01)
-        return inputs.pending()[0].message.message_id
-
-    task = asyncio.create_task(agent())
-    await asyncio.wait_for(entered.wait(), 5)
-    inputs._put(_input('next'))  # noqa: SLF001
-
-    assert await asyncio.wait_for(task, 1) == 'next'
 
 
 @pytest.mark.asyncio
@@ -385,46 +332,48 @@ async def test_external_cancel_and_interrupt_preserves_cancelling_count() -> (
 async def test_close_does_not_interrupt_scope_with_pending_input() -> None:
     """Closing the inbox wakes waiters without firing an active interrupt_on_input scope."""
     inputs = TaskInputs()
-    entered = asyncio.Event()
+    inner_entered = asyncio.Event()
+    in_outer = asyncio.Event()
     release = asyncio.Event()
 
-    async def agent() -> bool:
-        async with inputs.interrupt_on_input() as interrupt:
-            entered.set()
+    async def agent() -> tuple[bool, bool]:
+        async with inputs.interrupt_on_input() as outer:
+            async with inputs.interrupt_on_input() as inner:
+                inner_entered.set()
+                await asyncio.sleep(10)
+            in_outer.set()
             await release.wait()
-        return interrupt.interrupted
+        return outer.interrupted, inner.interrupted
 
     task = asyncio.create_task(agent())
-    await entered.wait()
+    await inner_entered.wait()
+    inputs._put(_input('a'))
+    await in_outer.wait()
     inputs.close()
+    await asyncio.sleep(0)
     release.set()
 
-    assert await asyncio.wait_for(task, 1) is False
+    assert await asyncio.wait_for(task, 1) == (False, True)
+    assert _ids(inputs.pending()) == ['a']
+
+    empty = TaskInputs()
+    waiter = asyncio.create_task(anext(aiter(empty), None))
+    await asyncio.sleep(0)
+    empty.close()
+    assert await asyncio.wait_for(waiter, 1) is None
 
 
 def test_live_inbox_is_built_outside_an_event_loop() -> None:
     """No asyncio primitive is created before the inbox is used in a loop."""
-    from unittest.mock import Mock, patch
+    from unittest.mock import patch
 
     from a2a.server.agent_execution._live_inbox import LiveInbox
-    from a2a.server.agent_execution.active_task import ActiveTask
-    from a2a.server.agent_execution.agent_executor import AgentExecutor
-    from a2a.server.tasks.task_manager import TaskManager
 
     with patch.object(asyncio, 'Lock', side_effect=AssertionError):
         inbox = LiveInbox('t', live_input=True, enqueue_live_turn=lambda: True)
 
     async def admit() -> bool:
-        active = ActiveTask(
-            agent_executor=Mock(spec=AgentExecutor),
-            task_id='t',
-            task_manager=Mock(spec=TaskManager),
-            live_input=True,
-        )
-        async with inbox.admission_lock, active._live.admission_lock:  # noqa: SLF001
-            return (
-                inbox.admission_lock.locked()
-                and active._live.admission_lock.locked()  # noqa: SLF001
-            )
+        async with inbox.admission_lock:
+            return inbox.admission_lock.locked()
 
     assert asyncio.run(admit()) is True

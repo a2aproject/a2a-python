@@ -623,6 +623,204 @@ async def test_task_of_a_crashed_replica_is_failed_after_takeover(
     assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
 
 
+def _send_immediate(text: str, task: Task | None = None) -> SendMessageRequest:
+    request = _send(text, task)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+    return request
+
+
+def _gate_method(
+    monkeypatch: pytest.MonkeyPatch,
+    obj: Any,
+    attr: str,
+    *,
+    after: bool = False,
+    when: Callable[[], bool] | None = None,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    entered, release = asyncio.Event(), asyncio.Event()
+    orig = getattr(obj, attr)
+
+    async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        if after:
+            res = await orig(*args, **kwargs)
+            entered.set()
+            await release.wait()
+            return res
+        if when is None or when():
+            entered.set()
+            await release.wait()
+        return await orig(*args, **kwargs)
+
+    monkeypatch.setattr(obj, attr, _wrapped)
+    return entered, release
+
+
+async def _start_running_turn(
+    a: Replica,
+    state: dict,
+    *,
+    queue_m3: bool = False,
+) -> tuple[Task, asyncio.Task[Any], Any, TaskClaim]:
+    """Starts m2 on `a` gated in WORKING; optionally queues return_immediately m3."""
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    active = await a.handler._active_task_registry.get(r1.id)
+    assert active is not None
+    claim = a.queue._claims[r1.id]
+    if queue_m3:
+        await asyncio.wait_for(
+            a.handler.on_message_send(_send_immediate('m3', r1), _ctx()), 5
+        )
+    return r1, running, active, claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_crash_before_a_queued_turn_starts_fails_the_task(
+    cluster,  # noqa: ANN001
+) -> None:
+    """A follow-up answered before its turn ran is not stranded when the
+    owner dies after the turn ahead of it ended."""
+    a, b, state = cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    claim = a.queue._claims[r1.id]  # noqa: SLF001
+    turn_started = claim.turn_started
+    next_turn_starting = asyncio.Event()
+
+    async def hold_next_turn() -> None:
+        next_turn_starting.set()
+        await asyncio.Event().wait()
+        await turn_started()
+
+    request = _send('m3', r1)
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True)
+    )
+    result = await asyncio.wait_for(
+        a.handler.on_message_send(request, _ctx()), 5
+    )
+    assert result.history[-1].message_id == 'm3'
+    claim.turn_started = hold_next_turn
+    state['gate'].set()
+    await running
+    await asyncio.wait_for(next_turn_starting.wait(), 5)
+
+    await _crash(a, b)
+
+    await _wait_for(
+        lambda: _is_state(b, r1.id, TaskState.TASK_STATE_FAILED), 10
+    )
+    stored = await b.store.get(r1.id, _ctx())
+    assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_crash_when_return_immediately_queues_during_turn_ended_does_not_strand(
+    sqlite_cluster: tuple[Replica, Replica, dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A returnImmediately follow-up entering _attach while turn_ended() is in
+    flight waits for turn_running to be restored before its turn starts."""
+    a, _, state = sqlite_cluster
+    r1, running, active, claim = await _start_running_turn(a, state)
+    m3_saved, m3_enter = _gate_method(monkeypatch, active, 'attach')
+    m3_task = asyncio.create_task(
+        a.handler.on_message_send(_send_immediate('m3', r1), _ctx())
+    )
+    await asyncio.wait_for(m3_saved.wait(), 5)
+    in_turn_ended, finish_turn_ended = _gate_method(
+        monkeypatch, claim, 'turn_ended'
+    )
+    next_turn, release_next = _gate_method(
+        monkeypatch,
+        claim,
+        'turn_started',
+        when=lambda: not active._write_lock.locked(),
+    )
+    try:
+        state['gate'].set()
+        await asyncio.wait_for(in_turn_ended.wait(), 5)
+        m3_enter.set()
+        await _wait_for(lambda: _queued_turns(a, r1.id, 2), 5)
+        assert not m3_task.done()
+
+        finish_turn_ended.set()
+        await asyncio.wait_for(running, 5)
+        await asyncio.wait_for(next_turn.wait(), 5)
+        row = await _claim_row(a.queue, r1.id)
+        assert row is not None and row.turn_running
+    finally:
+        for ev in (state['gate'], m3_enter, finish_turn_ended, release_next):
+            ev.set()
+        m3_task.cancel()
+        await asyncio.gather(m3_task, running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_finish_stale_after_turn_handoff_releases_claim(
+    sqlite_cluster: tuple[Replica, Replica, dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When hand_off kept turn_running=True and a follow-up hits _finish_stale,
+    the consumer still ends the turn so the claim is released."""
+    a, b, state = sqlite_cluster
+    r1, running, active, claim = await _start_running_turn(
+        a, state, queue_m3=True
+    )
+    handed_off, resume_producer = _gate_method(
+        monkeypatch, active._request_lock, 'acquire', after=True
+    )
+    m4_ready, m4_run = _gate_method(
+        monkeypatch, active, 'append_client_message'
+    )
+    try:
+        state['gate'].set()
+        await asyncio.wait_for(running, 5)
+        await asyncio.wait_for(handed_off.wait(), 5)
+        assert claim.turn_running is True
+
+        m4_task = asyncio.create_task(
+            a.handler.on_message_send(_send('m4', r1), _ctx())
+        )
+        await asyncio.wait_for(m4_ready.wait(), 5)
+        stored = await b.store.get(r1.id, _ctx())
+        assert stored is not None
+        terminal = Task()
+        terminal.CopyFrom(stored.task)
+        terminal.status.state = TaskState.TASK_STATE_CANCELED
+        await b.store.save(
+            terminal, prev_version=stored.version, context=_ctx()
+        )
+
+        m4_run.set()
+        with pytest.raises(UnsupportedOperationError, match='terminal state'):
+            await asyncio.wait_for(m4_task, 5)
+        assert active.is_finished
+    finally:
+        for ev in (state['gate'], m4_run, resume_producer):
+            ev.set()
+
+    assert active._consumer_task is not None
+    await asyncio.wait_for(asyncio.shield(active._consumer_task), 5)
+    assert claim.turn_running is False
+    assert await _claim_row(a.queue, r1.id) is None
+
+
 async def _is_state(
     replica: Replica,
     task_id: str,

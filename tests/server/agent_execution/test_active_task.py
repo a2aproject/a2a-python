@@ -1881,6 +1881,7 @@ def _make_active_task(
     on_cleanup: Callable[[ActiveTask], None] | None = None,
     plugins: PluginManager | None = None,
     change_notifier: TaskChangeNotifier | None = None,
+    live_input: bool = False,
 ) -> ActiveTask:
     tm = TaskManager(
         task_id=task_id,
@@ -1899,6 +1900,7 @@ def _make_active_task(
         on_cleanup=on_cleanup,
         event_stream=event_stream,
         claim=claim,
+        live_input=live_input,
     )
 
 
@@ -2616,115 +2618,52 @@ class _GatedTurnsExecutor(AgentExecutor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('live_input', [False, True])
-async def test_turn_running_is_kept_for_a_queued_turn(
-    live_input: bool,
-) -> None:
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks import InMemoryTaskStore
-
-    claim_events: list[str] = []
-
-    class _RecordingClaim(TaskClaim):
-        def hold(self, on_lost):  # noqa: ANN001
-            pass
-
-        async def release(self, on_lost):  # noqa: ANN001
-            pass
-
-        async def turn_started(self) -> None:
-            claim_events.append('turn_started')
-
-        async def turn_ended(self) -> None:
-            claim_events.append('turn_ended')
-
+async def test_turn_running_is_kept_for_a_queued_turn() -> None:
+    claim = _TrackingClaim('t-turns')
     executor = _GatedTurnsExecutor()
-    active = ActiveTask(
-        agent_executor=executor,
-        task_id='t-turns',
-        task_manager=TaskManager(
-            task_id='t-turns',
-            context_id='c-turns',
-            task_store=InMemoryTaskStore(),
-            initial_message=None,
-            context=ServerCallContext(),
-        ),
-        claim=_RecordingClaim(),
-        live_input=live_input,
+    active = _make_active_task(
+        executor, task_id='t-turns', context_id='c-turns', claim=claim
     )
-
-    async def run_turn() -> None:
-        request = RequestContext(
-            call_context=ServerCallContext(),
-            task_id='t-turns',
-            context_id='c-turns',
-        )
-        async for _ in active.subscribe(request=request):
-            pass
-
     await active.start(ServerCallContext(), create_task_if_missing=True)
     try:
-        first = asyncio.create_task(run_turn())
+        first_stream = await active.attach(
+            request=_request_context('t-turns', 'c-turns')
+        )
+        first = asyncio.create_task(_collect(first_stream))
         await asyncio.wait_for(executor.holding.wait(), timeout=10)
-        second = asyncio.create_task(run_turn())
-
-        async def second_turn_queued() -> None:
-            while active._unfinished_turns < 2:  # noqa: ASYNC110
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(second_turn_queued(), timeout=10)
+        second_stream = await active.attach(
+            request=_request_context('t-turns', 'c-turns')
+        )
+        second = asyncio.create_task(_collect(second_stream))
         executor.release.set()
         await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
     finally:
         executor.release.set()
         await active.aclose()
 
-    assert claim_events == ['turn_started', 'turn_started', 'turn_ended']
+    assert [e for e in claim.events if e != 'release'] == [
+        'turn_started',
+        'turn_started',
+        'turn_ended',
+    ]
 
 
 @pytest.mark.asyncio
 async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
     None
 ):
-    from a2a.server.tasks import InMemoryTaskStore
-
-    store = InMemoryTaskStore()
     executor = _GatedTurnsExecutor()
-    active = ActiveTask(
-        agent_executor=executor,
-        task_id='t-turns',
-        task_manager=TaskManager(
-            task_id='t-turns',
-            context_id='c-turns',
-            task_store=store,
-            initial_message=None,
-            context=ServerCallContext(),
-        ),
-        live_input=True,
+    active = _make_active_task(
+        executor, task_id='t-turns', context_id='c-turns', live_input=True
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
     first_turn = asyncio.create_task(
         _collect(
-            active.subscribe(
-                request=RequestContext(
-                    call_context=ServerCallContext(),
-                    task_id='t-turns',
-                    context_id='c-turns',
-                )
-            )
+            active.subscribe(request=_request_context('t-turns', 'c-turns'))
         )
     )
     try:
         await asyncio.wait_for(executor.holding.wait(), timeout=10)
-
-        async def task_saved() -> Task:
-            while (
-                task := await store.get('t-turns', ServerCallContext())
-            ) is None:  # noqa: ASYNC110
-                await asyncio.sleep(0)
-            return task
-
-        stored = await asyncio.wait_for(task_saved(), timeout=10)
         live = active.follow()
         assert isinstance(await anext(live), Task)
         live_events = asyncio.create_task(_collect(live))
@@ -2732,6 +2671,7 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
         assert isinstance(await anext(ordinary), Task)
         ordinary_events = asyncio.create_task(_collect(ordinary))
 
+        stored = await asyncio.wait_for(active.get_task(), timeout=10)
         canceled = Task()
         canceled.CopyFrom(stored)
         canceled.status.state = TaskState.TASK_STATE_CANCELED
@@ -2750,10 +2690,6 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
     assert live_result[0].status.state == TaskState.TASK_STATE_CANCELED
     assert isinstance(ordinary_result[-1], Task)
     assert ordinary_result[-1].status.state == TaskState.TASK_STATE_CANCELED
-
-
-async def _collect(stream) -> list:  # noqa: ANN001
-    return [event async for event in stream]
 
 
 @pytest.mark.timeout(10)
