@@ -1,6 +1,7 @@
 import logging
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from google.protobuf.json_format import MessageToDict
@@ -216,6 +217,33 @@ class RestDispatcher:
             ):
                 response = proto_utils.to_stream_response(event)
                 yield MessageToDict(response)
+
+        return await self._handle_streaming(request, _handler)
+
+    @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
+    async def on_send_live_message(
+        self, request: Request
+    ) -> EventSourceResponse:
+        """Handles the 'SendLiveMessage' REST method (A2A 1.1 section 11.3.1).
+
+        Each call carries one `StreamRequest` and opens an SSE stream of the
+        task's events. A rejected request opens no stream and answers with the
+        ordinary REST error response.
+        """
+
+        async def _handler(
+            context: ServerCallContext,
+        ) -> AsyncIterator[dict[str, Any]]:
+            body = await request.body()
+            params = a2a_pb2.StreamRequest()
+            proto_utils.parse_lenient(body, params)
+            async with aclosing(
+                self.request_handler.on_open_live_stream(params, context)
+            ) as events:
+                async for event in events:
+                    yield MessageToDict(
+                        proto_utils.to_stream_response(event, strict=True)
+                    )
 
         return await self._handle_streaming(request, _handler)
 

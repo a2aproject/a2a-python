@@ -35,6 +35,7 @@ from a2a.utils.errors import (
     JSON_RPC_ERROR_CODE_MAP,
     InternalError,
     TaskNotFoundError,
+    UnavailableError,
 )
 from google.protobuf import json_format
 
@@ -45,6 +46,19 @@ async def async_iterable_from_list(
     """Helper to create an async iterable from a list."""
     for item in items:
         yield item
+
+
+def _error_info_data(
+    reason: str, metadata: dict[str, str] | None = None
+) -> list[dict[str, object]]:
+    return [
+        {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            'reason': reason,
+            'domain': 'a2a-protocol.org',
+            'metadata': metadata if metadata is not None else {},
+        }
+    ]
 
 
 @pytest.fixture
@@ -167,7 +181,12 @@ class TestSendMessage:
         assert payload['method'] == 'SendMessage'
 
     @pytest.mark.parametrize(
-        'error_cls, error_code', JSON_RPC_ERROR_CODE_MAP.items()
+        'error_cls, error_code',
+        [
+            item
+            for item in JSON_RPC_ERROR_CODE_MAP.items()
+            if item[0] is not UnavailableError
+        ],
     )
     @pytest.mark.asyncio
     async def test_send_message_jsonrpc_error(
@@ -187,8 +206,9 @@ class TestSendMessage:
         request = create_send_message_request()
 
         # The transport raises the specific A2AError mapped from code
-        with pytest.raises(error_cls):
+        with pytest.raises(error_cls) as exc_info:
             await transport.send_message(request)
+        assert type(exc_info.value) is error_cls
 
     @pytest.mark.asyncio
     async def test_send_message_timeout(self, transport, mock_httpx_client):
@@ -764,6 +784,44 @@ class TestCreateJsonRpcError:
         assert isinstance(exc, JSONParseError)
         assert exc.message == 'Invalid JSON payload'
 
+    @pytest.mark.parametrize(
+        ('code', 'reason', 'metadata', 'expected_cls', 'expected_data'),
+        [
+            (
+                -32603,
+                'UNAVAILABLE',
+                {'retry': '1'},
+                UnavailableError,
+                {'retry': '1'},
+            ),
+            (-32603, 'INTERNAL_ERROR', {}, InternalError, None),
+            (-32001, 'UNAVAILABLE', {}, TaskNotFoundError, None),
+            (-99999, 'UNAVAILABLE', {}, A2AClientError, None),
+            (-32603, 'CUSTOM_UNKNOWN_REASON', {}, InternalError, None),
+        ],
+    )
+    def test_error_info_reason_disambiguation(
+        self,
+        transport,
+        code: int,
+        reason: str,
+        metadata: dict[str, str],
+        expected_cls: type[Exception],
+        expected_data: dict[str, str] | None,
+    ) -> None:
+        """An ErrorInfo reason disambiguates only when its code matches the received code."""
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': code,
+                'message': 'Agent busy',
+                'data': _error_info_data(reason, metadata),
+            }
+        )
+        assert type(exc) is expected_cls
+        assert exc.data == expected_data
+        if expected_cls is not A2AClientError:
+            assert exc.message == 'Agent busy'
+
 
 class TestUnrecognizedResponseFields:
     """Spec 5.7: unrecognized response fields are ignored (issue #1341)."""
@@ -994,18 +1052,30 @@ class TestJsonRpcErrorWithNonSuccessStatus:
     """
 
     @staticmethod
-    def _error_body(code: int, message: str) -> dict[str, object]:
-        return {
-            'jsonrpc': '2.0',
-            'id': '1',
-            'error': {'code': code, 'message': message},
-        }
+    def _error_body(
+        code: int,
+        message: str,
+        data: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        error: dict[str, object] = {'code': code, 'message': message}
+        if data is not None:
+            error['data'] = data
+        return {'jsonrpc': '2.0', 'id': '1', 'error': error}
 
     @pytest.mark.parametrize(
-        ('status_code', 'code', 'expected_error'),
+        ('status_code', 'code', 'data', 'expected_error'),
         [
-            pytest.param(500, -32603, InternalError, id='500-internal'),
-            pytest.param(404, -32001, TaskNotFoundError, id='404-not-found'),
+            pytest.param(500, -32603, None, InternalError, id='500-internal'),
+            pytest.param(
+                404, -32001, None, TaskNotFoundError, id='404-not-found'
+            ),
+            pytest.param(
+                503,
+                -32603,
+                _error_info_data('UNAVAILABLE'),
+                UnavailableError,
+                id='503-unavailable',
+            ),
         ],
     )
     @pytest.mark.asyncio
@@ -1014,9 +1084,10 @@ class TestJsonRpcErrorWithNonSuccessStatus:
         agent_card: AgentCard,
         status_code: int,
         code: int,
+        data: list[dict[str, object]] | None,
         expected_error: type[Exception],
     ) -> None:
-        body = self._error_body(code, 'server says why')
+        body = self._error_body(code, 'server says why', data)
         mock_transport = httpx_lib.MockTransport(
             lambda request: httpx_lib.Response(status_code, json=body)
         )
@@ -1026,8 +1097,9 @@ class TestJsonRpcErrorWithNonSuccessStatus:
             transport = JsonRpcTransport(
                 http_client, agent_card, 'http://agent.example.com'
             )
-            with pytest.raises(expected_error, match='server says why'):
+            with pytest.raises(expected_error, match='server says why') as exc:
                 await transport.get_task(GetTaskRequest(id='task-1'))
+            assert type(exc.value) is expected_error
 
     @pytest.mark.asyncio
     async def test_streaming_maps_error_body(
@@ -1050,17 +1122,21 @@ class TestJsonRpcErrorWithNonSuccessStatus:
                     pass
 
     @pytest.mark.parametrize(
-        'content',
+        ('status_code', 'content'),
         [
-            pytest.param(b'<html>Bad Gateway</html>', id='html'),
-            pytest.param(b'{"detail": "upstream down"}', id='json-not-rpc'),
+            pytest.param(502, b'<html>Bad Gateway</html>', id='html'),
             pytest.param(
+                502, b'{"detail": "upstream down"}', id='json-not-rpc'
+            ),
+            pytest.param(
+                502,
                 json.dumps(
                     {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED'}}
                 ).encode(),
                 id='gateway-error-not-rpc',
             ),
             pytest.param(
+                502,
                 json.dumps(
                     {
                         'jsonrpc': '2.0',
@@ -1071,18 +1147,24 @@ class TestJsonRpcErrorWithNonSuccessStatus:
                 id='rpc-unknown-code',
             ),
             pytest.param(
+                502,
                 json.dumps({'jsonrpc': '2.0', 'id': '1', 'error': {}}).encode(),
                 id='rpc-empty-error',
             ),
+            pytest.param(503, b'Service Down', id='bare-503'),
         ],
     )
     @pytest.mark.parametrize('streaming', [False, True])
     @pytest.mark.asyncio
     async def test_other_bodies_raise_http_error(
-        self, agent_card: AgentCard, content: bytes, streaming: bool
+        self,
+        agent_card: AgentCard,
+        status_code: int,
+        content: bytes,
+        streaming: bool,
     ) -> None:
         mock_transport = httpx_lib.MockTransport(
-            lambda request: httpx_lib.Response(502, content=content)
+            lambda request: httpx_lib.Response(status_code, content=content)
         )
         async with httpx_lib.AsyncClient(
             transport=mock_transport
@@ -1090,7 +1172,9 @@ class TestJsonRpcErrorWithNonSuccessStatus:
             transport = JsonRpcTransport(
                 http_client, agent_card, 'http://agent.example.com'
             )
-            with pytest.raises(A2AClientError, match='HTTP Error 502'):
+            with pytest.raises(
+                A2AClientError, match=f'HTTP Error {status_code}'
+            ) as exc:
                 if streaming:
                     async for _ in transport.send_message_streaming(
                         create_send_message_request()
@@ -1098,6 +1182,7 @@ class TestJsonRpcErrorWithNonSuccessStatus:
                         pass
                 else:
                     await transport.get_task(GetTaskRequest(id='task-1'))
+            assert type(exc.value) is A2AClientError
 
 
 class TestJsonRpcProtocolVersionHeader:

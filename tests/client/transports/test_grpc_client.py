@@ -31,7 +31,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, VERSION_HEADER
-from a2a.utils.errors import A2A_ERROR_REASONS, UnsupportedOperationError
+from a2a.utils.errors import A2A_ERROR_REASONS
 from google.protobuf import any_pb2
 from google.rpc import error_details_pb2, status_pb2
 
@@ -726,19 +726,29 @@ def test_create_passes_protocol_version(
 
 
 @pytest.mark.asyncio
-async def test_get_task_bare_unimplemented_raises_client_error(
-    grpc_transport: GrpcTransport, mock_grpc_stub: AsyncMock
+@pytest.mark.parametrize(
+    ('status_code', 'details'),
+    [
+        (grpc.StatusCode.UNIMPLEMENTED, 'Method not found'),
+        (grpc.StatusCode.UNAVAILABLE, 'upstream down'),
+    ],
+)
+async def test_get_task_bare_rpc_error_stays_client_error(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    status_code: grpc.StatusCode,
+    details: str,
 ) -> None:
-    """A bare UNIMPLEMENTED on an existing method stays an A2AClientError."""
+    """A bare gRPC error without ErrorInfo stays an A2AClientError."""
     mock_grpc_stub.GetTask.side_effect = grpc.aio.AioRpcError(
-        code=grpc.StatusCode.UNIMPLEMENTED,
+        code=status_code,
         initial_metadata=grpc.aio.Metadata(),
         trailing_metadata=grpc.aio.Metadata(),
-        details='Method not found',
+        details=details,
     )
 
     with pytest.raises(A2AClientError) as excinfo:
         await grpc_transport.get_task(GetTaskRequest(id='task-1'))
 
-    assert not isinstance(excinfo.value, UnsupportedOperationError)
-    assert str(excinfo.value) == 'gRPC Error UNIMPLEMENTED: Method not found'
+    assert type(excinfo.value) is A2AClientError
+    assert str(excinfo.value) == f'gRPC Error {status_code.name}: {details}'

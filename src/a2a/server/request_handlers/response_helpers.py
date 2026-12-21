@@ -42,6 +42,7 @@ from a2a.utils.errors import (
     TaskGenerationMismatchError,
     TaskNotCancelableError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
     VersionNotSupportedError,
 )
@@ -63,6 +64,7 @@ EXCEPTION_MAP: dict[type[A2AError], type[JSONRPCError]] = {
     ExtensionSupportRequiredError: JSONRPCError,
     VersionNotSupportedError: JSONRPCError,
     TaskGenerationMismatchError: JSONRPCError,
+    UnavailableError: JSONRPCError,
 }
 
 

@@ -111,6 +111,7 @@ _ERROR_CODE_MAP: dict[type[A2AError], grpc.StatusCode] = {
     types.ExtensionSupportRequiredError: grpc.StatusCode.FAILED_PRECONDITION,
     types.VersionNotSupportedError: grpc.StatusCode.FAILED_PRECONDITION,
     types.TaskGenerationMismatchError: grpc.StatusCode.ABORTED,
+    types.UnavailableError: grpc.StatusCode.UNAVAILABLE,
 }
 
 

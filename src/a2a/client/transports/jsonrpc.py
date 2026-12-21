@@ -10,7 +10,8 @@ from jsonrpc.jsonrpc2 import JSONRPC20Request
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports._http_live import HttpLiveStream
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.client.transports.http_helpers import (
     get_http_args,
     send_http_request,
@@ -29,6 +30,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -36,16 +38,26 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
+from a2a.utils.errors import (
+    A2A_REASON_TO_ERROR,
+    JSON_RPC_ERROR_CODE_MAP,
+    A2AError,
+    InternalError,
+)
 from a2a.utils.proto_utils import parse_lenient
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
 
-_JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
+_JSON_RPC_ERROR_CODE_TO_A2A_ERROR: dict[int, type[A2AError]] = {
     code: error_type for error_type, code in JSON_RPC_ERROR_CODE_MAP.items()
 }
+# Multiple errors share -32603 (InternalError and UnavailableError); a bare
+# -32603 without a distinguishing ErrorInfo reason maps to InternalError.
+_JSON_RPC_ERROR_CODE_TO_A2A_ERROR[JSON_RPC_ERROR_CODE_MAP[InternalError]] = (
+    InternalError
+)
 _ERROR_INFO_TYPE = 'type.googleapis.com/google.rpc.ErrorInfo'
 
 
@@ -105,6 +117,37 @@ class JsonRpcTransport(ClientTransport):
             context,
         ):
             yield event
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request (A2A 1.1 section 9.4.9).
+
+        The opening request opens an SSE stream via `SendLiveMessage`. Each
+        later `LiveStream.send()` sends a `SendMessageRequest` via
+        `SendMessage` with `returnImmediately: true` using the opening call's
+        context, raising the mapped error if the call fails.
+        """
+
+        def open_stream(
+            live_request: StreamRequest,
+        ) -> AsyncGenerator[StreamResponse]:
+            rpc_request = JSONRPC20Request(
+                method='SendLiveMessage',
+                params=json_format.MessageToDict(live_request),
+                _id=str(uuid4()),
+            )
+            return self._send_stream_request(dict(rpc_request.data), context)
+
+        async def send_message(
+            message_request: SendMessageRequest,
+        ) -> SendMessageResponse:
+            return await self.send_message(message_request, context=context)
+
+        return HttpLiveStream(request, open_stream, send_message)
 
     async def get_task(
         self,
@@ -304,16 +347,27 @@ class JsonRpcTransport(ClientTransport):
         raw_data = error_dict.get('data')
 
         a2a_data: dict[str, Any] | None = None
+        reason: str | None = None
         if isinstance(raw_data, list):
             for d in raw_data:
                 if isinstance(d, dict) and d.get('@type') == _ERROR_INFO_TYPE:
                     a2a_data = d.get('metadata') or None
+                    raw_reason = d.get('reason')
+                    if isinstance(raw_reason, str):
+                        reason = raw_reason
                     break
 
-        if isinstance(code, int) and code in _JSON_RPC_ERROR_CODE_TO_A2A_ERROR:
-            return _JSON_RPC_ERROR_CODE_TO_A2A_ERROR[code](
-                message, data=a2a_data
-            )
+        if isinstance(code, int):
+            if reason is not None:
+                reason_cls = A2A_REASON_TO_ERROR.get(reason)
+                if (
+                    reason_cls is not None
+                    and JSON_RPC_ERROR_CODE_MAP.get(reason_cls) == code
+                ):
+                    return reason_cls(message, data=a2a_data)
+            error_cls = _JSON_RPC_ERROR_CODE_TO_A2A_ERROR.get(code)
+            if error_cls is not None:
+                return error_cls(message, data=a2a_data)
 
         # Fallback to general A2AClientError
         return A2AClientError(f'JSON-RPC Error {code}: {message}')

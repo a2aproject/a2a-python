@@ -540,3 +540,29 @@ class TestRestDispatcherStreaming:
                 payload = payload.decode('utf-8')
             assert non_ascii_text in payload
             assert '\\u4f60\\u597d' not in payload
+
+    async def test_on_send_live_message_delegates_to_on_open_live_stream(
+        self, mock_handler
+    ):
+        async def open_stream(*args, **kwargs) -> AsyncIterator[Task]:
+            yield Task(id='task-1')
+
+        mock_handler.on_open_live_stream.side_effect = open_stream
+        dispatcher = RestDispatcher(request_handler=mock_handler)
+        req = make_mock_request(
+            method='POST',
+            body={
+                'request': {
+                    'message': {
+                        'messageId': 'm1',
+                        'taskId': 'task-1',
+                        'role': 'ROLE_USER',
+                        'parts': [{'text': 'hi'}],
+                    }
+                }
+            },
+        )
+        response = await dispatcher.on_send_live_message(req)
+        assert response.status_code == 200
+        mock_handler.on_open_live_stream.assert_called_once()
+        mock_handler.on_send_live_message.assert_not_called()

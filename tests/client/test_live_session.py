@@ -68,7 +68,7 @@ def _transport(stream: FakeStream) -> AsyncMock:
 
 
 def _client(
-    transport: AsyncMock,
+    transport: ClientTransport | AsyncMock,
     *,
     streaming: bool = True,
     interceptors: list[ClientCallInterceptor] | None = None,
@@ -135,8 +135,10 @@ async def test_session_can_be_used_without_context_manager() -> None:
 async def test_transports_without_live_streams_refuse_to_open() -> None:
     transport = AsyncMock(spec=ClientTransport)
 
-    with pytest.raises(NotImplementedError, match='gRPC'):
+    with pytest.raises(NotImplementedError) as exc_info:
         await ClientTransport.send_live_message(transport, StreamRequest())
+    assert 'does not support SendLiveMessage' in str(exc_info.value)
+    assert 'gRPC' not in str(exc_info.value)
 
 
 class _Headers(ClientCallInterceptor):
@@ -566,36 +568,21 @@ async def test_client_factory_1_0_interface_refuses_send_live_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_non_grpc_transports_refuse_live_streams_before_connecting() -> (
-    None
-):
-    """REST and JSON-RPC transports refuse send_live_message without making any HTTP call."""
-    from a2a.client.transports.jsonrpc import JsonRpcTransport
-    from a2a.client.transports.rest import RestTransport
+async def test_tenant_decorator_forwards_live_session_responses() -> None:
+    """TenantTransportDecorator attaches the tenant and forwards live responses."""
     from a2a.client.transports.tenant_decorator import TenantTransportDecorator
 
-    card = AgentCard(capabilities=AgentCapabilities(streaming=True))
-    http_client = AsyncMock()
-    for transport in (
-        RestTransport(
-            httpx_client=http_client, agent_card=card, url='http://x'
-        ),
-        JsonRpcTransport(
-            httpx_client=http_client, agent_card=card, url='http://x'
-        ),
-        TenantTransportDecorator(
-            RestTransport(
-                httpx_client=http_client, agent_card=card, url='http://x'
-            ),
-            tenant='acme',
-        ),
-    ):
-        client = BaseClient(card, ClientConfig(streaming=True), transport, [])
-        with pytest.raises(NotImplementedError, match='gRPC'):
-            await client.send_live_message(_send('a'))
-    http_client.send.assert_not_called()
-    http_client.post.assert_not_called()
-    http_client.stream.assert_not_called()
+    stream = FakeStream(RESPONSES)
+    transport = TenantTransportDecorator(_transport(stream), tenant='acme')
+
+    async with await _client(transport).send_live_message(
+        _send('a')
+    ) as session:
+        responses = [r async for r in session]
+
+    assert stream.first is not None
+    assert stream.first.tenant == 'acme'
+    assert responses == RESPONSES
 
 
 @pytest.mark.asyncio
@@ -606,7 +593,11 @@ async def test_minimal_custom_client_transport_and_client_subclasses_still_work(
     from a2a.client.client import Client
 
     for base, arg, match in (
-        (ClientTransport, StreamRequest(), 'gRPC'),
+        (
+            ClientTransport,
+            StreamRequest(),
+            'does not support SendLiveMessage',
+        ),
         (Client, _send('a'), None),
     ):
         assert 'send_live_message' not in base.__abstractmethods__

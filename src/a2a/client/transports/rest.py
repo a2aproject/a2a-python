@@ -11,7 +11,12 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports._http_live import HttpLiveStream
+from a2a.client.transports.base import (
+    ClientTransport,
+    LiveStream,
+    stream_request_tenant,
+)
 from a2a.client.transports.http_helpers import (
     get_http_args,
     handle_http_exceptions,
@@ -31,6 +36,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -166,6 +172,38 @@ class RestTransport(ClientTransport):
             json=payload,
         ):
             yield event
+
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a `SendLiveMessage` stream with its first request (A2A 1.1 section 11.3.1).
+
+        The opening request opens an SSE stream via ``POST /message:live``.
+        Each later `LiveStream.send()` sends a `SendMessageRequest` via
+        ``POST /message:send`` with `returnImmediately: true` using the
+        opening call's context, raising the mapped error if the call fails.
+        """
+
+        def open_stream(
+            live_request: StreamRequest,
+        ) -> AsyncGenerator[StreamResponse]:
+            return self._send_stream_request(
+                'POST',
+                '/message:live',
+                stream_request_tenant(live_request),
+                context=context,
+                json=MessageToDict(live_request),
+            )
+
+        async def send_message(
+            message_request: SendMessageRequest,
+        ) -> SendMessageResponse:
+            return await self.send_message(message_request, context=context)
+
+        return HttpLiveStream(request, open_stream, send_message)
 
     async def get_task(
         self,

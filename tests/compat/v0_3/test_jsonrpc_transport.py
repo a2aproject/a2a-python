@@ -26,7 +26,11 @@ from a2a.types.a2a_pb2 import (
     TaskState,
 )
 from a2a.utils._httpx_compat import httpx_lib
-from a2a.utils.errors import InvalidParamsError, TaskNotFoundError
+from a2a.utils.errors import (
+    InternalError,
+    InvalidParamsError,
+    TaskNotFoundError,
+)
 
 
 pytestmark = pytest.mark.httpx2
@@ -468,6 +472,16 @@ def test_compat_jsonrpc_transport_create_jsonrpc_error_unknown(transport):
     error = transport._create_jsonrpc_error(error_dict)
     assert isinstance(error, A2AClientError)
     assert str(error) == 'Unknown Error'
+
+
+def test_compat_jsonrpc_transport_minus_32603_maps_to_internal_error(
+    transport,
+) -> None:
+    error_dict = {'code': -32603, 'message': 'Internal failure'}
+
+    error = transport._create_jsonrpc_error(error_dict)
+    assert type(error) is InternalError
+    assert str(error) == 'Internal failure'
 
 
 @pytest.mark.asyncio

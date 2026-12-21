@@ -11,7 +11,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.struct_pb2 import Struct
 
-from a2a.server._stream_errors import StreamErrorCode
+from a2a.server._stream_errors import (
+    StreamErrorCode,
+    error_for_stream_error,
+)
 from a2a.server.cluster.work_queue import WorkItem
 from a2a.server.request_handlers._plugin_hooks import run_server_stream_hooks
 from a2a.types.a2a_pb2 import (
@@ -123,14 +126,7 @@ class LiveStreamHandler:
     ) -> AsyncGenerator[TaskEvent | StreamError, None]:
         """Yields what the stream sends, reading `requests` as they come."""
         # Spec §3.3.4: check streaming capability before waiting for requests.
-        if not self._host.agent_card.capabilities.streaming:
-            raise UnsupportedOperationError(
-                message='Streaming is not supported by the agent'
-            )
-        if self._host.validate_required_extensions:
-            validate_required_extensions(
-                self._context.requested_extensions, self._host.agent_card
-            )
+        self._check_call()
         requests = aiter(requests)
         first: StreamRequest | None = None
         async for request in requests:
@@ -149,7 +145,7 @@ class LiveStreamHandler:
 
         # Bind the opening request's tenant before plugin hooks run so
         # plugins observe the resolved tenant on `self._context`.
-        self._bind_opening_tenant(first)
+        self._bind_tenant(first)
 
         async with aclosing(
             run_server_stream_hooks(
@@ -163,13 +159,50 @@ class LiveStreamHandler:
             async for item in items:
                 yield item
 
-    def _bind_opening_tenant(self, first: StreamRequest) -> None:
+    async def run_single(
+        self, request: StreamRequest
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Yields what a single-request live stream sends.
+
+        Used by the HTTP bindings (REST and JSON-RPC), where each call carries
+        one `StreamRequest` and never emits `StreamError` (A2A 1.1 sections
+        5.9, 9.4.9, 11.3.1, 11.7). Any rejection raises before the first event
+        is yielded.
+        """
+        self._check_call()
+        if request.WhichOneof('payload') not in ('request', 'subscribe'):
+            raise InvalidParamsError(message=_UNKNOWN_PAYLOAD_MESSAGE)
+        self._bind_tenant(request)
+        async with aclosing(
+            run_server_stream_hooks(
+                self._host,
+                _METHOD,
+                request,
+                self._context,
+                lambda: self._serve_single(request),
+            )
+        ) as items:
+            async for item in items:
+                yield item
+
+    def _check_call(self) -> None:
+        """Refuses the call if the agent cannot serve live messages."""
+        if not self._host.agent_card.capabilities.streaming:
+            raise UnsupportedOperationError(
+                message='Streaming is not supported by the agent'
+            )
+        if self._host.validate_required_extensions:
+            validate_required_extensions(
+                self._context.requested_extensions, self._host.agent_card
+            )
+
+    def _bind_tenant(self, request: StreamRequest) -> None:
         payload_tenant = (
-            first.subscribe.tenant
-            if first.WhichOneof('payload') == 'subscribe'
-            else first.request.tenant
+            request.subscribe.tenant
+            if request.WhichOneof('payload') == 'subscribe'
+            else request.request.tenant
         )
-        tenant = _request_tenant(first, payload_tenant)
+        tenant = _request_tenant(request, payload_tenant)
         if tenant is None:
             raise InvalidParamsError(message=_TENANT_MISMATCH_MESSAGE)
         existing = self._context.tenant
@@ -181,10 +214,31 @@ class LiveStreamHandler:
         self._tenant = resolved
         self._context.tenant = resolved
 
+    async def _serve_single(
+        self, first: StreamRequest
+    ) -> AsyncGenerator[TaskEvent, None]:
+        downlink, config, expects_opening = await self._open(
+            first, on_existing=self._open_existing_single
+        )
+        async with aclosing(downlink):
+            if expects_opening:
+                opening = await anext(downlink, None)
+                if opening is None:
+                    return
+                if isinstance(opening, Task):
+                    opening = apply_history_length(opening, config)
+                yield opening
+                if is_final_event(opening):
+                    return
+            async for event in downlink:
+                yield event
+
     async def _serve(
         self, first: StreamRequest, requests: AsyncIterator[StreamRequest]
     ) -> AsyncGenerator[TaskEvent | StreamError, None]:
-        downlink, config, expects_opening = await self._open(first)
+        downlink, config, expects_opening = await self._open(
+            first, on_existing=self._open_existing
+        )
         pump: asyncio.Task[None] | None = None
         uplink: asyncio.Task[None] | None = None
         try:
@@ -343,7 +397,12 @@ class LiveStreamHandler:
     # --- Opening ------------------------------------------------------------
 
     async def _open(
-        self, first: StreamRequest
+        self,
+        first: StreamRequest,
+        *,
+        on_existing: Callable[
+            [Admission, str], Awaitable[AsyncGenerator[TaskEvent, None]]
+        ],
     ) -> tuple[
         AsyncGenerator[TaskEvent, None],
         SendMessageConfiguration | None,
@@ -371,17 +430,33 @@ class LiveStreamHandler:
         config = params.configuration
         if new_task:
             return self._open_new_task(admission), config, True
-        reference = params.message.message_id
+        downlink = await on_existing(admission, params.message.message_id)
+        return downlink, config, True
+
+    async def _open_existing(
+        self, admission: Admission, reference: str
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Attaches an existing task's downlink for a bidirectional stream."""
         if admission.events is not None:
             # This replica owns the task and opens the stream itself.
             self._opening_admission = (admission, reference)
-            return admission.events, config, True
+            return admission.events
         self._opening_error = await self._until_saved(admission, reference)
-        return (
-            self._host.task_streams.attach_live(self._task_id, self._context),
-            config,
-            True,
-        )
+        return self._host.task_streams.attach_live(self._task_id, self._context)
+
+    async def _open_existing_single(
+        self, admission: Admission, reference: str
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Settles an opening request to an existing task before streaming."""
+        if admission.events is not None:
+            try:
+                await self._settle_opening(admission, reference)
+            except BaseException:
+                await admission.events.aclose()
+                raise
+            return admission.events
+        await self._settle_opening(admission, reference)
+        return self._host.task_streams.attach_live(self._task_id, self._context)
 
     async def _open_subscribe(
         self, first: StreamRequest
@@ -524,17 +599,21 @@ class LiveStreamHandler:
             return validated
         params, reference = validated
         try:
-            params.message.task_id = self._task_id
-            validate_supported_send_fields(params)
-            validate_proto_required_fields(params)
-            await self._host.validate_send(
-                params, self._context, strict_push_config=True, live=True
-            )
-            admission = await self._submit(params)
+            admission = await self._submit_followup(params)
         except Exception as e:  # noqa: BLE001
             return self._error_for(e, reference)
         self._report_unread(admission, reference)
         return None
+
+    async def _submit_followup(self, params: SendMessageRequest) -> Admission:
+        """Checks a validated later message for the task and submits it."""
+        params.message.task_id = self._task_id
+        validate_supported_send_fields(params)
+        validate_proto_required_fields(params)
+        await self._host.validate_send(
+            params, self._context, strict_push_config=True, live=True
+        )
+        return await self._submit(params)
 
     async def _submit(
         self,
@@ -554,10 +633,8 @@ class LiveStreamHandler:
             prepared,
         )
 
-    async def _until_saved(
-        self, admission: Admission, reference: str
-    ) -> StreamError | None:
-        """Waits until the message is saved; returns the error if declined."""
+    async def _await_saved(self, admission: Admission) -> asyncio.Future[Any]:
+        """Waits until `admission` is saved or its `outcome` finishes."""
         outcome = asyncio.ensure_future(_await_present(admission.outcome))
         saved = (
             asyncio.ensure_future(_await_present(admission.turn_start))
@@ -574,18 +651,49 @@ class LiveStreamHandler:
                 if saved.done() and (saved.cancelled() or saved.exception()):
                     # Never saved: the outcome says why.
                     await asyncio.wait({outcome})
-            if outcome.done():
-                error = self._outcome_error(outcome, reference)
-                if error is not None:
-                    return error
         except BaseException:
             outcome.cancel()
             raise
         finally:
             if saved is not None:
                 saved.cancel()
+        return outcome
+
+    async def _until_saved(
+        self,
+        admission: Admission,
+        reference: str,
+    ) -> StreamError | None:
+        """Waits until a forwarded input is saved; returns the error if declined.
+
+        After the save the outcome is still watched (`_report_unread`), and an
+        error it ends with is sent on the stream.
+        """
+        outcome = await self._await_saved(admission)
+        if outcome.done():
+            error = self._outcome_error(outcome, reference)
+            if error is not None:
+                return error
         self._report_unread(admission, reference, outcome)
         return None
+
+    async def _settle_opening(
+        self,
+        admission: Admission,
+        reference: str,
+    ) -> None:
+        """Waits until an opening input is saved; raises on decline or failure.
+
+        Once saved, the outcome is no longer watched so nothing is reported
+        later and a forwarded item is not polled for the life of the stream.
+        """
+        outcome = await self._await_saved(admission)
+        if outcome.done():
+            _raise_a2a_error(outcome)
+            error = self._outcome_error(outcome, reference)
+            if error is not None:
+                raise error_for_stream_error(error)
+        outcome.cancel()
 
     def _report_unread(
         self,
@@ -676,6 +784,15 @@ def _grpc_code(error: A2AError) -> str:
         if mapping is not None:
             return mapping.grpc_status
     return StreamErrorCode.INTERNAL
+
+
+def _raise_a2a_error(outcome: asyncio.Future[Any]) -> None:
+    """Raises the `A2AError` a finished outcome failed with, if any."""
+    if outcome.cancelled():
+        return
+    exception = outcome.exception()
+    if isinstance(exception, A2AError):
+        raise exception
 
 
 async def _await_present(awaitable: Awaitable[Any] | None) -> Any:

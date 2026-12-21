@@ -146,22 +146,22 @@ class TestRestTransport:
         )
         mock_httpx_client.build_request = mock_build_request
 
-        mock_response = AsyncMock(spec=httpx_lib.Response)
-        mock_response.status_code = 500
+        http_code, status, reason = A2A_ERROR_MAPPING[error_cls]
 
-        reason = A2A_ERROR_MAPPING[error_cls][2]
+        mock_response = AsyncMock(spec=httpx_lib.Response)
+        mock_response.status_code = http_code
 
         mock_response.json.return_value = {
             'error': {
-                'code': 500,
-                'status': 'UNKNOWN',
+                'code': http_code,
+                'status': status,
                 'message': 'Mapped Error',
                 'details': [
                     {
                         '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
                         'reason': reason,
                         'domain': 'a2a-protocol.org',
-                        'metadata': {},
+                        'metadata': {'retry': '1'},
                     }
                 ],
             }
@@ -175,8 +175,12 @@ class TestRestTransport:
 
         mock_httpx_client.send.side_effect = error
 
-        with pytest.raises(error_cls):
+        with pytest.raises(error_cls) as exc_info:
             await client.send_message(request=params)
+
+        assert type(exc_info.value) is error_cls
+        assert exc_info.value.message == 'Mapped Error'
+        assert exc_info.value.data == {'retry': '1'}
 
     @pytest.mark.parametrize(
         ('status_code', 'body', 'expected_error'),
@@ -186,6 +190,7 @@ class TestRestTransport:
             (502, ['bad gateway'], A2AClientError),
             (500, 'Internal Server Error', A2AClientError),
             (503, None, A2AClientError),
+            (503, ValueError('not json'), A2AClientError),
         ],
     )
     def test_rest_non_status_error_bodies(
@@ -196,7 +201,7 @@ class TestRestTransport:
         body,
         expected_error,
     ):
-        """JSON error bodies that are not a google.rpc.Status (e.g. from a proxy) fall back to the HTTP status."""
+        """Non-Status or non-JSON error bodies (e.g. from a proxy) fall back to the HTTP status."""
         client = RestTransport(
             httpx_client=mock_httpx_client,
             agent_card=mock_agent_card,
@@ -204,15 +209,20 @@ class TestRestTransport:
         )
         mock_response = MagicMock(spec=httpx_lib.Response)
         mock_response.status_code = status_code
-        mock_response.json.return_value = body
+        if isinstance(body, Exception):
+            mock_response.json.side_effect = body
+        else:
+            mock_response.json.return_value = body
         error = httpx_lib.HTTPStatusError(
             'Error',
             request=httpx_lib.Request('GET', 'http://test.url'),
             response=mock_response,
         )
 
-        with pytest.raises(expected_error):
+        with pytest.raises(expected_error) as exc_info:
             client._handle_http_error(error)
+
+        assert type(exc_info.value) is expected_error
 
     @pytest.mark.asyncio
     async def test_send_message_with_timeout_context(

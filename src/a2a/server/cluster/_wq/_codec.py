@@ -68,6 +68,8 @@ def encode_outcome(outcome: Outcome) -> dict[str, Any]:
         data['end_version'] = outcome.end_version.to_json()
     if outcome.stream_error is not None:
         data['stream_error'] = MessageToDict(outcome.stream_error)
+    if outcome.opening is not None:
+        data['opening'] = MessageToDict(outcome.opening)
     return data
 
 
@@ -91,11 +93,15 @@ def decode_outcome(data: dict[str, Any]) -> Outcome:
         stream_error = ParseDict(
             data['stream_error'], StreamError(), ignore_unknown_fields=True
         )
+    opening = None
+    if 'opening' in data:
+        opening = ParseDict(data['opening'], Task(), ignore_unknown_fields=True)
     return Outcome(
         result=result,
         start_version=_version(data.get('start_version')),
         end_version=_version(data.get('end_version')),
         stream_error=stream_error,
+        opening=opening,
     )
 
 

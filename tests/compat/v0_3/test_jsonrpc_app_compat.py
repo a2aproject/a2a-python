@@ -25,6 +25,7 @@ from a2a.utils.errors import (
     A2AError,
     TaskNotCancelableError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
 )
 from starlette.applications import Starlette
@@ -255,6 +256,7 @@ def test_invalid_params_v03_compat(
         (TaskNotFoundError(), -32001),
         (TaskNotCancelableError(), -32002),
         (UnsupportedOperationError(), -32004),
+        (UnavailableError('Agent busy'), -32603),
     ],
 )
 def test_cancel_task_v03_compat_maps_a2a_error_codes(

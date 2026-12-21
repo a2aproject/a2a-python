@@ -383,8 +383,9 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_conditional_send_on_other_replica_sees_the_change(
-    cluster: _Cluster,
+    no_wq_cluster: _Cluster,
 ) -> None:
+    cluster = no_wq_cluster
     agent = cast('_GatedAgent', cluster.agent_a)
     task = await _start(cluster)
     follow_up = asyncio.create_task(

@@ -143,6 +143,16 @@ class TaskGenerationMismatchError(A2AError):
         )
 
 
+class UnavailableError(A2AError):
+    """Exception raised when the agent is temporarily not accepting input.
+
+    Indicates that the agent cannot accept input for the task at that moment
+    and the client may retry the request.
+    """
+
+    message = 'Service temporarily unavailable'
+
+
 __all__ = [
     'A2A_ERROR_MAPPING',
     'A2A_ERROR_REASONS',
@@ -161,6 +171,7 @@ __all__ = [
     'TaskGenerationMismatchError',
     'TaskNotCancelableError',
     'TaskNotFoundError',
+    'UnavailableError',
     'UnsupportedOperationError',
     'VersionNotSupportedError',
 ]
@@ -181,6 +192,7 @@ JSON_RPC_ERROR_CODE_MAP: dict[type[A2AError], int] = {
     InvalidRequestError: -32600,
     MethodNotFoundError: -32601,
     InternalError: -32603,
+    UnavailableError: -32603,
     JSONParseError: -32700,
 }
 
@@ -228,6 +240,7 @@ A2A_ERROR_MAPPING: dict[type[A2AError], ErrorMapping] = {
     ),
     MethodNotFoundError: ErrorMapping(404, 'NOT_FOUND', 'METHOD_NOT_FOUND'),
     InternalError: ErrorMapping(500, 'INTERNAL', 'INTERNAL_ERROR'),
+    UnavailableError: ErrorMapping(503, 'UNAVAILABLE', 'UNAVAILABLE'),
 }
 
 

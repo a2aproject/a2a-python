@@ -356,6 +356,11 @@ async def test_list_tasks_success(
             grpc.StatusCode.INTERNAL,
             'InvalidAgentResponseError',
         ),
+        (
+            types.UnavailableError(),
+            grpc.StatusCode.UNAVAILABLE,
+            'UnavailableError',
+        ),
     ],
 )
 async def test_abort_context_error_mapping(

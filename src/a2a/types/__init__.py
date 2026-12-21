@@ -68,6 +68,7 @@ from a2a.utils.errors import (
     TaskGenerationMismatchError,
     TaskNotCancelableError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
     VersionNotSupportedError,
 )
@@ -151,6 +152,7 @@ __all__ = [
     'TaskStatus',
     'TaskStatusUpdateEvent',
     'TimelineEntry',
+    'UnavailableError',
     'UnsupportedOperationError',
     'VersionNotSupportedError',
 ]

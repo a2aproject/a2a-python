@@ -1,9 +1,11 @@
 """JSON-RPC application for A2A server."""
 
+import functools
 import json
 import logging
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, cast
 
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -36,6 +38,8 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
+    StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
@@ -46,6 +50,7 @@ from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
@@ -114,6 +119,7 @@ class JsonRpcDispatcher:
     METHOD_TO_MODEL: dict[str, type] = {
         'SendMessage': SendMessageRequest,
         'SendStreamingMessage': SendMessageRequest,  # Same proto type as SendMessage
+        'SendLiveMessage': StreamRequest,
         'GetTask': GetTaskRequest,
         'ListTasks': ListTasksRequest,
         'CancelTask': CancelTaskRequest,
@@ -205,7 +211,9 @@ class JsonRpcDispatcher:
         data = error_info.get('data')
 
         log_level = logging.WARNING
-        if code == INTERNAL_ERROR_CODE:
+        if code == INTERNAL_ERROR_CODE and not isinstance(
+            error, UnavailableError
+        ):
             log_level = logging.ERROR
 
         logger.log(
@@ -338,7 +346,11 @@ class JsonRpcDispatcher:
             handler_result: (
                 AsyncGenerator[dict[str, Any], None] | dict[str, Any]
             )
-            if method in ('SendStreamingMessage', 'SubscribeToTask'):
+            if method in (
+                'SendStreamingMessage',
+                'SubscribeToTask',
+                'SendLiveMessage',
+            ):
                 handler_result = await self._process_streaming_request(
                     request_id, specific_request, call_context
                 )
@@ -378,7 +390,10 @@ class JsonRpcDispatcher:
         request_obj: Any,
         context: ServerCallContext,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Processes streaming requests (SendStreamingMessage or SubscribeToTask).
+        """Processes a streaming JSON-RPC request.
+
+        Handles `SendStreamingMessage`, `SubscribeToTask`, and `SendLiveMessage`
+        calls.
 
         Args:
             request_id: The ID of the request.
@@ -389,8 +404,16 @@ class JsonRpcDispatcher:
             An `AsyncGenerator` object to stream results to the client.
         """
         stream: AsyncGenerator | None = None
+        to_response: Callable[[Any], StreamResponse] = (
+            proto_utils.to_stream_response
+        )
         method = context.state.get('method')
-        if method == 'SendStreamingMessage':
+        if method == 'SendLiveMessage':
+            stream = self._live_stream(request_obj, context)
+            to_response = functools.partial(
+                proto_utils.to_stream_response, strict=True
+            )
+        elif method == 'SendStreamingMessage':
             stream = self.request_handler.on_message_send_stream(
                 request_obj, context
             )
@@ -412,7 +435,7 @@ class JsonRpcDispatcher:
             st: AsyncGenerator, first_evt: Event | None
         ) -> AsyncGenerator[dict[str, Any], None]:
             def _map_event(evt: Event) -> dict[str, Any]:
-                stream_response = proto_utils.to_stream_response(evt)
+                stream_response = to_response(evt)
                 result = MessageToDict(
                     stream_response, preserving_proto_field_name=False
                 )
@@ -428,6 +451,15 @@ class JsonRpcDispatcher:
                 yield build_error_response(request_id, e)
 
         return _wrap_stream(stream, first_event)
+
+    async def _live_stream(
+        self, request_obj: StreamRequest, context: ServerCallContext
+    ) -> AsyncGenerator[Any, None]:
+        async with aclosing(
+            self.request_handler.on_open_live_stream(request_obj, context)
+        ) as events:
+            async for event in events:
+                yield event
 
     async def _handle_send_message(
         self, request_obj: SendMessageRequest, context: ServerCallContext

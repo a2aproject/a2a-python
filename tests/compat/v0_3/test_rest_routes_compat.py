@@ -403,6 +403,26 @@ async def test_v03_subscribe_unknown_task_returns_404(
 
 
 @pytest.mark.anyio
+async def test_v03_rest_unavailable_error_returns_503(
+    client: httpx_lib.AsyncClient, request_handler: MagicMock
+) -> None:
+    from a2a.utils.errors import UnavailableError
+
+    request_handler.on_delete_task_push_notification_config.side_effect = (
+        UnavailableError('Agent busy')
+    )
+
+    response = await client.delete(
+        '/v1/tasks/task-1/pushNotificationConfigs/push-1'
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body['error']['status'] == 'UNAVAILABLE'
+    assert body['error']['details'][0]['reason'] == 'UNAVAILABLE'
+
+
+@pytest.mark.anyio
 async def test_v03_streaming_yields_all_events_in_order(
     request_handler: RequestHandler,
 ) -> None:

@@ -59,7 +59,7 @@ from a2a.server.agent_execution.context import RequestContext
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
@@ -75,6 +75,7 @@ from a2a.server.cluster.event_stream import publish_event
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.cluster.work_queue import LOCAL_CLAIM, ClaimLostError
+from a2a.server.events.event_queue import EventQueue
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
     Event,
@@ -182,6 +183,40 @@ class _RejectedMarker:
 
     def __init__(self, target: TaskMessageUpdateEvent) -> None:
         self.target = target
+
+
+class _InputTaken:
+    """In-band marker sent ahead of events produced after the agent took `target`."""
+
+    def __init__(self, target: QueuedInput) -> None:
+        self.target = target
+
+
+class _TurnEventQueue(EventQueue):
+    """Queue passed to `AgentExecutor.execute` for a live-input executor's turn.
+
+    Flushes `_InputTaken` markers into the wrapped FIFO queue ahead of each
+    agent event so that any event produced after the agent took an input is
+    preceded by that input's marker, letting subscribers tell pre-take events
+    from post-take events. Every other attribute delegates to the wrapped queue.
+    """
+
+    def __init__(
+        self,
+        inner: EventQueueSource,
+        flush_taken: Callable[[], Awaitable[None]],
+    ) -> None:
+        self._inner = inner
+        self._flush_taken = flush_taken
+
+    async def enqueue_event(self, event: Event) -> None:
+        await self._flush_taken()
+        await self._inner.enqueue_event(event)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == '_inner':
+            raise AttributeError(name)
+        return getattr(self._inner, name)
 
 
 class _LoadTurn:
@@ -636,7 +671,28 @@ class EventConsumer:
                 0, self.active_task._unfinished_turns - 1
             )
 
+    async def _process_internal_event(self, event: Event) -> bool:
+        """Handles internal control events that return early."""
+        if isinstance(event, _LoadTurn):
+            await self._load_turn(event)
+            return True
+        if isinstance(event, _ClientMessage):
+            await self._save_client_message(event)
+            return True
+        if isinstance(event, _InputTaken):
+            await self._enqueue_to_subscribers(
+                cast('Event', event), None, publish=False
+            )
+            return True
+        if isinstance(event, _Snapshot):
+            task = await self.active_task._task_manager.get_task()
+            await self._enqueue_to_subscribers(cast('Event', event), task)
+            return True
+        return False
+
     async def _process_event_inner(self, event: Event) -> None:
+        if await self._process_internal_event(event):
+            return
         updated_task = None
         handled_event: (
             Task
@@ -652,16 +708,6 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request started', self.active_task._task_id
             )
-        elif isinstance(event, _LoadTurn):
-            await self._load_turn(event)
-            return
-        elif isinstance(event, _ClientMessage):
-            await self._save_client_message(event)
-            return
-        elif isinstance(event, _Snapshot):
-            task = await self.active_task._task_manager.get_task()
-            await self._enqueue_to_subscribers(cast('Event', event), task)
-            return
         elif isinstance(event, BaseException):
             # Only the producer enqueues exceptions, when a request fails.
             self.producer_failed = True
@@ -1120,6 +1166,11 @@ class ActiveTask:
         # on: the consumer's event saves, client messages and cancellation.
         self._write_lock = asyncio.Lock()
 
+        # Serializes producer-side `_InputTaken` marker flushes so concurrent
+        # agent tasks inside `execute()` cannot enqueue an event ahead of an
+        # in-flight marker when `_event_queue_agent` is backpressured.
+        self._taken_flush_lock = asyncio.Lock()
+
         # _task_created is set when initial version of task is stored in DB.
         self._task_created = asyncio.Event()
 
@@ -1183,6 +1234,24 @@ class ActiveTask:
             self._unfinished_turns > 0
             or self._request_lock.locked()
             or not self._request_queue.empty()
+        )
+
+    @property
+    def delivers_input_live(self) -> bool:
+        """Whether a send for this task should be delivered to live input.
+
+        True when the executor takes live input, the task exists and has not
+        finished, and either a turn is running or queued (and not ending) or
+        the live inbox still holds active state.
+        """
+        return (
+            self._live_input
+            and not self._is_finished.is_set()
+            and self._task_created.is_set()
+            and (
+                (self.has_active_turn and not self._ending_turn)
+                or self._live.has_active_state
+            )
         )
 
     def _enqueue_request_nowait(
@@ -1449,11 +1518,27 @@ class ActiveTask:
             )
             # The consumer writes FAILED: writing here would race its save of
             # an event the executor enqueued just before raising.
+            await self._flush_taken()
             await self._event_queue_agent.enqueue_event(cast('Event', e))
 
         finally:
             await self._close_producer_queues()
             logger.debug('Producer[%s]: Completed', self._task_id)
+
+    async def _flush_taken(self) -> None:
+        """Enqueues `_InputTaken` markers in-band for inputs the agent took."""
+        async with self._taken_flush_lock:
+            taken: QueuedInput | None = None
+            try:
+                while (taken := self._live.pop_next_taken()) is not None:
+                    await self._event_queue_agent.enqueue_event(
+                        cast('Event', _InputTaken(taken))
+                    )
+                    taken = None
+            except BaseException:
+                if taken is not None:
+                    self._live.requeue_taken(taken)
+                raise
 
     async def _run_next_turn(self) -> bool:
         """Runs one queued turn; returns False when the producer should stop."""
@@ -1518,15 +1603,19 @@ class ActiveTask:
             await self._skip_turn(started=True)
             return True
         try:
+            await self._flush_taken()
             await self._event_queue_agent.enqueue_event(cast('Event', started))
+            event_queue: EventQueue = (
+                _TurnEventQueue(self._event_queue_agent, self._flush_taken)
+                if self._live_input
+                else self._event_queue_agent
+            )
             try:
                 # Awaiting the child task propagates producer
                 # cancellation.
                 await sender_context.run(
                     asyncio.create_task,
-                    self._agent_executor.execute(
-                        request_context, self._event_queue_agent
-                    ),
+                    self._agent_executor.execute(request_context, event_queue),
                 )
             finally:
                 self._live.close_turn()
@@ -1534,6 +1623,7 @@ class ActiveTask:
                 'Producer[%s]: Execution finished successfully',
                 self._task_id,
             )
+            await self._flush_taken()
             await self._event_queue_agent.enqueue_event(
                 cast('Event', _RequestCompleted(request_id))
             )
@@ -1826,7 +1916,10 @@ class ActiveTask:
                     # Live-stream payloads, which 1.0 clients do not know.
                     if not own_turn_started or isinstance(
                         event,
-                        _Snapshot | _RejectedMarker | TaskMessageUpdateEvent,
+                        _Snapshot
+                        | _RejectedMarker
+                        | _InputTaken
+                        | TaskMessageUpdateEvent,
                     ):
                         tapped_queue.task_done()
                         continue
@@ -1926,7 +2019,8 @@ class ActiveTask:
                     _RequestStarted
                     | _RequestCompleted
                     | _Snapshot
-                    | _RejectedMarker,
+                    | _RejectedMarker
+                    | _InputTaken,
                 ):
                     yield event
                     if is_final_event(event):
@@ -1981,6 +2075,180 @@ class ActiveTask:
         except QueueShutDown:
             return None
         return snapshot
+
+    async def attach_input(
+        self,
+        queued: QueuedInput,
+        *,
+        in_use: bool = False,
+        replace_status_update_with_task: bool = False,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Admits `queued` and returns its event stream, attaching before it returns.
+
+        When this returns, the subscriber tap exists and `queued` is admitted,
+        so a request handled later cannot overtake it. The returned stream
+        yields the `Task` as saved with `queued`, then the task's subsequent
+        events until a terminal event, an interrupted state or turn completion
+        after the agent took `queued`, or right after the first item when
+        `queued` was deduplicated. The stream must be closed, even if it is
+        never iterated.
+
+        Raises:
+            ActiveTaskReleasedError: The task was released while idle.
+            InputRejectedError: Admission declined `queued`; nothing was saved.
+        """
+        stream = self._attach_input(
+            queued,
+            in_use=in_use,
+            replace_status_update_with_task=replace_status_update_with_task,
+        )
+        try:
+            await anext(stream)
+        except BaseException:
+            await stream.aclose()
+            raise
+        return cast('AsyncGenerator[TaskEvent, None]', stream)
+
+    async def _attach_input(
+        self,
+        queued: QueuedInput,
+        *,
+        in_use: bool,
+        replace_status_update_with_task: bool,
+    ) -> AsyncGenerator[object, None]:
+        """Yields `_ATTACHED` once attached and admitted, then `attach_input` events."""
+        try:
+            tapped_queue, _ = await self._attach(
+                None, in_use, evict_on_full=True
+            )
+        except ActiveTaskReleasedError:
+            raise
+        except UnsupportedOperationError as e:
+            queued.drop(StreamErrorCode.FAILED_PRECONDITION, e.message)
+            raise InputRejectedError(
+                StreamErrorCode.FAILED_PRECONDITION, e.message
+            ) from None
+        try:
+            try:
+                marker = await self.admit_input(queued)
+            except InputRejectedError as e:
+                queued.drop(e.stream_error.code, e.stream_error.message)
+                raise
+            except QueueShutDown:
+                queued.drop(StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE)
+                raise InputRejectedError(
+                    StreamErrorCode.FAILED_PRECONDITION, ENDED_MESSAGE
+                ) from None
+            yield _ATTACHED
+            async with contextlib.aclosing(_drain(tapped_queue)) as events:
+                opening, duplicate = await self._await_input_opening(
+                    tapped_queue, events, queued, marker
+                )
+                yield opening
+                if duplicate or is_final_event(opening):
+                    return
+                async for item in self._tail_input(
+                    events,
+                    queued,
+                    opening,
+                    replace_status_update_with_task=(
+                        replace_status_update_with_task
+                    ),
+                ):
+                    yield item
+        finally:
+            await self._detach(tapped_queue)
+
+    async def _await_input_opening(
+        self,
+        tapped_queue: EventQueueSink,
+        events: AsyncGenerator[tuple[Any, Task | None], None],
+        queued: QueuedInput,
+        marker: TaskMessageUpdateEvent,
+    ) -> tuple[Task, bool]:
+        """Waits for `queued` to settle and returns `(opening_task, duplicate)`."""
+        opening: Task | None = None
+        duplicate = False
+        try:
+            async for event, task in events:
+                if event is marker:
+                    opening = task
+                    break
+                if (
+                    isinstance(event, _RejectedMarker)
+                    and event.target is marker
+                ):
+                    opening = task
+                    duplicate = True
+                    break
+        except Exception:
+            # `_drain` raises here only when the sink was evicted or when
+            # `EventConsumer` forwarded an arbitrary producer/consumer failure
+            # without writing a `FAILED` task (e.g., after a terminal state or
+            # a failed save). Re-raise eviction; otherwise let `queued.saved`
+            # and `queued.outcome` below decide the caller's error.
+            if tapped_queue.evicted:
+                raise
+        saved_version = await asyncio.shield(queued.saved)
+        if saved_version is None:
+            error = await asyncio.shield(queued.outcome)
+            if error is None:
+                raise InputRejectedError(
+                    StreamErrorCode.UNAVAILABLE, NO_TURN_MESSAGE
+                )
+            raise InputRejectedError.from_stream_error(error)
+        if opening is None:
+            if self._claim_lost:
+                raise ClaimLostError(self._task_id)
+            raise InternalError(message=STREAM_INTERRUPTED_MESSAGE)
+        return opening, duplicate
+
+    async def _tail_input(
+        self,
+        events: AsyncGenerator[tuple[Any, Task | None], None],
+        queued: QueuedInput,
+        opening: Task,
+        *,
+        replace_status_update_with_task: bool,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Yields task events after `opening` until the turn taking `queued` stops."""
+        taken = False
+        latest_task: Task = opening
+        last_yielded_task: Task = opening
+        async for event, updated_task in events:
+            if isinstance(event, _InputTaken):
+                taken = taken or event.target is queued
+                continue
+            if isinstance(event, _RequestCompleted):
+                if taken:
+                    if (
+                        replace_status_update_with_task
+                        and latest_task is not last_yielded_task
+                    ):
+                        yield latest_task
+                    return
+                continue
+            if isinstance(event, _RequestStarted | _Snapshot | _RejectedMarker):
+                continue
+            if updated_task is not None:
+                latest_task = updated_task
+            out: TaskEvent = (
+                updated_task
+                if (
+                    replace_status_update_with_task
+                    and isinstance(event, TaskStatusUpdateEvent)
+                    and updated_task is not None
+                )
+                else event
+            )
+            if isinstance(out, Task):
+                last_yielded_task = out
+            yield out
+            if _ends_input_stream(event, taken=taken):
+                return
+        if self._claim_lost:
+            raise ClaimLostError(self._task_id)
+        raise InternalError(message=STREAM_INTERRUPTED_MESSAGE)
 
     async def _attach(
         self,
@@ -2684,6 +2952,16 @@ def _unpack_subscriber_item(
     return event, updated_task, None
 
 
+def _ends_input_stream(event: TaskEvent, *, taken: bool) -> bool:
+    if is_final_event(event):
+        return True
+    return (
+        taken
+        and isinstance(event, TaskStatusUpdateEvent | Task)
+        and event.status.state in INTERRUPTED_TASK_STATES
+    )
+
+
 async def _first_reply(
     events: AsyncGenerator[tuple[Any, Task | None], None],
 ) -> Task | Message | None:
@@ -2693,7 +2971,7 @@ async def _first_reply(
     reflects it.
     """
     async for event, task in events:
-        if isinstance(event, _Snapshot | _RejectedMarker):
+        if isinstance(event, _Snapshot | _RejectedMarker | _InputTaken):
             continue
         if isinstance(event, Task | Message):
             return event

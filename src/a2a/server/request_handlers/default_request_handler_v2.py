@@ -13,7 +13,10 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._stream_errors import StreamErrorCode
+from a2a.server._stream_errors import (
+    StreamErrorCode,
+    error_for_stream_error,
+)
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
@@ -596,15 +599,31 @@ class DefaultRequestHandlerV2(RequestHandler):
                     queued,
                 )
             )
+        # Read before `_activate`: building a `RequestContext` for a forwarded
+        # new task populates `item.request.message.task_id` in place.
+        is_followup = bool(item.request.message.task_id)
         try:
-            active_task, request_context, saved = await self._activate(
-                item, claim
-            )
+            active_task, request_context = await self._activate(item, claim)
         except ClaimLostError as e:
             raise InternalError(
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
+        joins = (
+            is_followup and not item.live and active_task.delivers_input_live
+        )
+        if joins:
+            return await self._admit_joined_send(
+                item, active_task, request_context, guard
+            )
+        try:
+            saved = await self._save_followup(
+                item, active_task, guard, is_followup=is_followup
+            )
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
         # Live input to an existing task; a new task gets an opening turn instead.
         is_input = item.live and (
             not item.streaming or active_task.task_created
@@ -700,14 +719,12 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise
         return task
 
-    async def _admit_input(
+    def _build_queued_input(
         self,
         item: WorkItem,
-        active_task: ActiveTask,
         request_context: RequestContext,
-        guard: _UseGuard,
-    ) -> Admission:
-        """Takes live input for an existing task, on the task's owner."""
+    ) -> QueuedInput:
+        """Builds a `QueuedInput` for a live or joined send request."""
         params = cast('SendMessageRequest', item.request)
         metadata = (
             MessageToDict(params.metadata)
@@ -715,7 +732,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             else {}
         )
         config = params.configuration
-        queued = QueuedInput(
+        return QueuedInput(
             ClientInput(params.message, item.call_context, metadata=metadata),
             request_context,
             if_generation_match=(
@@ -731,6 +748,176 @@ class DefaultRequestHandlerV2(RequestHandler):
                 item.call_context,
             ),
         )
+
+    async def _admit_joined_send(
+        self,
+        item: WorkItem,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        guard: _UseGuard,
+    ) -> Admission:
+        """Delivers a `SendMessage` or `SendStreamingMessage` to a running turn."""
+        queued_input = self._build_queued_input(item, request_context)
+        if item.streaming and not item.forwarded:
+            try:
+                subscription = await active_task.attach_input(
+                    queued_input, in_use=guard.take()
+                )
+            except InputRejectedError as e:
+                guard.release()
+                await active_task.release_if_idle()
+                raise error_for_stream_error(e.stream_error) from e
+            except BaseException as e:
+                guard.release()
+                await active_task.release_if_idle()
+                if isinstance(e, ClaimLostError):
+                    raise InternalError(
+                        message='Task ownership was lost during execution'
+                    ) from e
+                raise
+            inner = self._joined_send_events(item, guard, subscription)
+            return Admission(events=_GuardedStream(guard, inner, subscription))
+
+        admitted: asyncio.Future[None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        coro = (
+            self._joined_stream_opening(item, queued_input, guard, admitted)
+            if item.streaming
+            else self._joined_send_outcome(item, queued_input, guard, admitted)
+        )
+        return Admission(outcome=await self._admit(coro, guard, admitted))
+
+    async def _joined_send_events(
+        self,
+        item: WorkItem,
+        guard: _UseGuard,
+        subscription: AsyncGenerator[TaskEvent, None],
+    ) -> AsyncGenerator[Event, None]:
+        """Streams a joined send on its owner, attached by `_handle`."""
+        params = cast('SendMessageRequest', item.request)
+        active_task = guard.active_task
+        try:
+            async with aclosing(subscription):
+                async for event in subscription:
+                    if isinstance(event, TaskMessageUpdateEvent):
+                        continue
+                    if isinstance(event, Task):
+                        self._validate_task_id_match(item.task_id, event.id)
+                        yield apply_history_length(event, params.configuration)
+                    else:
+                        yield event
+        except InputRejectedError as e:
+            raise error_for_stream_error(e.stream_error) from e
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            guard.release()
+            await active_task.release_if_idle()
+
+    async def _joined_send_outcome(
+        self,
+        item: WorkItem,
+        queued_input: QueuedInput,
+        guard: _UseGuard,
+        admitted: asyncio.Future[None],
+    ) -> Outcome:
+        """Runs a unary joined send on the owner and returns its result."""
+        params = cast('SendMessageRequest', item.request)
+        active_task = guard.active_task
+        result: Task | None = None
+        try:
+            events = await active_task.attach_input(
+                queued_input,
+                in_use=guard.take(),
+                replace_status_update_with_task=True,
+            )
+            admitted.set_result(None)
+            async with aclosing(events):
+                if params.configuration.return_immediately:
+                    first = await anext(events)
+                    if isinstance(first, Task):
+                        self._validate_task_id_match(item.task_id, first.id)
+                        result = first
+                else:
+                    async for event in events:
+                        if isinstance(event, Task):
+                            self._validate_task_id_match(item.task_id, event.id)
+                            result = event
+        except InputRejectedError as e:
+            raise error_for_stream_error(e.stream_error) from e
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
+
+        if result is None:
+            raise InternalError(
+                message='Task stream ended before producing a task'
+            )
+        return Outcome(
+            result=apply_history_length(result, params.configuration)
+        )
+
+    async def _joined_stream_opening(
+        self,
+        item: WorkItem,
+        queued_input: QueuedInput,
+        guard: _UseGuard,
+        admitted: asyncio.Future[None],
+    ) -> Outcome:
+        """Admits a forwarded joined streaming send and returns its opening."""
+        active_task = guard.active_task
+        try:
+            events = await active_task.attach_input(
+                queued_input, in_use=guard.take()
+            )
+            admitted.set_result(None)
+            async with aclosing(events):
+                first = await anext(events)
+        except InputRejectedError as e:
+            raise error_for_stream_error(e.stream_error) from e
+        except ClaimLostError as e:
+            raise InternalError(
+                message='Task ownership was lost during execution'
+            ) from e
+        finally:
+            if guard.release():
+                await active_task.release_if_idle()
+
+        if not isinstance(first, Task):
+            raise InternalError(
+                message='Task stream ended before producing a task'
+            )
+        self._validate_task_id_match(item.task_id, first.id)
+        saved_version = await asyncio.shield(queued_input.saved)
+        # A deduplicated input or already-terminal snapshot has no further
+        # events to tail from the shared log.
+        end_version = (
+            saved_version
+            if not queued_input.delivered or is_final_event(first)
+            else None
+        )
+        return Outcome(
+            opening=first,
+            start_version=saved_version,
+            end_version=end_version,
+        )
+
+    async def _admit_input(
+        self,
+        item: WorkItem,
+        active_task: ActiveTask,
+        request_context: RequestContext,
+        guard: _UseGuard,
+    ) -> Admission:
+        """Takes live input for an existing task, on the task's owner."""
+        queued = self._build_queued_input(item, request_context)
         outcome = self._as_future(_input_outcome(queued))
         if item.streaming and not item.forwarded:
             try:
@@ -755,6 +942,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     subscription,
                 ),
                 outcome=outcome,
+                turn_start=_saved_version(queued),
             )
         try:
             await active_task.admit_input(queued)
@@ -1060,14 +1248,9 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim
-    ) -> tuple[ActiveTask, RequestContext, Task | None]:
-        """Builds the turn's request context and the task's `ActiveTask`.
-
-        Also returns a copy of the task as saved with a follow-up message,
-        or None when no message was saved here.
-        """
+    ) -> tuple[ActiveTask, RequestContext]:
+        """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
-        is_followup = bool(params.message.task_id)
         request_context = (
             self._prepared_contexts.pop(id(params), None)
             if not item.forwarded
@@ -1093,6 +1276,22 @@ class DefaultRequestHandlerV2(RequestHandler):
             in_use=True,
         )
 
+        return active_task, request_context
+
+    async def _save_followup(
+        self,
+        item: WorkItem,
+        active_task: ActiveTask,
+        guard: _UseGuard,
+        *,
+        is_followup: bool,
+    ) -> Task | None:
+        """Saves a non-joining follow-up message and its push config.
+
+        Returns a copy of the task as saved with the follow-up message, or None
+        when no message was saved here. Releases `guard` on failure.
+        """
+        params = cast('SendMessageRequest', item.request)
         saved: Task | None = None
         try:
             if is_followup and not item.live:
@@ -1124,11 +1323,11 @@ class DefaultRequestHandlerV2(RequestHandler):
                     item.task_id, params, item.call_context
                 )
         except BaseException:
-            active_task.stop_using()
-            await active_task.release_if_idle()
+            if guard.release():
+                await active_task.release_if_idle()
             raise
 
-        return active_task, request_context, saved
+        return saved
 
     async def _save_push_config(
         self,
@@ -1486,6 +1685,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         """Serves a `SendLiveMessage` stream; see `LiveStreamHandler`."""
         stream = LiveStreamHandler(self._live_host(), context)
         async with aclosing(stream.run(requests)) as events:
+            async for event in events:
+                yield event
+
+    async def on_open_live_stream(
+        self,
+        params: StreamRequest,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Serves a single-request `SendLiveMessage` stream; see `LiveStreamHandler`."""
+        stream = LiveStreamHandler(self._live_host(), context)
+        async with aclosing(stream.run_single(params)) as events:
             async for event in events:
                 yield event
 
@@ -1880,6 +2090,14 @@ async def _turn_events(  # noqa: PLR0912
     terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
     so no mid-stream `Task` snapshot is duplicated and no events between
     turns are dropped.
+
+    When the owner answers early with `Outcome.opening` (a streaming send that
+    joined a running turn), `opening` is yielded first and the log is tailed
+    after `start_version`. Because the shared log carries no turn boundaries
+    or input-taken markers, a forwarded joined stream ends at the first
+    interrupted or terminal state after its input was saved, whereas a stream
+    on the owning replica waits until the turn that took the input reaches an
+    interrupted or terminal state or finishes.
     """
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
@@ -1898,6 +2116,10 @@ async def _turn_events(  # noqa: PLR0912
                 if end.result is not None:
                     yield end.result
                 return
+            if end.opening is not None:
+                yield end.opening
+                if is_final_event(end.opening):
+                    return
             start = end.start_version
         log.drop_through(start)
         last = start

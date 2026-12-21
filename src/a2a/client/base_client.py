@@ -395,8 +395,17 @@ class BaseClient(Client):
         """Opens a `SendLiveMessage` stream, bound to one task.
 
         Needs streaming on both sides and a transport that supports
-        `SendLiveMessage` (gRPC). Client interceptors and `before_client_request`
-        plugin hooks run once when the stream opens.
+        `SendLiveMessage` (gRPC, JSON-RPC or REST).
+        `ClientCallInterceptor.before` and `before_client_request` run once
+        when the stream opens; `ClientCallInterceptor.after` and
+        `after_client_request` run on each response.
+
+        On JSON-RPC and REST the opening request always opens an SSE stream
+        (whether creating a task, continuing an existing task, or subscribing
+        to one). Each later `LiveSession.send()` sends a `SendMessage` call
+        with `returnImmediately: true` using the opening call's context, and
+        raises if that call fails; over gRPC a declined message arrives as a
+        `StreamResponse` whose `error` is set.
 
         Args:
             request: The first request: a message that starts or continues
@@ -432,7 +441,7 @@ class BaseClient(Client):
         )
 
     def _live_request(self, request: SendMessageRequest) -> StreamRequest:
-        """Wraps a follow-up `SendMessageRequest` as a `StreamRequest`.
+        """Wraps a later `SendMessageRequest` as a `StreamRequest`.
 
         Only `accepted_output_modes` defaults apply here.
         `push_notification_config` applies only to the opening request, and

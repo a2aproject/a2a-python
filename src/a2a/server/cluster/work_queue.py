@@ -49,11 +49,11 @@ class WorkItem:
     task_id: str
     request: SendMessageRequest | CancelTaskRequest
     call_context: ServerCallContext
-    # True when the caller reads an event stream (SendStreamingMessage or a
-    # stream-opening SendLiveMessage), not one result.
+    # True when the caller reads an event stream (SendStreamingMessage or the
+    # opening request of a SendLiveMessage stream), not one result.
     streaming: bool = False
     # True for SendLiveMessage. With streaming the item opens the caller's
-    # stream; without, it is one more input on a stream that is open.
+    # stream; without, it is a later message on a bidirectional live stream.
     live: bool = False
     # Set by the queue on the owner when the item came from another replica.
     forwarded: bool = False
@@ -72,6 +72,9 @@ class Outcome:
     end_version: TaskVersion | None = None
     # For live input, why the agent did not get it, if it did not.
     stream_error: StreamError | None = None
+    # For a forwarded streaming send that joined a running turn, the task
+    # snapshot as saved with the input, yielded before tailing the log.
+    opening: Task | None = None
 
 
 @dataclass(frozen=True)
