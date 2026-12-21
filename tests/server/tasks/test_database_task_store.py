@@ -1,7 +1,7 @@
 import os
 
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import MagicMock
@@ -1112,14 +1112,23 @@ async def test_core_to_0_3_model_conversion(
 
 
 @pytest.mark.asyncio
-async def test_core_to_0_3_model_conversion_persists_generation(
+@pytest.mark.parametrize(
+    'model_to_core',
+    [
+        pytest.param(None, id='default-to-core'),
+        pytest.param(compat_task_model_to_core, id='explicit-to-core'),
+    ],
+)
+async def test_0_3_model_conversion_roundtrips_generation(
     db_store_parameterized: DatabaseTaskStore,
+    model_to_core: Callable[[TaskModel], Task] | None,
 ) -> None:
-    """v0.3 write conversion preserves task generation on a migrated database."""
+    """v0.3 conversion preserves task generation on save and get."""
     store = DatabaseTaskStore(
         engine=db_store_parameterized.engine,
         create_table=False,
         core_to_model_conversion=core_to_compat_task_model,
+        model_to_core_conversion=model_to_core,
     )
     task_id = 'v03-generation-roundtrip'
     original_task = Task(
@@ -1137,33 +1146,6 @@ async def test_core_to_0_3_model_conversion_persists_generation(
             assert db_task.protocol_version == '0.3'
             assert db_task.generation == 5
 
-        retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
-        assert retrieved_task is not None
-        assert retrieved_task.generation == 5
-    finally:
-        await store.delete(task_id, TEST_CONTEXT)
-
-
-@pytest.mark.asyncio
-async def test_both_0_3_model_conversions_roundtrip_generation(
-    db_store_parameterized: DatabaseTaskStore,
-) -> None:
-    """Migrated DB with both v0.3 compat hooks preserves generation on save and get."""
-    store = DatabaseTaskStore(
-        engine=db_store_parameterized.engine,
-        create_table=False,
-        core_to_model_conversion=core_to_compat_task_model,
-        model_to_core_conversion=compat_task_model_to_core,
-    )
-    task_id = 'v03-both-hooks-generation'
-    original_task = Task(
-        id=task_id,
-        context_id='v03-context',
-        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-        generation=5,
-    )
-    try:
-        await store.save(original_task, TEST_CONTEXT)
         retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
         assert retrieved_task is not None
         assert retrieved_task.generation == 5

@@ -2,10 +2,13 @@
 
 import asyncio
 
+from typing import Any
+
 import pytest
 
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.agent_execution.active_task import ActiveTask
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandlerV2
@@ -41,10 +44,11 @@ class _TurnAgent(AgentExecutor):
     `gate` holds a turn after it reaches WORKING until the test releases it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, fail_second_turn: bool = False) -> None:
         self.gate: asyncio.Event | None = None
         self.working = asyncio.Event()
         self.seen_history: list[list[str]] = []
+        self._fail_second_turn = fail_second_turn
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -62,6 +66,8 @@ class _TurnAgent(AgentExecutor):
         self.working.set()
         if self.gate is not None:
             await self.gate.wait()
+        if self._fail_second_turn:
+            raise RuntimeError('boom')
         await updater.add_artifact([Part(text='result')])
         await updater.complete()
 
@@ -71,11 +77,20 @@ class _TurnAgent(AgentExecutor):
         pass
 
 
-def _handler(agent: AgentExecutor, **kwargs) -> DefaultRequestHandlerV2:
+def _handler(
+    agent: AgentExecutor,
+    *,
+    push_notifications: bool = False,
+    **kwargs: Any,
+) -> DefaultRequestHandlerV2:
+    kwargs.setdefault('task_store', InMemoryTaskStore())
     return DefaultRequestHandlerV2(
         agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
+        agent_card=AgentCard(
+            capabilities=AgentCapabilities(
+                streaming=True, push_notifications=push_notifications
+            )
+        ),
         **kwargs,
     )
 
@@ -110,7 +125,8 @@ def _generations(events: list) -> list[int]:
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_streamed_events_carry_consecutive_generations() -> None:
-    handler = _handler(_TurnAgent())
+    agent = _TurnAgent()
+    handler = _handler(agent)
     try:
         first = [
             e
@@ -130,27 +146,12 @@ async def test_streamed_events_carry_consecutive_generations() -> None:
         ]
         # Generation 3 is the client message; the agent's events follow.
         assert _generations(second) == [4, 5, 6]
+        assert agent.seen_history == [['m-1', 'm-2']]
 
         task = await handler.on_get_task(
             GetTaskRequest(id=first[0].id), ServerCallContext()
         )
         assert task.generation == 6
-    finally:
-        await handler.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_follow_up_is_saved_before_its_turn_runs() -> None:
-    agent = _TurnAgent()
-    handler = _handler(agent)
-    try:
-        task = await _start_task(handler)
-        await handler.on_message_send(
-            SendMessageRequest(message=_message('m-2', task)),
-            ServerCallContext(),
-        )
-        assert agent.seen_history == [['m-1', 'm-2']]
     finally:
         await handler.aclose()
 
@@ -284,35 +285,6 @@ async def test_task_created_by_failure_starts_at_generation_one() -> None:
         await handler.aclose()
 
 
-class _FailsOnSecondTurnAgent(AgentExecutor):
-    """Turn 1 asks for input; turn 2 goes WORKING, waits, then raises."""
-
-    def __init__(self) -> None:
-        self.working = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        task = context.current_task
-        if task is None:
-            task = new_task_from_user_message(context.message)
-            await event_queue.enqueue_event(task)
-            await TaskUpdater(
-                event_queue, task.id, task.context_id
-            ).requires_input()
-            return
-        await TaskUpdater(event_queue, task.id, task.context_id).start_work()
-        self.working.set()
-        await self.release.wait()
-        raise RuntimeError('boom')
-
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        pass
-
-
 class _PausingFailedSaveStore(InMemoryTaskStore):
     """Holds the first FAILED write until the test releases it."""
 
@@ -333,16 +305,15 @@ class _PausingFailedSaveStore(InMemoryTaskStore):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_follow_up_waits_for_the_failure_write() -> None:
+async def test_follow_up_waits_for_the_failure_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A follow-up arriving while a failed turn is being recorded waits for
     it, then sees the task terminal; it never shares the FAILED generation."""
-    agent = _FailsOnSecondTurnAgent()
+    agent = _TurnAgent(fail_second_turn=True)
+    agent.gate = asyncio.Event()
     store = _PausingFailedSaveStore()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
-        task_store=store,
-        agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
-    )
+    handler = _handler(agent, task_store=store)
     try:
         task = await _start_task(handler)
         failing = asyncio.create_task(
@@ -352,16 +323,29 @@ async def test_follow_up_waits_for_the_failure_write() -> None:
             )
         )
         await agent.working.wait()
-        agent.release.set()
+        agent.gate.set()
         await store.failed_save_started.wait()
 
+        entered_append = asyncio.Event()
+        orig_append = ActiveTask.append_client_message
+
+        async def _tracked_append(
+            self: ActiveTask, *args: Any, **kwargs: Any
+        ) -> Any:
+            entered_append.set()
+            return await orig_append(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            ActiveTask, 'append_client_message', _tracked_append
+        )
         follow_up = asyncio.create_task(
             handler.on_message_send(
                 SendMessageRequest(message=_message('m-3', task)),
                 ServerCallContext(),
             )
         )
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(entered_append.wait(), timeout=5)
+        await asyncio.sleep(0)
         assert not follow_up.done()
         store.resume.set()
 

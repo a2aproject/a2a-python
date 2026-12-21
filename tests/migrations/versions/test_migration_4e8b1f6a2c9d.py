@@ -136,8 +136,8 @@ def _indexes(db_path: str, table: str) -> set[str]:
         conn.close()
 
 
-def test_migration_4e8b1f6a2c9d_backfills_and_downgrades(temp_db: str) -> None:
-    """Upgrade adds and backfills generation columns; downgrade drops them."""
+def test_migration_4e8b1f6a2c9d_full_cycle(temp_db: str) -> None:
+    """Upgrade backfills generations, adds timeline columns, and creates work queue tables; downgrade reverses all."""
     db_url = f'sqlite+aiosqlite:///{temp_db}'
     _setup_previous_head(temp_db, db_url, seed_rows=True)
 
@@ -157,11 +157,45 @@ def test_migration_4e8b1f6a2c9d_backfills_and_downgrades(temp_db: str) -> None:
         ] == [6, 7]
     finally:
         conn.close()
+    assert TIMELINE_COLUMNS <= _columns(temp_db, 'tasks')
+    assert _columns(temp_db, 'a2a_replicas') == {'replica_id', 'beat', 'dead'}
+    assert _columns(temp_db, 'a2a_task_claims') == {
+        'task_id',
+        'replica_id',
+        'epoch',
+        'context',
+        'turn_running',
+    }
+    assert _columns(temp_db, 'a2a_work_items') == {
+        'id',
+        'task_id',
+        'state',
+        'submitter',
+        'kind',
+        'streaming',
+        'request',
+        'context',
+        'turn_start',
+        'result',
+    }
+    assert 'ix_a2a_task_claims_replica_id' in _indexes(
+        temp_db, 'a2a_task_claims'
+    )
+    assert {
+        'ix_a2a_work_items_task_id',
+        'ix_a2a_work_items_state_task_id',
+    } <= _indexes(temp_db, 'a2a_work_items')
+    assert 'tasks' in _tables(temp_db)
 
     _run(db_url, 'downgrade', PREV_REVISION)
 
-    assert 'generation' not in _columns(temp_db, 'tasks')
+    tasks_columns = _columns(temp_db, 'tasks')
+    assert 'generation' not in tasks_columns
+    assert not TIMELINE_COLUMNS & tasks_columns
     assert 'generation' not in _columns(temp_db, 'task_events')
+    tables = _tables(temp_db)
+    assert not WORK_QUEUE_TABLES & tables
+    assert {'task_versions', 'task_events'} <= tables
 
 
 def test_migration_4e8b1f6a2c9d_backfills_from_custom_versions_table(
@@ -201,61 +235,6 @@ def test_migration_4e8b1f6a2c9d_backfills_from_custom_versions_table(
         conn.close()
 
 
-def test_migration_4e8b1f6a2c9d_work_queue_full_cycle(temp_db: str) -> None:
-    """Upgrade creates the work queue tables and indexes; downgrade drops them."""
-    db_url = f'sqlite+aiosqlite:///{temp_db}'
-    _setup_previous_head(temp_db, db_url)
-
-    _run(db_url, 'upgrade', REVISION)
-
-    assert _columns(temp_db, 'a2a_replicas') == {'replica_id', 'beat', 'dead'}
-    assert _columns(temp_db, 'a2a_task_claims') == {
-        'task_id',
-        'replica_id',
-        'epoch',
-        'context',
-        'turn_running',
-    }
-    assert _columns(temp_db, 'a2a_work_items') == {
-        'id',
-        'task_id',
-        'state',
-        'submitter',
-        'kind',
-        'streaming',
-        'request',
-        'context',
-        'turn_start',
-        'result',
-    }
-    assert 'ix_a2a_task_claims_replica_id' in _indexes(
-        temp_db, 'a2a_task_claims'
-    )
-    assert {
-        'ix_a2a_work_items_task_id',
-        'ix_a2a_work_items_state_task_id',
-    } <= _indexes(temp_db, 'a2a_work_items')
-    assert 'tasks' in _tables(temp_db)
-
-    _run(db_url, 'downgrade', PREV_REVISION)
-
-    tables = _tables(temp_db)
-    assert not WORK_QUEUE_TABLES & tables
-    assert {'task_versions', 'task_events'} <= tables
-
-
-def test_migration_4e8b1f6a2c9d_timeline_full_cycle(temp_db: str) -> None:
-    """Upgrade adds timeline and timestamp columns; downgrade drops them."""
-    db_url = f'sqlite+aiosqlite:///{temp_db}'
-    _setup_previous_head(temp_db, db_url)
-
-    _run(db_url, 'upgrade', REVISION)
-    assert TIMELINE_COLUMNS <= _columns(temp_db, 'tasks')
-
-    _run(db_url, 'downgrade', PREV_REVISION)
-    assert not TIMELINE_COLUMNS & _columns(temp_db, 'tasks')
-
-
 def test_migration_4e8b1f6a2c9d_second_upgrade_is_a_no_op(
     temp_db: str,
 ) -> None:
@@ -292,32 +271,61 @@ def test_migration_4e8b1f6a2c9d_second_upgrade_is_a_no_op(
         conn.close()
 
 
+@pytest.mark.parametrize(
+    ('flags', 'work_queue_tables', 'items_index', 'forbidden_tables'),
+    [
+        pytest.param(
+            (),
+            ('a2a_replicas', 'a2a_task_claims', 'a2a_work_items'),
+            'ix_a2a_work_items_state_task_id',
+            (),
+            id='default',
+        ),
+        pytest.param(
+            tuple(_CUSTOM_WORK_QUEUE_FLAGS),
+            ('my_replicas', 'my_claims', 'my_items'),
+            'ix_my_items_state_task_id',
+            tuple(WORK_QUEUE_TABLES),
+            id='custom',
+        ),
+    ],
+)
 def test_migration_4e8b1f6a2c9d_offline(
-    temp_db: str, capsys: pytest.CaptureFixture[str]
+    temp_db: str,
+    capsys: pytest.CaptureFixture[str],
+    flags: tuple[str, ...],
+    work_queue_tables: tuple[str, ...],
+    items_index: str,
+    forbidden_tables: tuple[str, ...],
 ) -> None:
     """Offline (--sql) mode emits upgrade and downgrade DDL without touching the DB."""
     db_url = f'sqlite+aiosqlite:///{temp_db}'
     _setup_previous_head(temp_db, db_url)
 
-    _run(db_url, '--sql', 'upgrade', f'{PREV_REVISION}:{REVISION}')
+    _run(db_url, '--sql', *flags, 'upgrade', f'{PREV_REVISION}:{REVISION}')
     upgrade_sql = capsys.readouterr().out
     assert 'ALTER TABLE tasks ADD COLUMN generation' in upgrade_sql
     assert 'ALTER TABLE task_events ADD COLUMN generation' in upgrade_sql
-    for table in ('a2a_replicas', 'a2a_task_claims', 'a2a_work_items'):
+    for table in work_queue_tables:
         assert f'CREATE TABLE {table}' in upgrade_sql
+    assert f'CREATE INDEX {items_index}' in upgrade_sql
     for col in ('timeline', 'created_at', 'updated_at'):
         assert f'ALTER TABLE tasks ADD COLUMN {col}' in upgrade_sql
     assert 'generation' not in _columns(temp_db, 'tasks')
-    assert not WORK_QUEUE_TABLES & _tables(temp_db)
+    assert not set(work_queue_tables) & _tables(temp_db)
     assert not TIMELINE_COLUMNS & _columns(temp_db, 'tasks')
 
-    _run(db_url, '--sql', 'downgrade', f'{REVISION}:{PREV_REVISION}')
+    _run(db_url, '--sql', *flags, 'downgrade', f'{REVISION}:{PREV_REVISION}')
     downgrade_sql = capsys.readouterr().out
     for col in ('timeline', 'created_at', 'updated_at', 'generation'):
         assert f'ALTER TABLE tasks DROP COLUMN {col}' in downgrade_sql
     assert 'ALTER TABLE task_events DROP COLUMN generation' in downgrade_sql
-    for table in ('a2a_replicas', 'a2a_task_claims', 'a2a_work_items'):
+    for table in work_queue_tables:
         assert f'DROP TABLE {table}' in downgrade_sql
+    assert f'DROP INDEX {items_index}' in downgrade_sql
+    for table in forbidden_tables:
+        assert table not in upgrade_sql
+        assert table not in downgrade_sql
 
 
 @pytest.mark.parametrize(
@@ -374,40 +382,6 @@ def test_migration_4e8b1f6a2c9d_custom_table_names(temp_db: str) -> None:
     tables = _tables(temp_db)
     assert not {'my_replicas', 'my_claims', 'my_items'} & tables
     assert {'task_versions', 'task_events'} <= tables
-
-
-def test_migration_4e8b1f6a2c9d_custom_table_names_offline(
-    temp_db: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Offline upgrade and downgrade emit DDL for custom table names."""
-    db_url = f'sqlite+aiosqlite:///{temp_db}'
-
-    _run(
-        db_url,
-        '--sql',
-        *_CUSTOM_WORK_QUEUE_FLAGS,
-        'upgrade',
-        f'{PREV_REVISION}:{REVISION}',
-    )
-    upgrade_sql = capsys.readouterr().out
-
-    _run(
-        db_url,
-        '--sql',
-        *_CUSTOM_WORK_QUEUE_FLAGS,
-        'downgrade',
-        f'{REVISION}:{PREV_REVISION}',
-    )
-    downgrade_sql = capsys.readouterr().out
-
-    for table in ('my_replicas', 'my_claims', 'my_items'):
-        assert f'CREATE TABLE {table}' in upgrade_sql
-        assert f'DROP TABLE {table}' in downgrade_sql
-    assert 'CREATE INDEX ix_my_items_state_task_id' in upgrade_sql
-    assert 'DROP INDEX ix_my_items_state_task_id' in downgrade_sql
-    for table in WORK_QUEUE_TABLES:
-        assert table not in upgrade_sql
-        assert table not in downgrade_sql
 
 
 def test_migration_4e8b1f6a2c9d_custom_tasks_table(temp_db: str) -> None:

@@ -123,29 +123,6 @@ async def test_generation_is_persisted_and_continues_after_reload() -> None:
     assert event.generation == 3
 
 
-@pytest.mark.asyncio
-async def test_client_message_is_one_change_with_its_own_event() -> None:
-    class RecordingStore(InMemoryTaskStore):
-        def __init__(self) -> None:
-            super().__init__()
-            self.saved: list[Task] = []
-
-        async def save(self, task, context=None) -> None:
-            self.saved.append(Task(generation=task.generation))
-            await super().save(task, context)
-
-    store = RecordingStore()
-    tm = _manager(store)
-    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
-    message = _user_message('m-2')
-
-    task = await tm.append_client_message(message)
-
-    assert [t.generation for t in store.saved] == [1, 2]
-    assert task.history[-1] == message
-    assert task.generation == 2
-
-
 class _RecordingVersionedStore(VersionedTaskStore):
     """Keeps one task; can be told to reject the next save as stale."""
 
@@ -201,12 +178,17 @@ async def test_message_update_event_carries_the_generation() -> None:
     store = _RecordingVersionedStore()
     tm = _manager(store)
     await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
-    await tm.append_client_message(_user_message('m-2'))
+    message = _user_message('m-2')
+    task = await tm.append_client_message(message)
 
+    assert len(store.events) == 2
+    assert [e.generation for e in store.events] == [1, 2]
     event = store.events[-1]
     assert isinstance(event, TaskMessageUpdateEvent)
     assert event.generation == 2
     assert event.message.message_id == 'm-2'
+    assert task.history[-1] == message
+    assert task.generation == 2
     assert store.task is not None
     assert store.task.generation == 2
 

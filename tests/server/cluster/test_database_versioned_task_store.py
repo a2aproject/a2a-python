@@ -4,7 +4,7 @@ import asyncio
 import os
 
 from collections.abc import AsyncGenerator
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -537,37 +537,6 @@ async def test_retry_defaults(
 
 
 @pytest.mark.asyncio
-async def test_cancel_is_version_checked(
-    versioned_store: VersionedDatabaseTaskStore,
-) -> None:
-    v1 = await versioned_store.save(
-        create_task(state=TaskState.TASK_STATE_SUBMITTED),
-        event=None,
-        prev=None,
-        prev_version=TaskVersion.MISSING,
-        context=TEST_CONTEXT,
-    )
-    await versioned_store.save(
-        create_task(state=TaskState.TASK_STATE_WORKING),
-        event=None,
-        prev=None,
-        prev_version=v1,
-        context=TEST_CONTEXT,
-    )
-    with pytest.raises(ConcurrentTaskModificationError):
-        await versioned_store.save(
-            create_task(state=TaskState.TASK_STATE_CANCELED),
-            event=None,
-            prev=None,
-            prev_version=v1,
-            context=TEST_CONTEXT,
-        )
-    stored = await versioned_store.get('task-abc', TEST_CONTEXT)
-    assert stored is not None
-    assert stored.task.status.state == TaskState.TASK_STATE_WORKING
-
-
-@pytest.mark.asyncio
 async def test_cancel_absent_task_raises(
     versioned_store: VersionedDatabaseTaskStore,
 ) -> None:
@@ -889,23 +858,20 @@ async def test_update_adopts_task_without_version_row(
 
 
 @pytest.mark.asyncio
-async def test_update_gives_up_on_persistent_conflicts(
-    versioned_store: VersionedDatabaseTaskStore,
-) -> None:
-    from unittest import mock
-
+async def test_update_gives_up_on_persistent_conflicts() -> None:
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
     store = VersionedDatabaseTaskStore(
-        engine=versioned_store._db.engine,  # noqa: SLF001
-        create_table=False,
-        max_attempts=2,
-        retry_delay_s=0.0,
+        engine=engine, create_table=False, max_attempts=2, retry_delay_s=0.0
     )
-    conflict = mock.AsyncMock(
+    conflict = AsyncMock(
         side_effect=ConcurrentTaskModificationError('task-abc')
     )
-    with (
-        mock.patch.object(store, '_update_once', conflict),
-        pytest.raises(ConcurrentTaskModificationError),
-    ):
-        await store.update('task-abc', _cancel, context=TEST_CONTEXT)
-    assert conflict.await_count == 2
+    try:
+        with (
+            patch.object(store, '_update_once', conflict),
+            pytest.raises(ConcurrentTaskModificationError),
+        ):
+            await store.update('task-abc', _cancel, context=TEST_CONTEXT)
+        assert conflict.await_count == 2
+    finally:
+        await engine.dispose()

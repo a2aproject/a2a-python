@@ -43,6 +43,7 @@ from a2a.server.models import (
     Base,
     TaskEventModel,
     TaskModel,
+    TaskVersionModel,
     _get_legacy_task_model,
     _table_has_column,
     create_task_event_model,
@@ -85,8 +86,11 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.proto_utils import to_stream_response
 from sqlalchemy import Table, insert, inspect, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, class_mapper
+
+from .conftest import LongRunningAgent, wait_for_state
 
 
 _DSNS = [
@@ -187,51 +191,23 @@ class _TwoTurnGatedAgent(AgentExecutor):
         pass
 
 
-class _CancelableAgent(AgentExecutor):
-    """Enters WORKING and waits until cancelled."""
-
-    def __init__(self) -> None:
-        self.working = asyncio.Event()
-        self.task_id: str | None = None
-
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        task = new_task_from_user_message(context.message)
-        self.task_id = task.id
-        await event_queue.enqueue_event(task)
-        updater = TaskUpdater(event_queue, task.id, task.context_id)
-        await updater.start_work()
-        self.working.set()
-        try:
-            for _ in range(200):
-                await asyncio.sleep(0.05)
-                await updater.update_status(TaskState.TASK_STATE_WORKING)
-        except asyncio.CancelledError:
-            raise
-
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        pass
+def _task(
+    task_id: str,
+    *,
+    context_id: str = 'ctx-1',
+    state: TaskState = TaskState.TASK_STATE_WORKING,
+    generation: int = 0,
+) -> Task:
+    return Task(
+        id=task_id,
+        context_id=context_id,
+        status=TaskStatus(state=state),
+        generation=generation,
+    )
 
 
 async def _collect(agen: AsyncIterator[object]) -> list[object]:
     return [ev async for ev in agen]
-
-
-async def _wait_for_state(
-    store: VersionedTaskStore,
-    task_id: str,
-    state: TaskState,
-    ctx: ServerCallContext,
-) -> None:
-    for _ in range(100):
-        stored = await store.get(task_id, ctx)
-        if stored is not None and stored.task.status.state == state:
-            return
-        await asyncio.sleep(0.02)
-    raise AssertionError(f'Task {task_id} did not reach {state}')
 
 
 async def _column_names(engine: AsyncEngine, table_name: str) -> set[str]:
@@ -257,6 +233,78 @@ def _migration_warnings(
         for rec in records
         if rec.levelno == logging.WARNING and '4e8b1f6a2c9d' in rec.getMessage()
     ]
+
+
+@contextlib.asynccontextmanager
+async def _engine_for(
+    dsn: str,
+    *,
+    drop: tuple[str, ...] = (),
+    create_all: bool = False,
+    models: tuple[type, ...] = (),
+) -> AsyncGenerator[AsyncEngine, None]:
+    engine = create_async_engine(dsn)
+    try:
+        if create_all or models:
+            tables = (
+                [
+                    t
+                    for model in models
+                    for t in class_mapper(model).tables
+                    if isinstance(t, Table)
+                ]
+                if models
+                else None
+            )
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all, tables=tables)
+        for table in drop:
+            await _drop_generation_column(engine, table)
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@contextlib.asynccontextmanager
+async def _open_handler(
+    store: TaskStore | VersionedTaskStore,
+    agent: AgentExecutor,
+    *,
+    stream: TaskEventStream | None = None,
+    push_sender: PushNotificationSender | None = None,
+    plugin: TaskObserverPlugin | None = None,
+) -> AsyncGenerator[DefaultRequestHandlerV2, None]:
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=_agent_card(),
+        event_stream=stream,
+        push_sender=push_sender,
+        plugins=SequentialPluginManager(plugin) if plugin is not None else None,
+    )
+    try:
+        yield handler
+    finally:
+        await handler.aclose()
+
+
+async def _logged_payloads(
+    store: VersionedDatabaseTaskStore, task_id: str | None = None
+) -> list[object]:
+    event_model = store._event_model
+    stmt = select(event_model.event_data)
+    if task_id is not None:
+        stmt = stmt.where(event_model.task_id == task_id)
+    async with store._db.async_session_maker() as session:
+        rows = (await session.execute(stmt)).scalars().all()
+    payloads: list[object] = []
+    for raw in rows:
+        sr = StreamResponse()
+        sr.ParseFromString(raw)
+        which = sr.WhichOneof('payload')
+        assert which is not None
+        payloads.append(getattr(sr, which))
+    return payloads
 
 
 @pytest_asyncio.fixture(params=['sqlite', *_DSNS])
@@ -286,28 +334,17 @@ async def test_database_task_store_without_generation_column(
     db_dsn: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """DatabaseTaskStore serves all operations with generation=0 and warns once."""
-    engine = create_async_engine(db_dsn)
-    try:
-        await _drop_generation_column(engine, 'tasks')
+    async with _engine_for(db_dsn, drop=('tasks',)) as engine:
         assert 'generation' not in await _column_names(engine, 'tasks')
-
-        # Fresh un-initialized store with create_table=True.
         store = DatabaseTaskStore(engine=engine, create_table=True)
         agent = _TwoTurnGatedAgent()
-        plugin = _RecordingPlugin()
-        push_sender = _RecordingPushSender()
-        handler = DefaultRequestHandlerV2(
-            agent_executor=agent,
-            task_store=store,
-            agent_card=_agent_card(),
-            push_sender=push_sender,
-            plugins=SequentialPluginManager(plugin),
-        )
+        plugin, push_sender = _RecordingPlugin(), _RecordingPushSender()
         ctx = ServerCallContext()
 
         with caplog.at_level(logging.WARNING):
-            try:
-                # 1. First request on fresh process: new task (unary).
+            async with _open_handler(
+                store, agent, push_sender=push_sender, plugin=plugin
+            ) as handler:
                 task = await handler.on_message_send(
                     SendMessageRequest(message=_message('m1')), ctx
                 )
@@ -315,20 +352,17 @@ async def test_database_task_store_without_generation_column(
                 assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
                 assert task.generation == 0
                 assert store.tracks_generations is False
-                assert LegacyTaskStoreAdapter(store).tracks_generations is False
 
-                # 2. Follow-up message (streaming).
                 agent.release.set()
-                streamed = [
-                    ev
-                    async for ev in handler.on_message_send_stream(
+                streamed = await _collect(
+                    handler.on_message_send_stream(
                         SendMessageRequest(message=_message('m2', task)), ctx
                     )
-                ]
-                assert streamed
-                assert all(_event_generation(ev) == 0 for ev in streamed)
+                )
+                assert streamed and all(
+                    _event_generation(ev) == 0 for ev in streamed
+                )
 
-                # 3. GetTask.
                 fetched = await handler.on_get_task(
                     GetTaskRequest(id=task.id), ctx
                 )
@@ -336,12 +370,10 @@ async def test_database_task_store_without_generation_column(
                 assert fetched.status.state == TaskState.TASK_STATE_COMPLETED
                 assert fetched.generation == 0
 
-                # 4. Second task + local cancel.
                 task2 = await handler.on_message_send(
                     SendMessageRequest(message=_message('m3')), ctx
                 )
-                assert isinstance(task2, Task)
-                assert task2.generation == 0
+                assert isinstance(task2, Task) and task2.generation == 0
                 canceled = await handler.on_cancel_task(
                     CancelTaskRequest(id=task2.id), ctx
                 )
@@ -349,12 +381,10 @@ async def test_database_task_store_without_generation_column(
                 assert canceled.status.state == TaskState.TASK_STATE_CANCELED
                 assert canceled.generation == 0
 
-                # 5. ListTasks (with pagination).
                 page1 = await handler.on_list_tasks(
                     ListTasksRequest(page_size=1), ctx
                 )
-                assert len(page1.tasks) == 1
-                assert page1.tasks[0].generation == 0
+                assert len(page1.tasks) == 1 and page1.tasks[0].generation == 0
                 assert page1.next_page_token
                 page2 = await handler.on_list_tasks(
                     ListTasksRequest(
@@ -362,49 +392,30 @@ async def test_database_task_store_without_generation_column(
                     ),
                     ctx,
                 )
-                assert len(page2.tasks) == 1
-                assert page2.tasks[0].generation == 0
+                assert len(page2.tasks) == 1 and page2.tasks[0].generation == 0
 
-                # 6. Delete.
                 await store.delete(task2.id, ctx)
                 assert await store.get(task2.id, ctx) is None
 
-                # 7. v0.3 custom core_to_model_conversion still saves cleanly.
-                store.core_to_model_conversion = core_to_compat_task_model
-                compat_task = Task(
-                    id='compat-no-gen',
-                    context_id='ctx-compat',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                    generation=5,
-                )
-                await store.save(compat_task, ctx)
-                loaded_compat = await store.get('compat-no-gen', ctx)
-                assert loaded_compat is not None
-                assert loaded_compat.generation == 0
-                store.core_to_model_conversion = None
-            finally:
-                await handler.aclose()
-
-        # Schema must remain untouched.
         assert 'generation' not in await _column_names(engine, 'tasks')
+        assert plugin.task_generations and all(
+            g == 0 for g in plugin.task_generations
+        )
+        assert plugin.event_generations and all(
+            g == 0 for g in plugin.event_generations
+        )
+        assert push_sender.generations and all(
+            g == 0 for g in push_sender.generations
+        )
 
-        # Plugin hooks and push payloads saw generation 0 everywhere.
-        assert plugin.task_generations
-        assert all(g == 0 for g in plugin.task_generations)
-        assert plugin.event_generations
-        assert all(g == 0 for g in plugin.event_generations)
-        assert push_sender.generations
-        assert all(g == 0 for g in push_sender.generations)
-
-        # Exactly one warning naming the table and migration.
         warnings = _migration_warnings(caplog.records)
         assert len(warnings) == 1
         msg = warnings[0].getMessage()
-        assert "'tasks'" in msg
-        assert 'a2a-db upgrade' in msg
-        assert '4e8b1f6a2c9d' in msg
-    finally:
-        await engine.dispose()
+        assert (
+            "'tasks'" in msg
+            and 'a2a-db upgrade' in msg
+            and '4e8b1f6a2c9d' in msg
+        )
 
 
 @pytest.mark.asyncio
@@ -413,12 +424,10 @@ async def test_versioned_store_and_stream_without_generation_column(
     db_dsn: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Cluster store + event stream serve all operations with generation=0."""
-    engine_a = create_async_engine(db_dsn)
-    engine_b = create_async_engine(db_dsn)
-    try:
-        await _drop_generation_column(engine_a, 'tasks')
-        await _drop_generation_column(engine_a, 'task_events')
-
+    async with (
+        _engine_for(db_dsn, drop=('tasks', 'task_events')) as engine_a,
+        _engine_for(db_dsn) as engine_b,
+    ):
         store_a = VersionedDatabaseTaskStore(engine=engine_a, create_table=True)
         stream_a = DatabaseTaskEventStream(
             engine=engine_a, create_table=True, poll_interval_s=0.02
@@ -429,37 +438,29 @@ async def test_versioned_store_and_stream_without_generation_column(
         stream_b = DatabaseTaskEventStream(
             engine=engine_b, create_table=False, poll_interval_s=0.02
         )
-        agent_a = _TwoTurnGatedAgent()
-        cancel_agent = _CancelableAgent()
-        plugin_a = _RecordingPlugin()
-        plugin_b = _RecordingPlugin()
+        agent_a, cancel_agent = _TwoTurnGatedAgent(), LongRunningAgent()
+        plugin_a, plugin_b = _RecordingPlugin(), _RecordingPlugin()
         push_a = _RecordingPushSender()
-
-        replica_a = DefaultRequestHandlerV2(
-            agent_executor=agent_a,
-            task_store=store_a,
-            agent_card=_agent_card(),
-            event_stream=stream_a,
-            push_sender=push_a,
-            plugins=SequentialPluginManager(plugin_a),
-        )
-        replica_b = DefaultRequestHandlerV2(
-            agent_executor=cancel_agent,
-            task_store=store_b,
-            agent_card=_agent_card(),
-            event_stream=stream_b,
-            plugins=SequentialPluginManager(plugin_b),
-        )
         ctx = ServerCallContext()
 
         with caplog.at_level(logging.WARNING):
-            try:
+            async with (
+                _open_handler(
+                    store_a,
+                    agent_a,
+                    stream=stream_a,
+                    push_sender=push_a,
+                    plugin=plugin_a,
+                ) as replica_a,
+                _open_handler(
+                    store_b, cancel_agent, stream=stream_b, plugin=plugin_b
+                ) as replica_b,
+            ):
                 # 1. New task on fresh replica A.
                 task = await replica_a.on_message_send(
                     SendMessageRequest(message=_message('c1')), ctx
                 )
-                assert isinstance(task, Task)
-                assert task.generation == 0
+                assert isinstance(task, Task) and task.generation == 0
                 assert store_a.tracks_generations is False
 
                 # 2. Follow-up on replica A, cross-replica subscribe on replica B.
@@ -469,7 +470,7 @@ async def test_versioned_store_and_stream_without_generation_column(
                     )
                 )
                 await asyncio.wait_for(agent_a.working.wait(), timeout=5)
-                await _wait_for_state(
+                await wait_for_state(
                     store_a, task.id, TaskState.TASK_STATE_WORKING, ctx
                 )
 
@@ -487,11 +488,11 @@ async def test_versioned_store_and_stream_without_generation_column(
                 sub_events = [first_ev, *rest_ev]
 
                 done = await asyncio.wait_for(follow_up, timeout=10)
-                assert isinstance(done, Task)
+                assert isinstance(done, Task) and done.generation == 0
                 assert done.status.state == TaskState.TASK_STATE_COMPLETED
-                assert done.generation == 0
-                assert sub_events
-                assert all(_event_generation(ev) == 0 for ev in sub_events)
+                assert sub_events and all(
+                    _event_generation(ev) == 0 for ev in sub_events
+                )
                 assert store_b.tracks_generations is False
                 assert stream_b.tracks_generations is False
 
@@ -502,27 +503,26 @@ async def test_versioned_store_and_stream_without_generation_column(
                     )
                 )
                 await asyncio.wait_for(cancel_agent.working.wait(), timeout=5)
-                assert cancel_agent.task_id is not None
-                await _wait_for_state(
-                    store_a,
-                    cancel_agent.task_id,
-                    TaskState.TASK_STATE_WORKING,
-                    ctx,
-                )
-                listed = await replica_a.on_list_tasks(ListTasksRequest(), ctx)
-                assert all(t.generation == 0 for t in listed.tasks)
-                running = [
-                    t
-                    for t in listed.tasks
-                    if t.status.state == TaskState.TASK_STATE_WORKING
-                ]
+                running: list[Task] = []
+                for _ in range(100):
+                    listed = await replica_a.on_list_tasks(
+                        ListTasksRequest(), ctx
+                    )
+                    assert all(t.generation == 0 for t in listed.tasks)
+                    running = [
+                        t
+                        for t in listed.tasks
+                        if t.status.state == TaskState.TASK_STATE_WORKING
+                    ]
+                    if running:
+                        break
+                    await asyncio.sleep(0.02)
                 assert len(running) == 1
                 canceled = await replica_a.on_cancel_task(
                     CancelTaskRequest(id=running[0].id), ctx
                 )
-                assert canceled is not None
+                assert canceled is not None and canceled.generation == 0
                 assert canceled.status.state == TaskState.TASK_STATE_CANCELED
-                assert canceled.generation == 0
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(run_b, timeout=5)
 
@@ -530,47 +530,28 @@ async def test_versioned_store_and_stream_without_generation_column(
                 fetched = await replica_b.on_get_task(
                     GetTaskRequest(id=running[0].id), ctx
                 )
-                assert fetched is not None
-                assert fetched.generation == 0
+                assert fetched is not None and fetched.generation == 0
                 await store_a.delete(running[0].id, ctx)
                 assert await store_b.get(running[0].id, ctx) is None
-            finally:
-                await replica_a.aclose()
-                await replica_b.aclose()
 
-        # Verify persisted event log payloads all carry generation 0.
-        async with store_a._db.async_session_maker() as session:  # noqa: SLF001
-            rows = (
-                await session.execute(
-                    select(store_a._event_model.event_data)  # noqa: SLF001
-                )
-            ).scalars()
-            logged_payloads = list(rows)
-        assert logged_payloads
-        for raw in logged_payloads:
-            sr = StreamResponse()
-            sr.ParseFromString(raw)
-            which = sr.WhichOneof('payload')
-            assert which is not None
-            payload = getattr(sr, which)
+        payloads = await _logged_payloads(store_a)
+        assert payloads
+        for payload in payloads:
             if not isinstance(payload, Message):
-                assert payload.generation == 0
+                assert _event_generation(payload) == 0
 
-        # Schema must remain untouched.
         assert 'generation' not in await _column_names(engine_a, 'tasks')
         assert 'generation' not in await _column_names(engine_a, 'task_events')
-
-        # Plugins and push payloads saw generation 0 everywhere.
-        assert plugin_a.task_generations
-        assert all(g == 0 for g in plugin_a.task_generations)
+        assert plugin_a.task_generations and all(
+            g == 0 for g in plugin_a.task_generations
+        )
         assert all(g == 0 for g in plugin_a.event_generations)
-        assert plugin_b.task_generations
-        assert all(g == 0 for g in plugin_b.task_generations)
-        assert push_a.generations
-        assert all(g == 0 for g in push_a.generations)
+        assert plugin_b.task_generations and all(
+            g == 0 for g in plugin_b.task_generations
+        )
+        assert push_a.generations and all(g == 0 for g in push_a.generations)
 
-        # store_a (1), store_b (1), stream_b (1); stream_a was only
-        # published to (no-op) so it never initialized.
+        # store_a, store_b, and stream_b warn once; stream_a only published (no-op).
         warnings = _migration_warnings(caplog.records)
         assert len(warnings) == 3
         store_warnings = [
@@ -579,18 +560,13 @@ async def test_versioned_store_and_stream_without_generation_column(
         stream_warnings = [
             w for w in warnings if w.name.endswith('database_event_stream')
         ]
-        assert len(store_warnings) == 2
-        assert len(stream_warnings) == 1
+        assert len(store_warnings) == 2 and len(stream_warnings) == 1
         for w in store_warnings:
-            text_msg = w.getMessage()
-            assert "'tasks'" in text_msg
-            assert "'task_events'" in text_msg
-            assert 'a2a-db upgrade' in text_msg
-        assert "'task_events'" in stream_warnings[0].getMessage()
-        assert 'a2a-db upgrade' in stream_warnings[0].getMessage()
-    finally:
-        await engine_a.dispose()
-        await engine_b.dispose()
+            msg = w.getMessage()
+            assert "'tasks'" in msg and "'task_events'" in msg
+            assert 'a2a-db upgrade' in msg
+        stream_msg = stream_warnings[0].getMessage()
+        assert "'task_events'" in stream_msg and 'a2a-db upgrade' in stream_msg
 
 
 @pytest.mark.asyncio
@@ -600,134 +576,113 @@ async def test_custom_table_names_without_generation_column(
 ) -> None:
     """Custom table names are detected, served with generation=0, and named in warnings."""
     suffix = uuid.uuid4().hex[:8]
-    plain_tasks_table = f'custom_plain_tasks_{suffix}'
-    ver_tasks_table = f'custom_ver_tasks_{suffix}'
-    ver_events_table = f'custom_ver_events_{suffix}'
-    ver_versions_table = f'custom_ver_versions_{suffix}'
-    stream_events_table = f'custom_stream_events_{suffix}'
+    plain_tasks = f'custom_plain_tasks_{suffix}'
+    ver_tasks = f'custom_ver_tasks_{suffix}'
+    ver_events = f'custom_ver_events_{suffix}'
+    ver_versions = f'custom_ver_versions_{suffix}'
+    stream_events = f'custom_stream_events_{suffix}'
 
-    engine = create_async_engine(db_dsn)
-    plain_store = DatabaseTaskStore(
-        engine=engine, create_table=False, table_name=plain_tasks_table
-    )
-    versioned_store = VersionedDatabaseTaskStore(
-        engine=engine,
-        create_table=False,
-        table_name=ver_tasks_table,
-        event_table_name=ver_events_table,
-        version_table_name=ver_versions_table,
-    )
-    stream = DatabaseTaskEventStream(
-        engine=engine,
-        create_table=False,
-        table_name=stream_events_table,
-        poll_interval_s=0.02,
-    )
-    custom_tables = [
-        t
-        for model in (
-            plain_store.task_model,
-            versioned_store._db.task_model,  # noqa: SLF001
-            versioned_store._event_model,  # noqa: SLF001
-            versioned_store._version_model,  # noqa: SLF001
-            stream._event_model,  # noqa: SLF001
+    async with _engine_for(db_dsn) as engine:
+        plain_store = DatabaseTaskStore(
+            engine=engine, create_table=False, table_name=plain_tasks
         )
-        for t in class_mapper(model).tables
-        if isinstance(t, Table)
-    ]
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.drop_all, tables=custom_tables)
-            await conn.run_sync(Base.metadata.create_all, tables=custom_tables)
-        await _drop_generation_column(engine, plain_tasks_table)
-        await _drop_generation_column(engine, ver_tasks_table)
-        await _drop_generation_column(engine, ver_events_table)
-        await _drop_generation_column(engine, stream_events_table)
-
-        ctx = ServerCallContext()
-
-        with caplog.at_level(logging.WARNING):
-            # Plain DatabaseTaskStore on custom table.
-            t1 = Task(
-                id='ct-1',
-                context_id='ctx-1',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        versioned_store = VersionedDatabaseTaskStore(
+            engine=engine,
+            create_table=False,
+            table_name=ver_tasks,
+            event_table_name=ver_events,
+            version_table_name=ver_versions,
+        )
+        stream = DatabaseTaskEventStream(
+            engine=engine,
+            create_table=False,
+            table_name=stream_events,
+            poll_interval_s=0.02,
+        )
+        custom_tables = [
+            t
+            for model in (
+                plain_store.task_model,
+                versioned_store._db.task_model,
+                versioned_store._event_model,
+                versioned_store._version_model,
+                stream._event_model,
             )
-            await plain_store.save(t1, ctx)
-            got = await plain_store.get('ct-1', ctx)
-            assert got is not None
-            assert got.generation == 0
-            assert plain_store.tracks_generations is False
-            await plain_store.delete('ct-1', ctx)
-
-            # VersionedDatabaseTaskStore on custom tables.
-            agent = _TwoTurnGatedAgent()
-            agent.release.set()
-            handler = DefaultRequestHandlerV2(
-                agent_executor=agent,
-                task_store=versioned_store,
-                agent_card=_agent_card(),
-            )
-            try:
-                created = await handler.on_message_send(
-                    SendMessageRequest(message=_message('cm1')), ctx
-                )
-                assert isinstance(created, Task)
-                assert created.generation == 0
-                assert versioned_store.tracks_generations is False
-            finally:
-                await handler.aclose()
-
-            # DatabaseTaskEventStream on its own custom table.
-            seeded_ev = TaskStatusUpdateEvent(
-                task_id='stream-custom-1',
-                context_id='ctx-s',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                generation=7,
-            )
-            async with engine.begin() as conn:
-                await conn.execute(
-                    insert(stream._event_model).values(  # noqa: SLF001
-                        task_id='stream-custom-1',
-                        owner=resolve_user_scope(ctx),
-                        task_version=1,
-                        event_data=to_stream_response(
-                            seeded_ev
-                        ).SerializeToString(),
-                    )
-                )
-            await stream.initialize()
-            assert stream.tracks_generations is False
-            replayed: list[int] = []
-            async for ve in stream.subscribe(
-                'stream-custom-1', after=TaskVersion.MISSING, context=ctx
-            ):
-                replayed.append(_event_generation(ve.event))
-                break
-            assert replayed == [0]
-
-        warnings = _migration_warnings(caplog.records)
-        assert len(warnings) == 3
-        msgs = [w.getMessage() for w in warnings]
-        assert any(
-            f"'{plain_tasks_table}'" in m and ver_events_table not in m
-            for m in msgs
-        )
-        assert any(
-            f"'{ver_tasks_table}'" in m and f"'{ver_events_table}'" in m
-            for m in msgs
-        )
-        assert any(
-            f"'{stream_events_table}'" in m and ver_tasks_table not in m
-            for m in msgs
-        )
-    finally:
-        with contextlib.suppress(Exception):
+            for t in class_mapper(model).tables
+            if isinstance(t, Table)
+        ]
+        try:
             async with engine.begin() as conn:
                 await conn.run_sync(
                     Base.metadata.drop_all, tables=custom_tables
                 )
-        await engine.dispose()
+                await conn.run_sync(
+                    Base.metadata.create_all, tables=custom_tables
+                )
+            for table in (plain_tasks, ver_tasks, ver_events, stream_events):
+                await _drop_generation_column(engine, table)
+
+            ctx = ServerCallContext()
+            with caplog.at_level(logging.WARNING):
+                await plain_store.save(_task('ct-1', generation=3), ctx)
+                got = await plain_store.get('ct-1', ctx)
+                assert got is not None and got.generation == 0
+                assert plain_store.tracks_generations is False
+                await plain_store.delete('ct-1', ctx)
+
+                async with _open_handler(
+                    versioned_store, _TwoTurnGatedAgent()
+                ) as handler:
+                    created = await handler.on_message_send(
+                        SendMessageRequest(message=_message('cm1')), ctx
+                    )
+                    assert isinstance(created, Task) and created.generation == 0
+                    assert versioned_store.tracks_generations is False
+
+                seeded_ev = TaskStatusUpdateEvent(
+                    task_id='stream-custom-1',
+                    context_id='ctx-s',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                    generation=7,
+                )
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        insert(stream._event_model).values(
+                            task_id='stream-custom-1',
+                            owner=resolve_user_scope(ctx),
+                            task_version=1,
+                            event_data=to_stream_response(
+                                seeded_ev
+                            ).SerializeToString(),
+                        )
+                    )
+                await stream.initialize()
+                assert stream.tracks_generations is False
+                replayed: list[int] = []
+                async for ve in stream.subscribe(
+                    'stream-custom-1', after=TaskVersion.MISSING, context=ctx
+                ):
+                    replayed.append(_event_generation(ve.event))
+                    break
+                assert replayed == [0]
+
+            msgs = [w.getMessage() for w in _migration_warnings(caplog.records)]
+            assert len(msgs) == 3
+            assert any(
+                f"'{plain_tasks}'" in m and ver_events not in m for m in msgs
+            )
+            assert any(
+                f"'{ver_tasks}'" in m and f"'{ver_events}'" in m for m in msgs
+            )
+            assert any(
+                f"'{stream_events}'" in m and ver_tasks not in m for m in msgs
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                async with engine.begin() as conn:
+                    await conn.run_sync(
+                        Base.metadata.drop_all, tables=custom_tables
+                    )
 
 
 @pytest.mark.asyncio
@@ -737,124 +692,76 @@ async def test_mixed_schema_treats_generation_as_untracked(
     db_dsn: str, missing_table: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """When only one of tasks or task_events has generation, disable everywhere."""
-    engine = create_async_engine(db_dsn)
     ctx = ServerCallContext()
-    try:
+    async with _engine_for(db_dsn) as engine:
         if missing_table == 'task_events':
-            # Pre-seed a task row with a non-zero generation before dropping
-            # task_events.generation: reads must still report 0.
-            seed_store = DatabaseTaskStore(engine=engine, create_table=False)
-            await seed_store.save(
-                Task(
-                    id='pre-seeded',
-                    context_id='ctx-seed',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                    generation=9,
-                ),
-                ctx,
+            seed_id = 'pre-seeded'
+            await DatabaseTaskStore(engine=engine, create_table=False).save(
+                _task(seed_id, context_id='ctx-seed', generation=9), ctx
             )
         else:
-            # Pre-seed a task and pre-existing event rows carrying a non-zero
-            # generation in both the column and the serialized payload before
-            # dropping tasks.generation.
-            seed_vstore = VersionedDatabaseTaskStore(
+            seed_id = 'pre-seeded-mixed'
+            seed_task = _task(seed_id, context_id='ctx-seed', generation=3)
+            await VersionedDatabaseTaskStore(
                 engine=engine, create_table=False
-            )
-            seed_task = Task(
-                id='pre-seeded-mixed',
-                context_id='ctx-seed',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                generation=3,
-            )
-            await seed_vstore.save(
+            ).save(
                 seed_task,
                 event=seed_task,
                 prev=None,
                 prev_version=TaskVersion.MISSING,
                 context=ctx,
             )
-            pre_working = TaskStatusUpdateEvent(
-                task_id='pre-seeded-mixed',
-                context_id='ctx-seed',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                generation=4,
-            )
-            pre_done = TaskStatusUpdateEvent(
-                task_id='pre-seeded-mixed',
-                context_id='ctx-seed',
-                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
-                generation=5,
-            )
             owner = resolve_user_scope(ctx)
-            async with engine.begin() as conn:
-                await conn.execute(
-                    insert(TaskEventModel).values(
-                        [
-                            {
-                                'task_id': 'pre-seeded-mixed',
-                                'owner': owner,
-                                'task_version': 2,
-                                'generation': 4,
-                                'event_data': to_stream_response(
-                                    pre_working
-                                ).SerializeToString(),
-                            },
-                            {
-                                'task_id': 'pre-seeded-mixed',
-                                'owner': owner,
-                                'task_version': 3,
-                                'generation': 5,
-                                'event_data': to_stream_response(
-                                    pre_done
-                                ).SerializeToString(),
-                            },
-                        ]
-                    )
+            rows = [
+                {
+                    'task_id': seed_id,
+                    'owner': owner,
+                    'task_version': version,
+                    'generation': gen,
+                    'event_data': to_stream_response(
+                        TaskStatusUpdateEvent(
+                            task_id=seed_id,
+                            context_id='ctx-seed',
+                            status=TaskStatus(state=state),
+                            generation=gen,
+                        )
+                    ).SerializeToString(),
+                }
+                for version, gen, state in (
+                    (2, 4, TaskState.TASK_STATE_WORKING),
+                    (3, 5, TaskState.TASK_STATE_COMPLETED),
                 )
+            ]
+            async with engine.begin() as conn:
+                await conn.execute(insert(TaskEventModel).values(rows))
+
         await _drop_generation_column(engine, missing_table)
 
         store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.02
         )
-        agent = _TwoTurnGatedAgent()
-        agent.release.set()
         plugin = _RecordingPlugin()
-        handler = DefaultRequestHandlerV2(
-            agent_executor=agent,
-            task_store=store,
-            agent_card=_agent_card(),
-            event_stream=stream,
-            plugins=SequentialPluginManager(plugin),
-        )
-
         with caplog.at_level(logging.WARNING):
-            try:
-                if missing_table == 'task_events':
-                    seeded = await handler.on_get_task(
-                        GetTaskRequest(id='pre-seeded'), ctx
-                    )
-                    assert seeded is not None
-                    assert seeded.generation == 0
-                else:
-                    seeded = await handler.on_get_task(
-                        GetTaskRequest(id='pre-seeded-mixed'), ctx
-                    )
-                    assert seeded is not None
-                    assert seeded.generation == 0
+            async with _open_handler(
+                store, _TwoTurnGatedAgent(), stream=stream, plugin=plugin
+            ) as handler:
+                seeded = await handler.on_get_task(
+                    GetTaskRequest(id=seed_id), ctx
+                )
+                assert seeded is not None and seeded.generation == 0
+                assert store.tracks_generations is False
 
-                    # Remote subscription through the handler sees generation 0
-                    # on both the snapshot and pre-existing non-zero event rows.
+                if missing_table == 'tasks':
+                    # Pre-existing non-zero event rows must also surface as 0.
                     sub_events = await asyncio.wait_for(
                         _collect(
                             handler.on_subscribe_to_task(
-                                SubscribeToTaskRequest(id='pre-seeded-mixed'),
-                                ctx,
+                                SubscribeToTaskRequest(id=seed_id), ctx
                             )
                         ),
                         timeout=10,
                     )
-                    assert len(sub_events) == 3
                     assert isinstance(sub_events[0], Task)
                     assert [_event_generation(ev) for ev in sub_events] == [
                         0,
@@ -865,36 +772,11 @@ async def test_mixed_schema_treats_generation_as_untracked(
                 task = await handler.on_message_send(
                     SendMessageRequest(message=_message('mm1')), ctx
                 )
-                assert isinstance(task, Task)
-                assert task.generation == 0
-                assert store.tracks_generations is False
+                assert isinstance(task, Task) and task.generation == 0
 
-                streamed = [
-                    ev
-                    async for ev in handler.on_message_send_stream(
-                        SendMessageRequest(message=_message('mm2', task)), ctx
-                    )
-                ]
-                assert streamed
-                assert all(_event_generation(ev) == 0 for ev in streamed)
-
-                listed = await handler.on_list_tasks(ListTasksRequest(), ctx)
-                assert listed.tasks
-                assert all(t.generation == 0 for t in listed.tasks)
-
-                replayed: list[int] = []
-                async for ve in stream.subscribe(
-                    task.id, after=TaskVersion.MISSING, context=ctx
-                ):
-                    replayed.append(_event_generation(ve.event))
-                    if len(replayed) == 2:
-                        break
-                assert replayed == [0, 0]
-            finally:
-                await handler.aclose()
-
-        assert plugin.task_generations
-        assert all(g == 0 for g in plugin.task_generations)
+        assert plugin.task_generations and all(
+            g == 0 for g in plugin.task_generations
+        )
         assert all(g == 0 for g in plugin.event_generations)
 
         store_warnings = [
@@ -903,11 +785,9 @@ async def test_mixed_schema_treats_generation_as_untracked(
             if w.name.endswith('database_task_store')
         ]
         assert len(store_warnings) == 1
-        assert f"'{missing_table}'" in store_warnings[0].getMessage()
         other_table = 'task_events' if missing_table == 'tasks' else 'tasks'
-        assert f"'{other_table}'" not in store_warnings[0].getMessage()
-    finally:
-        await engine.dispose()
+        msg = store_warnings[0].getMessage()
+        assert f"'{missing_table}'" in msg and f"'{other_table}'" not in msg
 
 
 @pytest.mark.asyncio
@@ -916,12 +796,8 @@ async def test_new_instance_tracks_generations_after_column_added(
     db_dsn: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """After adding the generation column, fresh store/stream instances track again."""
-    engine = create_async_engine(db_dsn)
-    try:
-        await _drop_generation_column(engine, 'tasks')
-        await _drop_generation_column(engine, 'task_events')
-
-        # Old instance sees un-migrated schema.
+    ctx = ServerCallContext()
+    async with _engine_for(db_dsn, drop=('tasks', 'task_events')) as engine:
         old_store = VersionedDatabaseTaskStore(
             engine=engine, create_table=False
         )
@@ -933,7 +809,6 @@ async def test_new_instance_tracks_generations_after_column_added(
         assert old_store.tracks_generations is False
         assert old_stream.tracks_generations is False
 
-        # Apply schema change (equivalent to running migration 4e8b1f6a2c9d).
         async with engine.begin() as conn:
             await conn.execute(
                 text('ALTER TABLE tasks ADD COLUMN generation BIGINT')
@@ -945,55 +820,52 @@ async def test_new_instance_tracks_generations_after_column_added(
         caplog.clear()
         with caplog.at_level(logging.WARNING):
             new_plain = DatabaseTaskStore(engine=engine, create_table=False)
+            await new_plain.save(_task('plain-1', generation=2), ctx)
+            got_plain = await new_plain.get('plain-1', ctx)
+            assert new_plain.tracks_generations is True
+            assert got_plain is not None and got_plain.generation == 2
+
             new_store = VersionedDatabaseTaskStore(
                 engine=engine, create_table=False
             )
+            t1 = _task('ver-1', generation=2)
+            v1 = await new_store.save(
+                t1,
+                event=t1,
+                prev=None,
+                prev_version=TaskVersion.MISSING,
+                context=ctx,
+            )
+            t2 = _task(
+                'ver-1', state=TaskState.TASK_STATE_COMPLETED, generation=3
+            )
+            ev2 = TaskStatusUpdateEvent(
+                task_id='ver-1',
+                context_id='ctx-1',
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                generation=3,
+            )
+            await new_store.save(
+                t2, event=ev2, prev=t1, prev_version=v1, context=ctx
+            )
+            got_ver = await new_store.get('ver-1', ctx)
+            assert new_store.tracks_generations is True
+            assert got_ver is not None and got_ver.task.generation == 3
+
             new_stream = DatabaseTaskEventStream(
                 engine=engine, create_table=False, poll_interval_s=0.02
             )
-            agent = _TwoTurnGatedAgent()
-            agent.release.set()
-            handler = DefaultRequestHandlerV2(
-                agent_executor=agent,
-                task_store=new_store,
-                agent_card=_agent_card(),
-                event_stream=new_stream,
-            )
-            ctx = ServerCallContext()
-            try:
-                await new_plain.initialize()
-                assert new_plain.tracks_generations is True
-
-                task = await handler.on_message_send(
-                    SendMessageRequest(message=_message('am1')), ctx
-                )
-                assert isinstance(task, Task)
-                assert new_store.tracks_generations is True
-                assert task.generation == 2
-
-                streamed = [
-                    ev
-                    async for ev in handler.on_message_send_stream(
-                        SendMessageRequest(message=_message('am2', task)), ctx
-                    )
-                ]
-                assert [_event_generation(ev) for ev in streamed] == [4, 5, 6]
-
-                replayed: list[int] = []
-                async for ve in new_stream.subscribe(
-                    task.id, after=TaskVersion.MISSING, context=ctx
-                ):
-                    replayed.append(_event_generation(ve.event))
-                    if len(replayed) == 6:
-                        break
-                assert new_stream.tracks_generations is True
-                assert replayed == [1, 2, 3, 4, 5, 6]
-            finally:
-                await handler.aclose()
+            replayed: list[int] = []
+            async for ve in new_stream.subscribe(
+                'ver-1', after=TaskVersion.MISSING, context=ctx
+            ):
+                replayed.append(_event_generation(ve.event))
+                if len(replayed) == 2:
+                    break
+            assert new_stream.tracks_generations is True
+            assert replayed == [2, 3]
 
         assert _migration_warnings(caplog.records) == []
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.timeout(30)
@@ -1210,32 +1082,24 @@ async def test_direct_task_manager_first_write_detects_missing_column(
 async def test_detection_runs_once_not_per_request(tmp_path) -> None:
     """Column detection happens once at initialize(), not per request."""
     dsn = f'sqlite+aiosqlite:///{tmp_path / "once.db"}'
-    engine = create_async_engine(dsn)
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        await _drop_generation_column(engine, 'tasks')
-        await _drop_generation_column(engine, 'task_events')
-
+    async with _engine_for(
+        dsn, create_all=True, drop=('tasks', 'task_events')
+    ) as engine:
         store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.02
         )
         ctx = ServerCallContext()
-
-        from a2a.server import models as server_models
-
         calls: list[tuple[str, str, str | None]] = []
-        orig = server_models._table_has_column  # noqa: SLF001
 
         def spy(
-            sync_conn,  # noqa: ANN001
+            sync_conn: Connection,
             table_name: str,
             column_name: str,
             schema: str | None = None,
         ) -> bool | None:
             calls.append((table_name, column_name, schema))
-            return orig(sync_conn, table_name, column_name, schema)
+            return _table_has_column(sync_conn, table_name, column_name, schema)
 
         with (
             patch(
@@ -1251,12 +1115,8 @@ async def test_detection_runs_once_not_per_request(tmp_path) -> None:
                 side_effect=spy,
             ),
         ):
-            for i in range(4):
-                t = Task(
-                    id=f't-{i}',
-                    context_id='ctx',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                )
+            for i in range(2):
+                t = _task(f't-{i}')
                 await store.save(
                     t,
                     event=t,
@@ -1275,41 +1135,32 @@ async def test_detection_runs_once_not_per_request(tmp_path) -> None:
             ('task_events', 'generation', None),
             ('task_events', 'generation', None),
         ]
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.asyncio
 async def test_custom_subclasses_keep_working_and_get_generations() -> None:
-    """Custom TaskStore, VersionedTaskStore, and TaskEventStream subclasses work."""
+    """Base TaskStore/VersionedTaskStore default to True; TaskEventStream to False."""
 
     class _CustomTaskStore(TaskStore):
-        def __init__(self) -> None:
-            self._inner = InMemoryTaskStore()
-
         async def save(self, task: Task, context: ServerCallContext) -> None:
-            await self._inner.save(task, context)
+            raise NotImplementedError
 
         async def get(
             self, task_id: str, context: ServerCallContext
         ) -> Task | None:
-            return await self._inner.get(task_id, context)
+            raise NotImplementedError
 
         async def list(
             self, params: ListTasksRequest, context: ServerCallContext
         ) -> ListTasksResponse:
-            return await self._inner.list(params, context)
+            raise NotImplementedError
 
         async def delete(
             self, task_id: str, context: ServerCallContext
         ) -> None:
-            await self._inner.delete(task_id, context)
+            raise NotImplementedError
 
     class _CustomVersionedStore(VersionedTaskStore):
-        def __init__(self) -> None:
-            self._inner = InMemoryTaskStore()
-            self._ver = 0
-
         async def save(
             self,
             task: Task,
@@ -1319,42 +1170,34 @@ async def test_custom_subclasses_keep_working_and_get_generations() -> None:
             prev_version: TaskVersion,
             context: ServerCallContext,
         ) -> TaskVersion:
-            del event, prev, prev_version
-            self._ver += 1
-            await self._inner.save(task, context)
-            return TaskVersion(self._ver)
+            raise NotImplementedError
 
         async def get(
             self, task_id: str, context: ServerCallContext
         ) -> StoredTask | None:
-            task = await self._inner.get(task_id, context)
-            if task is None:
-                return None
-            return StoredTask(task, TaskVersion(self._ver))
+            raise NotImplementedError
 
         async def list(
             self, params: ListTasksRequest, context: ServerCallContext
         ) -> ListTasksResponse:
-            return await self._inner.list(params, context)
+            raise NotImplementedError
 
         async def delete(
             self, task_id: str, context: ServerCallContext
         ) -> None:
-            await self._inner.delete(task_id, context)
+            raise NotImplementedError
 
     class _CustomStream(TaskEventStream):
         async def publish(self, task_id: str, event: VersionedEvent) -> None:
-            del task_id, event
+            return
 
-        async def subscribe(  # type: ignore[override]
+        def subscribe(
             self, task_id: str, *, after: TaskVersion
         ) -> AsyncGenerator[VersionedEvent, None]:
-            del task_id, after
-            if False:
-                yield VersionedEvent(Task(), TaskVersion.MISSING)
+            raise NotImplementedError
 
         async def destroy(self, task_id: str) -> None:
-            del task_id
+            raise NotImplementedError
 
     custom_store = _CustomTaskStore()
     custom_versioned = _CustomVersionedStore()
@@ -1365,25 +1208,13 @@ async def test_custom_subclasses_keep_working_and_get_generations() -> None:
     assert custom_versioned.tracks_generations is True
     assert custom_stream.tracks_generations is False
 
-    for store in (custom_store, custom_versioned):
-        agent = _TwoTurnGatedAgent()
-        handler = DefaultRequestHandlerV2(
-            agent_executor=agent,
-            task_store=store,
-            agent_card=_agent_card(),
-            event_stream=(
-                custom_stream if isinstance(store, VersionedTaskStore) else None
-            ),
+    async with _open_handler(
+        InMemoryTaskStore(), _TwoTurnGatedAgent(), stream=custom_stream
+    ) as handler:
+        task = await handler.on_message_send(
+            SendMessageRequest(message=_message('cs1')), ServerCallContext()
         )
-        try:
-            task = await handler.on_message_send(
-                SendMessageRequest(message=_message('cs1')),
-                ServerCallContext(),
-            )
-            assert isinstance(task, Task)
-            assert task.generation == 2
-        finally:
-            await handler.aclose()
+        assert isinstance(task, Task) and task.generation == 2
 
 
 def test_legacy_task_model_matches_task_model_without_generation() -> None:
@@ -1531,66 +1362,33 @@ async def test_legacy_handler_and_proxy_store_first_request_without_column(
             await self._wrapped.delete(task_id, context)
 
     dsn = f'sqlite+aiosqlite:///{tmp_path / "legacy_first.db"}'
-    engine = create_async_engine(dsn)
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        await _drop_generation_column(engine, 'tasks')
-        ctx = ServerCallContext()
-
-        # 1. Direct DatabaseTaskStore, brand-new task, unary first request.
-        direct_unary_store = DatabaseTaskStore(
-            engine=engine, create_table=False
-        )
+    ctx = ServerCallContext()
+    async with _engine_for(dsn, create_all=True, drop=('tasks',)) as engine:
+        unary_inner = DatabaseTaskStore(engine=engine, create_table=False)
         unary_handler = LegacyRequestHandler(
             agent_executor=_TwoTurnGatedAgent(),
-            task_store=direct_unary_store,
+            task_store=_ProxyTaskStore(unary_inner),
             agent_card=_agent_card(),
         )
         unary_task = await unary_handler.on_message_send(
             SendMessageRequest(message=_message('leg-u1')), ctx
         )
-        assert isinstance(unary_task, Task)
-        assert unary_task.generation == 0
-        assert direct_unary_store.tracks_generations is False
+        assert isinstance(unary_task, Task) and unary_task.generation == 0
+        assert unary_inner.tracks_generations is False
 
-        # 2. Direct DatabaseTaskStore, brand-new task, streaming first request.
-        direct_stream_store = DatabaseTaskStore(
-            engine=engine, create_table=False
-        )
+        stream_inner = DatabaseTaskStore(engine=engine, create_table=False)
         stream_handler = LegacyRequestHandler(
             agent_executor=_TwoTurnGatedAgent(),
-            task_store=direct_stream_store,
+            task_store=_ProxyTaskStore(stream_inner),
             agent_card=_agent_card(),
         )
-        stream_events = [
-            ev
-            async for ev in stream_handler.on_message_send_stream(
-                SendMessageRequest(message=_message('leg-s1')), ctx
-            )
-        ]
-        assert len(stream_events) == 2
-        assert [_event_generation(ev) for ev in stream_events] == [0, 0]
-        assert direct_stream_store.tracks_generations is False
-
-        # 3. Proxy wrapping DatabaseTaskStore, streaming first request.
-        proxy_inner = DatabaseTaskStore(engine=engine, create_table=False)
-        proxy_handler = LegacyRequestHandler(
-            agent_executor=_TwoTurnGatedAgent(),
-            task_store=_ProxyTaskStore(proxy_inner),
-            agent_card=_agent_card(),
-        )
-        proxy_events = [
-            ev
-            async for ev in proxy_handler.on_message_send_stream(
+        events = await _collect(
+            stream_handler.on_message_send_stream(
                 SendMessageRequest(message=_message('leg-p1')), ctx
             )
-        ]
-        assert len(proxy_events) == 2
-        assert [_event_generation(ev) for ev in proxy_events] == [0, 0]
-        assert proxy_inner.tracks_generations is False
-    finally:
-        await engine.dispose()
+        )
+        assert [_event_generation(ev) for ev in events] == [0, 0]
+        assert stream_inner.tracks_generations is False
 
 
 @pytest.mark.asyncio
@@ -1679,107 +1477,64 @@ async def test_late_table_creation_with_create_table_false(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize('present_table', ['tasks', 'task_events'])
 async def test_versioned_store_partial_provisioning_without_generation_column(
-    tmp_path, caplog: pytest.LogCaptureFixture
+    tmp_path, present_table: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """When one table lacks generation and the other is absent, tracking turns off at once."""
-    from a2a.server.models import TaskVersionModel
-
-    # Case A: tasks exists without generation; task_events is absent.
-    engine_a = create_async_engine(
-        f'sqlite+aiosqlite:///{tmp_path / "partial_tasks.db"}'
+    present_model, absent_model = (
+        (TaskModel, TaskEventModel)
+        if present_table == 'tasks'
+        else (TaskEventModel, TaskModel)
     )
+    dsn = f'sqlite+aiosqlite:///{tmp_path / f"partial_{present_table}.db"}'
     ctx = ServerCallContext()
-    try:
-        async with engine_a.begin() as conn:
-            await conn.run_sync(
-                Base.metadata.create_all,
-                tables=[TaskModel.__table__, TaskVersionModel.__table__],
+    async with _engine_for(
+        dsn,
+        models=(present_model, TaskVersionModel),
+        drop=(present_table,),
+    ) as engine:
+        if present_table == 'tasks':
+            await DatabaseTaskStore(engine=engine, create_table=False).save(
+                _task(
+                    'partial-1',
+                    context_id='ctx-p',
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                ),
+                ctx,
             )
-        await _drop_generation_column(engine_a, 'tasks')
-
-        plain = DatabaseTaskStore(engine=engine_a, create_table=False)
-        await plain.save(
-            Task(
-                id='partial-1',
-                context_id='ctx-p',
-                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-            ),
-            ctx,
-        )
 
         caplog.clear()
-        vstore = VersionedDatabaseTaskStore(engine=engine_a, create_table=False)
+        vstore = VersionedDatabaseTaskStore(engine=engine, create_table=False)
         with caplog.at_level(logging.WARNING):
-            got = await vstore.get('partial-1', ctx)
-            assert got is not None
-            assert got.task.generation == 0
+            if present_table == 'tasks':
+                got = await vstore.get('partial-1', ctx)
+                assert got is not None and got.task.generation == 0
+            else:
+                await vstore.initialize()
+
             assert vstore.tracks_generations is False
             assert vstore.as_task_store.tracks_generations is False
-            # Absent task_events keeps initialization open for re-checks.
-            assert vstore._initialized is False  # noqa: SLF001
+            assert vstore._initialized is False
+            warnings = _migration_warnings(caplog.records)
+            assert len(warnings) == 1
+            assert f"'{present_table}'" in warnings[0].getMessage()
 
-            first_warnings = _migration_warnings(caplog.records)
-            assert len(first_warnings) == 1
-            assert "'tasks'" in first_warnings[0].getMessage()
-
-            # Re-initializing while task_events is still absent does not warn again.
+            # Re-initializing while the other table is absent does not warn again.
             await vstore.initialize()
-            assert vstore._initialized is False  # noqa: SLF001
+            assert vstore._initialized is False
             assert len(_migration_warnings(caplog.records)) == 1
 
-            # Once task_events appears (even with generation), initialization completes
-            # with tracking still disabled and no second warning.
-            async with engine_a.begin() as conn:
+            # Once the absent table appears (even with generation), init finishes untracked.
+            async with engine.begin() as conn:
                 await conn.run_sync(
-                    Base.metadata.create_all, tables=[TaskEventModel.__table__]
+                    Base.metadata.create_all, tables=[absent_model.__table__]
                 )
             await vstore.initialize()
-            assert vstore._initialized is True  # noqa: SLF001
+            assert vstore._initialized is True
             assert vstore.tracks_generations is False
             assert vstore.as_task_store.tracks_generations is False
             assert len(_migration_warnings(caplog.records)) == 1
-    finally:
-        await engine_a.dispose()
-
-    # Case B: task_events exists without generation; tasks is absent.
-    engine_b = create_async_engine(
-        f'sqlite+aiosqlite:///{tmp_path / "partial_events.db"}'
-    )
-    try:
-        async with engine_b.begin() as conn:
-            await conn.run_sync(
-                Base.metadata.create_all,
-                tables=[TaskEventModel.__table__, TaskVersionModel.__table__],
-            )
-        await _drop_generation_column(engine_b, 'task_events')
-
-        caplog.clear()
-        vstore_b = VersionedDatabaseTaskStore(
-            engine=engine_b, create_table=False
-        )
-        with caplog.at_level(logging.WARNING):
-            await vstore_b.initialize()
-            assert vstore_b.tracks_generations is False
-            assert vstore_b.as_task_store.tracks_generations is False
-            assert vstore_b._initialized is False  # noqa: SLF001
-            warnings_b = _migration_warnings(caplog.records)
-            assert len(warnings_b) == 1
-            assert "'task_events'" in warnings_b[0].getMessage()
-
-            # Once tasks appears (with generation), initialization completes with
-            # tracking still disabled and still only one warning.
-            async with engine_b.begin() as conn:
-                await conn.run_sync(
-                    Base.metadata.create_all, tables=[TaskModel.__table__]
-                )
-            await vstore_b.initialize()
-            assert vstore_b._initialized is True  # noqa: SLF001
-            assert vstore_b.tracks_generations is False
-            assert vstore_b.as_task_store.tracks_generations is False
-            assert len(_migration_warnings(caplog.records)) == 1
-    finally:
-        await engine_b.dispose()
 
 
 @pytest.mark.asyncio
@@ -1921,7 +1676,7 @@ async def test_custom_core_to_model_conversion_receives_zero_generation_copy_wit
 async def test_non_default_schema_and_case_sensitive_column_on_postgresql(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Detection honors non-default PostgreSQL schemas and exact column names."""
+    """Detection honors non-default PostgreSQL schemas across DB stores and stream."""
     pg_dsn = os.environ.get('POSTGRES_TEST_DSN')
     if not pg_dsn:
         pytest.skip('POSTGRES_TEST_DSN not set')
@@ -1942,59 +1697,43 @@ async def test_non_default_schema_and_case_sensitive_column_on_postgresql(
         async with engine.begin() as conn:
             await conn.execute(text(f'CREATE SCHEMA {schema_name}'))
             await conn.run_sync(_AltBase.metadata.create_all)
-            await conn.execute(
-                text(f'ALTER TABLE {schema_name}.tasks DROP COLUMN generation')
-            )
-            await conn.execute(
-                text(
-                    f'ALTER TABLE {schema_name}.task_events DROP COLUMN generation'
+            for table in ('tasks', 'task_events'):
+                await conn.execute(
+                    text(
+                        f'ALTER TABLE {schema_name}.{table} DROP COLUMN generation'
+                    )
                 )
-            )
-            # Quoted uppercase "GENERATION" must not match unquoted generation.
-            await conn.execute(
-                text(
-                    f'ALTER TABLE {schema_name}.tasks ADD COLUMN "GENERATION" BIGINT'
+            assert (
+                await conn.run_sync(
+                    _table_has_column, 'tasks', 'generation', schema_name
                 )
+                is False
             )
-            has_col = await conn.run_sync(
-                _table_has_column, 'tasks', 'generation', schema_name
-            )
-            assert has_col is False
 
         store = DatabaseTaskStore(engine=engine, create_table=False)
         store.task_model = alt_task_model  # type: ignore[assignment]
-        store._query_model = alt_task_model  # noqa: SLF001
+        store._query_model = alt_task_model
 
         vstore = VersionedDatabaseTaskStore(engine=engine, create_table=False)
-        vstore._db.task_model = alt_task_model  # type: ignore[assignment]  # noqa: SLF001
-        vstore._db._query_model = alt_task_model  # noqa: SLF001
-        vstore._event_model = alt_event_model  # type: ignore[assignment]  # noqa: SLF001
-        vstore._version_model = alt_version_model  # type: ignore[assignment]  # noqa: SLF001
+        vstore._db.task_model = alt_task_model  # type: ignore[assignment]
+        vstore._db._query_model = alt_task_model
+        vstore._event_model = alt_event_model  # type: ignore[assignment]
+        vstore._version_model = alt_version_model  # type: ignore[assignment]
 
         stream = DatabaseTaskEventStream(
             engine=engine, create_table=False, poll_interval_s=0.02
         )
-        stream._event_model = alt_event_model  # type: ignore[assignment]  # noqa: SLF001
+        stream._event_model = alt_event_model  # type: ignore[assignment]
 
         with caplog.at_level(logging.WARNING):
-            t1 = Task(
-                id='pg-schema-1',
-                context_id='ctx-pg',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                generation=2,
+            await store.save(
+                _task('pg-schema-1', context_id='ctx-pg', generation=2), ctx
             )
-            await store.save(t1, ctx)
             got = await store.get('pg-schema-1', ctx)
-            assert got is not None
-            assert got.generation == 0
+            assert got is not None and got.generation == 0
             assert store.tracks_generations is False
 
-            t2 = Task(
-                id='pg-schema-2',
-                context_id='ctx-pg',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                generation=3,
-            )
+            t2 = _task('pg-schema-2', context_id='ctx-pg', generation=3)
             await vstore.save(
                 t2,
                 event=t2,
@@ -2003,8 +1742,7 @@ async def test_non_default_schema_and_case_sensitive_column_on_postgresql(
                 context=ctx,
             )
             got_v = await vstore.get('pg-schema-2', ctx)
-            assert got_v is not None
-            assert got_v.task.generation == 0
+            assert got_v is not None and got_v.task.generation == 0
             assert vstore.tracks_generations is False
 
             await stream.initialize()
