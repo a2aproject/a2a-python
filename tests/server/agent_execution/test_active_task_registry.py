@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import logging
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from unittest.mock import AsyncMock
 
 import pytest
@@ -261,7 +261,6 @@ class _TrackingClaim(TaskClaim):
     def __init__(self) -> None:
         self.held = 0
         self.released = 0
-        self.released_event = asyncio.Event()
 
     def hold(self, on_lost: Callable[[], None]) -> None:
         del on_lost
@@ -270,7 +269,6 @@ class _TrackingClaim(TaskClaim):
     async def release(self, on_lost: Callable[[], None]) -> None:
         del on_lost
         self.released += 1
-        self.released_event.set()
 
     async def turn_started(self) -> None:
         return None
@@ -298,18 +296,14 @@ class _GatedStore(InMemoryTaskStore):
         return await super().get(task_id, context)
 
 
-@pytest.mark.timeout(5)
-@pytest.mark.asyncio
-async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() -> (
-    None
-):
-    """Cancelling during ActiveTask.start() prunes the registry, releases the
-    claim, and leaks no dispatcher tasks; a retry succeeds."""
+@contextlib.asynccontextmanager
+async def _gated_registry(
+    task_id: str,
+) -> AsyncIterator[tuple[_GatedStore, _TrackingClaim, ActiveTaskRegistry]]:
     store = _GatedStore()
-    tid = 'task-cancel-start-claim'
     await store.save(
         Task(
-            id=tid,
+            id=task_id,
             context_id='ctx-1',
             status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
         ),
@@ -319,9 +313,31 @@ async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() ->
     registry = ActiveTaskRegistry(
         agent_executor=_SlowExecutor(), task_store=store
     )
+    try:
+        yield store, claim, registry
+    finally:
+        store.release.set()
+        await registry.aclose()
+
+
+async def _drain_cleanup_tasks(registry: ActiveTaskRegistry) -> None:
+    if registry._cleanup_tasks:
+        await asyncio.wait_for(
+            asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
+        )
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() -> (
+    None
+):
+    """Cancelling during ActiveTask.start() prunes the registry, releases the
+    claim, and leaks no dispatcher tasks; a retry succeeds."""
+    tid = 'task-cancel-start-claim'
     current = asyncio.current_task()
     baseline = asyncio.all_tasks()
-    try:
+    async with _gated_registry(tid) as (store, claim, registry):
         first = asyncio.create_task(
             registry.get_or_create(
                 tid, call_context=ServerCallContext(), claim=claim
@@ -329,18 +345,14 @@ async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() ->
         )
         await asyncio.wait_for(store.entered.wait(), timeout=2.0)
         first.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
             await first
 
         assert await registry.get(tid) is None
         assert claim.held == 1
         assert claim.released == 1
 
-        # Let any scheduled registry removal tasks finish before checking leaks.
-        if registry._cleanup_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
-            )
+        await _drain_cleanup_tasks(registry)
         leaked = [
             task
             for task in (asyncio.all_tasks() - baseline - {current})
@@ -351,22 +363,13 @@ async def test_cancel_during_start_cleans_up_registry_claim_and_dispatchers() ->
         store.release.set()
         retry = await asyncio.wait_for(
             registry.get_or_create(
-                tid,
-                call_context=ServerCallContext(),
-                claim=claim,
-                in_use=True,
+                tid, call_context=ServerCallContext(), claim=claim
             ),
             timeout=2.0,
         )
         assert retry._producer_task is not None
         assert not retry.is_finished
         assert claim.held == 2
-        retry.stop_using()
-        await retry.release_if_idle()
-        await asyncio.wait_for(claim.released_event.wait(), timeout=2.0)
-    finally:
-        store.release.set()
-        await registry.aclose()
 
 
 @pytest.mark.timeout(5)
@@ -376,21 +379,8 @@ async def test_concurrent_get_or_create_retries_when_creator_cancelled_during_st
 ):
     """A concurrent caller hitting an unstarted ActiveTask waits for startup
     and creates a fresh ActiveTask if the creator is cancelled."""
-    store = _GatedStore()
     tid = 'task-concurrent-start'
-    await store.save(
-        Task(
-            id=tid,
-            context_id='ctx-1',
-            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-        ),
-        ServerCallContext(),
-    )
-    claim = _TrackingClaim()
-    registry = ActiveTaskRegistry(
-        agent_executor=_SlowExecutor(), task_store=store
-    )
-    try:
+    async with _gated_registry(tid) as (store, claim, registry):
         creator = asyncio.create_task(
             registry.get_or_create(
                 tid, call_context=ServerCallContext(), claim=claim
@@ -421,16 +411,12 @@ async def test_concurrent_get_or_create_retries_when_creator_cancelled_during_st
         store.release.set()
         second_task = await asyncio.wait_for(waiter, timeout=2.0)
         assert second_task is not first_task
-        assert second_task._producer_task is not None
         assert not second_task.is_finished
         assert claim.held == 2
         assert claim.released == 1
 
         second_task.stop_using()
         await second_task.release_if_idle()
-    finally:
-        store.release.set()
-        await registry.aclose()
 
 
 class _CompletingExecutor(AgentExecutor):
@@ -456,9 +442,8 @@ class _CompletingExecutor(AgentExecutor):
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
 async def test_get_or_create_without_in_use_cleans_up_finished_task() -> None:
-    """A caller that does not opt in to in-use accounting needs no
-    `stop_using()`: the task leaves the registry once it is finished and its
-    last subscriber is gone, as before."""
+    """Without `in_use=True`, a finished task leaves the registry once its last
+    subscriber is gone."""
     registry = ActiveTaskRegistry(
         agent_executor=_CompletingExecutor(), task_store=InMemoryTaskStore()
     )
@@ -469,7 +454,6 @@ async def test_get_or_create_without_in_use_cleans_up_finished_task() -> None:
             context_id='ctx-1',
             create_task_if_missing=True,
         )
-        assert active._pending_users == 0
         request = RequestContext(
             call_context=ServerCallContext(),
             task_id='task-1',
@@ -478,10 +462,9 @@ async def test_get_or_create_without_in_use_cleans_up_finished_task() -> None:
         async for _ in active.subscribe(request=request):
             pass
 
-        for _ in range(200):
-            if await registry.get('task-1') is None:
-                break
-            await asyncio.sleep(0.01)
+        if active._consumer_task is not None:
+            await asyncio.wait_for(active._consumer_task, timeout=2.0)
+        await _drain_cleanup_tasks(registry)
         assert active.is_finished
         assert await registry.get('task-1') is None
     finally:

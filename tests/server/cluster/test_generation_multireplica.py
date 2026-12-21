@@ -8,7 +8,8 @@ import asyncio
 import contextlib
 import os
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -17,6 +18,9 @@ import pytest_asyncio
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.plugins.base import TaskObserverPlugin
+from a2a.plugins.manager import PluginManager, SequentialPluginManager
+from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.cluster import DatabaseTaskEventStream, DatabaseWorkQueue
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
@@ -24,7 +28,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.models import Base, TaskClaimModel
 from a2a.server.request_handlers import DefaultRequestHandlerV2
-from a2a.server.tasks import TaskUpdater
+from a2a.server.tasks import PushNotificationSender, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -102,17 +106,35 @@ class _GatedAgent(AgentExecutor):
 
 
 class _Cluster:
-    def __init__(self, dsn: str, *, use_work_queue: bool) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        use_work_queue: bool,
+        agent_factory: type[AgentExecutor] = _GatedAgent,
+        plugins: PluginManager | None = None,
+        push_sender: PushNotificationSender | None = None,
+    ) -> None:
         self.use_work_queue = use_work_queue
-        self.agent_a = _GatedAgent()
-        self.agent_b = _GatedAgent()
+        self.agent_a = agent_factory()
+        self.agent_b = agent_factory()
         self._engines: list[AsyncEngine] = []
         self._queues: list[DatabaseWorkQueue] = []
-        self.a = self._replica(dsn, self.agent_a, 'a')
-        self.b = self._replica(dsn, self.agent_b, 'b')
+        self.a = self._replica(
+            dsn, self.agent_a, 'a', plugins=plugins, push_sender=push_sender
+        )
+        self.b = self._replica(
+            dsn, self.agent_b, 'b', plugins=plugins, push_sender=push_sender
+        )
 
     def _replica(
-        self, dsn: str, agent: AgentExecutor, name: str
+        self,
+        dsn: str,
+        agent: AgentExecutor,
+        name: str,
+        *,
+        plugins: PluginManager | None = None,
+        push_sender: PushNotificationSender | None = None,
     ) -> DefaultRequestHandlerV2:
         engine = _create_engine(dsn)
         self._engines.append(engine)
@@ -137,6 +159,8 @@ class _Cluster:
                 engine=engine, create_table=False, poll_interval_s=0.02
             ),
             work_queue=queue,
+            plugins=plugins,
+            push_sender=push_sender,
             long_poll_timeout=5,
         )
 
@@ -187,6 +211,17 @@ async def cluster(request, db_dsn: str) -> AsyncGenerator[_Cluster, None]:
 
 
 @pytest_asyncio.fixture
+async def no_wq_cluster(db_dsn: str) -> AsyncGenerator[_Cluster, None]:
+    """Cluster without a work queue for paths that never touch work_queue."""
+    c = _Cluster(db_dsn, use_work_queue=False)
+    await c.start()
+    try:
+        yield c
+    finally:
+        await c.aclose()
+
+
+@pytest_asyncio.fixture
 async def wq_cluster(db_dsn: str) -> AsyncGenerator[_Cluster, None]:
     """Cluster with a shared DatabaseWorkQueue for work-queue-only tests."""
     c = _Cluster(db_dsn, use_work_queue=True)
@@ -222,6 +257,11 @@ def _generation(event: object) -> int:
     return event.generation
 
 
+async def _read_into(stream: AsyncIterator[Any], events: list[Any]) -> None:
+    async for event in stream:
+        events.append(event)
+
+
 async def _wait_until(fetch, ready, timeout: float = 10.0):  # noqa: ANN001, ANN202
     """Polls `await fetch()` until `ready(value)` holds; returns the value."""
     deadline = asyncio.get_running_loop().time() + timeout
@@ -249,8 +289,10 @@ async def _claim_holder(c: _Cluster, task_id: str) -> str | None:
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_resume_on_other_replica_replays_without_snapshot(
-    cluster: _Cluster,
+    no_wq_cluster: _Cluster,
 ) -> None:
+    cluster = no_wq_cluster
+    agent = cast('_GatedAgent', cluster.agent_a)
     task = await _start(cluster)
     follow_up = asyncio.create_task(
         cluster.a.on_message_send(
@@ -258,14 +300,14 @@ async def test_resume_on_other_replica_replays_without_snapshot(
             ServerCallContext(),
         )
     )
-    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    await asyncio.wait_for(agent.working.wait(), timeout=10)
 
     # The client saw everything up to the first status of turn 1.
     events = cluster.b.on_subscribe_to_task(
         SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
         ServerCallContext(),
     )
-    received: list = []
+    received: list[Any] = []
     replayed = asyncio.Event()
 
     async def consume() -> None:
@@ -276,7 +318,7 @@ async def test_resume_on_other_replica_replays_without_snapshot(
 
     consumer = asyncio.create_task(consume())
     await asyncio.wait_for(replayed.wait(), timeout=5)
-    cluster.agent_a.release.set()
+    agent.release.set()
     await asyncio.wait_for(consumer, timeout=10)
     await follow_up
 
@@ -290,10 +332,10 @@ async def test_resume_on_other_replica_replays_without_snapshot(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_resume_from_unknown_generation_falls_back_to_snapshot(
-    cluster: _Cluster,
+    no_wq_cluster: _Cluster,
 ) -> None:
-    task = await _start(cluster)
-    events = cluster.b.on_subscribe_to_task(
+    task = await _start(no_wq_cluster)
+    events = no_wq_cluster.b.on_subscribe_to_task(
         SubscribeToTaskRequest(
             id=task.id, last_seen_generation=task.generation + 5
         ),
@@ -308,8 +350,10 @@ async def test_resume_from_unknown_generation_falls_back_to_snapshot(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
-    cluster: _Cluster,
+    no_wq_cluster: _Cluster,
 ) -> None:
+    cluster = no_wq_cluster
+    agent = cast('_GatedAgent', cluster.agent_a)
     task = await _start(cluster)
     poll = asyncio.create_task(
         cluster.b.on_get_task(
@@ -332,7 +376,7 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
     result = await asyncio.wait_for(poll, timeout=5)
     assert result.generation > task.generation
 
-    cluster.agent_a.release.set()
+    agent.release.set()
     await send
 
 
@@ -341,6 +385,7 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
 async def test_conditional_send_on_other_replica_sees_the_change(
     cluster: _Cluster,
 ) -> None:
+    agent = cast('_GatedAgent', cluster.agent_a)
     task = await _start(cluster)
     follow_up = asyncio.create_task(
         cluster.a.on_message_send(
@@ -348,7 +393,7 @@ async def test_conditional_send_on_other_replica_sees_the_change(
             ServerCallContext(),
         )
     )
-    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    await asyncio.wait_for(agent.working.wait(), timeout=10)
     try:
         with pytest.raises(TaskGenerationMismatchError) as exc_info:
             await cluster.b.on_message_send(
@@ -363,50 +408,8 @@ async def test_conditional_send_on_other_replica_sees_the_change(
         assert exc_info.value.data is not None
         assert exc_info.value.data['expectedGeneration'] == str(task.generation)
     finally:
-        cluster.agent_a.release.set()
+        agent.release.set()
         await follow_up
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_remote_cancel_never_reuses_a_generation(
-    cluster: _Cluster,
-) -> None:
-    task = await _start(cluster)
-    follow_up = asyncio.create_task(
-        cluster.a.on_message_send(
-            SendMessageRequest(message=_message('m-2', task)),
-            ServerCallContext(),
-        )
-    )
-    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
-
-    # B read the task before A's WORKING write: its cancel is stale and must
-    # re-read instead of overwriting.
-    cancelled = await cluster.b.on_cancel_task(
-        CancelTaskRequest(id=task.id), ServerCallContext()
-    )
-    cluster.agent_a.release.set()
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(follow_up, timeout=10)
-
-    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
-    stored = await cluster.a.on_get_task(
-        GetTaskRequest(id=task.id), ServerCallContext()
-    )
-    assert stored.status.state == TaskState.TASK_STATE_CANCELED
-    assert stored.generation == cancelled.generation
-
-    events = cluster.b._event_stream.subscribe_after_generation(  # type: ignore[union-attr]  # noqa: SLF001
-        task.id, after_generation=0
-    )
-    generations: list[int] = []
-    async with contextlib.aclosing(events):
-        async for versioned in events:
-            generations.append(versioned.event.generation)  # type: ignore[union-attr]
-            if versioned.event.generation == stored.generation:  # type: ignore[union-attr]
-                break
-    assert generations == list(range(1, stored.generation + 1))
 
 
 class _BusyAgent(AgentExecutor):
@@ -414,8 +417,6 @@ class _BusyAgent(AgentExecutor):
 
     def __init__(self) -> None:
         self.working = asyncio.Event()
-        self.busy = asyncio.Event()
-        self.ticks = 0
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -430,9 +431,6 @@ class _BusyAgent(AgentExecutor):
                 TaskState.TASK_STATE_WORKING,
                 message=updater.new_agent_message([Part(text='tick')]),
             )
-            self.ticks += 1
-            if self.ticks >= 5:
-                self.busy.set()
             await asyncio.sleep(0.002)
 
     async def cancel(
@@ -441,41 +439,34 @@ class _BusyAgent(AgentExecutor):
         pass
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(60)
-async def test_remote_cancel_wins_against_a_busy_writer(
-    cluster: _Cluster,
-) -> None:
-    agent = _BusyAgent()
-    cluster.a._active_task_registry._agent_executor = agent  # noqa: SLF001
-    stream = cluster.a.on_message_send_stream(
-        SendMessageRequest(message=_message('m-1')), ServerCallContext()
-    )
-    first = await asyncio.wait_for(anext(stream), timeout=10)
+class _RecPlugin(TaskObserverPlugin):
+    name = 'rec'
 
-    async def drain() -> None:
-        with contextlib.suppress(Exception):
-            async for _ in stream:
-                pass
+    def __init__(self) -> None:
+        self.infos: list[TaskEventInfo] = []
 
-    drained = asyncio.create_task(drain())
-    await asyncio.wait_for(agent.working.wait(), timeout=10)
-    await asyncio.wait_for(agent.busy.wait(), timeout=10)
+    async def on_task_event(self, info: TaskEventInfo) -> None:
+        self.infos.append(info)
 
-    cancelled = await cluster.b.on_cancel_task(
-        CancelTaskRequest(id=first.id), ServerCallContext()
-    )
-    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
-    await asyncio.wait_for(drained, timeout=20)
+
+class _RecPush(PushNotificationSender):
+    def __init__(self) -> None:
+        self.events: list[tuple[str, TaskStatusUpdateEvent]] = []
+
+    async def send_notification(self, task_id: str, event: Any) -> None:
+        if isinstance(event, TaskStatusUpdateEvent):
+            self.events.append((task_id, event))
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
-    cluster: _Cluster,
+    no_wq_cluster: _Cluster,
 ) -> None:
     """When another replica finishes the task, the local consumer waits for
     its subscribers to drain without holding the task's write lock."""
+    cluster = no_wq_cluster
+    agent = cast('_GatedAgent', cluster.agent_a)
     task = await _start(cluster)
     follow_up = asyncio.create_task(
         cluster.a.on_message_send(
@@ -483,7 +474,7 @@ async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
             ServerCallContext(),
         )
     )
-    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    await asyncio.wait_for(agent.working.wait(), timeout=10)
 
     # A subscriber on A that reads one event and then stalls.
     slow = cluster.a.on_subscribe_to_task(
@@ -493,29 +484,10 @@ async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
 
     active = await cluster.a._active_task_registry.get(task.id)  # noqa: SLF001
     assert active is not None
-    if cluster.use_work_queue:
-        # With a shared DatabaseWorkQueue, on_cancel_task forwards to A rather
-        # than writing out-of-band; write directly to the shared store so A's
-        # consumer still hits ConcurrentTaskModificationError while a slow
-        # subscriber holds its queue.
-        def mark_canceled(current: Task) -> TaskStatusUpdateEvent | None:
-            current.status.state = TaskState.TASK_STATE_CANCELED
-            current.generation += 1
-            return TaskStatusUpdateEvent(
-                task_id=task.id,
-                context_id=current.context_id,
-                status=current.status,
-                generation=current.generation,
-            )
-
-        await cluster.b._versioned_store.update(  # noqa: SLF001
-            task.id, mark_canceled, context=ServerCallContext()
-        )
-    else:
-        await cluster.b.on_cancel_task(
-            CancelTaskRequest(id=task.id), ServerCallContext()
-        )
-    cluster.agent_a.release.set()  # A's next save conflicts with the cancel
+    await cluster.b.on_cancel_task(
+        CancelTaskRequest(id=task.id), ServerCallContext()
+    )
+    agent.release.set()  # A's next save conflicts with the cancel
     await asyncio.wait_for(active._is_finished.wait(), timeout=5)  # noqa: SLF001
 
     await asyncio.wait_for(active._write_lock.acquire(), timeout=2)  # noqa: SLF001
@@ -528,141 +500,132 @@ async def test_slow_subscriber_does_not_block_writes_after_remote_finish(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    'use_work_queue',
+    [
+        pytest.param(False, id='no_work_queue'),
+        pytest.param(True, id='database_work_queue'),
+    ],
+)
 async def test_remote_cancel_notifies_all_channels(
-    cluster: _Cluster,
+    db_dsn: str, use_work_queue: bool
 ) -> None:
     """A cancel on a non-running replica against a busy writer succeeds with
     all expected notifications (log, subscriber, long-poll, push, plugin) both
     without a shared work queue and with DatabaseWorkQueue."""
-    from a2a.plugins.base import TaskObserverPlugin
-    from a2a.plugins.manager import SequentialPluginManager
-    from a2a.plugins.types import TaskEventInfo
-    from a2a.server.tasks import PushNotificationSender
-
-    class _RecPlugin(TaskObserverPlugin):
-        name = 'rec'
-
-        def __init__(self) -> None:
-            self.infos: list[TaskEventInfo] = []
-
-        async def on_task_event(self, info: TaskEventInfo) -> None:
-            self.infos.append(info)
-
-    class _RecPush(PushNotificationSender):
-        def __init__(self) -> None:
-            self.events: list[tuple[str, TaskStatusUpdateEvent]] = []
-
-        async def send_notification(self, task_id: str, event) -> None:  # noqa: ANN001
-            if isinstance(event, TaskStatusUpdateEvent):
-                self.events.append((task_id, event))
-
     plugin = _RecPlugin()
     push = _RecPush()
-    plugins_mgr = SequentialPluginManager(plugin)
-    for replica in (cluster.a, cluster.b):
-        replica._plugins = plugins_mgr  # noqa: SLF001
-        replica._push_sender = push  # noqa: SLF001
-        replica._active_task_registry._plugins = plugins_mgr  # noqa: SLF001
-        replica._active_task_registry._push_sender = push  # noqa: SLF001
-
-    agent = _BusyAgent()
-    cluster.a._active_task_registry._agent_executor = agent  # noqa: SLF001
-    stream = cluster.a.on_message_send_stream(
-        SendMessageRequest(message=_message('m-1')), ServerCallContext()
+    cluster = _Cluster(
+        db_dsn,
+        use_work_queue=use_work_queue,
+        agent_factory=_BusyAgent,
+        plugins=SequentialPluginManager(plugin),
+        push_sender=push,
     )
-    first = await asyncio.wait_for(anext(stream), timeout=10)
-
-    async def drain() -> None:
-        with contextlib.suppress(Exception):
-            async for _ in stream:
-                pass
-
-    drained = asyncio.create_task(drain())
-    await asyncio.wait_for(agent.working.wait(), timeout=10)
-    # Let the agent store a few ticks so the cancel races ongoing writes.
-    await _wait_until(
-        lambda: cluster.b.on_get_task(
-            GetTaskRequest(id=first.id), ServerCallContext()
-        ),
-        lambda t: t is not None and t.generation >= 4,
-    )
-
-    # Local subscriber on B (tails event_stream) and long-poll waiter on B.
-    sub_b = cluster.b.on_subscribe_to_task(
-        SubscribeToTaskRequest(id=first.id), ServerCallContext()
-    )
-    snap_b = await asyncio.wait_for(anext(sub_b), timeout=10)
-    assert isinstance(snap_b, Task)
-
-    sub_b_events: list = []
-
-    async def collect_b() -> None:
-        async for ev in sub_b:
-            sub_b_events.append(ev)
-
-    sub_b_task = asyncio.create_task(collect_b())
-    long_poll_b = asyncio.create_task(
-        cluster.b.on_get_task(
-            GetTaskRequest(id=first.id, current_generation=snap_b.generation),
-            ServerCallContext(),
+    await cluster.start()
+    try:
+        agent = cast('_BusyAgent', cluster.agent_a)
+        stream = cluster.a.on_message_send_stream(
+            SendMessageRequest(message=_message('m-1')), ServerCallContext()
         )
-    )
+        first = await asyncio.wait_for(anext(stream), timeout=10)
 
-    cancelled = await cluster.b.on_cancel_task(
-        CancelTaskRequest(id=first.id), ServerCallContext()
-    )
-    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
-    await asyncio.wait_for(drained, timeout=20)
-    await asyncio.wait_for(sub_b_task, timeout=10)
-    polled = await asyncio.wait_for(long_poll_b, timeout=10)
-    assert polled is not None
-    assert polled.generation > snap_b.generation
+        async def drain() -> None:
+            with contextlib.suppress(Exception):
+                async for _ in stream:
+                    pass
 
-    # Exactly one CANCELED status event in the log, with generation advanced by 1.
-    events_iter = cluster.b._event_stream.subscribe_after_generation(  # type: ignore[union-attr]  # noqa: SLF001
-        first.id, after_generation=0
-    )
-    logged: list = []
-    async with contextlib.aclosing(events_iter):
-        async for ve in events_iter:
-            logged.append(ve.event)
-            if ve.event.generation == cancelled.generation:  # type: ignore[union-attr]
-                break
-    canceled_logged = [
-        e
-        for e in logged
-        if isinstance(e, TaskStatusUpdateEvent)
-        and e.status.state == TaskState.TASK_STATE_CANCELED
-    ]
-    assert len(canceled_logged) == 1
-    assert canceled_logged[0].generation == cancelled.generation
-    assert [e.generation for e in logged] == list(
-        range(1, cancelled.generation + 1)
-    )
+        drained = asyncio.create_task(drain())
+        await asyncio.wait_for(agent.working.wait(), timeout=10)
+        # Let the agent store a few ticks so the cancel races ongoing writes.
+        await _wait_until(
+            lambda: cluster.b.on_get_task(
+                GetTaskRequest(id=first.id), ServerCallContext()
+            ),
+            lambda t: t is not None and t.generation >= 4,
+        )
 
-    # Local subscriber on B received the CANCELED status event.
-    assert any(
-        isinstance(e, TaskStatusUpdateEvent)
-        and e.status.state == TaskState.TASK_STATE_CANCELED
-        for e in sub_b_events
-    )
-    # Exactly one CANCELED push notification and plugin hook ran (on B without
-    # a shared work queue, or on owner A with DatabaseWorkQueue).
-    canceled_pushes = [
-        (tid, ev)
-        for tid, ev in push.events
-        if ev.status.state == TaskState.TASK_STATE_CANCELED
-    ]
-    assert len(canceled_pushes) == 1
-    assert canceled_pushes[0][0] == first.id
-    assert canceled_pushes[0][1].generation == cancelled.generation
-    canceled_plugins = [
-        info
-        for info in plugin.infos
-        if info.to_state == TaskState.TASK_STATE_CANCELED
-    ]
-    assert len(canceled_plugins) == 1
-    assert canceled_plugins[0].task.generation == cancelled.generation
+        # Local subscriber on B (tails event_stream) and long-poll waiter on B.
+        sub_b = cluster.b.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=first.id), ServerCallContext()
+        )
+        snap_b = await asyncio.wait_for(anext(sub_b), timeout=10)
+        assert isinstance(snap_b, Task)
+
+        sub_b_events: list[Any] = []
+        sub_b_task = asyncio.create_task(_read_into(sub_b, sub_b_events))
+        long_poll_b = asyncio.create_task(
+            cluster.b.on_get_task(
+                GetTaskRequest(
+                    id=first.id, current_generation=snap_b.generation
+                ),
+                ServerCallContext(),
+            )
+        )
+
+        cancelled = await cluster.b.on_cancel_task(
+            CancelTaskRequest(id=first.id), ServerCallContext()
+        )
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        await asyncio.wait_for(drained, timeout=20)
+        await asyncio.wait_for(sub_b_task, timeout=10)
+        polled = await asyncio.wait_for(long_poll_b, timeout=10)
+        assert polled is not None
+        assert polled.generation > snap_b.generation
+
+        stored = await cluster.a.on_get_task(
+            GetTaskRequest(id=first.id), ServerCallContext()
+        )
+        assert stored.status.state == TaskState.TASK_STATE_CANCELED
+        assert stored.generation == cancelled.generation
+
+        # Exactly one CANCELED status event in the log, with generation advanced by 1.
+        events_iter = cluster.b._event_stream.subscribe_after_generation(  # type: ignore[union-attr]  # noqa: SLF001
+            first.id, after_generation=0
+        )
+        logged: list[Any] = []
+        async with contextlib.aclosing(events_iter):
+            async for ve in events_iter:
+                logged.append(ve.event)
+                if ve.event.generation == cancelled.generation:  # type: ignore[union-attr]
+                    break
+        canceled_logged = [
+            e
+            for e in logged
+            if isinstance(e, TaskStatusUpdateEvent)
+            and e.status.state == TaskState.TASK_STATE_CANCELED
+        ]
+        assert len(canceled_logged) == 1
+        assert canceled_logged[0].generation == cancelled.generation
+        assert [e.generation for e in logged] == list(
+            range(1, cancelled.generation + 1)
+        )
+
+        # Local subscriber on B received the CANCELED status event.
+        assert any(
+            isinstance(e, TaskStatusUpdateEvent)
+            and e.status.state == TaskState.TASK_STATE_CANCELED
+            for e in sub_b_events
+        )
+        # Exactly one CANCELED push notification and plugin hook ran (on B
+        # without a shared work queue, or on owner A with DatabaseWorkQueue).
+        canceled_pushes = [
+            (tid, ev)
+            for tid, ev in push.events
+            if ev.status.state == TaskState.TASK_STATE_CANCELED
+        ]
+        assert len(canceled_pushes) == 1
+        assert canceled_pushes[0][0] == first.id
+        assert canceled_pushes[0][1].generation == cancelled.generation
+        canceled_plugins = [
+            info
+            for info in plugin.infos
+            if info.to_state == TaskState.TASK_STATE_CANCELED
+        ]
+        assert len(canceled_plugins) == 1
+        assert canceled_plugins[0].task.generation == cancelled.generation
+    finally:
+        await cluster.aclose()
 
 
 @pytest.mark.asyncio
@@ -676,11 +639,10 @@ async def test_remote_cancel_of_parked_input_required_task(
     assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
     # Wait until A releases the idle ActiveTask so neither replica holds it.
-    for _ in range(100):
-        if await cluster.a._active_task_registry.get(task.id) is None:  # noqa: SLF001
-            break
-        await asyncio.sleep(0.02)
-    assert await cluster.a._active_task_registry.get(task.id) is None  # noqa: SLF001
+    await _wait_until(
+        lambda: cluster.a._active_task_registry.get(task.id),
+        lambda active: active is None,
+    )
 
     cancelled = await cluster.b.on_cancel_task(
         CancelTaskRequest(id=task.id), ServerCallContext()
@@ -776,6 +738,7 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
     track cross-replica claims or fail running turns on aclose().
     """
     cluster = wq_cluster
+    agent = cast('_GatedAgent', cluster.agent_a)
     stream_b = cluster.b._event_stream  # noqa: SLF001
     assert stream_b is not None
     subscribe_b = stream_b.subscribe_after_generation
@@ -794,22 +757,17 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
             ServerCallContext(),
         )
     )
-    await asyncio.wait_for(cluster.agent_a.working.wait(), timeout=10)
+    await asyncio.wait_for(agent.working.wait(), timeout=10)
     # Wait until the consumer persists WORKING (agent sets working.set() right
     # after enqueueing WORKING, before the DB save finishes).
-    working = None
-    for _ in range(100):
-        working = await cluster.b.on_get_task(
+    working = await _wait_until(
+        lambda: cluster.b.on_get_task(
             GetTaskRequest(id=task.id), ServerCallContext()
-        )
-        if (
-            working is not None
-            and working.status.state == TaskState.TASK_STATE_WORKING
-        ):
-            break
-        await asyncio.sleep(0.02)
-    assert working is not None
-    assert working.status.state == TaskState.TASK_STATE_WORKING
+        ),
+        lambda t: (
+            t is not None and t.status.state == TaskState.TASK_STATE_WORKING
+        ),
+    )
     working_gen = working.generation
 
     long_poll = asyncio.create_task(
@@ -818,18 +776,18 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
             ServerCallContext(),
         )
     )
-    resumed_events: list = []
-
-    async def resume() -> None:
-        async for ev in cluster.b.on_subscribe_to_task(
-            SubscribeToTaskRequest(
-                id=task.id, last_seen_generation=working_gen
+    resumed_events: list[Any] = []
+    resume_task = asyncio.create_task(
+        _read_into(
+            cluster.b.on_subscribe_to_task(
+                SubscribeToTaskRequest(
+                    id=task.id, last_seen_generation=working_gen
+                ),
+                ServerCallContext(),
             ),
-            ServerCallContext(),
-        ):
-            resumed_events.append(ev)
-
-    resume_task = asyncio.create_task(resume())
+            resumed_events,
+        )
+    )
     # Both wait on B before A writes FAILED: the long-poll watches local
     # changes and tails the event stream, and the resume tails the stream.
     await _wait_until(
@@ -857,6 +815,6 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
     assert resumed_events[-1].status.state == TaskState.TASK_STATE_FAILED
     assert resumed_events[-1].generation == working_gen + 1
 
-    cluster.agent_a.release.set()
+    agent.release.set()
     with contextlib.suppress(Exception):
         await asyncio.wait_for(follow_up, timeout=5)

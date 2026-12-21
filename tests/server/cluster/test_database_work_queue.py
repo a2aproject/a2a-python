@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import os
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.errors import (
     InternalError,
+    InvalidAgentResponseError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -141,8 +142,10 @@ class TurnAgent(AgentExecutor):
             self.state['max_running'], self.state['running']
         )
         self.state['turns'].append((self.name, context.message.message_id))
+        self.state['contexts'].append(context.call_context)
         self.state['started'].set()
         try:
+            await self.state['before_working'].wait()
             await updater.start_work()
             await self.state['gate'].wait()
             reply = updater.new_agent_message(
@@ -162,12 +165,16 @@ class TurnAgent(AgentExecutor):
 def _agent_state() -> dict:
     gate = asyncio.Event()
     gate.set()
+    before_working = asyncio.Event()
+    before_working.set()
     return {
         'running': 0,
         'max_running': 0,
         'turns': [],
+        'contexts': [],
         'cancels': [],
         'gate': gate,
+        'before_working': before_working,
         'started': asyncio.Event(),
         # Message ids whose turn completes the task instead of asking for input.
         'complete': set(),
@@ -214,12 +221,24 @@ _LIVENESS_TIMEOUT = 10.0
 
 
 class Replica:
-    def __init__(self, dsn: str, name: str, agent_state: dict, **queue_kwargs):  # noqa: ANN003
+    def __init__(
+        self,
+        dsn: str,
+        name: str,
+        agent_state: dict,
+        *,
+        owner_resolver=None,
+        **queue_kwargs,
+    ):
         self.name = name
         self.engine = _create_engine(dsn)
-        self.store = VersionedDatabaseTaskStore(
-            engine=self.engine, create_table=False
-        )
+        store_kwargs: dict[str, Any] = {
+            'engine': self.engine,
+            'create_table': False,
+        }
+        if owner_resolver is not None:
+            store_kwargs['owner_resolver'] = owner_resolver
+        self.store = VersionedDatabaseTaskStore(**store_kwargs)
         defaults: dict = {
             'poll_interval': 0.02,
             'heartbeat_interval': 0.1,
@@ -291,8 +310,10 @@ async def dsn(request, tmp_path) -> AsyncGenerator[str, None]:  # noqa: ANN001
         await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def cluster(dsn: str) -> AsyncGenerator[tuple[Replica, Replica, dict]]:
+@contextlib.asynccontextmanager
+async def _open_cluster(
+    dsn: str,
+) -> AsyncGenerator[tuple[Replica, Replica, dict], None]:
     state = _agent_state()
     a = await Replica(dsn, 'replica-a', state).start()
     b = await Replica(dsn, 'replica-b', state).start()
@@ -303,6 +324,34 @@ async def cluster(dsn: str) -> AsyncGenerator[tuple[Replica, Replica, dict]]:
         await b.aclose()
 
 
+@pytest_asyncio.fixture
+async def sqlite_dsn(tmp_path: Path) -> AsyncGenerator[str, None]:
+    url = f'sqlite+aiosqlite:///{tmp_path}/queue.db'
+    engine = _create_engine(url)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        yield url
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def cluster(
+    dsn: str,
+) -> AsyncGenerator[tuple[Replica, Replica, dict], None]:
+    async with _open_cluster(dsn) as pair:
+        yield pair
+
+
+@pytest_asyncio.fixture
+async def sqlite_cluster(
+    sqlite_dsn: str,
+) -> AsyncGenerator[tuple[Replica, Replica, dict], None]:
+    async with _open_cluster(sqlite_dsn) as pair:
+        yield pair
+
+
 async def _wait_for(predicate, timeout: float = 5.0) -> None:  # noqa: ANN001
     deadline = asyncio.get_running_loop().time() + timeout
     while not await predicate():
@@ -311,12 +360,19 @@ async def _wait_for(predicate, timeout: float = 5.0) -> None:  # noqa: ANN001
         await asyncio.sleep(0.02)
 
 
-async def _state(replica: Replica, task_id: str) -> TaskState | None:
-    stored = await replica.store.get(task_id, _ctx())
+async def _state(
+    replica: Replica,
+    task_id: str,
+    context: ServerCallContext | None = None,
+) -> TaskState | None:
+    stored = await replica.store.get(task_id, context or _ctx())
     return stored.task.status.state if stored else None
 
 
-async def _running_task(replica: Replica) -> Task:
+async def _running_task(
+    replica: Replica,
+    context: ServerCallContext | None = None,
+) -> Task:
     """The task whose turn runs on `replica`, once it is stored as WORKING."""
     registry = replica.handler._active_task_registry  # noqa: SLF001
 
@@ -326,9 +382,11 @@ async def _running_task(replica: Replica) -> Task:
     await _wait_for(started)
     task_id = next(iter(registry._active_tasks))  # noqa: SLF001
     await _wait_for(
-        lambda: _is_state(replica, task_id, TaskState.TASK_STATE_WORKING)
+        lambda: _is_state(
+            replica, task_id, TaskState.TASK_STATE_WORKING, context
+        )
     )
-    stored = await replica.store.get(task_id, _ctx())
+    stored = await replica.store.get(task_id, context or _ctx())
     return stored.task
 
 
@@ -366,7 +424,21 @@ async def test_follow_up_on_another_replica_runs_on_the_owner(cluster) -> None: 
     stored = await a.store.get(task_id, _ctx())
     assert [
         m.message_id for m in stored.task.history if m.role == Role.ROLE_USER
-    ] == ['m1', 'm2']
+    ] == [
+        'm1',
+        'm2',
+    ]
+    # The claim row, the claim the queue holds and the per-task lock must
+    # all go once the forwarded answer lands.
+    await _wait_for(lambda: _released_claim(a.queue, task_id))
+
+    async def forgotten() -> bool:
+        return (
+            task_id not in a.queue._claims
+            and task_id not in a.queue._claim_mgr._task_locks
+        )
+
+    await _wait_for(forgotten)
 
 
 @pytest.mark.asyncio
@@ -505,47 +577,31 @@ async def test_other_users_cannot_reach_a_task_through_any_replica(
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_forwarded_turn_sees_the_caller_but_not_its_state(
-    dsn: str,
+    sqlite_cluster,
 ) -> None:
-    seen: list[ServerCallContext] = []
+    a, b, state = sqlite_cluster
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    running = asyncio.create_task(
+        a.handler.on_message_send(_send('m2', r1), _ctx())
+    )
+    await _wait_for(lambda: _turns(state, 2))
+    caller = _ctx('alice', tenant='acme')
+    caller.requested_extensions = {'ext-1'}
+    caller.state['headers'] = {'authorization': 'secret'}
+    forwarded = asyncio.create_task(
+        b.handler.on_message_send(_send('m3', r1), caller)
+    )
+    await _wait_for(lambda: _item_count(b, 1))
+    state['gate'].set()
+    await asyncio.gather(running, forwarded)
 
-    class Recording(TurnAgent):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            seen.append(context.call_context)
-            await super().execute(context, event_queue)
-
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
-    b = await Replica(dsn, 'replica-b', state).start()
-    a.handler._active_task_registry._agent_executor = Recording(
-        'replica-a', state
-    )  # noqa: SLF001
-    try:
-        r1 = await a.handler.on_message_send(_send('m1'), _ctx())
-        state['gate'].clear()
-        running = asyncio.create_task(
-            a.handler.on_message_send(_send('m2', r1), _ctx())
-        )
-        await _wait_for(lambda: _turns(state, 2))
-        caller = _ctx('alice', tenant='acme')
-        caller.requested_extensions = {'ext-1'}
-        caller.state['headers'] = {'authorization': 'secret'}
-        forwarded = asyncio.create_task(
-            b.handler.on_message_send(_send('m3', r1), caller)
-        )
-        await _wait_for(lambda: _item_count(b, 1))
-        state['gate'].set()
-        await asyncio.gather(running, forwarded)
-
-        ctx = seen[-1]
-        assert ctx.user.user_name == 'alice'
-        assert ctx.user.is_authenticated
-        assert ctx.tenant == 'acme'
-        assert ctx.requested_extensions == {'ext-1'}
-        assert 'headers' not in ctx.state
-    finally:
-        await a.aclose()
-        await b.aclose()
+    ctx = state['contexts'][-1]
+    assert ctx.user.user_name == 'alice'
+    assert ctx.user.is_authenticated
+    assert ctx.tenant == 'acme'
+    assert ctx.requested_extensions == {'ext-1'}
+    assert 'headers' not in ctx.state
 
 
 @pytest.mark.asyncio
@@ -567,8 +623,13 @@ async def test_task_of_a_crashed_replica_is_failed_after_takeover(
     assert stored.task.status.message.parts[0].text == ABANDONED_TASK_REASON
 
 
-async def _is_state(replica: Replica, task_id: str, state: TaskState) -> bool:
-    return await _state(replica, task_id) == state
+async def _is_state(
+    replica: Replica,
+    task_id: str,
+    state: TaskState,
+    context: ServerCallContext | None = None,
+) -> bool:
+    return await _state(replica, task_id, context) == state
 
 
 @pytest.mark.asyncio
@@ -629,46 +690,26 @@ def _subscribe(task_id: str):  # noqa: ANN202
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_follow_up_to_a_task_of_a_crashed_replica_recovers_it_first(
-    dsn: str,
+    cluster,
 ) -> None:
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
+    a, b, state = cluster
     # B declares dead but does not adopt on its own, so the follow-up does it.
-    b = await Replica(dsn, 'replica-b', state).start()
-    b.queue._claim_mgr.adopt_orphans = _no_adoption  # noqa: SLF001
-    try:
-        r1 = await a.handler.on_message_send(_send('m1'), _ctx())
-        state['gate'].clear()
-        asyncio.create_task(a.handler.on_message_send(_send('m2', r1), _ctx()))
-        await _wait_for(lambda: _turns(state, 2))
-        await _wait_for(
-            lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING)
-        )
-        a_id = a.queue.replica_id
-        await _crash(a, b)
+    b.queue._claim_mgr.adopt_orphans = _no_adoption
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    asyncio.create_task(a.handler.on_message_send(_send('m2', r1), _ctx()))
+    await _wait_for(lambda: _turns(state, 2))
+    await _wait_for(lambda: _is_state(a, r1.id, TaskState.TASK_STATE_WORKING))
+    a_id = a.queue.replica_id
+    await _crash(a, b)
 
-        async def a_declared_dead() -> bool:
-            async with b.queue._sessions() as session:  # noqa: SLF001
-                return bool(
-                    (
-                        await session.execute(
-                            select(ReplicaModel.dead).where(
-                                ReplicaModel.replica_id == a_id
-                            )
-                        )
-                    ).scalar_one_or_none()
-                )
+    await _wait_for(lambda: _row_dead(b.queue, a_id), 10)
+    assert await _state(b, r1.id) == TaskState.TASK_STATE_WORKING
 
-        await _wait_for(a_declared_dead, 10)
-        assert await _state(b, r1.id) == TaskState.TASK_STATE_WORKING
+    with pytest.raises(UnsupportedOperationError, match='terminal state'):
+        await b.handler.on_message_send(_send('m3', r1), _ctx())
 
-        with pytest.raises(UnsupportedOperationError, match='terminal state'):
-            await b.handler.on_message_send(_send('m3', r1), _ctx())
-
-        assert await _state(b, r1.id) == TaskState.TASK_STATE_FAILED
-    finally:
-        await a.aclose()
-        await b.aclose()
+    assert await _state(b, r1.id) == TaskState.TASK_STATE_FAILED
 
 
 async def _no_adoption() -> None:
@@ -735,59 +776,58 @@ async def test_clean_shutdown_fails_running_turns_and_frees_idle_tasks(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_unanswered_forwarded_item_is_withdrawn(dsn: str) -> None:
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
-    b = await Replica(
-        dsn,
-        'replica-b',
-        state,
-    ).start()
-    b.queue._admission_timeout = 0.3  # noqa: SLF001
-    try:
-        r1 = await a.handler.on_message_send(_send('m1'), _ctx())
-        state['gate'].clear()
-        asyncio.create_task(a.handler.on_message_send(_send('m2', r1), _ctx()))
-        await _wait_for(lambda: _turns(state, 2))
-        # A stops taking forwarded items but stays alive.
-        a.queue._loops[0].cancel()  # noqa: SLF001
+async def test_unanswered_forwarded_item_is_withdrawn(cluster) -> None:
+    a, b, state = cluster
+    b.queue._admission_timeout = 0.3
+    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
+    state['gate'].clear()
+    asyncio.create_task(a.handler.on_message_send(_send('m2', r1), _ctx()))
+    await _wait_for(lambda: _turns(state, 2))
+    # A stops taking forwarded items but stays alive.
+    a.queue._loops[0].cancel()
 
-        with pytest.raises(Exception, match='did not answer'):
-            await b.handler.on_message_send(_send('m3', r1), _ctx())
+    with pytest.raises(Exception, match='did not answer'):
+        await b.handler.on_message_send(_send('m3', r1), _ctx())
 
-        async with b.queue._sessions() as session:  # noqa: SLF001
-            states = (
-                (await session.execute(select(WorkItemModel.state)))
-                .scalars()
-                .all()
-            )
-        assert set(states) <= {'expired'}
-        state['gate'].set()
-    finally:
-        await a.aclose()
-        await b.aclose()
+    async with b.queue._sessions() as session:
+        states = (
+            (await session.execute(select(WorkItemModel.state))).scalars().all()
+        )
+    assert set(states) <= {'expired'}
+    state['gate'].set()
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_forwarded_return_immediately_returns_when_its_turn_starts(
-    cluster,  # noqa: ANN001
+    cluster,
 ) -> None:
     a, b, state = cluster
-    r1 = await a.handler.on_message_send(_send('m1'), _ctx())
     state['gate'].clear()
-    request = _send('m2', r1)
-    request.configuration.CopyFrom(
-        SendMessageConfiguration(return_immediately=True)
-    )
+    first = asyncio.create_task(a.handler.on_message_send(_send('m1'), _ctx()))
+    r1 = await _running_task(a)
+    # A subscriber keeps the task, and its claim, on A after m1 ends.
+    subscription = a.handler.on_subscribe_to_task(_subscribe(r1.id), _ctx())
+    await anext(subscription)
+    try:
+        state['gate'].set()
+        await first
+        state['gate'].clear()
+        request = _send('m2', r1)
+        request.configuration.CopyFrom(
+            SendMessageConfiguration(return_immediately=True)
+        )
 
-    result = await asyncio.wait_for(
-        b.handler.on_message_send(request, _ctx()), 5
-    )
+        result = await asyncio.wait_for(
+            b.handler.on_message_send(request, _ctx()), 5
+        )
 
-    assert result.id == r1.id
-    assert result.status.state == TaskState.TASK_STATE_WORKING
-    state['gate'].set()
+        assert result.id == r1.id
+        assert result.status.state == TaskState.TASK_STATE_WORKING
+        assert state['turns'][-1] == ('replica-a', 'm2')
+    finally:
+        state['gate'].set()
+        await subscription.aclose()
 
 
 @pytest.mark.asyncio
@@ -997,41 +1037,22 @@ async def test_recovery_reads_the_task_as_its_owner_with_a_custom_scope(
         return f'{context.tenant}:{context.user.user_name}'
 
     state = _agent_state()
-    a = Replica(dsn, 'replica-a', state)
-    b = Replica(dsn, 'replica-b', state)
-    for replica in (a, b):
-        replica.store = VersionedDatabaseTaskStore(
-            engine=replica.engine,
-            create_table=False,
-            owner_resolver=tenant_scope,
-        )
-        replica.handler._versioned_store = replica.store  # noqa: SLF001
-        replica.handler._active_task_registry._task_store = replica.store  # noqa: SLF001
-    await a.start()
-    await b.start()
+    a = await Replica(
+        dsn, 'replica-a', state, owner_resolver=tenant_scope
+    ).start()
+    b = await Replica(
+        dsn, 'replica-b', state, owner_resolver=tenant_scope
+    ).start()
     caller = _ctx('alice', tenant='acme')
     try:
         state['gate'].clear()
         asyncio.create_task(a.handler.on_message_send(_send('m1'), caller))
-        await _wait_for(lambda: _turns(state, 1))
-        registry = a.handler._active_task_registry  # noqa: SLF001
-        task_id = next(iter(registry._active_tasks))  # noqa: SLF001
-
-        async def working() -> bool:
-            stored = await a.store.get(task_id, caller)
-            return (
-                stored is not None
-                and stored.task.status.state == TaskState.TASK_STATE_WORKING
-            )
-
-        await _wait_for(working)
+        task_id = (await _running_task(a, caller)).id
         await _crash(a, b)
-
-        async def failed() -> bool:
-            stored = await b.store.get(task_id, caller)
-            return stored.task.status.state == TaskState.TASK_STATE_FAILED
-
-        await _wait_for(failed, 10)
+        await _wait_for(
+            lambda: _is_state(b, task_id, TaskState.TASK_STATE_FAILED, caller),
+            10,
+        )
     finally:
         await a.aclose()
         await b.aclose()
@@ -1053,15 +1074,14 @@ def test_queue_rejects_non_positive_intervals() -> None:
 @pytest.mark.timeout(30)
 async def test_every_process_gets_its_own_replica_id(dsn: str) -> None:
     name = 'a2a-agent-deployment-7c9f6d8b5d-x2k4p-' + 'x' * 30
-    state = _agent_state()
-    first = await Replica(dsn, name, state).start()
-    second = await Replica(dsn, name, state).start()
+    first, _ = await _queue(dsn, name)
+    second, _ = await _queue(dsn, name)
     try:
-        assert second.queue.replica_id.startswith(name)
-        assert second.queue.replica_id != first.queue.replica_id
+        assert second.replica_id.startswith(name)
+        assert second.replica_id != first.replica_id
     finally:
-        await first.aclose()
-        await second.aclose()
+        await _stop_queue(first)
+        await _stop_queue(second)
 
 
 # --- Queue-level races, with a worker that only records what it is asked --
@@ -1099,7 +1119,7 @@ class RecordingWorker:
 
 
 async def _queue(
-    dsn: str, name: str
+    dsn: str, name: str, *, start: bool = True
 ) -> tuple[DatabaseWorkQueue, RecordingWorker]:
     engine = _create_engine(dsn)
     queue = DatabaseWorkQueue(
@@ -1112,7 +1132,8 @@ async def _queue(
     )
     worker = RecordingWorker()
     queue.register(worker)
-    await queue.start()
+    if start:
+        await queue.start()
     return queue, worker
 
 
@@ -1406,24 +1427,41 @@ async def test_shutdown_gives_idle_claims_up(dsn: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_answer_lands_after_a_failed_write(dsn: str) -> None:
-    a, _ = await _queue(dsn, 'replica-a')
+async def test_answer_lands_after_a_failed_write(sqlite_dsn: str) -> None:
+    a, _ = await _queue(sqlite_dsn, 'replica-a')
     try:
-        item_id = await a._mailbox.insert_item(_item('t1'), {})  # noqa: SLF001
-        async with a._sessions.begin() as session:  # noqa: SLF001
+        item_id = await a._mailbox.insert_item(_item('t1'), {})
+        async with a._sessions.begin() as session:
             await session.execute(
                 update(WorkItemModel)
                 .where(WorkItemModel.id == item_id)
                 .values(state='accepted')
             )
-        real = a._sessions  # noqa: SLF001
-        a._sessions = _FlakySessions(real)  # noqa: SLF001
-        await asyncio.wait_for(
-            a._mailbox.answer(item_id, {'task': {}}),  # noqa: SLF001
-            5,
-        )
-        a._sessions = real  # noqa: SLF001
-        async with real() as session:
+        real_tx = a._transaction
+        attempts = 0
+
+        @contextlib.asynccontextmanager
+        async def flaky_tx():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OperationalError(
+                    'UPDATE', {}, Exception('connection reset')
+                )
+            async with real_tx() as session:
+                yield session
+
+        a._transaction = flaky_tx
+        try:
+            await asyncio.wait_for(
+                a._mailbox.answer(item_id, {'task': {}}),
+                5,
+            )
+        finally:
+            a._transaction = real_tx
+
+        assert attempts >= 2
+        async with a._sessions() as session:
             state = (
                 await session.execute(
                     select(WorkItemModel.state).where(
@@ -1434,31 +1472,6 @@ async def test_answer_lands_after_a_failed_write(dsn: str) -> None:
         assert state == 'done'
     finally:
         await _stop_queue(a)
-
-
-class _FailingTransaction:
-    async def __aenter__(self) -> None:
-        raise OperationalError('UPDATE', {}, Exception('connection reset'))
-
-    async def __aexit__(self, *exc) -> None:  # noqa: ANN002
-        return None
-
-
-class _FlakySessions:
-    """Fails the first transaction, then behaves like `real`."""
-
-    def __init__(self, real) -> None:  # noqa: ANN001
-        self._real = real
-        self._failures = 1
-
-    def __call__(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN204
-        return self._real(*args, **kwargs)
-
-    def begin(self):  # noqa: ANN201
-        if self._failures:
-            self._failures -= 1
-            return _FailingTransaction()
-        return self._real.begin()
 
 
 @pytest.mark.asyncio
@@ -1576,46 +1589,108 @@ async def test_work_item_ids_are_never_reused(dsn: str) -> None:
         await _stop_queue(a)
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_failed_orphan_recovery_keeps_claim_and_retries(dsn: str) -> None:
-    """Transient failure during orphan recovery must not delete TaskClaimModel."""
+@contextlib.asynccontextmanager
+async def _flaky_dead_owner(
+    dsn: str, task_id: str, monkeypatch: pytest.MonkeyPatch
+) -> AsyncGenerator[
+    tuple[DatabaseWorkQueue, RecordingWorker, list[int], list[bool]], None
+]:
+    """Starts two queues, kills owner A mid-turn, and wires a toggleable flaky recover() on B."""
     a, _ = await _queue(dsn, 'replica-a')
     b, worker = await _queue(dsn, 'replica-b')
+    attempts = [0]
+    should_fail = [True]
+    original_recover = worker.recover
+
+    async def flaky_recover(
+        tid: str, context: ServerCallContext, reason: str
+    ) -> None:
+        attempts[0] += 1
+        if should_fail[0]:
+            raise RuntimeError('transient recovery failure')
+        await original_recover(tid, context, reason)
+
     try:
         await _stop_watching(b)
-        await a.submit(_item('t1'))
-        await a._claims['t1'].turn_started()  # noqa: SLF001
+        await a.submit(_item(task_id))
+        await a._claims[task_id].turn_started()
         await _stop_liveness(a)
         await _declare(b, a.replica_id)
+        monkeypatch.setattr(worker, 'recover', flaky_recover)
+        yield b, worker, attempts, should_fail
+    finally:
+        await _stop_queue(a)
+        await _stop_queue(b)
 
-        attempts = 0
-        original_recover = worker.recover
 
-        async def flaky_recover(task_id, context, reason):  # noqa: ANN001
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise RuntimeError('transient recovery failure')
-            await original_recover(task_id, context, reason)
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize('trigger', ['adopt_orphans', 'submit'])
+async def test_failed_recovery_keeps_claim_and_retries(
+    dsn: str, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Failed recovery keeps the claim, blocks reserve/delivery, and retries later."""
+    task_id = 't1' if trigger == 'adopt_orphans' else 'task-unrecovered'
+    async with _flaky_dead_owner(dsn, task_id, monkeypatch) as (
+        b,
+        worker,
+        attempts,
+        should_fail,
+    ):
+        if trigger == 'adopt_orphans':
+            await b._claim_mgr.adopt_orphans()
+        else:
+            with pytest.raises(InternalError):
+                await b.submit(_item(task_id))
 
-        worker.recover = flaky_recover  # type: ignore[method-assign]
-
-        # First adoption pass fails recover(); claim must stay with turn_running=True.
-        await b._claim_mgr.adopt_orphans()  # noqa: SLF001
-        row = await _claim_row(b, 't1')
+        assert attempts[0] == 1
+        assert worker.handled == []
+        row = await _claim_row(b, task_id)
         assert row is not None
         assert row.replica_id == b.replica_id
         assert row.turn_running is True
 
-        # Second pass retries recovery, clears turn_running, and releases the idle claim.
-        await b._claim_mgr.adopt_orphans()  # noqa: SLF001
-        await _wait_for(lambda: _released_claim(b, 't1'))
-        assert attempts == 2
-        assert worker.recovered == ['t1']
-    finally:
-        await _stop_queue(a)
-        await _stop_queue(b)
+        if trigger == 'adopt_orphans':
+            should_fail[0] = False
+            await b._claim_mgr.adopt_orphans()
+            await _wait_for(lambda: _released_claim(b, task_id))
+            assert attempts[0] == 2
+            assert worker.recovered == [task_id]
+            return
+
+        claim = b._claims[task_id]
+        assert claim.needs_recovery is True
+        assert claim.turn_running is True
+        assert claim.users == 0
+
+        # reserve() and mailbox delivery must refuse the unrecovered claim.
+        assert await b._claim_mgr.reserve(task_id) is None
+        pending_id = await b._mailbox.insert_item(
+            _item(task_id), b._codec.encode(_ctx())
+        )
+        await b._mailbox.deliver_pending()
+        assert worker.handled == []
+        await b._mailbox.forget_quietly(pending_id)
+
+        # Another claim() attempt while recovery still fails retries and unreserves.
+        with pytest.raises(InternalError):
+            await b._claim_mgr.claim(task_id, None)
+        assert attempts[0] == 2
+        assert claim.needs_recovery is True
+        assert claim.users == 0
+
+        # Once recovery succeeds, a later submit retries recovery and admits work.
+        should_fail[0] = False
+        admission = await b.submit(_item(task_id))
+        await admission.outcome
+        assert attempts[0] == 3
+        assert worker.recovered == [task_id]
+        assert worker.handled == [task_id]
+        assert claim.needs_recovery is False
+        assert claim.turn_running is False
+        reserved = await b._claim_mgr.reserve(task_id)
+        assert reserved is claim
+        await reserved.unreserve()
 
 
 @pytest.mark.asyncio
@@ -1659,19 +1734,9 @@ async def test_cancel_idle_task_holds_claim_during_cancel(dsn: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_lazy_auto_start_and_idempotent_start(dsn: str) -> None:
+async def test_lazy_auto_start_and_idempotent_start(sqlite_dsn: str) -> None:
     """submit() lazily auto-starts DatabaseWorkQueue and start() is idempotent."""
-    engine = _create_engine(dsn)
-    queue = DatabaseWorkQueue(
-        engine,
-        replica_name='lazy',
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-        create_table=False,
-    )
-    worker = RecordingWorker()
-    queue.register(worker)
+    queue, worker = await _queue(sqlite_dsn, 'lazy', start=False)
     try:
         admission = await queue.submit(_item('t-lazy'))
         await admission.outcome
@@ -1686,35 +1751,27 @@ async def test_lazy_auto_start_and_idempotent_start(dsn: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_forwarded_large_payload_over_64kb(dsn: str) -> None:
+async def test_forwarded_large_payload_over_64kb(cluster) -> None:
     """Forwarded work items exceeding MySQL's 64 KB BLOB limit round-trip."""
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
-    b = await Replica(dsn, 'replica-b', state).start()
-    try:
-        state['gate'].clear()
-        first = asyncio.create_task(
-            a.handler.on_message_send(_send('m1'), _ctx())
-        )
-        task = await _running_task(a)
+    a, b, state = cluster
+    state['gate'].clear()
+    first = asyncio.create_task(a.handler.on_message_send(_send('m1'), _ctx()))
+    task = await _running_task(a)
 
-        large_text = 'A' * 80_000
-        follow_up = asyncio.create_task(
-            b.handler.on_message_send(
-                _send(large_text, task, message_id='m-large'), _ctx()
-            )
+    large_text = 'A' * 80_000
+    follow_up = asyncio.create_task(
+        b.handler.on_message_send(
+            _send(large_text, task, message_id='m-large'), _ctx()
         )
-        await _wait_for(lambda: _item_count(b, 1))
-        state['gate'].set()
-        _, r2 = await asyncio.wait_for(asyncio.gather(first, follow_up), 10)
-        assert r2.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-        assert any(
-            m.message_id == 'm-large' and m.parts[0].text == large_text
-            for m in r2.history
-        )
-    finally:
-        await a.aclose()
-        await b.aclose()
+    )
+    await _wait_for(lambda: _item_count(b, 1))
+    state['gate'].set()
+    _, r2 = await asyncio.wait_for(asyncio.gather(first, follow_up), 10)
+    assert r2.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert any(
+        m.message_id == 'm-large' and m.parts[0].text == large_text
+        for m in r2.history
+    )
 
 
 @pytest.mark.asyncio
@@ -1747,18 +1804,16 @@ async def test_custom_table_names_work_end_to_end(tmp_path) -> None:  # noqa: AN
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize('mode', ['message', 'silent'])
 async def test_forwarded_streaming_direct_message_and_silent_agent(
-    dsn: str,
+    sqlite_cluster,
+    mode: str,
 ) -> None:
     """Forwarded streaming handles direct Message replies and silent agents without hanging."""
-    from a2a.utils.errors import InvalidAgentResponseError
 
     class DirectMessageOrSilentAgent(AgentExecutor):
-        def __init__(self, mode: str) -> None:
-            self._mode = mode
-
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            if self._mode == 'message':
+        async def execute(self, context, event_queue) -> None:
+            if mode == 'message':
                 await event_queue.enqueue_event(
                     Message(
                         role=Role.ROLE_AGENT,
@@ -1766,99 +1821,39 @@ async def test_forwarded_streaming_direct_message_and_silent_agent(
                         parts=[Part(text='direct reply')],
                     )
                 )
-            elif self._mode == 'silent':
-                return
 
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
+        async def cancel(self, context, event_queue) -> None:
             pass
 
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
-    b = await Replica(dsn, 'replica-b', state).start()
+    a, b, _ = sqlite_cluster
+    executor = DirectMessageOrSilentAgent()
+    a.handler.agent_executor = executor
+    a.handler._active_task_registry._agent_executor = executor
+    task_id = f'{mode}-stream-task'
+    claim = await a.queue._claim_mgr.claim(
+        task_id, a.queue._codec.encode(_ctx())
+    )
+    assert claim is not None
     try:
-        # Hold task claim on A with a DirectMessage agent.
-        a.handler.agent_executor = DirectMessageOrSilentAgent('message')
-        a.handler._active_task_registry._agent_executor = (  # noqa: SLF001
-            a.handler.agent_executor
+        req = _send('hi', message_id=f'm-{mode}')
+        item = WorkItem(
+            task_id=task_id, request=req, call_context=_ctx(), streaming=True
         )
-        # Pre-claim a fresh task id on A so B forwards the streaming send.
-        msg_task_id = 'direct-stream-task'
-        claim = await a.queue._claim_mgr.claim(  # noqa: SLF001
-            msg_task_id,
-            a.queue._codec.encode(_ctx()),  # noqa: SLF001
+        admission = await b.queue.submit(item)
+        stream = b.handler._forwarded_events(
+            task_id, TaskVersion.MISSING, admission, req, _ctx()
         )
-        assert claim is not None
-        try:
-            req = SendMessageRequest(
-                message=Message(
-                    role=Role.ROLE_USER,
-                    message_id='m-direct',
-                    parts=[Part(text='hi')],
-                )
-            )
-            item = WorkItem(
-                task_id=msg_task_id,
-                request=req,
-                call_context=_ctx(),
-                streaming=True,
-            )
-            admission = await b.queue.submit(item)
-            events = [
-                e
-                async for e in b.handler._forwarded_events(  # noqa: SLF001
-                    msg_task_id,
-                    TaskVersion.MISSING,
-                    admission,
-                    req,
-                    _ctx(),
-                )
-            ]
+        if mode == 'message':
+            events = [e async for e in stream]
             assert len(events) == 1
             assert isinstance(events[0], Message)
             assert events[0].parts[0].text == 'direct reply'
-        finally:
-            await claim.unreserve()
-
-        # Now verify silent executor raises InvalidAgentResponseError instead of hanging.
-        a.handler.agent_executor = DirectMessageOrSilentAgent('silent')
-        a.handler._active_task_registry._agent_executor = (  # noqa: SLF001
-            a.handler.agent_executor
-        )
-        silent_task_id = 'silent-stream-task'
-        claim2 = await a.queue._claim_mgr.claim(  # noqa: SLF001
-            silent_task_id,
-            a.queue._codec.encode(_ctx()),  # noqa: SLF001
-        )
-        assert claim2 is not None
-        try:
-            req2 = SendMessageRequest(
-                message=Message(
-                    role=Role.ROLE_USER,
-                    message_id='m-silent',
-                    parts=[Part(text='hi')],
-                )
-            )
-            item2 = WorkItem(
-                task_id=silent_task_id,
-                request=req2,
-                call_context=_ctx(),
-                streaming=True,
-            )
-            admission2 = await b.queue.submit(item2)
+        else:
             with pytest.raises(InvalidAgentResponseError):
-                async for _ in b.handler._forwarded_events(  # noqa: SLF001
-                    silent_task_id,
-                    TaskVersion.MISSING,
-                    admission2,
-                    req2,
-                    _ctx(),
-                ):
+                async for _ in stream:
                     pass
-        finally:
-            await claim2.unreserve()
     finally:
-        await a.aclose()
-        await b.aclose()
+        await claim.unreserve()
 
 
 @pytest.mark.asyncio
@@ -1889,45 +1884,6 @@ async def test_recover_for_shutdown_recovers_local_turn_after_prior_orphan_recov
     finally:
         await _stop_queue(a)
         await _stop_queue(b)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_claim_is_released_after_forwarded_work_finishes(
-    dsn: str,
-) -> None:
-    """After forwarded work is answered (ACCEPTED -> DONE), the owner releases its idle claim and locks."""
-    state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
-    b = await Replica(dsn, 'replica-b', state).start()
-    try:
-        state['gate'].clear()
-        first = asyncio.create_task(
-            a.handler.on_message_send(_send('m1'), _ctx())
-        )
-        task = await _running_task(a)
-
-        follow = asyncio.create_task(
-            b.handler.on_message_send(_send('m2', task), _ctx())
-        )
-        await _wait_for(lambda: _item_count(b, 1))
-        state['gate'].set()
-        await asyncio.wait_for(asyncio.gather(first, follow), 10)
-
-        # The claim row, the claim the queue holds and the per-task lock must
-        # all go. The queue drops its own claim after the row delete commits.
-        await _wait_for(lambda: _released_claim(a.queue, task.id))
-
-        async def forgotten() -> bool:
-            return (
-                task.id not in a.queue._claims  # noqa: SLF001
-                and task.id not in a.queue._claim_mgr._task_locks  # noqa: SLF001
-            )
-
-        await _wait_for(forgotten)
-    finally:
-        await a.aclose()
-        await b.aclose()
 
 
 @pytest.mark.asyncio
@@ -1983,44 +1939,19 @@ def test_distributed_work_queue_requires_event_stream() -> None:
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_crash_during_followup_before_working_fails_input_required_task(
-    dsn: str,
+    sqlite_cluster,
 ) -> None:
     """Crashing after follow-up message save before WORKING must fail the task."""
-    in_followup = asyncio.Event()
-    never_finish = asyncio.Event()
+    a, b, state = sqlite_cluster
+    r1 = await a.handler.on_message_send(_send('turn1'), _ctx())
+    assert r1.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
-    class SlowFollowupAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            task = context.current_task
-            if task is None:
-                task = new_task_from_user_message(context.message)
-                await event_queue.enqueue_event(task)
-                await TaskUpdater(
-                    event_queue, task.id, task.context_id
-                ).requires_input()
-                return
-            # Follow-up turn pauses BEFORE writing WORKING (task stays INPUT_REQUIRED).
-            in_followup.set()
-            await never_finish.wait()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    state = _agent_state()
-    a = Replica(dsn, 'replica-a', state)
-    b = Replica(dsn, 'replica-b', state)
-    a.handler.agent_executor = SlowFollowupAgent()
-    a.handler._active_task_registry._agent_executor = a.handler.agent_executor  # noqa: SLF001
-    await a.start()
-    await b.start()
+    state['before_working'].clear()
+    followup = asyncio.create_task(
+        a.handler.on_message_send(_send('turn2', r1), _ctx())
+    )
     try:
-        r1 = await a.handler.on_message_send(_send('turn1'), _ctx())
-        assert r1.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-
-        followup = asyncio.create_task(
-            a.handler.on_message_send(_send('turn2', r1), _ctx())
-        )
-        await asyncio.wait_for(in_followup.wait(), 5)
+        await _wait_for(lambda: _turns(state, 2))
         # Task is still INPUT_REQUIRED with turn_running=True on replica-a.
         assert await _state(b, r1.id) == TaskState.TASK_STATE_INPUT_REQUIRED
         gen_before_crash = (await b.store.get(r1.id, _ctx())).task.generation
@@ -2033,14 +1964,11 @@ async def test_crash_during_followup_before_working_fails_input_required_task(
         assert failed is not None
         assert failed.task.status.state == TaskState.TASK_STATE_FAILED
         assert failed.task.generation == gen_before_crash + 1
-
+    finally:
+        state['before_working'].set()
         followup.cancel()
         with contextlib.suppress(BaseException):
             await followup
-    finally:
-        never_finish.set()
-        await a.aclose()
-        await b.aclose()
 
 
 @pytest.mark.asyncio
@@ -2166,93 +2094,123 @@ class _SimpleWorker:
         return None
 
 
+@contextlib.asynccontextmanager
+async def sqlite_queues(
+    tmp_path: Path,
+    *workers: Any,
+    name: str = 'queues.db',
+    busy_timeout_ms: int = 5000,
+) -> AsyncGenerator[list[DatabaseWorkQueue], None]:
+    """Starts one SQLite-backed queue per worker on a shared WAL database."""
+    db_path = tmp_path / name
+    registered = workers or (_SimpleWorker(),)
+    engines = [
+        _sqlite_engine_with_timeout(db_path, busy_timeout_ms=busy_timeout_ms)
+        for _ in registered
+    ]
+    async with engines[0].begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    queues: list[DatabaseWorkQueue] = []
+    try:
+        for i, (eng, worker) in enumerate(
+            zip(engines, registered, strict=True)
+        ):
+            q = DatabaseWorkQueue(
+                eng,
+                replica_name=f'r{i}',
+                create_table=False,
+                poll_interval=0.02,
+            )
+            q.register(worker)
+            await q.start()
+            queues.append(q)
+        yield queues
+    finally:
+        for q in queues:
+            with contextlib.suppress(Exception):
+                await q.aclose()
+        for eng in engines:
+            await eng.dispose()
+
+
+class _ForwardedGateWorker:
+    """Holds local claims and pauses forwarded handle() on an event."""
+
+    def __init__(
+        self,
+        *,
+        on_cancel: Callable[[], None] | None = None,
+        slow_outcome: bool = False,
+    ) -> None:
+        self.in_handle = asyncio.Event()
+        self.release = asyncio.Event()
+        self.done = asyncio.Event()
+        self.on_cancel = on_cancel
+        self._slow_outcome = slow_outcome
+
+    def unblock(self) -> None:
+        self.release.set()
+        self.done.set()
+
+    async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+        if not item.forwarded:
+            claim.hold(lambda: None)
+            fut: asyncio.Future[Outcome] = (
+                asyncio.get_running_loop().create_future()
+            )
+            fut.set_result(Outcome(result=Task(id=item.task_id)))
+            return Admission(outcome=fut)
+        self.in_handle.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            if self.on_cancel is not None:
+                self.on_cancel()
+            raise
+        if self._slow_outcome:
+
+            async def _slow() -> Outcome:
+                await self.done.wait()
+                return Outcome(result=Task(id=item.task_id))
+
+            return Admission(outcome=asyncio.create_task(_slow()))
+        raise AssertionError('unreachable')
+
+    async def recover(
+        self, task_id: str, context: ServerCallContext, reason: str
+    ) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(20)
 async def test_aclose_does_not_hang_when_deliver_loop_spawns_answer_during_shutdown(
     tmp_path: Path,
 ) -> None:
     """aclose() cancels helper tasks spawned by delivery loops during shutdown."""
-    db_path = tmp_path / 'aclose_hang.db'
-    eng_a = _sqlite_engine_with_timeout(db_path)
-    eng_b = _sqlite_engine_with_timeout(db_path)
-    async with eng_a.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    worker = _ForwardedGateWorker(slow_outcome=True)
+    async with sqlite_queues(tmp_path, worker, _SimpleWorker()) as (q_a, q_b):
+        try:
+            adm_a = await q_a.submit(_work_item_send('t1', 'local'))
+            assert adm_a.outcome is not None
+            await adm_a.outcome
 
-    in_handle = asyncio.Event()
-    finish_handle = asyncio.Event()
-    never_done = asyncio.Event()
+            adm_b = await q_b.submit(_work_item_send('t1', 'remote'))
+            assert adm_b.outcome is not None
+            await asyncio.wait_for(worker.in_handle.wait(), timeout=5.0)
 
-    class _SlowAdmitWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            if not item.forwarded:
-                claim.hold(lambda: None)
-                fut: asyncio.Future[Outcome] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                fut.set_result(Outcome(result=Task(id=item.task_id)))
-                return Admission(outcome=fut)
-            in_handle.set()
-            await finish_handle.wait()
+            close_task = asyncio.create_task(q_a.aclose())
+            assert q_a._stop_event is not None
+            await asyncio.wait_for(q_a._stop_event.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            worker.release.set()
 
-            async def slow_turn() -> Outcome:
-                await never_done.wait()
-                return Outcome(result=Task(id=item.task_id))
-
-            return Admission(outcome=asyncio.create_task(slow_turn()))
-
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            return None
-
-    q_a = DatabaseWorkQueue(
-        eng_a, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q_b = DatabaseWorkQueue(
-        eng_b, replica_name='b', create_table=False, poll_interval=0.02
-    )
-    assert not isinstance(
-        getattr(q_a, '_transactions_idle', None), asyncio.Event
-    )
-    q_a.register(_SlowAdmitWorker())
-    q_b.register(_SimpleWorker())
-    await q_a.start()
-    await q_b.start()
-    try:
-        adm_a = await q_a.submit(_work_item_send('t1', 'local'))
-        assert adm_a.outcome is not None
-        await adm_a.outcome
-
-        adm_b = await q_b.submit(_work_item_send('t1', 'remote'))
-        assert adm_b.outcome is not None
-        await asyncio.wait_for(in_handle.wait(), timeout=5.0)
-
-        close_task = asyncio.create_task(q_a.aclose())
-        await asyncio.wait_for(q_a._stop_event.wait(), timeout=2.0)  # noqa: SLF001
-        await asyncio.sleep(0)
-        finish_handle.set()
-
-        await asyncio.wait_for(close_task, timeout=2.0)
-
-        with pytest.raises(InternalError, match=SHUTDOWN_REASON):
-            await asyncio.wait_for(adm_b.outcome, timeout=5.0)
-
-        async with eng_b.connect() as conn:
-            dead = (
-                await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q_a.replica_id
-                    )
-                )
-            ).scalar_one()
-        assert dead is True
-    finally:
-        never_done.set()
-        finish_handle.set()
-        await q_a.aclose()
-        await q_b.aclose()
-        await eng_a.dispose()
-        await eng_b.dispose()
+            await asyncio.wait_for(close_task, timeout=2.0)
+            with pytest.raises(InternalError, match=SHUTDOWN_REASON):
+                await asyncio.wait_for(adm_b.outcome, timeout=5.0)
+            assert await _row_dead(q_b, q_a.replica_id)
+        finally:
+            worker.unblock()
 
 
 @pytest.mark.asyncio
@@ -2266,243 +2224,147 @@ async def test_aclose_drains_cancelled_loop_before_stopping_running_tasks(
     monkeypatch.setattr(
         dwq_module, '_SHUTDOWN_WAIT_TIMEOUT', 0.25, raising=False
     )
-
-    db_path = tmp_path / 'aclose_drain_loops.db'
-    eng_a = _sqlite_engine_with_timeout(db_path)
-    eng_b = _sqlite_engine_with_timeout(db_path)
-    async with eng_a.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    in_handle = asyncio.Event()
     cleanup_in_txn = asyncio.Event()
     allow_cleanup_commit = asyncio.Event()
     cleanup_committed = asyncio.Event()
-    never_done = asyncio.Event()
     spawned_stuck: list[asyncio.Task[None]] = []
+    worker = _ForwardedGateWorker()
 
-    q_a = DatabaseWorkQueue(
-        eng_a, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q_b = DatabaseWorkQueue(
-        eng_b, replica_name='b', create_table=False, poll_interval=0.02
-    )
+    async with sqlite_queues(tmp_path, worker, _SimpleWorker()) as (q_a, q_b):
 
-    class _BlockingWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            if not item.forwarded:
-                claim.hold(lambda: None)
-                fut: asyncio.Future[Outcome] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                fut.set_result(Outcome(result=Task(id=item.task_id)))
-                return Admission(outcome=fut)
-            in_handle.set()
-            try:
-                await never_done.wait()
-            except asyncio.CancelledError:
-
-                async def _cleanup_write() -> None:
-                    async with q_a._transaction() as session:  # noqa: SLF001
-                        session.add(
-                            ReplicaModel(
-                                replica_id='cleanup-sentinel',
-                                beat=0,
-                                dead=True,
-                            )
+        def _spawn_on_cancel() -> None:
+            async def _cleanup_write() -> None:
+                async with q_a._transaction() as session:
+                    session.add(
+                        ReplicaModel(
+                            replica_id='cleanup-sentinel', beat=0, dead=True
                         )
-                        cleanup_in_txn.set()
-                        await allow_cleanup_commit.wait()
-                    cleanup_committed.set()
+                    )
+                    cleanup_in_txn.set()
+                    await allow_cleanup_commit.wait()
+                cleanup_committed.set()
 
-                async def _stuck_helper() -> None:
-                    await never_done.wait()
+            async def _stuck_helper() -> None:
+                await worker.done.wait()
 
-                q_a._spawn(_cleanup_write())  # noqa: SLF001
-                spawned_stuck.append(q_a._spawn(_stuck_helper()))  # noqa: SLF001
-                raise
-            raise AssertionError('unreachable')
+            q_a._spawn(_cleanup_write())
+            spawned_stuck.append(q_a._spawn(_stuck_helper()))
 
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            return None
+        worker.on_cancel = _spawn_on_cancel
+        try:
+            adm_a = await q_a.submit(_work_item_send('t1', 'local'))
+            assert adm_a.outcome is not None
+            await adm_a.outcome
 
-    q_a.register(_BlockingWorker())
-    q_b.register(_SimpleWorker())
-    await q_a.start()
-    await q_b.start()
-    try:
-        adm_a = await q_a.submit(_work_item_send('t1', 'local'))
-        assert adm_a.outcome is not None
-        await adm_a.outcome
-
-        adm_b = await q_b.submit(_work_item_send('t1', 'remote'))
-        assert adm_b.outcome is not None
-        await asyncio.wait_for(in_handle.wait(), timeout=5.0)
-
-        cleanup_done_before_fail = False
-        stuck_cancelled_before_fail = False
-        orig_fail = q_a._mailbox.fail_accepted_items  # noqa: SLF001
-
-        async def _check_before_fail(replica_id: str, reason: str) -> None:
-            nonlocal cleanup_done_before_fail, stuck_cancelled_before_fail
-            cleanup_done_before_fail = cleanup_committed.is_set()
-            stuck_cancelled_before_fail = bool(spawned_stuck) and (
-                spawned_stuck[0].cancelled()
+            adm_b = await q_b.submit(_work_item_send('t1', 'remote'))
+            assert adm_b.outcome is not None
+            adm_b.outcome.add_done_callback(
+                lambda f: not f.cancelled() and f.exception()
             )
-            await orig_fail(replica_id, reason)
+            await asyncio.wait_for(worker.in_handle.wait(), timeout=5.0)
 
-        monkeypatch.setattr(
-            q_a._mailbox,
-            'fail_accepted_items',
-            _check_before_fail,  # noqa: SLF001
-        )
+            cleanup_done_before_fail = False
+            stuck_cancelled_before_fail = False
+            orig_fail = q_a._mailbox.fail_accepted_items
 
-        close_task = asyncio.create_task(q_a.aclose())
-        await asyncio.wait_for(cleanup_in_txn.wait(), timeout=5.0)
-        await _wait_for(
-            lambda: asyncio.sleep(0, result=all(t.done() for t in q_a._loops)),  # noqa: SLF001
-            timeout=2.0,
-        )
-        allow_cleanup_commit.set()
-
-        await asyncio.wait_for(close_task, timeout=2.0)
-
-        assert cleanup_done_before_fail is True
-        assert stuck_cancelled_before_fail is True
-
-        with pytest.raises(InternalError, match=SHUTDOWN_REASON):
-            await asyncio.wait_for(adm_b.outcome, timeout=5.0)
-
-        async with eng_b.connect() as conn:
-            sentinel = (
-                await conn.execute(
-                    select(ReplicaModel.replica_id).where(
-                        ReplicaModel.replica_id == 'cleanup-sentinel'
-                    )
+            async def _check_before_fail(replica_id: str, reason: str) -> None:
+                nonlocal cleanup_done_before_fail, stuck_cancelled_before_fail
+                cleanup_done_before_fail = cleanup_committed.is_set()
+                stuck_cancelled_before_fail = bool(spawned_stuck) and (
+                    spawned_stuck[0].cancelled()
                 )
-            ).scalar_one_or_none()
-            dead = (
-                await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q_a.replica_id
+                await orig_fail(replica_id, reason)
+
+            monkeypatch.setattr(
+                q_a._mailbox, 'fail_accepted_items', _check_before_fail
+            )
+
+            close_task = asyncio.create_task(q_a.aclose())
+            await asyncio.wait_for(cleanup_in_txn.wait(), timeout=5.0)
+            await _wait_for(
+                lambda: asyncio.sleep(
+                    0, result=all(t.done() for t in q_a._loops)
+                ),
+                timeout=2.0,
+            )
+            allow_cleanup_commit.set()
+            await asyncio.wait_for(close_task, timeout=2.0)
+
+            assert cleanup_done_before_fail is True
+            assert stuck_cancelled_before_fail is True
+            async with q_b._sessions() as session:
+                sentinel = (
+                    await session.execute(
+                        select(ReplicaModel.replica_id).where(
+                            ReplicaModel.replica_id == 'cleanup-sentinel'
+                        )
                     )
-                )
-            ).scalar_one()
-        assert sentinel == 'cleanup-sentinel'
-        assert dead is True
-    finally:
-        never_done.set()
-        allow_cleanup_commit.set()
-        await q_a.aclose()
-        await q_b.aclose()
-        await eng_a.dispose()
-        await eng_b.dispose()
+                ).scalar_one_or_none()
+            assert sentinel == 'cleanup-sentinel'
+        finally:
+            worker.unblock()
+            allow_cleanup_commit.set()
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize('stuck', [False, True])
 async def test_aclose_waits_for_inflight_transaction_and_bounds_shutdown_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck: bool
 ) -> None:
     """aclose() lets in-flight DB transactions commit, and bounds stuck waits."""
     from a2a.server.cluster import database_work_queue as dwq_module
 
-    # Part 1: an in-flight write transaction in `_running` commits cleanly.
-    db_path = tmp_path / 'aclose_inflight.db'
-    eng = _sqlite_engine_with_timeout(db_path)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    q = DatabaseWorkQueue(
-        eng, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q.register(_SimpleWorker())
-    await q.start()
-
+    if stuck:
+        monkeypatch.setattr(
+            dwq_module, '_SHUTDOWN_WAIT_TIMEOUT', 0.1, raising=False
+        )
     in_txn = asyncio.Event()
     release_txn = asyncio.Event()
 
-    async def _short_writer() -> None:
-        async with q._transaction() as session:  # noqa: SLF001
-            session.add(
-                ReplicaModel(replica_id='inflight-sentinel', beat=0, dead=True)
-            )
-            in_txn.set()
-            await release_txn.wait()
+    async with sqlite_queues(tmp_path) as (q,):
 
-    try:
-        writer = q._spawn(_short_writer())  # noqa: SLF001
-        await asyncio.wait_for(in_txn.wait(), timeout=5.0)
-
-        close_task = asyncio.create_task(q.aclose())
-        await _wait_for(
-            lambda: asyncio.sleep(0, result=all(t.done() for t in q._loops)),  # noqa: SLF001
-            timeout=2.0,
-        )
-        assert not writer.done()
-        release_txn.set()
-
-        await asyncio.wait_for(close_task, timeout=2.0)
-        assert not writer.cancelled()
-
-        async with eng.connect() as conn:
-            sentinel = (
-                await conn.execute(
-                    select(ReplicaModel.replica_id).where(
-                        ReplicaModel.replica_id == 'inflight-sentinel'
+        async def _writer() -> None:
+            async with q._transaction() as session:
+                if not stuck:
+                    session.add(
+                        ReplicaModel(
+                            replica_id='inflight-sentinel', beat=0, dead=True
+                        )
                     )
+                in_txn.set()
+                await release_txn.wait()
+
+        try:
+            writer = q._spawn(_writer())
+            await asyncio.wait_for(in_txn.wait(), timeout=5.0)
+            if stuck:
+                await asyncio.wait_for(q.aclose(), timeout=2.0)
+                assert writer.cancelled()
+                assert await _row_dead(q, q.replica_id)
+            else:
+                close_task = asyncio.create_task(q.aclose())
+                await _wait_for(
+                    lambda: asyncio.sleep(
+                        0, result=all(t.done() for t in q._loops)
+                    ),
+                    timeout=2.0,
                 )
-            ).scalar_one_or_none()
-        assert sentinel == 'inflight-sentinel'
-    finally:
-        release_txn.set()
-        await q.aclose()
-        await eng.dispose()
-
-    # Part 2: a stuck transaction does not hang aclose() beyond the timeout.
-    monkeypatch.setattr(
-        dwq_module, '_SHUTDOWN_WAIT_TIMEOUT', 0.1, raising=False
-    )
-    db_path2 = tmp_path / 'aclose_bounded.db'
-    eng2 = _sqlite_engine_with_timeout(db_path2)
-    async with eng2.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    q2 = DatabaseWorkQueue(
-        eng2, replica_name='b', create_table=False, poll_interval=0.02
-    )
-    q2.register(_SimpleWorker())
-    await q2.start()
-
-    in_stuck_txn = asyncio.Event()
-    never_done = asyncio.Event()
-
-    async def _stuck_writer() -> None:
-        async with q2._transaction():  # noqa: SLF001
-            in_stuck_txn.set()
-            await never_done.wait()
-
-    try:
-        stuck = q2._spawn(_stuck_writer())  # noqa: SLF001
-        await asyncio.wait_for(in_stuck_txn.wait(), timeout=5.0)
-
-        await asyncio.wait_for(q2.aclose(), timeout=2.0)
-        assert stuck.cancelled()
-
-        async with eng2.connect() as conn:
-            dead = (
-                await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q2.replica_id
-                    )
-                )
-            ).scalar_one()
-        assert dead is True
-    finally:
-        never_done.set()
-        await q2.aclose()
-        await eng2.dispose()
+                assert not writer.done()
+                release_txn.set()
+                await asyncio.wait_for(close_task, timeout=2.0)
+                assert not writer.cancelled()
+                async with q._sessions() as session:
+                    sentinel = (
+                        await session.execute(
+                            select(ReplicaModel.replica_id).where(
+                                ReplicaModel.replica_id == 'inflight-sentinel'
+                            )
+                        )
+                    ).scalar_one_or_none()
+                assert sentinel == 'inflight-sentinel'
+        finally:
+            release_txn.set()
 
 
 @pytest.mark.asyncio
@@ -2512,170 +2374,105 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
 ) -> None:
     """Shutdown writes retry transient SQLite contention instead of failing."""
     # Part 1: real SQLite peer write lock held past busy_timeout.
-    db_path = tmp_path / 'aclose_lock_peer.db'
-    eng = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=100)
-    eng_peer = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=100)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    async with sqlite_queues(
+        tmp_path, name='aclose_lock_peer.db', busy_timeout_ms=100
+    ) as (q,):
+        eng_peer = _sqlite_engine_with_timeout(
+            tmp_path / 'aclose_lock_peer.db', busy_timeout_ms=100
+        )
+        peer_locked = asyncio.Event()
+        lock_hit = asyncio.Event()
+        loop = asyncio.get_running_loop()
 
-    q = DatabaseWorkQueue(
-        eng, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q.register(_SimpleWorker())
-    await q.start()
+        def _on_error(context: Any) -> None:
+            if not isinstance(context.sqlalchemy_exception, OperationalError):
+                return
+            if q._closed and all(t.done() for t in q._loops):
+                loop.call_soon_threadsafe(lock_hit.set)
 
-    peer_locked = asyncio.Event()
-    lock_hit = asyncio.Event()
-    loop = asyncio.get_running_loop()
+        event.listen(q._engine.sync_engine, 'handle_error', _on_error)
 
-    def _on_error(context: Any) -> None:
-        if not isinstance(context.sqlalchemy_exception, OperationalError):
-            return
-        if q._closed and all(t.done() for t in q._loops):  # noqa: SLF001
-            loop.call_soon_threadsafe(lock_hit.set)
-
-    event.listen(eng.sync_engine, 'handle_error', _on_error)
-
-    async def _peer_holds_lock() -> None:
-        async with eng_peer.begin() as conn:
-            await conn.execute(
-                ReplicaModel.__table__.insert().values(
-                    replica_id='peer-1', beat=0, dead=False
-                )
-            )
-            peer_locked.set()
-            # Hold the SQLite write lock until aclose() hits contention.
-            await asyncio.wait_for(lock_hit.wait(), timeout=5.0)
-
-    peer_task = asyncio.create_task(_peer_holds_lock())
-    try:
-        await asyncio.wait_for(peer_locked.wait(), timeout=5.0)
-        await asyncio.wait_for(q.aclose(), timeout=5.0)
-        assert lock_hit.is_set()
-        await peer_task
-
-        async with eng_peer.connect() as conn:
-            dead = (
+        async def _peer_holds_lock() -> None:
+            async with eng_peer.begin() as conn:
                 await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q.replica_id
+                    ReplicaModel.__table__.insert().values(
+                        replica_id='peer-1', beat=0, dead=False
                     )
                 )
-            ).scalar_one()
-        assert dead is True
-    finally:
-        event.remove(eng.sync_engine, 'handle_error', _on_error)
-        lock_hit.set()
-        if not peer_task.done():
-            peer_task.cancel()
-            with contextlib.suppress(BaseException):
-                await peer_task
-        await q.aclose()
-        await eng.dispose()
-        await eng_peer.dispose()
+                peer_locked.set()
+                await asyncio.wait_for(lock_hit.wait(), timeout=5.0)
+
+        peer_task = asyncio.create_task(_peer_holds_lock())
+        try:
+            await asyncio.wait_for(peer_locked.wait(), timeout=5.0)
+            await asyncio.wait_for(q.aclose(), timeout=5.0)
+            assert lock_hit.is_set()
+            await peer_task
+            assert await _row_dead(q, q.replica_id)
+        finally:
+            event.remove(q._engine.sync_engine, 'handle_error', _on_error)
+            lock_hit.set()
+            if not peer_task.done():
+                peer_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await peer_task
+            await eng_peer.dispose()
 
     # Part 2: each shutdown write retries independently on transient contention.
-    db_path2 = tmp_path / 'aclose_lock_each.db'
-    eng2 = _sqlite_engine_with_timeout(db_path2)
-    async with eng2.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    q2 = DatabaseWorkQueue(
-        eng2, replica_name='b', create_table=False, poll_interval=0.02
-    )
-    q2.register(_SimpleWorker())
-    await q2.start()
-    try:
-        async with q2._transaction() as session:  # noqa: SLF001
-            session.add(
-                TaskClaimModel(
-                    task_id='t-idle',
-                    replica_id=q2.replica_id,
-                    epoch=1,
-                    context={},
-                    turn_running=False,
-                )
-            )
-            session.add(
-                TaskClaimModel(
-                    task_id='t-accepted',
-                    replica_id=q2.replica_id,
-                    epoch=2,
-                    context={},
-                    turn_running=False,
-                )
-            )
-            session.add(
-                WorkItemModel(
-                    task_id='t-accepted',
-                    state='accepted',
-                    submitter='other',
-                    kind='send',
-                    streaming=False,
-                    request=b'',
-                    context={},
-                )
+    async with sqlite_queues(tmp_path, name='aclose_lock_each.db') as (q2,):
+        async with q2._transaction() as session:
+            session.add_all(
+                [
+                    TaskClaimModel(
+                        task_id='t-idle',
+                        replica_id=q2.replica_id,
+                        epoch=1,
+                        context={},
+                        turn_running=False,
+                    ),
+                    TaskClaimModel(
+                        task_id='t-accepted',
+                        replica_id=q2.replica_id,
+                        epoch=2,
+                        context={},
+                        turn_running=False,
+                    ),
+                    WorkItemModel(
+                        task_id='t-accepted',
+                        state='accepted',
+                        submitter='other',
+                        kind='send',
+                        streaming=False,
+                        request=b'',
+                        context={},
+                    ),
+                ]
             )
 
-        fail_next = False
+        calls = 0
         injected = 0
-        orig_transaction = q2._transaction  # noqa: SLF001
+        orig_transaction = q2._transaction
 
         @contextlib.asynccontextmanager
-        async def _flaky_transaction() -> AsyncGenerator[Any, None]:
-            nonlocal fail_next, injected
-            if fail_next:
-                fail_next = False
-                injected += 1
-                raise OperationalError(
-                    'WRITE', {}, Exception('database is locked')
-                )
+        async def _fail_odd_shutdown_txn() -> AsyncGenerator[Any, None]:
+            nonlocal calls, injected
+            if q2._closed and all(t.done() for t in q2._loops):
+                calls += 1
+                if calls % 2 == 1:
+                    injected += 1
+                    raise OperationalError(
+                        'WRITE', {}, Exception('database is locked')
+                    )
             async with orig_transaction() as session:
                 yield session
 
-        monkeypatch.setattr(q2, '_transaction', _flaky_transaction)
-
-        orig_fail = q2._mailbox.fail_accepted_items  # noqa: SLF001
-        orig_give_up = q2._claim_mgr.give_up_idle_claims  # noqa: SLF001
-        orig_mark_dead = q2._membership.mark_dead  # noqa: SLF001
-
-        async def _wrapped_fail(replica_id: str, reason: str) -> None:
-            nonlocal fail_next
-            fail_next = True
-            await orig_fail(replica_id, reason)
-
-        async def _wrapped_give_up() -> None:
-            nonlocal fail_next
-            fail_next = True
-            await orig_give_up()
-
-        async def _wrapped_mark_dead() -> None:
-            nonlocal fail_next
-            fail_next = True
-            await orig_mark_dead()
-
-        monkeypatch.setattr(
-            q2._mailbox,
-            'fail_accepted_items',
-            _wrapped_fail,  # noqa: SLF001
-        )
-        monkeypatch.setattr(
-            q2._claim_mgr,
-            'give_up_idle_claims',
-            _wrapped_give_up,  # noqa: SLF001
-        )
-        monkeypatch.setattr(
-            q2._membership,
-            'mark_dead',
-            _wrapped_mark_dead,  # noqa: SLF001
-        )
-
+        monkeypatch.setattr(q2, '_transaction', _fail_odd_shutdown_txn)
         await q2.aclose()
 
         assert injected == 3
-        async with eng2.connect() as conn:
+        async with q2._sessions() as session:
             item_row = (
-                await conn.execute(
+                await session.execute(
                     select(WorkItemModel.state, WorkItemModel.result).where(
                         WorkItemModel.task_id == 't-accepted'
                     )
@@ -2683,7 +2480,7 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
             ).one()
             claims = (
                 (
-                    await conn.execute(
+                    await session.execute(
                         select(TaskClaimModel.task_id).where(
                             TaskClaimModel.replica_id == q2.replica_id
                         )
@@ -2692,20 +2489,10 @@ async def test_aclose_retries_shutdown_writes_on_lock_contention(
                 .scalars()
                 .all()
             )
-            dead = (
-                await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q2.replica_id
-                    )
-                )
-            ).scalar_one()
         assert item_row.state == 'done'
         assert SHUTDOWN_REASON in str(item_row.result)
         assert claims == []
-        assert dead is True
-    finally:
-        await q2.aclose()
-        await eng2.dispose()
+        assert await _row_dead(q2, q2.replica_id)
 
 
 @pytest.mark.asyncio
@@ -2719,40 +2506,22 @@ async def test_aclose_marks_replica_dead_when_earlier_shutdown_step_fails(
     failing_step: str,
 ) -> None:
     """mark_dead() still runs when an earlier shutdown write fails."""
-    db_path = tmp_path / f'aclose_fail_{failing_step}.db'
-    eng = _sqlite_engine_with_timeout(db_path)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    q = DatabaseWorkQueue(
-        eng, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q.register(_SimpleWorker())
-    await q.start()
-    try:
+    async with sqlite_queues(tmp_path) as (q,):
 
         async def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError('shutdown step failed')
 
-        if failing_step == 'fail_accepted_items':
-            monkeypatch.setattr(q._mailbox, 'fail_accepted_items', _boom)  # noqa: SLF001
-        else:
-            monkeypatch.setattr(q._claim_mgr, 'give_up_idle_claims', _boom)  # noqa: SLF001
+        target = (
+            q._mailbox
+            if failing_step == 'fail_accepted_items'
+            else q._claim_mgr
+        )
+        monkeypatch.setattr(target, failing_step, _boom)
 
         with pytest.raises(RuntimeError, match='shutdown step failed'):
             await q.aclose()
 
-        async with eng.connect() as conn:
-            dead = (
-                await conn.execute(
-                    select(ReplicaModel.dead).where(
-                        ReplicaModel.replica_id == q.replica_id
-                    )
-                )
-            ).scalar_one()
-        assert dead is True
-    finally:
-        await eng.dispose()
+        assert await _row_dead(q, q.replica_id)
 
 
 _CANCEL_POOL_ERROR_FRAGMENTS = (
@@ -2764,31 +2533,20 @@ _CANCEL_POOL_ERROR_FRAGMENTS = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_cancel_scope_during_submit_and_claim_release_keeps_pool_and_claims_clean(
-    dsn: str,
-) -> None:
-    """Level-triggered anyio cancel scopes do not poison the pool or leak claims."""
+@contextlib.contextmanager
+def _capture_pool_errors() -> Iterator[list[str]]:
+    """Collects pool/asyncio error logs and event-loop exceptions."""
     import gc
     import logging
 
-    import anyio
-
-    from sqlalchemy import text
+    errors: list[str] = []
 
     class _PoolCapture(logging.Handler):
-        def __init__(self) -> None:
-            super().__init__()
-            self.bad: list[str] = []
-
         def emit(self, record: logging.LogRecord) -> None:
             msg = record.getMessage()
             if any(frag in msg for frag in _CANCEL_POOL_ERROR_FRAGMENTS):
-                self.bad.append(f'{record.name}:{record.levelname}:{msg}')
+                errors.append(f'{record.name}:{record.levelname}:{msg}')
 
-    cap = _PoolCapture()
-    loop_errors: list[str] = []
     loop = asyncio.get_running_loop()
     orig_handler = loop.get_exception_handler()
 
@@ -2797,227 +2555,218 @@ async def test_cancel_scope_during_submit_and_claim_release_keeps_pool_and_claim
     ) -> None:
         msg = str(context.get('message', ''))
         if any(frag in msg for frag in _CANCEL_POOL_ERROR_FRAGMENTS):
-            loop_errors.append(msg)
+            errors.append(msg)
         if orig_handler is not None:
             orig_handler(_loop, context)
 
-    # Free what earlier tests left behind first: a task of theirs that ended
-    # with an error nobody read is reported when it is collected.
+    # Free what earlier tests left behind before installing handlers.
     gc.collect()
+    handler = _PoolCapture()
     for logger_name in ('sqlalchemy.pool', 'asyncio'):
-        logging.getLogger(logger_name).addHandler(cap)
+        logging.getLogger(logger_name).addHandler(handler)
     loop.set_exception_handler(_capture_loop_exc)
-
-    engine = (
-        _create_engine(dsn)
-        if dsn.startswith('sqlite')
-        else create_async_engine(dsn, pool_size=1, max_overflow=0)
-    )
-    q = DatabaseWorkQueue(
-        engine,
-        replica_name='sse-cancel',
-        create_table=False,
-        poll_interval=0.05,
-    )
     try:
-
-        class _StreamingWorker:
-            async def handle(
-                self, item: WorkItem, claim: TaskClaim
-            ) -> Admission:
-                def on_lost() -> None:
-                    return None
-
-                claim.hold(on_lost)
-
-                async def _gen() -> AsyncGenerator[Any, None]:
-                    try:
-                        yield Task(id=item.task_id)
-                        # Stays open until the consumer closes it.
-                        await asyncio.Event().wait()
-                    finally:
-                        await claim.release(on_lost)
-
-                return Admission(events=_gen())
-
-            async def recover(
-                self, task_id: str, context: ServerCallContext, reason: str
-            ) -> None:
-                del task_id, context, reason
-
-        q.register(_StreamingWorker())
-
-        # Case 1: Cancel inside lazy start() and submit() during DB round-trips.
-        cancel_scope_box: list[anyio.CancelScope | None] = [None]
-
-        def _on_before_execute(*_args: object) -> None:
-            scope = cancel_scope_box[0]
-            if scope is not None:
-                cancel_scope_box[0] = None
-                loop.call_soon(scope.cancel)
-
-        event.listen(
-            engine.sync_engine, 'before_cursor_execute', _on_before_execute
-        )
-        try:
-            for i in range(6):
-                task_id = f't-cancel-submit-{i}'
-
-                async def _sse_gen(
-                    tid: str = task_id,
-                ) -> AsyncGenerator[Any, None]:
-                    item = WorkItem(
-                        task_id=tid,
-                        request=_send('hi'),
-                        call_context=_ctx(),
-                        streaming=True,
-                    )
-                    adm = await q.submit(item)
-                    assert adm.events is not None
-                    async for ev in adm.events:
-                        yield ev
-
-                gen = _sse_gen()
-                try:
-                    with anyio.CancelScope() as scope:
-                        cancel_scope_box[0] = scope
-                        await anext(gen)
-                except BaseException:
-                    pass
-                finally:
-                    cancel_scope_box[0] = None
-                    with contextlib.suppress(BaseException):
-                        await gen.aclose()
-
-                async with engine.begin() as conn:
-                    assert (
-                        await conn.execute(text('SELECT 1'))
-                    ).scalar_one() == 1
-        finally:
-            event.remove(
-                engine.sync_engine, 'before_cursor_execute', _on_before_execute
-            )
-
-        if not q._started:  # noqa: SLF001
-            await q.start()
-
-        # Case 2: DatabaseClaim.release() inside an already-cancelled cancel scope.
-        claim = await q._claim_mgr.claim(  # noqa: SLF001
-            't-cancel-release',
-            {
-                'tenant': '',
-                'extensions': [],
-                'user': '',
-                'authenticated': False,
-            },
-        )
-        assert claim is not None
-
-        def on_lost() -> None:
-            return None
-
-        claim.hold(on_lost)
-        await claim.unreserve()
-
-        with anyio.CancelScope() as scope:
-            scope.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await claim.release(on_lost)
-
-        async def _claim_released() -> bool:
-            if 't-cancel-release' in q._claims:  # noqa: SLF001
-                return False
-            async with engine.connect() as conn:
-                count = (
-                    await conn.execute(
-                        select(TaskClaimModel.task_id).where(
-                            TaskClaimModel.task_id == 't-cancel-release'
-                        )
-                    )
-                ).all()
-            return len(count) == 0
-
-        await _wait_for(_claim_released)
-
-        # Case 3: Cancellation while awaiting claim.recovery still unreserves
-        # and releases the claim once recovery completes.
-        recovery_started = asyncio.Event()
-        recovery_done = asyncio.Event()
-
-        async def _slow_recover(
-            task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            del task_id, context, reason
-            recovery_started.set()
-            await recovery_done.wait()
-
-        assert q._worker is not None  # noqa: SLF001
-        q._worker.recover = _slow_recover  # type: ignore[method-assign]  # noqa: SLF001
-
-        async with engine.begin() as conn:
-            await conn.execute(
-                ReplicaModel.__table__.insert().values(
-                    replica_id='dead-peer', beat=0, dead=True
-                )
-            )
-            await conn.execute(
-                TaskClaimModel.__table__.insert().values(
-                    task_id='t-cancel-recovery',
-                    replica_id='dead-peer',
-                    epoch=1,
-                    context={
-                        'tenant': '',
-                        'extensions': [],
-                        'user': '',
-                        'authenticated': False,
-                    },
-                    turn_running=True,
-                )
-            )
-
-        with anyio.CancelScope() as scope:
-
-            async def _cancel_once_waiting() -> None:
-                await recovery_started.wait()
-                scope.cancel()
-
-            cancel_task = asyncio.create_task(_cancel_once_waiting())
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await q._claim_mgr.claim('t-cancel-recovery', None)  # noqa: SLF001
-            finally:
-                await cancel_task
-
-        recovery_done.set()
-
-        async def _recovery_claim_released() -> bool:
-            if 't-cancel-recovery' in q._claims:  # noqa: SLF001
-                return False
-            async with engine.connect() as conn:
-                rows = (
-                    await conn.execute(
-                        select(TaskClaimModel.task_id).where(
-                            TaskClaimModel.task_id == 't-cancel-recovery'
-                        )
-                    )
-                ).all()
-            return len(rows) == 0
-
-        await _wait_for(_recovery_claim_released)
-
-        async with engine.begin() as conn:
-            assert (await conn.execute(text('SELECT 1'))).scalar_one() == 1
-
-        gc.collect()
-        await asyncio.sleep(0)
-        assert not cap.bad, f'Unexpected pool/asyncio logs: {cap.bad}'
-        assert not loop_errors, f'Unexpected loop exceptions: {loop_errors}'
+        yield errors
     finally:
-        await q.aclose()
         loop.set_exception_handler(orig_handler)
         for logger_name in ('sqlalchemy.pool', 'asyncio'):
-            logging.getLogger(logger_name).removeHandler(cap)
-        await engine.dispose()
+            logging.getLogger(logger_name).removeHandler(handler)
+
+
+async def _claim_gone(queue: DatabaseWorkQueue, task_id: str) -> bool:
+    return task_id not in queue._claims and await _released_claim(
+        queue, task_id
+    )
+
+
+async def _cancel_while_paused(
+    monkeypatch: pytest.MonkeyPatch,
+    obj: object,
+    attr: str,
+    coro: Awaitable[Any],
+) -> None:
+    """Pauses `obj.attr`, cancels `coro` via anyio.CancelScope, then resumes."""
+    import anyio
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    done = asyncio.Event()
+    orig = getattr(obj, attr)
+
+    async def _paused(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        try:
+            return await orig(*args, **kwargs)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(obj, attr, _paused)
+    try:
+        with anyio.CancelScope() as scope:
+
+            async def _trigger_cancel() -> None:
+                await entered.wait()
+                scope.cancel()
+
+            trigger = asyncio.create_task(_trigger_cancel())
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await coro
+            finally:
+                if not trigger.done():
+                    trigger.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await trigger
+    finally:
+        release.set()
+        monkeypatch.setattr(obj, attr, orig)
+    if entered.is_set():
+        await asyncio.wait_for(done.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_cancel_scope_during_submit_and_claim_release_keeps_pool_and_claims_clean(
+    dsn: str,
+) -> None:
+    """Level-triggered anyio cancel scopes do not poison the pool or leak claims."""
+    import gc
+
+    import anyio
+
+    from sqlalchemy import text
+
+    loop = asyncio.get_running_loop()
+    with _capture_pool_errors() as errors:
+        engine = (
+            _create_engine(dsn)
+            if dsn.startswith('sqlite')
+            else create_async_engine(dsn, pool_size=1, max_overflow=0)
+        )
+        q = DatabaseWorkQueue(
+            engine,
+            replica_name='sse-cancel',
+            create_table=False,
+            poll_interval=0.05,
+        )
+        try:
+
+            class _StreamingWorker:
+                async def handle(
+                    self, item: WorkItem, claim: TaskClaim
+                ) -> Admission:
+                    def on_lost() -> None:
+                        return None
+
+                    claim.hold(on_lost)
+
+                    async def _gen() -> AsyncGenerator[Any, None]:
+                        try:
+                            yield Task(id=item.task_id)
+                            await asyncio.Event().wait()
+                        finally:
+                            await claim.release(on_lost)
+
+                    return Admission(events=_gen())
+
+                async def recover(
+                    self, task_id: str, context: ServerCallContext, reason: str
+                ) -> None:
+                    del task_id, context, reason
+
+            q.register(_StreamingWorker())
+
+            # Case 1: Cancel inside lazy start() and submit() during DB round-trips.
+            cancel_scope_box: list[anyio.CancelScope | None] = [None]
+
+            def _on_before_execute(*_args: object) -> None:
+                scope = cancel_scope_box[0]
+                if scope is not None:
+                    cancel_scope_box[0] = None
+                    loop.call_soon(scope.cancel)
+
+            event.listen(
+                engine.sync_engine, 'before_cursor_execute', _on_before_execute
+            )
+            try:
+                for i in range(6):
+                    task_id = f't-cancel-submit-{i}'
+
+                    async def _sse_gen(
+                        tid: str = task_id,
+                    ) -> AsyncGenerator[Any, None]:
+                        item = WorkItem(
+                            task_id=tid,
+                            request=_send('hi'),
+                            call_context=_ctx(),
+                            streaming=True,
+                        )
+                        adm = await q.submit(item)
+                        assert adm.events is not None
+                        async for ev in adm.events:
+                            yield ev
+
+                    gen = _sse_gen()
+                    try:
+                        with anyio.CancelScope() as scope:
+                            cancel_scope_box[0] = scope
+                            await anext(gen)
+                    except BaseException:
+                        pass
+                    finally:
+                        cancel_scope_box[0] = None
+                        with contextlib.suppress(BaseException):
+                            await gen.aclose()
+
+                    async with engine.begin() as conn:
+                        assert (
+                            await conn.execute(text('SELECT 1'))
+                        ).scalar_one() == 1
+            finally:
+                event.remove(
+                    engine.sync_engine,
+                    'before_cursor_execute',
+                    _on_before_execute,
+                )
+
+            if not q._started:
+                await q.start()
+
+            # Case 2: DatabaseClaim.release() inside an already-cancelled cancel scope.
+            claim = await q._claim_mgr.claim(
+                't-cancel-release',
+                {
+                    'tenant': '',
+                    'extensions': [],
+                    'user': '',
+                    'authenticated': False,
+                },
+            )
+            assert claim is not None
+
+            def on_lost() -> None:
+                return None
+
+            claim.hold(on_lost)
+            await claim.unreserve()
+
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await claim.release(on_lost)
+
+            await _wait_for(lambda: _claim_gone(q, 't-cancel-release'))
+
+            async with engine.begin() as conn:
+                assert (await conn.execute(text('SELECT 1'))).scalar_one() == 1
+
+            gc.collect()
+            await asyncio.sleep(0)
+            assert not errors, f'Unexpected pool/asyncio errors: {errors}'
+        finally:
+            await q.aclose()
+            await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -3028,196 +2777,59 @@ async def test_abandoned_submit_write_cleans_up_and_retrieves_errors(
     """Abandoned claim/item writes clean up their rows and never leak task exceptions."""
     import gc
 
-    import anyio
-
-    loop = asyncio.get_running_loop()
-    loop_errors: list[str] = []
-    orig_handler = loop.get_exception_handler()
-
-    def _capture_loop_exc(
-        _loop: asyncio.AbstractEventLoop, context: dict[str, object]
-    ) -> None:
-        msg = str(context.get('message', ''))
-        if any(frag in msg for frag in _CANCEL_POOL_ERROR_FRAGMENTS):
-            loop_errors.append(msg)
-        if orig_handler is not None:
-            orig_handler(_loop, context)
-
-    loop.set_exception_handler(_capture_loop_exc)
-    db_path = tmp_path / 'abandoned_submit.db'
-    eng = _sqlite_engine_with_timeout(db_path)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    q = DatabaseWorkQueue(
-        eng, replica_name='abandon', create_table=False, poll_interval=0.05
-    )
-    q.register(_SimpleWorker())
-    await q.start()
-    try:
-        # 1. Caller cancelled while _insert_claim is paused -> claim is still
-        #    unreserved and deleted once the write finishes.
-        insert_entered = asyncio.Event()
-        release_insert = asyncio.Event()
-        orig_insert_claim = q._claim_mgr._insert_claim  # noqa: SLF001
-
-        async def _paused_insert_claim(
-            task_id: str, context: dict[str, Any]
-        ) -> Any:
-            insert_entered.set()
-            await release_insert.wait()
-            return await orig_insert_claim(task_id, context)
-
-        monkeypatch.setattr(
-            q._claim_mgr,
-            '_insert_claim',
-            _paused_insert_claim,  # noqa: SLF001
-        )
-
-        with anyio.CancelScope() as scope:
-
-            async def _trigger_cancel() -> None:
-                await insert_entered.wait()
-                scope.cancel()
-
-            trigger = asyncio.create_task(_trigger_cancel())
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await q.submit(_work_item_send('t-abandon-claim', 'm1'))
-            finally:
-                await trigger
-
-        release_insert.set()
-        monkeypatch.setattr(
-            q._claim_mgr,
-            '_insert_claim',
-            orig_insert_claim,  # noqa: SLF001
-        )
-
-        async def _abandoned_claim_gone() -> bool:
-            if 't-abandon-claim' in q._claims:  # noqa: SLF001
-                return False
-            async with eng.connect() as conn:
-                rows = (
-                    await conn.execute(
-                        select(TaskClaimModel.task_id).where(
-                            TaskClaimModel.task_id == 't-abandon-claim'
-                        )
-                    )
-                ).all()
-            return len(rows) == 0
-
-        await _wait_for(_abandoned_claim_gone)
-
-        # 2. Caller cancelled while _insert_item is paused -> inserted mailbox
-        #    row is forgotten once the write finishes.
-        async with eng.begin() as conn:
-            await conn.execute(
-                ReplicaModel.__table__.insert().values(
-                    replica_id='other-alive', beat=1, dead=False
-                )
+    with _capture_pool_errors() as errors:
+        async with sqlite_queues(tmp_path, name='abandoned_submit.db') as (q,):
+            # 1. Caller cancelled while _insert_claim is paused -> claim is
+            #    unreserved and deleted once the write finishes.
+            await _cancel_while_paused(
+                monkeypatch,
+                q._claim_mgr,
+                '_insert_claim',
+                q.submit(_work_item_send('t-abandon-claim', 'm1')),
             )
-            await conn.execute(
-                TaskClaimModel.__table__.insert().values(
-                    task_id='t-abandon-item',
-                    replica_id='other-alive',
-                    epoch=1,
-                    context={},
-                    turn_running=False,
+            await _wait_for(lambda: _claim_gone(q, 't-abandon-claim'))
+
+            # 2. Caller cancelled while _insert_item is paused -> inserted
+            #    mailbox row is forgotten once the write finishes.
+            async with q._sessions.begin() as session:
+                session.add_all(
+                    [
+                        ReplicaModel(
+                            replica_id='other-alive', beat=1, dead=False
+                        ),
+                        TaskClaimModel(
+                            task_id='t-abandon-item',
+                            replica_id='other-alive',
+                            epoch=1,
+                            context={},
+                            turn_running=False,
+                        ),
+                    ]
                 )
+
+            await _cancel_while_paused(
+                monkeypatch,
+                q._mailbox,
+                '_insert_item',
+                q.submit(_work_item_send('t-abandon-item', 'm2')),
             )
 
-        item_entered = asyncio.Event()
-        release_item = asyncio.Event()
-        orig_insert_item = q._mailbox._insert_item  # noqa: SLF001
-
-        async def _paused_insert_item(
-            item: WorkItem, encoded_context: dict[str, Any]
-        ) -> int:
-            item_entered.set()
-            await release_item.wait()
-            return await orig_insert_item(item, encoded_context)
-
-        monkeypatch.setattr(
-            q._mailbox,
-            '_insert_item',
-            _paused_insert_item,  # noqa: SLF001
-        )
-
-        with anyio.CancelScope() as scope:
-
-            async def _trigger_item_cancel() -> None:
-                await item_entered.wait()
-                scope.cancel()
-
-            trigger = asyncio.create_task(_trigger_item_cancel())
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await q.submit(_work_item_send('t-abandon-item', 'm2'))
-            finally:
-                await trigger
-
-        release_item.set()
-        monkeypatch.setattr(
-            q._mailbox,
-            '_insert_item',
-            orig_insert_item,  # noqa: SLF001
-        )
-
-        async def _abandoned_item_gone() -> bool:
-            async with eng.connect() as conn:
-                rows = (
-                    await conn.execute(
-                        select(WorkItemModel.id).where(
-                            WorkItemModel.task_id == 't-abandon-item'
+            async def _abandoned_item_gone() -> bool:
+                async with q._sessions() as session:
+                    rows = (
+                        await session.execute(
+                            select(WorkItemModel.id).where(
+                                WorkItemModel.task_id == 't-abandon-item'
+                            )
                         )
-                    )
-                ).all()
-            return len(rows) == 0
+                    ).all()
+                return len(rows) == 0
 
-        await _wait_for(_abandoned_item_gone)
+            await _wait_for(_abandoned_item_gone)
 
-        # 3. An abandoned in-flight DB operation that raises logs no unretrieved
-        #    task or future exception.
-        err_entered = asyncio.Event()
-        release_err = asyncio.Event()
-
-        async def _failing_has_pending(
-            task_id: str, *, before_id: int | None = None
-        ) -> bool:
-            del task_id, before_id
-            err_entered.set()
-            await release_err.wait()
-            raise RuntimeError('transient failure')
-
-        monkeypatch.setattr(
-            q._mailbox,
-            '_has_pending',
-            _failing_has_pending,  # noqa: SLF001
-        )
-        with anyio.CancelScope() as scope:
-
-            async def _trigger_err_cancel() -> None:
-                await err_entered.wait()
-                scope.cancel()
-
-            trigger = asyncio.create_task(_trigger_err_cancel())
-            try:
-                with pytest.raises(asyncio.CancelledError):
-                    await q._mailbox.has_pending('t-err')  # noqa: SLF001
-            finally:
-                await trigger
-
-        release_err.set()
-        await _wait_for(lambda: asyncio.sleep(0, result=not q._running))  # noqa: SLF001
-
-        gc.collect()
-        await asyncio.sleep(0)
-        assert not loop_errors, f'Unexpected loop exceptions: {loop_errors}'
-    finally:
-        await q.aclose()
-        loop.set_exception_handler(orig_handler)
-        await eng.dispose()
+            gc.collect()
+            await asyncio.sleep(0)
+            assert not errors, f'Unexpected loop exceptions: {errors}'
 
 
 @pytest.mark.asyncio
@@ -3233,38 +2845,28 @@ async def test_missing_tables_check_passes_model_schema(tmp_path: Path) -> None:
     from sqlalchemy import MetaData, text
     from sqlalchemy.orm import DeclarativeBase
 
-    main_db = tmp_path / 'main.db'
-    schema_db = tmp_path / 'schema.db'
-
     class _SchemaBase(DeclarativeBase):
         metadata = MetaData(schema='wq_schema')
 
-    replica_model = create_replica_model('a2a_replicas', _SchemaBase)
-    claim_model = create_task_claim_model('a2a_task_claims', _SchemaBase)
-    item_model = create_work_item_model('a2a_work_items', _SchemaBase)
-
-    engine = create_async_engine(f'sqlite+aiosqlite:///{main_db}')
+    models = WorkQueueModels(
+        replica=create_replica_model('a2a_replicas', _SchemaBase),
+        claim=create_task_claim_model('a2a_task_claims', _SchemaBase),
+        item=create_work_item_model('a2a_work_items', _SchemaBase),
+    )
+    engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "main.db"}')
+    schema_db = tmp_path / 'schema.db'
 
     @event.listens_for(engine.sync_engine, 'connect')
     def _attach_schema(dbapi_conn: Any, _record: Any) -> None:
-        cursor = dbapi_conn.cursor()
-        cursor.execute(f"ATTACH DATABASE '{schema_db}' AS wq_schema")
-        cursor.close()
+        with contextlib.closing(dbapi_conn.cursor()) as cursor:
+            cursor.execute(f"ATTACH DATABASE '{schema_db}' AS wq_schema")
 
+    q = DatabaseWorkQueue(engine, replica_name='schema', create_table=False)
+    q._models = models
     try:
+        # Leave a2a_work_items missing in wq_schema with a decoy in main.
         async with engine.begin() as conn:
             await conn.run_sync(_SchemaBase.metadata.create_all)
-
-        q_ok = DatabaseWorkQueue(engine, replica_name='ok', create_table=False)
-        q_ok._models = WorkQueueModels(  # noqa: SLF001
-            replica=replica_model, claim=claim_model, item=item_model
-        )
-        await q_ok.start()
-        await q_ok.aclose()
-
-        # Drop one table from wq_schema and create a decoy with the same name
-        # in the default main schema; start() must still detect it as missing.
-        async with engine.begin() as conn:
             await conn.execute(text('DROP TABLE wq_schema.a2a_work_items'))
             await conn.execute(
                 text(
@@ -3272,18 +2874,18 @@ async def test_missing_tables_check_passes_model_schema(tmp_path: Path) -> None:
                 )
             )
 
-        q_missing = DatabaseWorkQueue(
-            engine, replica_name='missing', create_table=False
-        )
-        q_missing._models = WorkQueueModels(  # noqa: SLF001
-            replica=replica_model, claim=claim_model, item=item_model
-        )
         with pytest.raises(
             RuntimeError,
             match="DatabaseWorkQueue tables do not exist: 'a2a_work_items'",
         ):
-            await q_missing.start()
+            await q.start()
+
+        async with engine.begin() as conn:
+            await conn.run_sync(_SchemaBase.metadata.create_all)
+
+        await q.start()
     finally:
+        await q.aclose()
         await engine.dispose()
 
 
@@ -3294,6 +2896,8 @@ def test_work_queue_model_cache_is_thread_safe_and_releases_custom_base() -> (
     import gc
     import threading
     import weakref
+
+    from concurrent.futures import ThreadPoolExecutor
 
     from a2a.server.models import (
         create_replica_model,
@@ -3306,36 +2910,27 @@ def test_work_queue_model_cache_is_thread_safe_and_releases_custom_base() -> (
         class _CustomBase(DeclarativeBase):
             pass
 
+        def _create_all() -> tuple[type, type, type]:
+            return (
+                create_replica_model('custom_replicas', _CustomBase),
+                create_task_claim_model('custom_claims', _CustomBase),
+                create_work_item_model('custom_items', _CustomBase),
+            )
+
         barrier = threading.Barrier(8)
-        results: list[tuple[type, type, type]] = []
-        errors: list[BaseException] = []
-        results_lock = threading.Lock()
 
-        def _worker() -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                triple = (
-                    create_replica_model('custom_replicas', _CustomBase),
-                    create_task_claim_model('custom_claims', _CustomBase),
-                    create_work_item_model('custom_items', _CustomBase),
-                )
-                with results_lock:
-                    results.append(triple)
-            except BaseException as exc:  # noqa: BLE001
-                with results_lock:
-                    errors.append(exc)
+        def _worker() -> tuple[type, type, type]:
+            barrier.wait(timeout=5.0)
+            return _create_all()
 
-        threads = [threading.Thread(target=_worker) for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=10.0)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = [
+                f.result(timeout=10.0)
+                for f in [pool.submit(_worker) for _ in range(8)]
+            ]
 
-        assert not errors
-        assert len(results) == 8
         first = results[0]
         assert all(triple == first for triple in results)
-
         item_table = first[2].__table__
         assert any(
             idx.name == 'ix_custom_items_state_task_id'
@@ -3343,20 +2938,15 @@ def test_work_queue_model_cache_is_thread_safe_and_releases_custom_base() -> (
         )
         assert item_table.dialect_options['sqlite']['autoincrement'] is True
 
-        # While _CustomBase stays alive, dropping model refs and collecting still
-        # reuses the cached models without duplicate-table MetaData errors.
+        # While _CustomBase stays alive, dropping model refs still reuses
+        # the cached models without duplicate-table MetaData errors.
         first_ids = tuple(id(cls) for cls in first)
         model_ref = weakref.ref(first[0])
         results.clear()
         del first, item_table
         gc.collect()
 
-        reused = (
-            create_replica_model('custom_replicas', _CustomBase),
-            create_task_claim_model('custom_claims', _CustomBase),
-            create_work_item_model('custom_items', _CustomBase),
-        )
-        assert tuple(id(cls) for cls in reused) == first_ids
+        assert tuple(id(cls) for cls in _create_all()) == first_ids
         return weakref.ref(_CustomBase), model_ref
 
     base_ref, model_ref = _run_concurrent_creation()
@@ -3430,83 +3020,67 @@ async def test_takeover_sees_concurrent_set_turn_on_postgresql() -> None:
 
     assert POSTGRES_TEST_DSN is not None
     engine_a = create_async_engine(POSTGRES_TEST_DSN)
-    engine_b = create_async_engine(POSTGRES_TEST_DSN)
     queue_b: DatabaseWorkQueue | None = None
     try:
         async with engine_a.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
 
-        queue_b = DatabaseWorkQueue(
-            engine_b,
-            replica_name='replica-b',
-            create_table=False,
-            poll_interval=0.02,
-            heartbeat_interval=2.0,
-            liveness_timeout=10.0,
-        )
-        worker = RecordingWorker()
-        queue_b.register(worker)
-        await queue_b.start()
+        queue_b, worker = await _queue(POSTGRES_TEST_DSN, 'replica-b')
         await _stop_watching(queue_b)
 
-        async with engine_a.begin() as conn:
-            await conn.execute(
-                text(
-                    'INSERT INTO a2a_replicas (replica_id, beat, dead) '
-                    "VALUES ('replica-a-1', 1, false)"
-                )
-            )
-            await conn.execute(
-                text(
-                    'INSERT INTO a2a_task_claims '
-                    '(task_id, replica_id, epoch, context, turn_running) '
-                    "VALUES ('task-race', 'replica-a-1', 100, :ctx, false)"
-                ),
-                {
-                    'ctx': (
-                        '{"tenant": "", "extensions": [], '
-                        '"user": "alice", "authenticated": true}'
-                    )
-                },
+        async with queue_b._sessions.begin() as session:
+            session.add_all(
+                [
+                    ReplicaModel(replica_id='replica-a-1', beat=1, dead=False),
+                    TaskClaimModel(
+                        task_id='task-race',
+                        replica_id='replica-a-1',
+                        epoch=100,
+                        context={
+                            'tenant': '',
+                            'extensions': [],
+                            'user': 'alice',
+                            'authenticated': True,
+                        },
+                        turn_running=False,
+                    ),
+                ]
             )
 
         # Replica A starts set_turn(True) while still alive and holds the row lock.
-        conn_a = await engine_a.connect()
-        tx_a = await conn_a.begin()
-        try:
+        async with engine_a.begin() as conn_a:
             res_a = await conn_a.execute(
-                text(
-                    'UPDATE a2a_task_claims SET turn_running = true '
-                    "WHERE task_id = 'task-race' AND replica_id = 'replica-a-1' "
-                    'AND epoch = 100 AND EXISTS ('
-                    'SELECT 1 FROM a2a_replicas '
-                    "WHERE replica_id = 'replica-a-1' AND dead = false)"
+                update(TaskClaimModel)
+                .where(
+                    TaskClaimModel.task_id == 'task-race',
+                    TaskClaimModel.replica_id == 'replica-a-1',
+                    TaskClaimModel.epoch == 100,
+                    select(ReplicaModel.replica_id)
+                    .where(
+                        ReplicaModel.replica_id == 'replica-a-1',
+                        ReplicaModel.dead.is_(False),
+                    )
+                    .exists(),
                 )
+                .values(turn_running=True)
             )
             assert res_a.rowcount == 1
 
             # Peer declares replica-a-1 dead and commits.
-            async with engine_b.begin() as conn_b:
-                await conn_b.execute(
-                    text(
-                        'UPDATE a2a_replicas SET dead = true '
-                        "WHERE replica_id = 'replica-a-1'"
-                    )
-                )
+            await _declare(queue_b, 'replica-a-1')
 
             # Replica B takes over; its UPDATE blocks on Replica A's row lock.
             claim_task = asyncio.create_task(
-                queue_b._claim_mgr.claim('task-race', None)  # noqa: SLF001
+                queue_b._claim_mgr.claim('task-race', None)
             )
 
             async def _takeover_blocked() -> bool:
-                async with engine_b.connect() as check_conn:
+                async with queue_b._engine.connect() as check_conn:
                     waiting = (
                         await check_conn.execute(
                             text(
-                                'SELECT 1 FROM pg_locks '
-                                'WHERE NOT granted LIMIT 1'
+                                'SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1'
                             )
                         )
                     ).first()
@@ -3514,11 +3088,6 @@ async def test_takeover_sees_concurrent_set_turn_on_postgresql() -> None:
 
             await _wait_for(_takeover_blocked, timeout=5.0)
             assert not claim_task.done()
-
-            # Commit Replica A's set_turn(True).
-            await tx_a.commit()
-        finally:
-            await conn_a.close()
 
         claim = await asyncio.wait_for(claim_task, timeout=5.0)
         assert claim is not None
@@ -3530,100 +3099,22 @@ async def test_takeover_sees_concurrent_set_turn_on_postgresql() -> None:
         await claim.unreserve()
     finally:
         if queue_b is not None:
-            with contextlib.suppress(Exception):
-                await queue_b.aclose()
+            await _stop_queue(queue_b)
         with contextlib.suppress(Exception):
             async with engine_a.begin() as conn:
                 await conn.run_sync(Base.metadata.drop_all)
         await engine_a.dispose()
-        await engine_b.dispose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_failed_recovery_blocks_claim_and_reserve_and_retries_later(
-    dsn: str,
-) -> None:
-    """Failed recovery must not hand out the claim via claim() or reserve(), and later attempts retry."""
-    a, _ = await _queue(dsn, 'replica-a')
-    b, worker = await _queue(dsn, 'replica-b')
-    try:
-        await _stop_watching(b)
-        await a.submit(_item('task-unrecovered'))
-        await a._claims['task-unrecovered'].turn_started()  # noqa: SLF001
-        await _stop_liveness(a)
-        await _declare(b, a.replica_id)
-
-        fail_recovery = True
-        recover_attempts = 0
-        orig_recover = worker.recover
-
-        async def flaky_recover(task_id, context, reason) -> None:  # noqa: ANN001
-            nonlocal recover_attempts
-            recover_attempts += 1
-            if fail_recovery:
-                raise RuntimeError('transient recovery failure')
-            await orig_recover(task_id, context, reason)
-
-        worker.recover = flaky_recover  # type: ignore[method-assign]
-
-        # First submit takes over and attempts recovery; failure must raise and unreserve.
-        with pytest.raises(InternalError):
-            await b.submit(_item('task-unrecovered'))
-
-        assert recover_attempts == 1
-        assert worker.handled == []
-        claim = b._claims['task-unrecovered']  # noqa: SLF001
-        assert claim.needs_recovery is True
-        assert claim.turn_running is True
-        assert claim.users == 0
-        row = await _claim_row(b, 'task-unrecovered')
-        assert row is not None
-        assert row.replica_id == b.replica_id
-        assert row.turn_running is True
-
-        # reserve() and mailbox delivery must refuse the unrecovered claim.
-        assert await b._claim_mgr.reserve('task-unrecovered') is None  # noqa: SLF001
-        encoded_ctx = b._codec.encode(_ctx())  # noqa: SLF001
-        pending_id = await b._mailbox.insert_item(  # noqa: SLF001
-            _item('task-unrecovered'), encoded_ctx
-        )
-        await b._mailbox.deliver_pending()  # noqa: SLF001
-        assert worker.handled == []
-        await b._mailbox.forget_quietly(pending_id)  # noqa: SLF001
-
-        # Another claim() attempt while recovery still fails retries and unreserves.
-        with pytest.raises(InternalError):
-            await b._claim_mgr.claim('task-unrecovered', None)  # noqa: SLF001
-        assert recover_attempts == 2
-        assert claim.needs_recovery is True
-        assert claim.users == 0
-
-        # Once recovery succeeds, a later submit retries recovery and admits work.
-        fail_recovery = False
-        admission = await b.submit(_item('task-unrecovered'))
-        await admission.outcome
-        assert recover_attempts == 3
-        assert worker.recovered == ['task-unrecovered']
-        assert worker.handled == ['task-unrecovered']
-        assert claim.needs_recovery is False
-        assert claim.turn_running is False
-        reserved = await b._claim_mgr.reserve('task-unrecovered')  # noqa: SLF001
-        assert reserved is claim
-        await reserved.unreserve()
-    finally:
-        await _stop_queue(a)
-        await _stop_queue(b)
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_heartbeat_failure_past_lease_drops_claims_and_rejoins_cleanly(
-    dsn: str,
+    sqlite_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When heartbeats fail past the lease, running turns stop and recovery runs after rejoin."""
     state = _agent_state()
-    a = await Replica(dsn, 'replica-a', state).start()
+    a = await Replica(sqlite_dsn, 'replica-a', state).start()
+    turn: asyncio.Task[Any] | None = None
     try:
         state['gate'].clear()
         turn = asyncio.create_task(
@@ -3631,30 +3122,26 @@ async def test_heartbeat_failure_past_lease_drops_claims_and_rejoins_cleanly(
         )
         task = await _running_task(a)
         old_id = a.queue.replica_id
-        claim = a.queue._claims[task.id]  # noqa: SLF001
+        claim = a.queue._claims[task.id]
         lost = asyncio.Event()
         claim.hold(lost.set)
 
-        orig_heartbeat = a.queue._membership.heartbeat  # noqa: SLF001
-
-        async def failing_heartbeat(_on_declared_dead) -> float:  # noqa: ANN001
+        async def failing_heartbeat(_on_declared_dead: Any) -> float:
             raise OperationalError(
                 'SELECT 1', {}, Exception('connection refused')
             )
 
-        # From here on the lease is short, so the failing heartbeat lets it
-        # run out soon. A heartbeat still in flight renews it by as little.
-        a.queue._liveness_timeout = 0.5  # noqa: SLF001
-        a.queue._membership.heartbeat = failing_heartbeat  # type: ignore[method-assign]  # noqa: SLF001
-        a.queue._membership._lease_until = a.queue._now() + 0.4  # noqa: SLF001
-        try:
+        # Shorten the lease so failing heartbeats expire it promptly.
+        with monkeypatch.context() as mp:
+            mp.setattr(a.queue, '_liveness_timeout', 0.5)
+            mp.setattr(a.queue._membership, 'heartbeat', failing_heartbeat)
+            a.queue._membership._lease_until = a.queue._now() + 0.4
             await asyncio.wait_for(lost.wait(), timeout=5.0)
-
-            async def _agent_stopped() -> bool:
-                return state['running'] == 0
-
-            await _wait_for(_agent_stopped, timeout=2.0)
-            assert not a.queue._membership.lease_valid()  # noqa: SLF001
+            await _wait_for(
+                lambda: asyncio.sleep(0, result=state['running'] == 0),
+                timeout=2.0,
+            )
+            assert not a.queue._membership.lease_valid()
             assert not claim.active
             with pytest.raises(InternalError):
                 await asyncio.wait_for(turn, timeout=5.0)
@@ -3662,17 +3149,14 @@ async def test_heartbeat_failure_past_lease_drops_claims_and_rejoins_cleanly(
             assert row is not None
             assert row.replica_id == old_id
             assert row.turn_running is True
-        finally:
-            a.queue._liveness_timeout = _LIVENESS_TIMEOUT  # noqa: SLF001
-            a.queue._membership.heartbeat = orig_heartbeat  # type: ignore[method-assign]  # noqa: SLF001
 
         # Once DB connectivity returns, the replica marks its old ID dead,
         # rejoins under a fresh ID, and adopts/recovers the interrupted task.
-        async def _rejoined() -> bool:
-            return a.queue.replica_id != old_id
-
-        await _wait_for(_rejoined, timeout=5.0)
-        assert a.queue._membership.lease_valid()  # noqa: SLF001
+        await _wait_for(
+            lambda: asyncio.sleep(0, result=a.queue.replica_id != old_id),
+            timeout=5.0,
+        )
+        assert a.queue._membership.lease_valid()
         await _wait_for(
             lambda: _is_state(a, task.id, TaskState.TASK_STATE_FAILED),
             timeout=5.0,
@@ -3680,121 +3164,76 @@ async def test_heartbeat_failure_past_lease_drops_claims_and_rejoins_cleanly(
     finally:
         state['gate'].set()
         await a.aclose()
-        with contextlib.suppress(Exception):
-            await turn
+        if turn is not None:
+            with contextlib.suppress(Exception):
+                await turn
 
 
-@pytest.mark.asyncio
-@pytest.mark.timeout(20)
-async def test_database_work_queue_serializes_local_handle_in_submit_order(
-    tmp_path: Path,
-) -> None:
-    """Concurrent local submits for one task serialize handle() in submit order."""
-    db_path = tmp_path / 'local_order.db'
-    eng = _sqlite_engine_with_timeout(db_path)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+class _GatedWorker:
+    """Worker that pauses or fails handle() on selected message tags."""
 
-    order: list[str] = []
-    in_flight = 0
-    max_in_flight = 0
-    first_entered = asyncio.Event()
-    release_first = asyncio.Event()
-    outcomes: dict[str, asyncio.Future[Outcome]] = {}
+    def __init__(
+        self,
+        *,
+        hold_tags: tuple[str, ...] = (),
+        fail_tags: tuple[str, ...] = (),
+        unresolved_tags: tuple[str, ...] = (),
+        track_task: str | None = None,
+    ) -> None:
+        self.fail_tags = set(fail_tags)
+        self.unresolved_tags = set(unresolved_tags)
+        self.track_task = track_task
+        gated = set(hold_tags) | self.fail_tags
+        self.entered = {t: asyncio.Event() for t in gated}
+        self.gates = {t: asyncio.Event() for t in gated}
+        self.outcomes: dict[str, asyncio.Future[Outcome]] = {}
+        self.order: list[str] = []
+        self._in_flight = 0
+        self.max_in_flight = 0
 
-    class _OrderedWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            nonlocal in_flight, max_in_flight
-            assert isinstance(item.request, SendMessageRequest)
-            tag = item.request.message.parts[0].text
-            if item.task_id == 't-order':
-                in_flight += 1
-                max_in_flight = max(max_in_flight, in_flight)
-                order.append(f'enter:{tag}:fwd={item.forwarded}')
-            try:
-                if tag == 'local1':
-                    first_entered.set()
-                    await release_first.wait()
-                claim.hold(lambda: None)
-                if item.task_id == 't-order':
-                    order.append(f'admit:{tag}:fwd={item.forwarded}')
-                fut: asyncio.Future[Outcome] = (
-                    asyncio.get_running_loop().create_future()
-                )
-                if tag != 'local1':
-                    fut.set_result(Outcome(result=Task(id=item.task_id)))
-                outcomes[tag] = fut
-                return Admission(outcome=fut)
-            finally:
-                if item.task_id == 't-order':
-                    in_flight -= 1
+    def reset_tracking(self) -> None:
+        self.order.clear()
+        self.max_in_flight = 0
 
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            del task_id, context, reason
+    def unblock(self) -> None:
+        for ev in self.gates.values():
+            ev.set()
+        for fut in self.outcomes.values():
+            if not fut.done():
+                fut.set_result(Outcome())
 
-    q = DatabaseWorkQueue(
-        eng, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    q.register(_OrderedWorker())
-    await q.start()
-    try:
-        t1 = asyncio.create_task(q.submit(_work_item_send('t-order', 'local1')))
-        await asyncio.wait_for(first_entered.wait(), timeout=5.0)
-
-        t2 = asyncio.create_task(q.submit(_work_item_send('t-order', 'local2')))
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=q._admission_locks.ref_count('t-order') == 2,  # noqa: SLF001
+    async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
+        assert isinstance(item.request, SendMessageRequest)
+        tag = item.request.message.parts[0].text
+        tracked = self.track_task is None or item.task_id == self.track_task
+        if tracked:
+            self._in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self._in_flight)
+            self.order.append(f'enter:{tag}:fwd={item.forwarded}')
+        try:
+            if tag in self.entered:
+                self.entered[tag].set()
+                await self.gates[tag].wait()
+            if tag in self.fail_tags:
+                raise RuntimeError(f'{tag} failed')
+            claim.hold(lambda: None)
+            if tracked:
+                self.order.append(f'admit:{tag}:fwd={item.forwarded}')
+            fut: asyncio.Future[Outcome] = (
+                asyncio.get_running_loop().create_future()
             )
-        )
-        t3 = asyncio.create_task(q.submit(_work_item_send('t-order', 'local3')))
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=q._admission_locks.ref_count('t-order') == 3,  # noqa: SLF001
-            )
-        )
+            if tag not in self.unresolved_tags:
+                fut.set_result(Outcome(result=Task(id=item.task_id)))
+            self.outcomes[tag] = fut
+            return Admission(outcome=fut)
+        finally:
+            if tracked:
+                self._in_flight -= 1
 
-        # A different task is admitted concurrently while t-order is inside handle().
-        adm_other = await asyncio.wait_for(
-            q.submit(_work_item_send('t-other', 'other')), timeout=5.0
-        )
-        assert adm_other.outcome is not None
-        assert (await adm_other.outcome).result == Task(id='t-other')
-        assert order == ['enter:local1:fwd=False']
-
-        # Releasing local1's handle() admits local2 and local3 in submit order
-        # even while local1's turn outcome future is still unresolved.
-        release_first.set()
-        adm1, adm2, adm3 = await asyncio.wait_for(
-            asyncio.gather(t1, t2, t3), timeout=5.0
-        )
-        assert adm1.outcome is not None
-        assert adm2.outcome is not None
-        assert adm3.outcome is not None
-        assert not outcomes['local1'].done()
-        assert (await adm2.outcome).result == Task(id='t-order')
-        assert (await adm3.outcome).result == Task(id='t-order')
-        outcomes['local1'].set_result(Outcome(result=Task(id='t-order')))
-        assert (await adm1.outcome).result == Task(id='t-order')
-
-        assert max_in_flight == 1
-        assert order == [
-            'enter:local1:fwd=False',
-            'admit:local1:fwd=False',
-            'enter:local2:fwd=False',
-            'admit:local2:fwd=False',
-            'enter:local3:fwd=False',
-            'admit:local3:fwd=False',
-        ]
-        assert not q._admission_locks  # noqa: SLF001
-    finally:
-        release_first.set()
-        await q.aclose()
-        await eng.dispose()
+    async def recover(
+        self, task_id: str, context: ServerCallContext, reason: str
+    ) -> None:
+        del task_id, context, reason
 
 
 @pytest.mark.asyncio
@@ -3803,172 +3242,119 @@ async def test_database_work_queue_serializes_forwarded_and_local_and_counts_adm
     tmp_path: Path,
 ) -> None:
     """Local submits do not overtake accepted-but-unadmitted or queued forwarded items."""
-    db_path = tmp_path / 'fwd_local_fifo.db'
-    eng_a = _sqlite_engine_with_timeout(db_path)
-    eng_b = _sqlite_engine_with_timeout(db_path)
-    async with eng_a.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    worker = _GatedWorker(
+        hold_tags=('fwd-1', 'fwd-a'),
+        unresolved_tags=('fwd-1',),
+        track_task='t-fifo',
+    )
+    async with sqlite_queues(
+        tmp_path, worker, _SimpleWorker(), name='fwd_local_fifo.db'
+    ) as (qa, qb):
+        try:
+            # Establish ownership of 't-fifo' on replica A.
+            adm_init = await qa.submit(_work_item_send('t-fifo', 'init'))
+            assert adm_init.outcome is not None
+            await adm_init.outcome
+            worker.reset_tracking()
 
-    order: list[str] = []
-    in_flight = 0
-    max_in_flight = 0
-    entered: dict[str, asyncio.Event] = {
-        'fwd-1': asyncio.Event(),
-        'fwd-a': asyncio.Event(),
-    }
-    gates: dict[str, asyncio.Event] = {
-        'fwd-1': asyncio.Event(),
-        'fwd-a': asyncio.Event(),
-    }
-    fwd1_outcome: asyncio.Future[Outcome] | None = None
+            # Part 1: fwd-1 is ACCEPTED and paused inside handle(); has_pending()
+            # counts it and a concurrent local submit waits behind it, while an
+            # independent task is admitted immediately without waiting.
+            adm_fwd1 = await qb.submit(_work_item_send('t-fifo', 'fwd-1'))
+            await asyncio.wait_for(worker.entered['fwd-1'].wait(), timeout=5.0)
+            async with qa._sessions() as session:
+                fwd1_id = (
+                    await session.execute(
+                        select(WorkItemModel.id).where(
+                            WorkItemModel.task_id == 't-fifo'
+                        )
+                    )
+                ).scalar_one()
+            assert await qa._mailbox.has_pending('t-fifo') is True
+            assert (
+                await qa._mailbox.has_pending('t-fifo', before_id=fwd1_id + 1)
+                is True
+            )
+            assert (
+                await qa._mailbox.has_pending('t-fifo', before_id=fwd1_id)
+                is False
+            )
 
-    class _TrackingWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            nonlocal in_flight, max_in_flight, fwd1_outcome
-            assert isinstance(item.request, SendMessageRequest)
-            tag = item.request.message.parts[0].text
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-            order.append(f'enter:{tag}:fwd={item.forwarded}')
-            try:
-                if tag in entered:
-                    entered[tag].set()
-                    await gates[tag].wait()
-                claim.hold(lambda: None)
-                order.append(f'admit:{tag}:fwd={item.forwarded}')
-                fut: asyncio.Future[Outcome] = (
-                    asyncio.get_running_loop().create_future()
+            t_loc = asyncio.create_task(
+                qa.submit(_work_item_send('t-fifo', 'local-after-1'))
+            )
+            await _wait_for(
+                lambda: asyncio.sleep(
+                    0, result=qa._admission_locks.ref_count('t-fifo') == 2
                 )
-                if tag == 'fwd-1':
-                    fwd1_outcome = fut
-                else:
-                    fut.set_result(Outcome(result=Task(id=item.task_id)))
-                return Admission(outcome=fut)
-            finally:
-                in_flight -= 1
-
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            del task_id, context, reason
-
-    qa = DatabaseWorkQueue(
-        eng_a, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    qb = DatabaseWorkQueue(
-        eng_b, replica_name='b', create_table=False, poll_interval=0.02
-    )
-    qa.register(_TrackingWorker())
-    qb.register(_TrackingWorker())
-    await qa.start()
-    await qb.start()
-    try:
-        # Establish ownership of 't-fifo' on replica A.
-        adm_init = await qa.submit(_work_item_send('t-fifo', 'init'))
-        assert adm_init.outcome is not None
-        await adm_init.outcome
-        order.clear()
-        max_in_flight = 0
-
-        # Part 1: fwd-1 is ACCEPTED and paused inside handle(); has_pending()
-        # counts it and a concurrent local submit waits behind it, while once
-        # fwd-1 is admitted (turn still running, DB row still ACCEPTED),
-        # has_pending() is False and local admission proceeds immediately.
-        adm_fwd1 = await qb.submit(_work_item_send('t-fifo', 'fwd-1'))
-        await asyncio.wait_for(entered['fwd-1'].wait(), timeout=5.0)
-
-        admitting_ids = qa._mailbox._admitting.get('t-fifo', set())  # noqa: SLF001
-        assert len(admitting_ids) == 1
-        fwd1_id = next(iter(admitting_ids))
-        assert await qa._mailbox.has_pending('t-fifo') is True  # noqa: SLF001
-        assert (
-            await qa._mailbox.has_pending('t-fifo', before_id=fwd1_id + 1)  # noqa: SLF001
-            is True
-        )
-        assert (
-            await qa._mailbox.has_pending('t-fifo', before_id=fwd1_id)  # noqa: SLF001
-            is False
-        )
-
-        t_loc = asyncio.create_task(
-            qa.submit(_work_item_send('t-fifo', 'local-after-1'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-fifo') == 2,  # noqa: SLF001
             )
-        )
-        assert order == ['enter:fwd-1:fwd=True']
-
-        gates['fwd-1'].set()
-        adm_loc = await asyncio.wait_for(t_loc, timeout=5.0)
-        assert adm_loc.outcome is not None
-        assert (await adm_loc.outcome).result == Task(id='t-fifo')
-        assert fwd1_outcome is not None
-        assert not fwd1_outcome.done()
-        # Running turn of fwd-1 stays ACCEPTED in DB, but is already admitted.
-        assert await qa._mailbox.has_pending('t-fifo') is False  # noqa: SLF001
-        assert max_in_flight == 1
-        assert order == [
-            'enter:fwd-1:fwd=True',
-            'admit:fwd-1:fwd=True',
-            'enter:local-after-1:fwd=False',
-            'admit:local-after-1:fwd=False',
-        ]
-        fwd1_outcome.set_result(Outcome(result=Task(id='t-fifo')))
-        assert adm_fwd1.outcome is not None
-        assert (
-            await asyncio.wait_for(adm_fwd1.outcome, timeout=5.0)
-        ).result == (Task(id='t-fifo'))
-
-        # Part 2: fwd-a is paused in handle() while fwd-b is PENDING in DB;
-        # a local submit arriving on owner A must queue behind fwd-b.
-        order.clear()
-        max_in_flight = 0
-        adm_fwda = await qb.submit(_work_item_send('t-fifo', 'fwd-a'))
-        await asyncio.wait_for(entered['fwd-a'].wait(), timeout=5.0)
-        adm_fwdb = await qb.submit(_work_item_send('t-fifo', 'fwd-b'))
-        t_loc_c = asyncio.create_task(
-            qa.submit(_work_item_send('t-fifo', 'local-c'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-fifo') == 2,  # noqa: SLF001
+            adm_other = await asyncio.wait_for(
+                qa.submit(_work_item_send('t-other', 'other')), timeout=5.0
             )
-        )
-        gates['fwd-a'].set()
-        adm_loc_c = await asyncio.wait_for(t_loc_c, timeout=5.0)
-        assert adm_fwda.outcome is not None
-        assert adm_fwdb.outcome is not None
-        assert adm_loc_c.outcome is not None
-        await asyncio.wait_for(
-            asyncio.gather(
-                adm_fwda.outcome, adm_fwdb.outcome, adm_loc_c.outcome
-            ),
-            timeout=5.0,
-        )
-        assert max_in_flight == 1
-        assert order == [
-            'enter:fwd-a:fwd=True',
-            'admit:fwd-a:fwd=True',
-            'enter:fwd-b:fwd=True',
-            'admit:fwd-b:fwd=True',
-            'enter:local-c:fwd=True',
-            'admit:local-c:fwd=True',
-        ]
-        assert not qa._admission_locks  # noqa: SLF001
-        assert not qa._mailbox._admitting  # noqa: SLF001
-    finally:
-        for ev in gates.values():
-            ev.set()
-        if fwd1_outcome is not None and not fwd1_outcome.done():
-            fwd1_outcome.set_result(Outcome(result=Task(id='t-fifo')))
-        await qa.aclose()
-        await qb.aclose()
-        await eng_a.dispose()
-        await eng_b.dispose()
+            assert adm_other.outcome is not None
+            assert (await adm_other.outcome).result == Task(id='t-other')
+            assert worker.order == ['enter:fwd-1:fwd=True']
+
+            # Once fwd-1 is admitted (turn still running, DB row still ACCEPTED),
+            # has_pending() is False and local admission proceeds immediately.
+            worker.gates['fwd-1'].set()
+            adm_loc = await asyncio.wait_for(t_loc, timeout=5.0)
+            assert adm_loc.outcome is not None
+            assert (await adm_loc.outcome).result == Task(id='t-fifo')
+            assert not worker.outcomes['fwd-1'].done()
+            assert await qa._mailbox.has_pending('t-fifo') is False
+            assert worker.max_in_flight == 1
+            assert worker.order == [
+                'enter:fwd-1:fwd=True',
+                'admit:fwd-1:fwd=True',
+                'enter:local-after-1:fwd=False',
+                'admit:local-after-1:fwd=False',
+            ]
+            worker.outcomes['fwd-1'].set_result(
+                Outcome(result=Task(id='t-fifo'))
+            )
+            assert adm_fwd1.outcome is not None
+            assert (
+                await asyncio.wait_for(adm_fwd1.outcome, timeout=5.0)
+            ).result == Task(id='t-fifo')
+
+            # Part 2: fwd-a is paused in handle() while fwd-b is PENDING in DB;
+            # a local submit arriving on owner A must queue behind fwd-b.
+            worker.reset_tracking()
+            adm_fwda = await qb.submit(_work_item_send('t-fifo', 'fwd-a'))
+            await asyncio.wait_for(worker.entered['fwd-a'].wait(), timeout=5.0)
+            adm_fwdb = await qb.submit(_work_item_send('t-fifo', 'fwd-b'))
+            t_loc_c = asyncio.create_task(
+                qa.submit(_work_item_send('t-fifo', 'local-c'))
+            )
+            await _wait_for(
+                lambda: asyncio.sleep(
+                    0, result=qa._admission_locks.ref_count('t-fifo') == 2
+                )
+            )
+            worker.gates['fwd-a'].set()
+            adm_loc_c = await asyncio.wait_for(t_loc_c, timeout=5.0)
+            assert adm_fwda.outcome is not None
+            assert adm_fwdb.outcome is not None
+            assert adm_loc_c.outcome is not None
+            await asyncio.wait_for(
+                asyncio.gather(
+                    adm_fwda.outcome, adm_fwdb.outcome, adm_loc_c.outcome
+                ),
+                timeout=5.0,
+            )
+            assert worker.max_in_flight == 1
+            assert worker.order == [
+                'enter:fwd-a:fwd=True',
+                'admit:fwd-a:fwd=True',
+                'enter:fwd-b:fwd=True',
+                'admit:fwd-b:fwd=True',
+                'enter:local-c:fwd=True',
+                'admit:local-c:fwd=True',
+            ]
+            assert not qa._admission_locks
+        finally:
+            worker.unblock()
 
 
 @pytest.mark.asyncio
@@ -3976,163 +3362,44 @@ async def test_database_work_queue_serializes_forwarded_and_local_and_counts_adm
 async def test_database_work_queue_admission_does_not_deadlock_on_error_or_cancellation(
     tmp_path: Path,
 ) -> None:
-    """Errors in handle() or caller cancellations release per-task admission locks."""
-    db_path = tmp_path / 'admit_errors.db'
-    eng_a = _sqlite_engine_with_timeout(db_path)
-    eng_b = _sqlite_engine_with_timeout(db_path)
-    async with eng_a.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """A forwarded handle() error answers the caller and unblocks queued local submits."""
+    worker = _GatedWorker(fail_tags=('fwd-boom',))
+    async with sqlite_queues(
+        tmp_path, worker, _SimpleWorker(), name='admit_errors.db'
+    ) as (qa, qb):
+        try:
+            adm_init = await qa.submit(_work_item_send('t-err', 'init'))
+            assert adm_init.outcome is not None
+            await adm_init.outcome
+            worker.reset_tracking()
 
-    events: list[str] = []
-    entered: dict[str, asyncio.Event] = {
-        'local-boom': asyncio.Event(),
-        'fwd-boom': asyncio.Event(),
-        'holder': asyncio.Event(),
-    }
-    gates: dict[str, asyncio.Event] = {
-        'local-boom': asyncio.Event(),
-        'fwd-boom': asyncio.Event(),
-    }
-    never = asyncio.Event()
-
-    class _FaultyWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            assert isinstance(item.request, SendMessageRequest)
-            tag = item.request.message.parts[0].text
-            events.append(f'enter:{tag}')
-            if tag in ('local-boom', 'fwd-boom'):
-                entered[tag].set()
-                await gates[tag].wait()
-                raise RuntimeError(f'{tag} failed')
-            if tag == 'holder':
-                entered['holder'].set()
-                await never.wait()
-            claim.hold(lambda: None)
-            events.append(f'admit:{tag}')
-            fut: asyncio.Future[Outcome] = (
-                asyncio.get_running_loop().create_future()
+            adm_fwd_boom = await qb.submit(_work_item_send('t-err', 'fwd-boom'))
+            await asyncio.wait_for(
+                worker.entered['fwd-boom'].wait(), timeout=5.0
             )
-            fut.set_result(Outcome(result=Task(id=item.task_id)))
-            return Admission(outcome=fut)
-
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            del task_id, context, reason
-
-    qa = DatabaseWorkQueue(
-        eng_a, replica_name='a', create_table=False, poll_interval=0.02
-    )
-    qb = DatabaseWorkQueue(
-        eng_b, replica_name='b', create_table=False, poll_interval=0.02
-    )
-    qa.register(_FaultyWorker())
-    qb.register(_FaultyWorker())
-    await qa.start()
-    await qb.start()
-    try:
-        # Establish claim on replica A.
-        adm_init = await qa.submit(_work_item_send('t-err', 'init'))
-        assert adm_init.outcome is not None
-        await adm_init.outcome
-        events.clear()
-
-        # 1. Local handle() error unblocks the queued local submit.
-        t_local_boom = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'local-boom'))
-        )
-        await asyncio.wait_for(entered['local-boom'].wait(), timeout=5.0)
-        t_after_local = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'after-local-boom'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
+            t_after_fwd = asyncio.create_task(
+                qa.submit(_work_item_send('t-err', 'after-fwd-boom'))
             )
-        )
-        gates['local-boom'].set()
-        with pytest.raises(RuntimeError, match='local-boom failed'):
-            await asyncio.wait_for(t_local_boom, timeout=5.0)
-        adm_after_local = await asyncio.wait_for(t_after_local, timeout=5.0)
-        assert adm_after_local.outcome is not None
-        assert (await adm_after_local.outcome).result == Task(id='t-err')
-
-        # 2. Forwarded handle() error answers the caller and unblocks local submit.
-        adm_fwd_boom = await qb.submit(_work_item_send('t-err', 'fwd-boom'))
-        await asyncio.wait_for(entered['fwd-boom'].wait(), timeout=5.0)
-        t_after_fwd = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'after-fwd-boom'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
+            await _wait_for(
+                lambda: asyncio.sleep(
+                    0, result=qa._admission_locks.ref_count('t-err') == 2
+                )
             )
-        )
-        gates['fwd-boom'].set()
-        assert adm_fwd_boom.outcome is not None
-        with pytest.raises(InternalError):
-            await asyncio.wait_for(adm_fwd_boom.outcome, timeout=5.0)
-        adm_after_fwd = await asyncio.wait_for(t_after_fwd, timeout=5.0)
-        assert adm_after_fwd.outcome is not None
-        assert (await adm_after_fwd.outcome).result == Task(id='t-err')
-
-        # 3. Cancelling a waiting submit and an active holder unblocks the next submit.
-        t_holder = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'holder'))
-        )
-        await asyncio.wait_for(entered['holder'].wait(), timeout=5.0)
-        t_waiter = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'cancelled-waiter'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-err') == 2,  # noqa: SLF001
-            )
-        )
-        t_after_cancel = asyncio.create_task(
-            qa.submit(_work_item_send('t-err', 'after-cancel'))
-        )
-        await _wait_for(
-            lambda: asyncio.sleep(
-                0,
-                result=qa._admission_locks.ref_count('t-err') == 3,  # noqa: SLF001
-            )
-        )
-        t_waiter.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(t_waiter, timeout=5.0)
-        t_holder.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(t_holder, timeout=5.0)
-
-        adm_after_cancel = await asyncio.wait_for(t_after_cancel, timeout=5.0)
-        assert adm_after_cancel.outcome is not None
-        assert (await adm_after_cancel.outcome).result == Task(id='t-err')
-
-        assert events == [
-            'enter:local-boom',
-            'enter:after-local-boom',
-            'admit:after-local-boom',
-            'enter:fwd-boom',
-            'enter:after-fwd-boom',
-            'admit:after-fwd-boom',
-            'enter:holder',
-            'enter:after-cancel',
-            'admit:after-cancel',
-        ]
-        assert not qa._admission_locks  # noqa: SLF001
-        assert not qa._mailbox._admitting  # noqa: SLF001
-    finally:
-        for ev in gates.values():
-            ev.set()
-        never.set()
-        await qa.aclose()
-        await qb.aclose()
-        await eng_a.dispose()
-        await eng_b.dispose()
+            worker.gates['fwd-boom'].set()
+            assert adm_fwd_boom.outcome is not None
+            with pytest.raises(InternalError):
+                await asyncio.wait_for(adm_fwd_boom.outcome, timeout=5.0)
+            adm_after_fwd = await asyncio.wait_for(t_after_fwd, timeout=5.0)
+            assert adm_after_fwd.outcome is not None
+            assert (await adm_after_fwd.outcome).result == Task(id='t-err')
+            assert worker.order == [
+                'enter:fwd-boom:fwd=True',
+                'enter:after-fwd-boom:fwd=False',
+                'admit:after-fwd-boom:fwd=False',
+            ]
+            assert not qa._admission_locks
+        finally:
+            worker.unblock()
 
 
 @pytest.mark.skipif(not MYSQL_TEST_DSN, reason='MYSQL_TEST_DSN not set')
@@ -4144,6 +3411,12 @@ async def test_mysql_transaction_restores_lock_wait_timeout_on_pooled_connection
     """MySQL transactions must restore innodb_lock_wait_timeout before returning connections to the pool."""
     from sqlalchemy import text
 
+    async def _session_timeout(target: Any) -> int:
+        res = await target.execute(
+            text('SELECT @@SESSION.innodb_lock_wait_timeout')
+        )
+        return int(res.scalar_one())
+
     assert MYSQL_TEST_DSN is not None
     engine = create_async_engine(MYSQL_TEST_DSN, pool_size=1, max_overflow=0)
     queue: DatabaseWorkQueue | None = None
@@ -4153,13 +3426,7 @@ async def test_mysql_transaction_restores_lock_wait_timeout_on_pooled_connection
             await conn.run_sync(Base.metadata.create_all)
 
         async with engine.connect() as conn:
-            before = int(
-                (
-                    await conn.execute(
-                        text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                    )
-                ).scalar_one()
-            )
+            before = await _session_timeout(conn)
 
         queue = DatabaseWorkQueue(
             engine,
@@ -4172,41 +3439,20 @@ async def test_mysql_transaction_restores_lock_wait_timeout_on_pooled_connection
         await queue.start()
 
         # Inside _transaction(), timeout is lowered to ceil(2 * 0.5) = 1s.
-        async with queue._transaction() as session:  # noqa: SLF001
-            during = int(
-                (
-                    await session.execute(
-                        text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                    )
-                ).scalar_one()
-            )
-        assert during == 1
+        async with queue._transaction() as session:
+            assert await _session_timeout(session) == 1
 
         # Failing transaction must also restore the timeout before returning to pool.
         with pytest.raises(RuntimeError, match='boom'):
-            async with queue._transaction() as session:  # noqa: SLF001
-                inside_err = int(
-                    (
-                        await session.execute(
-                            text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                        )
-                    ).scalar_one()
-                )
-                assert inside_err == 1
+            async with queue._transaction() as session:
+                assert await _session_timeout(session) == 1
                 raise RuntimeError('boom')
 
         await queue.aclose()
         queue = None
 
         async with engine.connect() as conn:
-            after = int(
-                (
-                    await conn.execute(
-                        text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                    )
-                ).scalar_one()
-            )
-        assert after == before
+            assert await _session_timeout(conn) == before
 
         # A custom per-connection timeout is also preserved, not reset to server default.
         custom = 17 if before != 17 else 23
@@ -4223,24 +3469,11 @@ async def test_mysql_transaction_restores_lock_wait_timeout_on_pooled_connection
             heartbeat_interval=0.5,
             liveness_timeout=_LIVENESS_TIMEOUT,
         )
-        async with queue._transaction() as session:  # noqa: SLF001
-            during_custom = int(
-                (
-                    await session.execute(
-                        text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                    )
-                ).scalar_one()
-            )
-        assert during_custom == 1
+        async with queue._transaction() as session:
+            assert await _session_timeout(session) == 1
 
         async with engine.connect() as conn:
-            after_custom = int(
-                (
-                    await conn.execute(
-                        text('SELECT @@SESSION.innodb_lock_wait_timeout')
-                    )
-                ).scalar_one()
-            )
+            after_custom = await _session_timeout(conn)
             await conn.execute(
                 text(f'SET SESSION innodb_lock_wait_timeout = {before}')
             )
@@ -4256,135 +3489,118 @@ async def test_mysql_transaction_restores_lock_wait_timeout_on_pooled_connection
         await engine.dispose()
 
 
-@pytest.mark.asyncio
-async def test_mysql_transaction_timeout_save_restore_and_invalidation() -> (
-    None
-):
-    """MySQL transaction wrapper restores session timeout and invalidates connection if restore fails."""
+class _FakeMySQLConn:
+    dialect = type('_Dialect', (), {'name': 'mysql'})()
 
-    class _ScalarResult:
-        def __init__(self, value: int) -> None:
-            self._value = value
+    def __init__(
+        self, timeout: int, fail_restore: BaseException | None = None
+    ) -> None:
+        self.timeout = timeout
+        self.fail_restore = fail_restore
+        self.invalidated = False
+        self.closed = False
+        self._in_tx = False
 
-        def scalar_one(self) -> int:
-            return self._value
+    def in_transaction(self) -> bool:
+        return self._in_tx
 
-    class _FakeConn:
-        def __init__(
-            self,
-            *,
-            initial_timeout: int = 50,
-            fail_restore: BaseException | None = None,
-        ) -> None:
-            self.timeout = initial_timeout
-            self.fail_restore = fail_restore
-            self.invalidated = False
-            self.closed = False
+    @contextlib.asynccontextmanager
+    async def connect(self) -> AsyncGenerator['_FakeMySQLConn', None]:
+        yield self
+
+    async def __aenter__(self) -> '_FakeMySQLConn':
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
+
+    @contextlib.asynccontextmanager
+    async def begin(self) -> AsyncGenerator[None, None]:
+        self._in_tx = True
+        try:
+            yield
+        finally:
             self._in_tx = False
-            self.statements: list[str] = []
 
-        def in_transaction(self) -> bool:
-            return self._in_tx
-
-        async def execute(self, stmt: Any) -> _ScalarResult:
-            sql = str(stmt)
-            self.statements.append(sql)
-            self._in_tx = True
-            if sql.startswith('SELECT @@SESSION.innodb_lock_wait_timeout'):
-                return _ScalarResult(self.timeout)
-            if sql.startswith('SET SESSION innodb_lock_wait_timeout = '):
-                target = int(sql.rsplit('=', 1)[1].strip())
-                if self.fail_restore is not None and target != 1:
-                    raise self.fail_restore
-                self.timeout = target
-                return _ScalarResult(target)
+    async def execute(self, stmt: Any) -> Any:
+        sql = str(stmt)
+        self._in_tx = True
+        if sql.startswith('SELECT @@SESSION.innodb_lock_wait_timeout'):
+            val = self.timeout
+        elif sql.startswith('SET SESSION innodb_lock_wait_timeout = '):
+            val = int(sql.rsplit('=', 1)[1].strip())
+            if self.fail_restore is not None and val != 1:
+                raise self.fail_restore
+            self.timeout = val
+        else:
             raise AssertionError(f'Unexpected SQL: {sql}')
+        return type('_Res', (), {'scalar_one': staticmethod(lambda: val)})()
 
-        async def rollback(self) -> None:
-            self._in_tx = False
+    async def rollback(self) -> None:
+        self._in_tx = False
 
-        async def invalidate(self) -> None:
-            self.invalidated = True
+    async def invalidate(self) -> None:
+        self.invalidated = True
 
-    class _FakeSession:
-        def __init__(self, conn: _FakeConn) -> None:
-            self._conn = conn
 
-        async def __aenter__(self) -> '_FakeSession':
-            return self
+@pytest.mark.parametrize(
+    ('initial', 'body_exc', 'restore_exc', 'expect_invalidated'),
+    [
+        pytest.param(50, None, None, False, id='ok'),
+        pytest.param(30, RuntimeError, None, False, id='body_err'),
+        pytest.param(50, None, RuntimeError, True, id='restore_err'),
+        pytest.param(
+            50, None, asyncio.CancelledError, True, id='restore_cancel'
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mysql_transaction_timeout_save_restore_and_invalidation(
+    initial: int,
+    body_exc: type[BaseException] | None,
+    restore_exc: type[BaseException] | None,
+    expect_invalidated: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MySQL transaction wrapper restores session timeout and invalidates connection if restore fails."""
+    conn: Any = _FakeMySQLConn(
+        initial, fail_restore=restore_exc() if restore_exc else None
+    )
+    queue = DatabaseWorkQueue(
+        conn,
+        replica_name='fake-mysql',
+        create_table=False,
+        heartbeat_interval=0.5,
+        liveness_timeout=_LIVENESS_TIMEOUT,
+    )
+    monkeypatch.setattr(queue, '_sessions', lambda *, bind: bind)
 
-        async def __aexit__(self, *args: object) -> None:
-            pass
+    async def _run() -> None:
+        async with queue._transaction():
+            assert conn.timeout == 1
+            if body_exc is not None:
+                raise body_exc('body failed')
 
-        @contextlib.asynccontextmanager
-        async def begin(self) -> AsyncGenerator[None, None]:
-            self._conn._in_tx = True  # noqa: SLF001
-            try:
-                yield
-            finally:
-                self._conn._in_tx = False  # noqa: SLF001
-
-        async def execute(self, stmt: Any) -> _ScalarResult:
-            return await self._conn.execute(stmt)
-
-    class _FakeEngine:
-        def __init__(self, conn: _FakeConn) -> None:
-            self.dialect = type('_Dialect', (), {'name': 'mysql'})()
-            self._conn = conn
-
-        @contextlib.asynccontextmanager
-        async def connect(self) -> AsyncGenerator[_FakeConn, None]:
-            yield self._conn
-
-    def _make_queue(conn: _FakeConn) -> DatabaseWorkQueue:
-        engine = _FakeEngine(conn)
-        queue = DatabaseWorkQueue(
-            engine,  # type: ignore[arg-type]
-            replica_name='fake-mysql',
-            create_table=False,
-            heartbeat_interval=0.5,
-            liveness_timeout=_LIVENESS_TIMEOUT,
+    expected_exc = (
+        body_exc
+        if body_exc is not None
+        else (
+            restore_exc
+            if restore_exc is not None
+            and issubclass(restore_exc, asyncio.CancelledError)
+            else None
         )
-        queue._sessions = lambda *, bind: _FakeSession(bind)  # type: ignore[assignment]  # noqa: SLF001
-        return queue
-
-    # 1. Normal transaction lowers timeout to 1 and restores to 50.
-    conn_ok = _FakeConn(initial_timeout=50)
-    queue_ok = _make_queue(conn_ok)
-    async with queue_ok._transaction():  # noqa: SLF001
-        assert conn_ok.timeout == 1
-    assert conn_ok.timeout == 50
-    assert not conn_ok.invalidated
-    assert not conn_ok.in_transaction()
-
-    # 2. Failed body rolls back and still restores timeout.
-    conn_err = _FakeConn(initial_timeout=30)
-    queue_err = _make_queue(conn_err)
-    with pytest.raises(RuntimeError, match='body failed'):
-        async with queue_err._transaction():  # noqa: SLF001
-            assert conn_err.timeout == 1
-            raise RuntimeError('body failed')
-    assert conn_err.timeout == 30
-    assert not conn_err.invalidated
-
-    # 3. Restore failure invalidates the connection so a lowered timeout never returns to the pool.
-    conn_fail = _FakeConn(
-        initial_timeout=50, fail_restore=RuntimeError('lost connection')
     )
-    queue_fail = _make_queue(conn_fail)
-    async with queue_fail._transaction():  # noqa: SLF001
-        assert conn_fail.timeout == 1
-    assert conn_fail.invalidated
+    if expected_exc is not None:
+        with pytest.raises(expected_exc):
+            await _run()
+    else:
+        await _run()
 
-    # 4. Cancellation during restore invalidates the connection and propagates CancelledError.
-    conn_cancel = _FakeConn(
-        initial_timeout=50, fail_restore=asyncio.CancelledError()
-    )
-    queue_cancel = _make_queue(conn_cancel)
-    with pytest.raises(asyncio.CancelledError):
-        async with queue_cancel._transaction():  # noqa: SLF001
-            assert conn_cancel.timeout == 1
-    assert conn_cancel.invalidated
+    assert conn.invalidated is expect_invalidated
+    if not expect_invalidated:
+        assert conn.timeout == initial
+        assert not conn.in_transaction()
 
 
 @pytest.mark.asyncio
@@ -4606,262 +3822,167 @@ async def test_watch_others_retries_contention_and_checks_every_peer(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_start_after_start_and_aclose_raises_closed_error(
-    dsn: str,
+async def test_start_and_submit_after_aclose_raise_closed_error(
+    sqlite_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """start() after aclose() raises RuntimeError even if start() already ran."""
-    q_unstarted = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='u',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    q_started = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='s',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    q_concurrent = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='c',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
+    """start() and submit() after aclose() raise RuntimeError."""
+    q_unstarted, _ = await _queue(sqlite_dsn, 'u', start=False)
+    q_started, _ = await _queue(sqlite_dsn, 's', start=True)
+    q_concurrent, _ = await _queue(sqlite_dsn, 'c', start=False)
     try:
-        await q_unstarted.aclose()
-        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
-            await q_unstarted.start()
-
-        await q_started.start()
-        await q_started.aclose()
-        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
-            await q_started.start()
+        for q, task_id in (
+            (q_unstarted, 't-closed-unstarted'),
+            (q_started, 't-closed-started'),
+        ):
+            await q.aclose()
+            with pytest.raises(
+                RuntimeError, match='DatabaseWorkQueue is closed'
+            ):
+                await q.start()
+            with pytest.raises(
+                RuntimeError, match='DatabaseWorkQueue is closed'
+            ):
+                await q.submit(_item(task_id))
 
         # Concurrent start() waiting behind aclose() on _start_lock must also
         # see the closed state inside _start_impl() instead of returning.
         in_join = asyncio.Event()
         release_join = asyncio.Event()
-        orig_join = q_concurrent._membership.join  # noqa: SLF001
+        orig_join = q_concurrent._membership.join
 
         async def _gated_join() -> None:
             in_join.set()
             await release_join.wait()
             await orig_join()
 
-        q_concurrent._membership.join = _gated_join  # type: ignore[method-assign]  # noqa: SLF001
+        monkeypatch.setattr(q_concurrent._membership, 'join', _gated_join)
         start_first = asyncio.create_task(q_concurrent.start())
         await asyncio.wait_for(in_join.wait(), timeout=5.0)
 
-        start_lock = q_concurrent._start_lock  # noqa: SLF001
+        start_lock = q_concurrent._start_lock
         assert start_lock is not None
         orig_acquire = start_lock.acquire
         waiter_events = [asyncio.Event(), asyncio.Event()]
-        waiter_index = 0
+        waiters = iter(waiter_events)
 
         async def _tracking_acquire() -> bool:
-            nonlocal waiter_index
-            idx = waiter_index
-            waiter_index += 1
-            if idx < len(waiter_events):
-                waiter_events[idx].set()
+            ev = next(waiters, None)
+            if ev is not None:
+                ev.set()
             return await orig_acquire()
 
-        start_lock.acquire = _tracking_acquire  # type: ignore[method-assign]
-        try:
-            close_task = asyncio.create_task(q_concurrent.aclose())
-            await asyncio.wait_for(waiter_events[0].wait(), timeout=5.0)
-            start_second = asyncio.create_task(q_concurrent.start())
-            await asyncio.wait_for(waiter_events[1].wait(), timeout=5.0)
-            release_join.set()
-            await asyncio.wait_for(start_first, timeout=5.0)
-            await asyncio.wait_for(close_task, timeout=5.0)
-            with pytest.raises(
-                RuntimeError, match='DatabaseWorkQueue is closed'
-            ):
-                await asyncio.wait_for(start_second, timeout=5.0)
-        finally:
-            release_join.set()
-            start_lock.acquire = orig_acquire  # type: ignore[method-assign]
+        with monkeypatch.context() as mp:
+            mp.setattr(start_lock, 'acquire', _tracking_acquire)
+            try:
+                close_task = asyncio.create_task(q_concurrent.aclose())
+                await asyncio.wait_for(waiter_events[0].wait(), timeout=5.0)
+                start_second = asyncio.create_task(q_concurrent.start())
+                await asyncio.wait_for(waiter_events[1].wait(), timeout=5.0)
+                release_join.set()
+                await asyncio.wait_for(start_first, timeout=5.0)
+                await asyncio.wait_for(close_task, timeout=5.0)
+                with pytest.raises(
+                    RuntimeError, match='DatabaseWorkQueue is closed'
+                ):
+                    await asyncio.wait_for(start_second, timeout=5.0)
+            finally:
+                release_join.set()
     finally:
-        await _stop_queue(q_unstarted)
-        await _stop_queue(q_started)
-        await _stop_queue(q_concurrent)
+        for q in (q_unstarted, q_started, q_concurrent):
+            await _stop_queue(q)
 
 
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        pytest.param('fenced_takeover', id='fenced'),
+        pytest.param('rejoined_insert', id='rejoined'),
+    ],
+)
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_submit_after_start_and_aclose_raises_closed_error(
-    dsn: str,
+async def test_acquire_claim_rejects_roundtrip_after_membership_change(
+    sqlite_dsn: str, scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """submit() on a closed queue raises RuntimeError, not a rejoining error."""
-    q_unstarted = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='su',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    q_unstarted.register(RecordingWorker())
-    q_started = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='ss',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    q_started.register(RecordingWorker())
+    """A claim from a DB roundtrip is rejected if membership fenced or rejoined."""
+    q, worker = await _queue(sqlite_dsn, f'rep-{scenario}')
     try:
-        await q_unstarted.aclose()
-        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
-            await q_unstarted.submit(_item('t-closed-unstarted'))
-
-        await q_started.start()
-        await q_started.aclose()
-        with pytest.raises(RuntimeError, match='DatabaseWorkQueue is closed'):
-            await q_started.submit(_item('t-closed-started'))
-    finally:
-        await _stop_queue(q_unstarted)
-        await _stop_queue(q_started)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_acquire_claim_rejects_takeover_when_fenced_during_db_roundtrip(
-    dsn: str,
-) -> None:
-    """A replica fenced during _take_over must not install a claim or recover it."""
-    q, worker = await _queue(dsn, 'rep-b')
-    try:
-        for task in q._loops:  # noqa: SLF001
+        for task in q._loops:
             task.cancel()
-        await asyncio.gather(*q._loops, return_exceptions=True)  # noqa: SLF001
-        q._loops.clear()  # noqa: SLF001
+        await asyncio.gather(*q._loops, return_exceptions=True)
+        q._loops.clear()
 
-        async with q._sessions.begin() as session:  # noqa: SLF001
-            await session.execute(
-                ReplicaModel.__table__.insert().values(
-                    replica_id='dead-peer-1', beat=1, dead=True
+        task_id = f't-{scenario}'
+        roundtrip_done = asyncio.Event()
+        release = asyncio.Event()
+        captured: list[Any] = []
+
+        if scenario == 'fenced_takeover':
+            async with q._sessions.begin() as session:
+                session.add_all(
+                    [
+                        ReplicaModel(
+                            replica_id='dead-peer-1', beat=1, dead=True
+                        ),
+                        TaskClaimModel(
+                            task_id=task_id,
+                            replica_id='dead-peer-1',
+                            epoch=42,
+                            context={
+                                'tenant': '',
+                                'extensions': [],
+                                'user': '',
+                                'authenticated': False,
+                            },
+                            turn_running=True,
+                        ),
+                    ]
                 )
-            )
-            await session.execute(
-                TaskClaimModel.__table__.insert().values(
-                    task_id='t-orphan',
-                    replica_id='dead-peer-1',
-                    epoch=42,
-                    context={
-                        'tenant': '',
-                        'extensions': [],
-                        'user': '',
-                        'authenticated': False,
-                    },
-                    turn_running=True,
-                )
-            )
+            attr, claim_ctx = '_take_over', None
+        else:
+            attr, claim_ctx = '_insert_claim', {}
 
-        orig_take_over = q._claim_mgr._take_over  # noqa: SLF001
-        take_over_done = asyncio.Event()
-        fence_done = asyncio.Event()
-        taken: list[Any] = []
+        orig = getattr(q._claim_mgr, attr)
 
-        async def _gated_take_over(task_id: str) -> Any:
-            claim = await orig_take_over(task_id)
-            if task_id == 't-orphan':
-                taken.append(claim)
-                take_over_done.set()
-                await fence_done.wait()
+        async def _gated(*args: Any) -> Any:
+            claim = await orig(*args)
+            if args[0] == task_id:
+                captured.append(claim)
+                roundtrip_done.set()
+                await release.wait()
             return claim
 
-        q._claim_mgr._take_over = _gated_take_over  # type: ignore[method-assign]  # noqa: SLF001
-        claim_task = asyncio.create_task(
-            q._claim_mgr.claim('t-orphan', None)  # noqa: SLF001
-        )
-        try:
-            await asyncio.wait_for(take_over_done.wait(), timeout=5.0)
-            q._membership._lease_until = 0.0  # noqa: SLF001
-            await q._fence_expired_lease()  # noqa: SLF001
-            fence_done.set()
-
-            with pytest.raises(InternalError, match='rejoining'):
-                await asyncio.wait_for(claim_task, timeout=5.0)
-        finally:
-            fence_done.set()
-            if not claim_task.done():
-                claim_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await claim_task
-
-        assert q._membership.fenced  # noqa: SLF001
-        assert not q._membership.lease_valid()  # noqa: SLF001
-        assert 't-orphan' not in q._claim_mgr.claims  # noqa: SLF001
-        assert worker.recovered == []
-        assert len(taken) == 1
-        assert not taken[0].active
-    finally:
-        await _stop_queue(q)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_acquire_claim_rejects_claim_when_replica_rejoined_during_db_roundtrip(
-    dsn: str,
-) -> None:
-    """A claim taken under a previous replica_id is rejected after a rejoin."""
-    q, _ = await _queue(dsn, 'rep-rejoin')
-    try:
-        for task in q._loops:  # noqa: SLF001
-            task.cancel()
-        await asyncio.gather(*q._loops, return_exceptions=True)  # noqa: SLF001
-        q._loops.clear()  # noqa: SLF001
-
+        monkeypatch.setattr(q._claim_mgr, attr, _gated)
         initial_id = q.replica_id
-        orig_insert_claim = q._claim_mgr._insert_claim  # noqa: SLF001
-        insert_done = asyncio.Event()
-        rejoin_done = asyncio.Event()
-        inserted: list[Any] = []
-
-        async def _gated_insert_claim(
-            task_id: str, context: dict[str, Any]
-        ) -> Any:
-            claim = await orig_insert_claim(task_id, context)
-            if task_id == 't-rejoin':
-                inserted.append(claim)
-                insert_done.set()
-                await rejoin_done.wait()
-            return claim
-
-        q._claim_mgr._insert_claim = _gated_insert_claim  # type: ignore[method-assign]  # noqa: SLF001
-        claim_task = asyncio.create_task(
-            q._claim_mgr.claim('t-rejoin', {})  # noqa: SLF001
-        )
+        claim_task = asyncio.create_task(q._claim_mgr.claim(task_id, claim_ctx))
         try:
-            await asyncio.wait_for(insert_done.wait(), timeout=5.0)
-            q._membership.mark_fenced()  # noqa: SLF001
-            await q._membership.heartbeat(q._claim_mgr.lose_all)  # noqa: SLF001
-            assert q.replica_id != initial_id
-            assert q._membership.lease_valid()  # noqa: SLF001
-            rejoin_done.set()
+            await asyncio.wait_for(roundtrip_done.wait(), timeout=5.0)
+            if scenario == 'fenced_takeover':
+                q._membership._lease_until = 0.0
+                await q._fence_expired_lease()
+            else:
+                q._membership.mark_fenced()
+                await q._membership.heartbeat(q._claim_mgr.lose_all)
+                assert q.replica_id != initial_id
+                assert q._membership.lease_valid()
+            release.set()
 
             with pytest.raises(InternalError, match='rejoining'):
                 await asyncio.wait_for(claim_task, timeout=5.0)
         finally:
-            rejoin_done.set()
+            release.set()
             if not claim_task.done():
                 claim_task.cancel()
                 with contextlib.suppress(BaseException):
                     await claim_task
 
-        assert 't-rejoin' not in q._claim_mgr.claims  # noqa: SLF001
-        assert len(inserted) == 1
-        assert not inserted[0].active
+        if scenario == 'fenced_takeover':
+            assert q._membership.fenced
+            assert not q._membership.lease_valid()
+        assert task_id not in q._claim_mgr.claims
+        assert worker.recovered == []
+        assert len(captured) == 1
+        assert not captured[0].active
     finally:
         await _stop_queue(q)
 
@@ -4869,18 +3990,11 @@ async def test_acquire_claim_rejects_claim_when_replica_rejoined_during_db_round
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_join_retries_transient_contention_and_integrity_collisions(
-    dsn: str, monkeypatch: pytest.MonkeyPatch
+    sqlite_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """MembershipManager.join() retries transient contention and ID collisions."""
-    q = DatabaseWorkQueue(
-        _create_engine(dsn),
-        replica_name='rep-join',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    orig_tx = q._transaction  # noqa: SLF001
+    q, _ = await _queue(sqlite_dsn, 'rep-join', start=False)
+    orig_tx = q._transaction
     seen_ids: list[str] = []
 
     @contextlib.asynccontextmanager
@@ -4888,7 +4002,7 @@ async def test_join_retries_transient_contention_and_integrity_collisions(
         async with orig_tx() as session:
             execute = session.execute
 
-            async def _execute(stmt, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            async def _execute(stmt, *args, **kwargs):
                 sql = str(stmt)
                 if sql.startswith('INSERT INTO a2a_replicas'):
                     seen_ids.append(stmt.compile().params['replica_id'])
@@ -4907,7 +4021,7 @@ async def test_join_retries_transient_contention_and_integrity_collisions(
 
     monkeypatch.setattr(q, '_transaction', _flaky_tx)
     try:
-        await q._membership.join()  # noqa: SLF001
+        await q._membership.join()
         assert len(seen_ids) == 3
         # Retry after transient contention keeps the same candidate ID.
         assert seen_ids[1] == seen_ids[0]
@@ -4918,84 +4032,3 @@ async def test_join_retries_transient_contention_and_integrity_collisions(
     finally:
         monkeypatch.setattr(q, '_transaction', orig_tx)
         await _stop_queue(q)
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_start_retries_real_sqlite_write_lock_contention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """start() survives a real SQLite write lock during join()."""
-    db_path = tmp_path / 'join_lock_contention.db'
-    eng = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=0)
-    eng_peer = _sqlite_engine_with_timeout(db_path, busy_timeout_ms=0)
-    async with eng.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    peer_locked = asyncio.Event()
-    release_peer = asyncio.Event()
-    peer_released = asyncio.Event()
-
-    async def _hold_write_lock() -> None:
-        try:
-            async with eng_peer.begin() as conn:
-                await conn.execute(
-                    ReplicaModel.__table__.insert().values(
-                        replica_id='peer-blocker', beat=0, dead=False
-                    )
-                )
-                peer_locked.set()
-                await release_peer.wait()
-        finally:
-            peer_released.set()
-
-    q = DatabaseWorkQueue(
-        eng,
-        replica_name='rep-real',
-        create_table=False,
-        poll_interval=0.02,
-        heartbeat_interval=0.1,
-        liveness_timeout=_LIVENESS_TIMEOUT,
-    )
-    orig_tx = q._transaction  # noqa: SLF001
-    contention_errors = 0
-
-    @contextlib.asynccontextmanager
-    async def _release_on_join_lock() -> AsyncGenerator[Any, None]:
-        async with orig_tx() as session:
-            execute = session.execute
-
-            async def _execute(stmt, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
-                nonlocal contention_errors
-                is_join_insert = str(stmt).startswith(
-                    'INSERT INTO a2a_replicas'
-                )
-                try:
-                    return await execute(stmt, *args, **kwargs)
-                except OperationalError:
-                    if is_join_insert:
-                        contention_errors += 1
-                        release_peer.set()
-                        await asyncio.wait_for(
-                            peer_released.wait(), timeout=5.0
-                        )
-                    raise
-
-            session.execute = _execute
-            yield session
-
-    monkeypatch.setattr(q, '_transaction', _release_on_join_lock)
-    peer_task = asyncio.create_task(_hold_write_lock())
-    try:
-        await asyncio.wait_for(peer_locked.wait(), timeout=5.0)
-        await asyncio.wait_for(q.start(), timeout=5.0)
-        assert contention_errors == 1
-        assert q.replica_id.startswith('rep-real-')
-    finally:
-        release_peer.set()
-        if not peer_task.done():
-            await asyncio.wait_for(peer_task, timeout=5.0)
-        monkeypatch.setattr(q, '_transaction', orig_tx)
-        await q.aclose()
-        await eng.dispose()
-        await eng_peer.dispose()

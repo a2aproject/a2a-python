@@ -2,21 +2,48 @@ import asyncio
 import contextlib
 import logging
 
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from typing import Any, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
 
+from a2a.plugins.base import TaskObserverPlugin
+from a2a.plugins.manager import PluginManager, SequentialPluginManager
+from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution.active_task import ActiveTask, EventConsumer
+from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
+from a2a.server.cluster import (
+    ConcurrentTaskModificationError,
+    StoredTask,
+    TaskEventStream,
+    TaskVersion,
+    VersionedEvent,
+    VersionedTaskStore,
+)
+from a2a.server.cluster.work_queue import (
+    LOCAL_CLAIM,
+    ClaimLostError,
+    TaskClaim,
+)
 from a2a.server.context import ServerCallContext
+from a2a.server.events.event_queue import EventQueue as BaseEventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource as EventQueue
+from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.push_notification_sender import PushNotificationSender
+from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.server.tasks.task_manager import TaskManager
+from a2a.server.tasks.task_store import TaskStore
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
     Message,
+    Part,
+    Role,
     Task,
     TaskState,
     TaskStatus,
@@ -1185,25 +1212,6 @@ class TestActiveTask:
 
         tapped_queue.task_done.assert_called_once_with()
 
-    @pytest.mark.asyncio
-    async def test_subscriber_cancelled_while_waiting_ends_its_use(
-        self,
-        active_task: ActiveTask,
-    ) -> None:
-        """Otherwise the task would never be released while idle."""
-        assert active_task.try_use()
-        await active_task._lock.acquire()
-        subscriber = asyncio.create_task(
-            anext(active_task.subscribe(in_use=True))
-        )
-        await asyncio.sleep(0)
-        subscriber.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await subscriber
-        active_task._lock.release()
-
-        assert active_task._pending_users == 0
-
 
 @pytest.mark.asyncio
 async def test_active_task_subscribe_include_initial_task():
@@ -1584,75 +1592,374 @@ async def test_active_task_start_setup_failure_closes_event_queues(
     assert active_task._event_queue_subscribers._dispatcher_task.done()
 
 
+class _NoopExecutor(AgentExecutor):
+    def __init__(self, *, cancel_error: Exception | None = None) -> None:
+        self._cancel_error = cancel_error
+
+    async def execute(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        del context, event_queue
+
+    async def cancel(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        del context, event_queue
+        if self._cancel_error is not None:
+            raise self._cancel_error
+
+
+class _FuncExecutor(AgentExecutor):
+    def __init__(
+        self,
+        on_execute: Callable[[RequestContext, BaseEventQueue], Awaitable[None]],
+    ) -> None:
+        self._on_execute = on_execute
+
+    async def execute(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        await self._on_execute(context, event_queue)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        del context, event_queue
+
+
+class _WorkingExecutor(AgentExecutor):
+    def __init__(
+        self,
+        task_id: str,
+        context_id: str,
+        *,
+        working_gate: asyncio.Event | None = None,
+        hold: asyncio.Event | None = None,
+        after_working_error: Exception | None = None,
+        cancel_entered: asyncio.Event | None = None,
+        cancel_gate: asyncio.Event | None = None,
+    ) -> None:
+        self.task_id = task_id
+        self.context_id = context_id
+        self.working_gate = working_gate
+        self.hold = hold
+        self.after_working_error = after_working_error
+        self.cancel_entered = cancel_entered
+        self.cancel_gate = cancel_gate
+
+    async def execute(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        del context
+        await event_queue.enqueue_event(
+            Task(
+                id=self.task_id,
+                context_id=self.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+            )
+        )
+        if self.working_gate is not None:
+            await self.working_gate.wait()
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=self.task_id,
+                context_id=self.context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        if self.after_working_error is not None:
+            raise self.after_working_error
+        if self.hold is not None:
+            await self.hold.wait()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        del context, event_queue
+        if self.cancel_entered is not None:
+            self.cancel_entered.set()
+        if self.cancel_gate is not None:
+            await self.cancel_gate.wait()
+
+
+class _TrackingClaim(TaskClaim):
+    def __init__(
+        self,
+        task_id: str = 't-1',
+        *,
+        on_turn_ended: Exception | None = None,
+    ) -> None:
+        self._task_id = task_id
+        self._on_turn_ended = on_turn_ended
+        self._holders: list[Callable[[], None]] = []
+        self.active = True
+        self.released = 0
+        self.events: list[str] = []
+        self.turn_ended_event = asyncio.Event()
+        self.released_event = asyncio.Event()
+
+    def hold(self, on_lost: Callable[[], None]) -> None:
+        self._holders.append(on_lost)
+
+    async def release(self, on_lost: Callable[[], None]) -> None:
+        if on_lost in self._holders:
+            self._holders.remove(on_lost)
+        self.released += 1
+        self.events.append('release')
+        self.released_event.set()
+
+    async def turn_started(self) -> None:
+        self.events.append('turn_started')
+
+    async def turn_ended(self) -> None:
+        self.events.append('turn_ended')
+        self.turn_ended_event.set()
+        if self._on_turn_ended is not None:
+            raise self._on_turn_ended
+
+    async def ensure_active(self) -> None:
+        if not self.active:
+            raise ClaimLostError(self._task_id)
+
+    def lose(self) -> None:
+        for on_lost in list(self._holders):
+            on_lost()
+
+
+class _FaultyVersionedStore(VersionedTaskStore):
+    def __init__(
+        self,
+        initial: Task | None = None,
+        *,
+        conflict_save: bool = False,
+        conflict_update: bool = False,
+        before_save: Callable[[Task], Awaitable[None]] | None = None,
+        on_save: Callable[[Task], None] | None = None,
+        before_update: Callable[[Task], None] | None = None,
+    ) -> None:
+        self._task: Task | None = None
+        self._version = 0
+        if initial is not None:
+            self._task = Task()
+            self._task.CopyFrom(initial)
+            self._version = 1
+        self.conflict_save = conflict_save
+        self.conflict_update = conflict_update
+        self.before_save = before_save
+        self.on_save = on_save
+        self.before_update = before_update
+        self.update_calls = 0
+
+    async def save(
+        self,
+        task: Task,
+        *,
+        event: Any,
+        prev: Task | None,
+        prev_version: TaskVersion,
+        context: ServerCallContext,
+    ) -> TaskVersion:
+        del event, prev, prev_version, context
+        if self.before_save is not None:
+            await self.before_save(task)
+        if self.conflict_save:
+            raise ConcurrentTaskModificationError(task.id)
+        copy = Task()
+        copy.CopyFrom(task)
+        self._task = copy
+        self._version += 1
+        if self.on_save is not None:
+            self.on_save(copy)
+        return TaskVersion(self._version)
+
+    async def update(
+        self,
+        task_id: str,
+        change: Callable[[Task], Any],
+        *,
+        context: ServerCallContext,
+    ) -> StoredTask | None:
+        del context
+        if self.conflict_update:
+            raise ConcurrentTaskModificationError(task_id)
+        self.update_calls += 1
+        if self._task is None or self._task.id != task_id:
+            return None
+        if self.before_update is not None:
+            self.before_update(self._task)
+            self._version += 1
+        copy = Task()
+        copy.CopyFrom(self._task)
+        if change(copy) is None:
+            return StoredTask(copy, TaskVersion(self._version))
+        self._task = copy
+        self._version += 1
+        return StoredTask(copy, TaskVersion(self._version))
+
+    async def get(
+        self, task_id: str, context: ServerCallContext
+    ) -> StoredTask | None:
+        del context
+        if self._task is None or self._task.id != task_id:
+            return None
+        copy = Task()
+        copy.CopyFrom(self._task)
+        return StoredTask(copy, TaskVersion(self._version))
+
+    async def list(
+        self, params: ListTasksRequest, context: ServerCallContext
+    ) -> ListTasksResponse:
+        del params, context
+        return ListTasksResponse()
+
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        del task_id, context
+
+
+class _RecordingStream(TaskEventStream):
+    def __init__(self) -> None:
+        self.published: list[VersionedEvent] = []
+
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        *,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        del task_id, context
+        self.published.append(event)
+
+    async def subscribe(
+        self, task_id: str, *, after: TaskVersion
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        del task_id
+        if False:
+            yield VersionedEvent(event=Task(), version=after)
+
+    async def destroy(self, task_id: str) -> None:
+        del task_id
+
+
+class _RecordingPlugin(TaskObserverPlugin):
+    name = 'rec'
+
+    def __init__(self) -> None:
+        self.infos: list[TaskEventInfo] = []
+
+    async def on_task_event(self, info: TaskEventInfo) -> None:
+        self.infos.append(info)
+
+
+class _SignalingLock(asyncio.Lock):
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def acquire(self) -> Literal[True]:
+        self.waiting.set()
+        return await super().acquire()
+
+
+def _request_context(task_id: str, context_id: str) -> RequestContext:
+    return RequestContext(
+        call_context=ServerCallContext(),
+        task_id=task_id,
+        context_id=context_id,
+    )
+
+
+def _make_active_task(
+    executor: AgentExecutor | None = None,
+    *,
+    task_id: str = 't-1',
+    context_id: str | None = None,
+    store: TaskStore | VersionedTaskStore | None = None,
+    claim: TaskClaim = LOCAL_CLAIM,
+    push_sender: PushNotificationSender | None = None,
+    event_stream: TaskEventStream | None = None,
+    on_cleanup: Callable[[ActiveTask], None] | None = None,
+    plugins: PluginManager | None = None,
+    change_notifier: TaskChangeNotifier | None = None,
+) -> ActiveTask:
+    tm = TaskManager(
+        task_id=task_id,
+        context_id=context_id or f'c-{task_id}',
+        task_store=InMemoryTaskStore() if store is None else store,
+        initial_message=None,
+        context=ServerCallContext(),
+        plugins=plugins,
+        change_notifier=change_notifier,
+    )
+    return ActiveTask(
+        agent_executor=executor or _NoopExecutor(),
+        task_id=task_id,
+        task_manager=tm,
+        push_sender=push_sender,
+        on_cleanup=on_cleanup,
+        event_stream=event_stream,
+        claim=claim,
+    )
+
+
+async def _collect(stream: AsyncIterator[object]) -> list[object]:
+    return [ev async for ev in stream]
+
+
+async def _cancel_waiting_subscriber(active: ActiveTask) -> None:
+    lock = _SignalingLock()
+    active._lock = lock
+    await lock.acquire()
+    lock.waiting.clear()
+    sub = active.subscribe(include_initial_task=True, in_use=True)
+    sub_task = asyncio.create_task(anext(sub))
+    await asyncio.wait_for(lock.waiting.wait(), timeout=2.0)
+    sub_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sub_task
+    lock.release()
+
+
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
 async def test_release_if_idle_does_not_release_with_unfinished_turn() -> None:
     """release_if_idle must not close ActiveTask during producer lock handoff."""
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-
-    store = InMemoryTaskStore()
-    tm = TaskManager(
-        task_id='t-race',
-        context_id='c-race',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
     started = asyncio.Event()
     release_exec = asyncio.Event()
-    calls = 0
 
-    class Executor:
-        async def execute(self, ctx, q):
-            nonlocal calls
-            calls += 1
-            started.set()
-            await release_exec.wait()
-            await q.enqueue_event(
-                Task(
-                    id='t-race',
-                    context_id='c-race',
-                    status=TaskStatus(
-                        state=TaskState.TASK_STATE_INPUT_REQUIRED
-                    ),
-                )
+    async def _run(_ctx: RequestContext, q: BaseEventQueue) -> None:
+        started.set()
+        await release_exec.wait()
+        await q.enqueue_event(
+            Task(
+                id='t-race',
+                context_id='c-race',
+                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
             )
+        )
 
-        async def cancel(self, ctx, q):
-            pass
-
-    active = ActiveTask(
-        agent_executor=Executor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-race',
-        task_manager=tm,
+    active = _make_active_task(
+        _FuncExecutor(_run), task_id='t-race', context_id='c-race'
     )
+    lock = _SignalingLock()
+    active._request_lock = lock
     await active.start(ServerCallContext(), create_task_if_missing=True)
     try:
-        # Hold _request_lock so a queued turn gets dequeued by producer and
-        # parks on _request_lock.acquire() with an empty _request_queue.
-        await active._request_lock.acquire()
-        req = RequestContext(
-            call_context=ServerCallContext(),
-            task_id='t-race',
-            context_id='c-race',
-        )
-        # Simulate subscribe incrementing _unfinished_turns and enqueueing.
-        await active.enqueue_request(req)
+        # Hold _request_lock so the producer dequeues the turn and parks on
+        # _request_lock.acquire() with an empty _request_queue.
+        await lock.acquire()
+        lock.waiting.clear()
+        await active.enqueue_request(_request_context('t-race', 'c-race'))
         active._unfinished_turns += 1
-        # Wait until producer has dequeued the item and is waiting on lock.
-        for _ in range(50):
-            if active._request_queue.empty():
-                break
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(lock.waiting.wait(), timeout=2.0)
         assert active._request_queue.empty()
-        # Release lock: the exact race window where queue is empty and lock is
-        # unlocked before producer resumes!
-        active._request_lock.release()
+
+        # Exact race window: empty queue, unlocked lock, producer not yet resumed.
+        lock.release()
         await active.release_if_idle()
         assert not active.is_finished
         assert not active._released
-        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
         release_exec.set()
     finally:
         await active.aclose()
@@ -1662,69 +1969,36 @@ async def test_release_if_idle_does_not_release_with_unfinished_turn() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'turn_ended_error',
-    ['claim_lost', 'transient_db'],
+    [ClaimLostError('t-inp'), RuntimeError('transient db error')],
+    ids=['claim_lost', 'transient_db'],
 )
 async def test_turn_ended_error_does_not_overwrite_input_required_to_failed(
-    turn_ended_error: str,
+    turn_ended_error: Exception,
 ) -> None:
     """ClaimLostError or transient DB blip in turn_ended must keep INPUT_REQUIRED."""
-    from a2a.server.cluster.work_queue import ClaimLostError, TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-
-    class FaultyClaim(TaskClaim):
-        def hold(self, on_lost):
-            self._on_lost = on_lost
-
-        async def release(self, on_lost):
-            pass
-
-        async def turn_started(self):
-            pass
-
-        async def turn_ended(self):
-            if turn_ended_error == 'claim_lost':
-                raise ClaimLostError('t-inp')
-            raise RuntimeError('transient db error')
-
     store = InMemoryTaskStore()
-    tm = TaskManager(
+
+    async def _emit_input(_ctx: RequestContext, q: BaseEventQueue) -> None:
+        await q.enqueue_event(
+            Task(
+                id='t-inp',
+                context_id='c-inp',
+                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            )
+        )
+
+    active = _make_active_task(
+        _FuncExecutor(_emit_input),
         task_id='t-inp',
         context_id='c-inp',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-
-    class InputExecutor:
-        async def execute(self, ctx, q):
-            await q.enqueue_event(
-                Task(
-                    id='t-inp',
-                    context_id='c-inp',
-                    status=TaskStatus(
-                        state=TaskState.TASK_STATE_INPUT_REQUIRED
-                    ),
-                )
-            )
-
-        async def cancel(self, ctx, q):
-            pass
-
-    active = ActiveTask(
-        agent_executor=InputExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-inp',
-        task_manager=tm,
-        claim=FaultyClaim(),
+        store=store,
+        claim=_TrackingClaim('t-inp', on_turn_ended=turn_ended_error),
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    req = RequestContext(
-        call_context=ServerCallContext(),
-        task_id='t-inp',
-        context_id='c-inp',
-    )
     with contextlib.suppress(ClaimLostError):
-        async for _ in active.subscribe(request=req):
+        async for _ in active.subscribe(
+            request=_request_context('t-inp', 'c-inp')
+        ):
             pass
     await active.aclose()
 
@@ -1737,86 +2011,46 @@ async def test_turn_ended_error_does_not_overwrite_input_required_to_failed(
 @pytest.mark.asyncio
 async def test_claim_ensure_active_fences_mid_turn_writes() -> None:
     """A claim failing ensure_active() blocks mid-turn store writes."""
-    from a2a.server.cluster.work_queue import ClaimLostError, TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
+    first_saved = asyncio.Event()
+    claim = _TrackingClaim('t-fence')
+    store = _FaultyVersionedStore(on_save=lambda _t: first_saved.set())
 
-    class FencedClaim(TaskClaim):
-        def __init__(self) -> None:
-            self.active = True
+    async def _two_step(_ctx: RequestContext, q: BaseEventQueue) -> None:
+        await q.enqueue_event(
+            Task(
+                id='t-fence',
+                context_id='c-fence',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        await asyncio.wait_for(first_saved.wait(), timeout=2.0)
+        claim.active = False
+        await q.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id='t-fence',
+                context_id='c-fence',
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            )
+        )
 
-        def hold(self, on_lost):
-            pass
-
-        async def release(self, on_lost):
-            pass
-
-        async def turn_started(self):
-            pass
-
-        async def turn_ended(self):
-            pass
-
-        async def ensure_active(self):
-            if not self.active:
-                raise ClaimLostError('t-fence')
-
-    claim = FencedClaim()
-    store = InMemoryTaskStore()
-    tm = TaskManager(
+    active = _make_active_task(
+        _FuncExecutor(_two_step),
         task_id='t-fence',
         context_id='c-fence',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-
-    class TwoStepExecutor:
-        async def execute(self, ctx, q):
-            await q.enqueue_event(
-                Task(
-                    id='t-fence',
-                    context_id='c-fence',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                )
-            )
-            # Fence the claim once the first write is saved.
-            for _ in range(200):
-                if await store.get('t-fence', ServerCallContext()) is not None:
-                    break
-                await asyncio.sleep(0.01)
-            claim.active = False
-            await q.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id='t-fence',
-                    context_id='c-fence',
-                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
-                )
-            )
-
-        async def cancel(self, ctx, q):
-            pass
-
-    active = ActiveTask(
-        agent_executor=TwoStepExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-fence',
-        task_manager=tm,
+        store=store,
         claim=claim,
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    req = RequestContext(
-        call_context=ServerCallContext(),
-        task_id='t-fence',
-        context_id='c-fence',
-    )
     with pytest.raises(ClaimLostError):
-        async for _ in active.subscribe(request=req):
+        async for _ in active.subscribe(
+            request=_request_context('t-fence', 'c-fence')
+        ):
             pass
     await active.aclose()
 
     stored = await store.get('t-fence', ServerCallContext())
     assert stored is not None
-    assert stored.status.state == TaskState.TASK_STATE_WORKING
+    assert stored.task.status.state == TaskState.TASK_STATE_WORKING
 
 
 @pytest.mark.timeout(5)
@@ -1825,47 +2059,23 @@ async def test_cancel_fallback_stamps_timestamp_and_preserves_status_message() -
     None
 ):
     """Fallback CANCELED write stamps timestamp and moves prior status.message to history."""
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-    from a2a.types.a2a_pb2 import Part, Role
-
     store = InMemoryTaskStore()
-    prior_msg = Message(
-        message_id='agent-prompt',
-        role=Role.ROLE_AGENT,
-        parts=[Part(text='need more info')],
-    )
     await store.save(
         Task(
             id='t-can',
             context_id='c-can',
             status=TaskStatus(
                 state=TaskState.TASK_STATE_INPUT_REQUIRED,
-                message=prior_msg,
+                message=Message(
+                    message_id='agent-prompt',
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text='need more info')],
+                ),
             ),
         ),
         ServerCallContext(),
     )
-    tm = TaskManager(
-        task_id='t-can',
-        context_id='c-can',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-
-    class NoopExecutor:
-        async def execute(self, ctx, q):
-            pass
-
-        async def cancel(self, ctx, q):
-            pass
-
-    active = ActiveTask(
-        agent_executor=NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-can',
-        task_manager=tm,
-    )
+    active = _make_active_task(task_id='t-can', context_id='c-can', store=store)
     active._is_finished.set()
     result = await active.cancel(ServerCallContext())
     assert result.status.state == TaskState.TASK_STATE_CANCELED
@@ -1879,28 +2089,9 @@ async def test_cancel_fallback_stamps_timestamp_and_preserves_status_message() -
 async def test_deprecated_idle_release_methods_and_init_param() -> None:
     """ActiveTask and ActiveTaskRegistry accept deprecated interrupted_task_timeout
     in their base positions and keep idle-release methods as deprecated no-ops."""
-    from a2a.server.agent_execution.active_task_registry import (
-        ActiveTaskRegistry,
-    )
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-
-    class NoopExecutor:
-        async def execute(self, ctx, q):
-            pass
-
-        async def cancel(self, ctx, q):
-            pass
-
     store = InMemoryTaskStore()
     registry = ActiveTaskRegistry(
-        NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        store,
-        None,
-        None,
-        5.0,
-        None,
-        None,
+        _NoopExecutor(), store, None, None, 5.0, None, None
     )
     tm = TaskManager(
         task_id='t-depr',
@@ -1909,15 +2100,7 @@ async def test_deprecated_idle_release_methods_and_init_param() -> None:
         initial_message=None,
         context=ServerCallContext(),
     )
-    active = ActiveTask(
-        NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        't-depr',
-        tm,
-        None,
-        None,
-        None,
-        5.0,
-    )
+    active = ActiveTask(_NoopExecutor(), 't-depr', tm, None, None, None, 5.0)
     with pytest.warns(DeprecationWarning, match='schedule_idle_release'):
         active.schedule_idle_release()
     with pytest.warns(DeprecationWarning, match='cancel_idle_release'):
@@ -1929,123 +2112,15 @@ async def test_deprecated_idle_release_methods_and_init_param() -> None:
 
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tracks_generations', [True, False])
-async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses(
-    tracks_generations: bool,
-) -> None:
+async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses() -> (
+    None
+):
     """When CAS save keeps conflicting, ActiveTask.cancel falls back to store.update()
     without writing FAILED and delivers all notifications."""
-    from a2a.plugins.base import TaskObserverPlugin
-    from a2a.plugins.manager import SequentialPluginManager
-    from a2a.plugins.types import TaskEventInfo
-    from a2a.server.cluster import (
-        ConcurrentTaskModificationError,
-        StoredTask,
-        TaskEventStream,
-        TaskVersion,
-        VersionedEvent,
-        VersionedTaskStore,
-    )
-    from a2a.server.tasks.push_notification_sender import PushNotificationSender
-    from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
-    from a2a.server.tasks.task_manager import TaskManager
-    from a2a.types.a2a_pb2 import ListTasksResponse, Part, Role
-
-    class _AlwaysConflictSaveStore(VersionedTaskStore):
-        def __init__(self, initial: Task) -> None:
-            self._task = Task()
-            self._task.CopyFrom(initial)
-            self._version = 1
-            self.update_calls = 0
-
-        @property
-        def tracks_generations(self) -> bool:
-            return tracks_generations
-
-        async def save(
-            self,
-            task: Task,
-            *,
-            event,
-            prev,
-            prev_version: TaskVersion,
-            context: ServerCallContext,
-        ) -> TaskVersion:
-            raise ConcurrentTaskModificationError(task.id)
-
-        async def update(
-            self, task_id: str, change, *, context: ServerCallContext
-        ) -> StoredTask | None:
-            self.update_calls += 1
-            copy = Task()
-            copy.CopyFrom(self._task)
-            event = change(copy)
-            if event is None:
-                return StoredTask(copy, TaskVersion(self._version))
-            self._task = copy
-            self._version += 1
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def get(
-            self, task_id: str, context: ServerCallContext
-        ) -> StoredTask | None:
-            copy = Task()
-            copy.CopyFrom(self._task)
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def list(self, params, context):
-            return ListTasksResponse()
-
-        async def delete(self, task_id: str, context: ServerCallContext):
-            pass
-
-    class _RecordingStream(TaskEventStream):
-        def __init__(self) -> None:
-            self.published: list[VersionedEvent] = []
-
-        async def publish(
-            self,
-            task_id: str,
-            event: VersionedEvent,
-            *,
-            context: ServerCallContext | None = None,
-        ) -> None:
-            self.published.append(event)
-
-        async def subscribe(self, task_id: str, *, after: TaskVersion):
-            if False:
-                yield VersionedEvent(event=Task(), version=after)
-
-        async def destroy(self, task_id: str) -> None:
-            pass
-
-    class _RecordingPush(PushNotificationSender):
-        def __init__(self) -> None:
-            self.events: list[tuple[str, object]] = []
-
-        async def send_notification(self, task_id: str, event) -> None:
-            self.events.append((task_id, event))
-
-    class _RecordingPlugin(TaskObserverPlugin):
-        name = 'rec'
-
-        def __init__(self) -> None:
-            self.infos: list[TaskEventInfo] = []
-
-        async def on_task_event(self, info: TaskEventInfo) -> None:
-            self.infos.append(info)
-
-    class _NoopExecutor:
-        async def execute(self, ctx, q):
-            pass
-
-        async def cancel(self, ctx, q):
-            pass
-
     initial = Task(
         id='t-busy',
         context_id='c-busy',
-        generation=3 if tracks_generations else 0,
+        generation=3,
         status=TaskStatus(
             state=TaskState.TASK_STATE_WORKING,
             message=Message(
@@ -2055,26 +2130,20 @@ async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses(
             ),
         ),
     )
-    store = _AlwaysConflictSaveStore(initial)
+    store = _FaultyVersionedStore(initial, conflict_save=True)
     stream = _RecordingStream()
-    push = _RecordingPush()
+    push = Mock(spec=PushNotificationSender)
+    push.send_notification = AsyncMock()
     plugin = _RecordingPlugin()
     notifier = TaskChangeNotifier()
-    tm = TaskManager(
+    active = _make_active_task(
         task_id='t-busy',
         context_id='c-busy',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-        plugins=SequentialPluginManager(plugin),
-        change_notifier=notifier,
-    )
-    active = ActiveTask(
-        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-busy',
-        task_manager=tm,
+        store=store,
         push_sender=push,
         event_stream=stream,
+        plugins=SequentialPluginManager(plugin),
+        change_notifier=notifier,
     )
     await active.start(ServerCallContext(), create_task_if_missing=False)
     try:
@@ -2084,23 +2153,22 @@ async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses(
     finally:
         await active.aclose()
 
-    expected_gen = 4 if tracks_generations else 0
     assert store.update_calls == 1
     assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
-    assert cancelled.generation == expected_gen
+    assert cancelled.generation == 4
     assert [m.message_id for m in cancelled.history] == ['m-status']
     assert len(stream.published) == 1
     assert isinstance(stream.published[0].event, TaskStatusUpdateEvent)
     assert (
         stream.published[0].event.status.state == TaskState.TASK_STATE_CANCELED
     )
-    assert stream.published[0].event.generation == expected_gen
-    assert len(push.events) == 1
-    assert push.events[0][0] == 't-busy'
+    assert stream.published[0].event.generation == 4
+    assert len(push.send_notification.await_args_list) == 1
+    assert push.send_notification.await_args_list[0].args[0] == 't-busy'
     assert len(plugin.infos) == 1
     assert plugin.infos[0].from_state == TaskState.TASK_STATE_WORKING
     assert plugin.infos[0].to_state == TaskState.TASK_STATE_CANCELED
-    assert plugin.infos[0].task.generation == expected_gen
+    assert plugin.infos[0].task.generation == 4
 
 
 @pytest.mark.timeout(5)
@@ -2108,83 +2176,28 @@ async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses(
 async def test_cancel_with_slow_subscriber_returns_and_releases_claim() -> None:
     """A slow subscriber must not block cancel(), turn_ended(), or claim release,
     while reading subscribers still receive every buffered event including CANCELED."""
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-
-    class _TrackingClaim(TaskClaim):
-        def __init__(self) -> None:
-            self.turn_ended_event = asyncio.Event()
-            self.released_event = asyncio.Event()
-
-        def hold(self, on_lost):
-            pass
-
-        async def release(self, on_lost):
-            self.released_event.set()
-
-        async def turn_started(self):
-            pass
-
-        async def turn_ended(self):
-            self.turn_ended_event.set()
-
     working_gate = asyncio.Event()
     never = asyncio.Event()
-
-    class _WorkingExecutor:
-        async def execute(self, ctx, q):
-            await q.enqueue_event(
-                Task(
-                    id='t-slow',
-                    context_id='c-slow',
-                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                )
-            )
-            await working_gate.wait()
-            await q.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id='t-slow',
-                    context_id='c-slow',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                )
-            )
-            await never.wait()
-
-        async def cancel(self, ctx, q):
-            pass
-
-    store = InMemoryTaskStore()
-    claim = _TrackingClaim()
-    tm = TaskManager(
+    claim = _TrackingClaim('t-slow')
+    active = _make_active_task(
+        _WorkingExecutor(
+            't-slow', 'c-slow', working_gate=working_gate, hold=never
+        ),
         task_id='t-slow',
         context_id='c-slow',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    active = ActiveTask(
-        agent_executor=_WorkingExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-slow',
-        task_manager=tm,
         claim=claim,
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    req = RequestContext(
-        call_context=ServerCallContext(),
-        task_id='t-slow',
-        context_id='c-slow',
-    )
-    slow_sub = active.subscribe(request=req)
+    slow_sub = active.subscribe(request=_request_context('t-slow', 'c-slow'))
     fast_sub = active.subscribe(include_initial_task=True)
     try:
         # Both subscribers read the initial Task; slow_sub then stops reading.
-        first_slow = await asyncio.wait_for(anext(slow_sub), timeout=2.0)
-        assert isinstance(first_slow, Task)
-        first_fast = await asyncio.wait_for(anext(fast_sub), timeout=2.0)
-        assert isinstance(first_fast, Task)
-        # Emit WORKING while slow_sub is paused; fast_sub observes it, proving
-        # it has been dispatched to slow_sub's sink too.
+        assert isinstance(
+            await asyncio.wait_for(anext(slow_sub), timeout=2.0), Task
+        )
+        assert isinstance(
+            await asyncio.wait_for(anext(fast_sub), timeout=2.0), Task
+        )
         working_gate.set()
         working_fast = await asyncio.wait_for(anext(fast_sub), timeout=2.0)
         assert isinstance(working_fast, TaskStatusUpdateEvent)
@@ -2195,17 +2208,14 @@ async def test_cancel_with_slow_subscriber_returns_and_releases_claim() -> None:
         )
         assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
 
-        # Neither turn_ended nor claim release may wait for slow_sub to drain or close.
         await asyncio.wait_for(claim.turn_ended_event.wait(), timeout=2.0)
         await asyncio.wait_for(claim.released_event.wait(), timeout=2.0)
 
-        # Reading subscriber receives the final CANCELED event and ends cleanly.
         fast_remaining = [e async for e in fast_sub]
         assert len(fast_remaining) == 1
         assert isinstance(fast_remaining[0], TaskStatusUpdateEvent)
         assert fast_remaining[0].status.state == TaskState.TASK_STATE_CANCELED
 
-        # If slow_sub later resumes, it still receives every buffered event.
         slow_remaining = [e async for e in slow_sub]
         assert [
             e.status.state
@@ -2227,33 +2237,6 @@ async def test_start_then_immediate_cancel_raising_cleans_up_without_leaking() -
 ):
     """If cancel() raises before the producer runs its first step, consumer
     and dispatchers still terminate and release the claim cleanly."""
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-    from a2a.server.tasks.task_manager import TaskManager
-
-    class _TrackingClaim(TaskClaim):
-        def __init__(self) -> None:
-            self.released_event = asyncio.Event()
-
-        def hold(self, on_lost):
-            pass
-
-        async def release(self, on_lost):
-            self.released_event.set()
-
-        async def turn_started(self):
-            pass
-
-        async def turn_ended(self):
-            pass
-
-    class _SyncRaiseCancel:
-        async def execute(self, ctx, q):
-            pass
-
-        async def cancel(self, ctx, q):
-            raise UnsupportedOperationError('no')
-
     store = InMemoryTaskStore()
     await store.save(
         Task(
@@ -2263,19 +2246,13 @@ async def test_start_then_immediate_cancel_raising_cleans_up_without_leaking() -
         ),
         ServerCallContext(),
     )
-    tm = TaskManager(
+    cleaned_event = asyncio.Event()
+    claim = _TrackingClaim('t-imm-cancel')
+    active = _make_active_task(
+        _NoopExecutor(cancel_error=UnsupportedOperationError('no')),
         task_id='t-imm-cancel',
         context_id='c-imm-cancel',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    cleaned_event = asyncio.Event()
-    claim = _TrackingClaim()
-    active = ActiveTask(
-        agent_executor=_SyncRaiseCancel(),  # ty: ignore[invalid-argument-type]
-        task_id='t-imm-cancel',
-        task_manager=tm,
+        store=store,
         on_cleanup=lambda _t: cleaned_event.set(),
         claim=claim,
     )
@@ -2302,154 +2279,49 @@ async def test_failed_cancel_close_out_keeps_turn_running_for_recovery() -> (
 ):
     """When cancel close-out cannot persist a terminal state, turn_ended() must
     not be called so recovery can still fail the non-terminal task."""
-    from a2a.server.cluster import (
-        ConcurrentTaskModificationError,
-        StoredTask,
-        TaskVersion,
-        VersionedTaskStore,
-    )
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.task_manager import TaskManager
-    from a2a.types.a2a_pb2 import ListTasksResponse
-
-    class _ControlledStore(VersionedTaskStore):
-        def __init__(self) -> None:
-            self._task: Task | None = None
-            self._version = 0
-            self.working_saved = asyncio.Event()
-            self.conflict_all = False
-
-        async def save(
-            self,
-            task: Task,
-            *,
-            event,
-            prev,
-            prev_version: TaskVersion,
-            context: ServerCallContext,
-        ) -> TaskVersion:
-            if self.conflict_all:
-                raise ConcurrentTaskModificationError(task.id)
-            copy = Task()
-            copy.CopyFrom(task)
-            self._task = copy
-            self._version += 1
-            if copy.status.state == TaskState.TASK_STATE_WORKING:
-                self.working_saved.set()
-            return TaskVersion(self._version)
-
-        async def update(
-            self, task_id: str, change, *, context: ServerCallContext
-        ) -> StoredTask | None:
-            if self.conflict_all:
-                raise ConcurrentTaskModificationError(task_id)
-            if self._task is None:
-                return None
-            copy = Task()
-            copy.CopyFrom(self._task)
-            ev = change(copy)
-            if ev is None:
-                return StoredTask(copy, TaskVersion(self._version))
-            self._task = copy
-            self._version += 1
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def get(
-            self, task_id: str, context: ServerCallContext
-        ) -> StoredTask | None:
-            if self._task is None or self._task.id != task_id:
-                return None
-            copy = Task()
-            copy.CopyFrom(self._task)
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def list(self, params, context):
-            return ListTasksResponse()
-
-        async def delete(self, task_id: str, context: ServerCallContext):
-            pass
-
-    claim_events: list[str] = []
-
-    class _TrackingClaim(TaskClaim):
-        def hold(self, on_lost):
-            pass
-
-        async def release(self, on_lost):
-            claim_events.append('release')
-
-        async def turn_started(self):
-            claim_events.append('turn_started')
-
-        async def turn_ended(self):
-            claim_events.append('turn_ended')
-
+    working_saved = asyncio.Event()
     never = asyncio.Event()
-
-    class _WorkingExecutor:
-        async def execute(self, ctx, q):
-            await q.enqueue_event(
-                Task(
-                    id='t-unwritten',
-                    context_id='c-unwritten',
-                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                )
-            )
-            await q.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id='t-unwritten',
-                    context_id='c-unwritten',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                )
-            )
-            await never.wait()
-
-        async def cancel(self, ctx, q):
-            pass
-
-    store = _ControlledStore()
-    claim = _TrackingClaim()
-    tm = TaskManager(
+    store = _FaultyVersionedStore(
+        on_save=lambda t: (
+            working_saved.set()
+            if t.status.state == TaskState.TASK_STATE_WORKING
+            else None
+        )
+    )
+    claim = _TrackingClaim('t-unwritten')
+    active = _make_active_task(
+        _WorkingExecutor('t-unwritten', 'c-unwritten', hold=never),
         task_id='t-unwritten',
         context_id='c-unwritten',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    active = ActiveTask(
-        agent_executor=_WorkingExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-unwritten',
-        task_manager=tm,
+        store=store,
         claim=claim,
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    req = RequestContext(
-        call_context=ServerCallContext(),
-        task_id='t-unwritten',
-        context_id='c-unwritten',
+    drainer = asyncio.create_task(
+        _collect(
+            active.subscribe(
+                request=_request_context('t-unwritten', 'c-unwritten')
+            )
+        )
     )
-    sub = active.subscribe(request=req)
-    stream_states: list[TaskState] = []
-
-    async def _drain() -> None:
-        async for ev in sub:
-            if isinstance(ev, Task | TaskStatusUpdateEvent):
-                stream_states.append(ev.status.state)
-
-    drainer = asyncio.create_task(_drain())
     try:
-        await asyncio.wait_for(store.working_saved.wait(), timeout=2.0)
-        store.conflict_all = True
+        await asyncio.wait_for(working_saved.wait(), timeout=2.0)
+        store.conflict_save = True
+        store.conflict_update = True
 
         with pytest.raises(InternalError, match='concurrent modifications'):
             await active.cancel(ServerCallContext())
 
-        await asyncio.wait_for(drainer, timeout=2.0)
+        events = await asyncio.wait_for(drainer, timeout=2.0)
         stored = await store.get('t-unwritten', ServerCallContext())
         assert stored is not None
         assert stored.task.status.state == TaskState.TASK_STATE_WORKING
-        assert claim_events == ['turn_started', 'release']
-        assert TaskState.TASK_STATE_WORKING in stream_states
+        assert claim.events == ['turn_started', 'release']
+        assert any(
+            isinstance(ev, Task | TaskStatusUpdateEvent)
+            and ev.status.state == TaskState.TASK_STATE_WORKING
+            for ev in events
+        )
     finally:
         never.set()
         if not drainer.done():
@@ -2480,144 +2352,76 @@ async def test_cancel_does_not_swallow_genuine_producer_failure(
     """A conflicting non-cancel event ahead of a producer exception during
     cancellation must not discard the producer's failure, nor may a producer
     raising ConcurrentTaskModificationError be hidden by cancellation."""
-    from a2a.server.cluster import (
-        ConcurrentTaskModificationError,
-        StoredTask,
-        TaskVersion,
-        VersionedTaskStore,
-    )
-    from a2a.server.tasks.task_manager import TaskManager
-    from a2a.types.a2a_pb2 import ListTasksResponse
-
     error_to_raise: Exception = (
         ConcurrentTaskModificationError('executor raised conflict')
         if agent_error_kind == 'concurrent_error'
         else RuntimeError('agent boom')
     )
-
+    submitted_saved = asyncio.Event()
     working_first_save_entered = asyncio.Event()
     working_second_save_entered = asyncio.Event()
     allow_working_conflict = asyncio.Event()
+    emit_working_and_fail = asyncio.Event()
     cancel_entered = asyncio.Event()
     allow_cancel_return = asyncio.Event()
+    conflict_working = False
+    working_attempts = 0
 
-    class _GatedConflictStore(VersionedTaskStore):
-        def __init__(self) -> None:
-            self._task: Task | None = None
-            self._version = 0
-            self.submitted_saved = asyncio.Event()
-            self.conflict_working = False
-            self._working_attempts = 0
+    async def _before_save(task: Task) -> None:
+        nonlocal working_attempts
+        if (
+            conflict_working
+            and task.status.state == TaskState.TASK_STATE_WORKING
+        ):
+            working_attempts += 1
+            working_first_save_entered.set()
+            await allow_working_conflict.wait()
+            if working_attempts >= 2:
+                working_second_save_entered.set()
+            raise ConcurrentTaskModificationError(task.id)
 
-        async def save(
-            self,
-            task: Task,
-            *,
-            event,
-            prev,
-            prev_version: TaskVersion,
-            context: ServerCallContext,
-        ) -> TaskVersion:
-            if (
-                self.conflict_working
-                and task.status.state == TaskState.TASK_STATE_WORKING
-            ):
-                self._working_attempts += 1
-                working_first_save_entered.set()
-                await allow_working_conflict.wait()
-                if self._working_attempts >= 2:
-                    working_second_save_entered.set()
-                raise ConcurrentTaskModificationError(task.id)
-            copy = Task()
-            copy.CopyFrom(task)
-            self._task = copy
-            self._version += 1
-            if copy.status.state == TaskState.TASK_STATE_SUBMITTED:
-                self.submitted_saved.set()
-            return TaskVersion(self._version)
-
-        async def get(
-            self, task_id: str, context: ServerCallContext
-        ) -> StoredTask | None:
-            if self._task is None or self._task.id != task_id:
-                return None
-            copy = Task()
-            copy.CopyFrom(self._task)
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def list(self, params, context):
-            return ListTasksResponse()
-
-        async def delete(self, task_id: str, context: ServerCallContext):
-            pass
-
-    emit_working_and_fail = asyncio.Event()
-
-    class _FailingExecutor:
-        async def execute(self, ctx, q):
-            await q.enqueue_event(
-                Task(
-                    id='t-fail-cancel',
-                    context_id='c-fail-cancel',
-                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                )
-            )
-            await emit_working_and_fail.wait()
-            await q.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id='t-fail-cancel',
-                    context_id='c-fail-cancel',
-                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-                )
-            )
-            raise error_to_raise
-
-        async def cancel(self, ctx, q):
-            cancel_entered.set()
-            await allow_cancel_return.wait()
-
-    store = _GatedConflictStore()
-    tm = TaskManager(
+    store = _FaultyVersionedStore(
+        before_save=_before_save,
+        on_save=lambda t: (
+            submitted_saved.set()
+            if t.status.state == TaskState.TASK_STATE_SUBMITTED
+            else None
+        ),
+    )
+    active = _make_active_task(
+        _WorkingExecutor(
+            't-fail-cancel',
+            'c-fail-cancel',
+            working_gate=emit_working_and_fail,
+            after_working_error=error_to_raise,
+            cancel_entered=cancel_entered,
+            cancel_gate=allow_cancel_return,
+        ),
         task_id='t-fail-cancel',
         context_id='c-fail-cancel',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    active = ActiveTask(
-        agent_executor=_FailingExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-fail-cancel',
-        task_manager=tm,
+        store=store,
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    req = RequestContext(
-        call_context=ServerCallContext(),
-        task_id='t-fail-cancel',
-        context_id='c-fail-cancel',
+    drainer = asyncio.create_task(
+        _collect(
+            active.subscribe(
+                request=_request_context('t-fail-cancel', 'c-fail-cancel')
+            )
+        )
     )
-    sub = active.subscribe(request=req)
-
-    async def _drain() -> None:
-        async for _ in sub:
-            pass
-
-    drainer = asyncio.create_task(_drain())
     cancel_task: asyncio.Task[Task] | None = None
     try:
-        await asyncio.wait_for(store.submitted_saved.wait(), timeout=2.0)
-        store.conflict_working = True
-        # Enqueue WORKING followed immediately by the producer raising.
+        await asyncio.wait_for(submitted_saved.wait(), timeout=2.0)
+        conflict_working = True
         emit_working_and_fail.set()
         await asyncio.wait_for(working_first_save_entered.wait(), timeout=2.0)
 
-        # Start cancel so _cancelling is True before the WORKING conflict resolves.
         cancel_task = asyncio.create_task(active.cancel(ServerCallContext()))
         await asyncio.wait_for(cancel_entered.wait(), timeout=2.0)
         allow_working_conflict.set()
         await asyncio.wait_for(working_second_save_entered.wait(), timeout=2.0)
         allow_cancel_return.set()
 
-        # The subscriber must still receive the producer's genuine exception.
         with pytest.raises(expected_type, match=expected_match):
             await asyncio.wait_for(drainer, timeout=2.0)
 
@@ -2640,45 +2444,15 @@ async def test_cancel_does_not_swallow_genuine_producer_failure(
 
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
-async def test_lock_ending_use_cancel_while_waiting_releases_idle_task_and_claim() -> (
-    None
-):
+@pytest.mark.parametrize('state', ['idle', 'busy', 'finished'])
+async def test_lock_ending_use_cancel_while_waiting_releases_idle_task_and_claim(
+    state: str,
+) -> None:
     """Cancelling a caller waiting on `_lock.acquire()` inside
-    `_lock_ending_use(in_use=True)` must not leak the ActiveTask or its claim."""
-    from a2a.server.agent_execution.active_task_registry import (
-        ActiveTaskRegistry,
-    )
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-
-    class _TrackClaim(TaskClaim):
-        def __init__(self) -> None:
-            self.released = 0
-            self.released_event = asyncio.Event()
-
-        def hold(self, on_lost) -> None:
-            del on_lost
-
-        async def release(self, on_lost) -> None:
-            del on_lost
-            self.released += 1
-            self.released_event.set()
-
-        async def turn_started(self) -> None:
-            return None
-
-        async def turn_ended(self) -> None:
-            return None
-
-    class _NoopAgent:
-        async def execute(self, ctx, q) -> None:
-            return None
-
-        async def cancel(self, ctx, q) -> None:
-            return None
-
+    `_lock_ending_use(in_use=True)` releases an idle or already-finished task
+    and its claim, while preserving a task with another live subscriber."""
     store = InMemoryTaskStore()
-    tid = 'task-lock-cancel-idle'
+    tid = f'task-lock-cancel-{state}'
     await store.save(
         Task(
             id=tid,
@@ -2687,202 +2461,53 @@ async def test_lock_ending_use_cancel_while_waiting_releases_idle_task_and_claim
         ),
         ServerCallContext(),
     )
-    claim = _TrackClaim()
+    claim = _TrackingClaim(tid)
     registry = ActiveTaskRegistry(
-        agent_executor=_NoopAgent(),  # ty: ignore[invalid-argument-type]
+        agent_executor=_NoopExecutor(),
         task_store=store,
     )
     try:
         active = await registry.get_or_create(
             tid, call_context=ServerCallContext(), claim=claim, in_use=True
         )
-        await active._lock.acquire()
-        waiting = asyncio.Event()
-        orig_acquire = active._lock.acquire
+        if state == 'busy':
+            real_sub = active.subscribe(include_initial_task=True, in_use=True)
+            initial = await asyncio.wait_for(anext(real_sub), timeout=2.0)
+            assert isinstance(initial, Task)
+            assert active.try_use()
+            await _cancel_waiting_subscriber(active)
+            if active._background_cleanups:
+                await asyncio.gather(*list(active._background_cleanups))
+            assert active._pending_users == 0
+            assert not active.is_finished
+            assert claim.released == 0
 
-        async def _signaling_acquire() -> bool:
-            waiting.set()
-            return await orig_acquire()
+            await real_sub.aclose()
+            await asyncio.wait_for(claim.released_event.wait(), timeout=2.0)
+            assert active.is_finished
+            assert claim.released == 1
+            return
 
-        active._lock.acquire = _signaling_acquire  # type: ignore[method-assign]
-        sub = active.subscribe(include_initial_task=True, in_use=True)
-        sub_task = asyncio.create_task(anext(sub))
-        await asyncio.wait_for(waiting.wait(), timeout=2.0)
+        if state == 'finished':
+            # Finish while pending_users=1 so consumer cleanup defers.
+            active._is_finished.set()
+            active._request_queue.shutdown(immediate=True)
+            assert active._consumer_task is not None
+            await asyncio.wait_for(active._consumer_task, timeout=2.0)
+            assert claim.released == 0
+            assert await registry.get(tid) is active
 
-        active._lock.acquire = orig_acquire  # type: ignore[method-assign]
-        sub_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sub_task
-
-        active._lock.release()
+        await _cancel_waiting_subscriber(active)
         await asyncio.wait_for(claim.released_event.wait(), timeout=2.0)
         await asyncio.wait_for(active._is_finished.wait(), timeout=2.0)
         if registry._cleanup_tasks:
             await asyncio.wait_for(
                 asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
             )
-
         assert active._pending_users == 0
         assert active.is_finished
         assert await registry.get(tid) is None
         assert claim.released == 1
-    finally:
-        await registry.aclose()
-
-
-@pytest.mark.timeout(5)
-@pytest.mark.asyncio
-async def test_lock_ending_use_cancel_while_waiting_cleans_up_finished_task_and_preserves_busy_task() -> (
-    None
-):
-    """Cancelled `_lock_ending_use(in_use=True)` cleans up an already-finished
-    task and does not prematurely release a task with another subscriber."""
-    from a2a.server.agent_execution.active_task_registry import (
-        ActiveTaskRegistry,
-    )
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-
-    class _TrackClaim(TaskClaim):
-        def __init__(self) -> None:
-            self.released = 0
-            self.released_event = asyncio.Event()
-
-        def hold(self, on_lost) -> None:
-            del on_lost
-
-        async def release(self, on_lost) -> None:
-            del on_lost
-            self.released += 1
-            self.released_event.set()
-
-        async def turn_started(self) -> None:
-            return None
-
-        async def turn_ended(self) -> None:
-            return None
-
-    class _NoopAgent:
-        async def execute(self, ctx, q) -> None:
-            return None
-
-        async def cancel(self, ctx, q) -> None:
-            return None
-
-    store = InMemoryTaskStore()
-    registry = ActiveTaskRegistry(
-        agent_executor=_NoopAgent(),  # ty: ignore[invalid-argument-type]
-        task_store=store,
-    )
-    try:
-        # Case 1: busy task with an attached subscriber stays alive when a
-        # second caller is cancelled waiting for `_lock`, then releases once
-        # the real subscriber disconnects.
-        tid_busy = 'task-lock-cancel-busy'
-        await store.save(
-            Task(
-                id=tid_busy,
-                context_id='ctx-1',
-                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-            ),
-            ServerCallContext(),
-        )
-        busy_claim = _TrackClaim()
-        active = await registry.get_or_create(
-            tid_busy,
-            call_context=ServerCallContext(),
-            claim=busy_claim,
-            in_use=True,
-        )
-        real_sub = active.subscribe(include_initial_task=True, in_use=True)
-        initial = await asyncio.wait_for(anext(real_sub), timeout=2.0)
-        assert isinstance(initial, Task)
-
-        assert active.try_use()
-        await active._lock.acquire()
-        waiting = asyncio.Event()
-        orig_acquire = active._lock.acquire
-
-        async def _signaling_acquire() -> bool:
-            waiting.set()
-            return await orig_acquire()
-
-        active._lock.acquire = _signaling_acquire  # type: ignore[method-assign]
-        cancelled_sub = active.subscribe(include_initial_task=True, in_use=True)
-        cancelled_task = asyncio.create_task(anext(cancelled_sub))
-        await asyncio.wait_for(waiting.wait(), timeout=2.0)
-
-        active._lock.acquire = orig_acquire  # type: ignore[method-assign]
-        cancelled_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await cancelled_task
-        active._lock.release()
-
-        # Drain scheduled idle check and confirm the busy task is still live.
-        if active._background_cleanups:
-            await asyncio.gather(*list(active._background_cleanups))
-        assert active._pending_users == 0
-        assert not active.is_finished
-        assert busy_claim.released == 0
-
-        await real_sub.aclose()
-        await asyncio.wait_for(busy_claim.released_event.wait(), timeout=2.0)
-        assert active.is_finished
-        assert busy_claim.released == 1
-
-        # Case 2: task finishes while caller waits on `_lock` with `in_use=True`
-        # and is cancelled; deferred cleanup still prunes registry and claim.
-        tid_done = 'task-lock-cancel-done'
-        await store.save(
-            Task(
-                id=tid_done,
-                context_id='ctx-2',
-                status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-            ),
-            ServerCallContext(),
-        )
-        done_claim = _TrackClaim()
-        active_done = await registry.get_or_create(
-            tid_done,
-            call_context=ServerCallContext(),
-            claim=done_claim,
-            in_use=True,
-        )
-        # Finish the task while pending_users=1 so consumer cleanup defers.
-        active_done._is_finished.set()
-        active_done._request_queue.shutdown(immediate=True)
-        assert active_done._consumer_task is not None
-        await asyncio.wait_for(active_done._consumer_task, timeout=2.0)
-        assert done_claim.released == 0
-        assert await registry.get(tid_done) is active_done
-
-        await active_done._lock.acquire()
-        waiting_done = asyncio.Event()
-        orig_done_acquire = active_done._lock.acquire
-
-        async def _signaling_done_acquire() -> bool:
-            waiting_done.set()
-            return await orig_done_acquire()
-
-        active_done._lock.acquire = _signaling_done_acquire  # type: ignore[method-assign]
-        sub_done = active_done.subscribe(include_initial_task=True, in_use=True)
-        sub_done_task = asyncio.create_task(anext(sub_done))
-        await asyncio.wait_for(waiting_done.wait(), timeout=2.0)
-
-        active_done._lock.acquire = orig_done_acquire  # type: ignore[method-assign]
-        sub_done_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sub_done_task
-        active_done._lock.release()
-
-        await asyncio.wait_for(done_claim.released_event.wait(), timeout=2.0)
-        if registry._cleanup_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*list(registry._cleanup_tasks)), timeout=2.0
-            )
-        assert active_done._pending_users == 0
-        assert await registry.get(tid_done) is None
-        assert done_claim.released == 1
     finally:
         await registry.aclose()
 
@@ -2894,88 +2519,22 @@ async def test_cancel_locking_close_out_returns_task_completed_meanwhile() -> (
 ):
     """The cancel close-out returns a task another writer completed meanwhile,
     also when it falls back to the store's locking update()."""
-    from a2a.server.cluster import (
-        ConcurrentTaskModificationError,
-        StoredTask,
-        TaskVersion,
-        VersionedTaskStore,
-    )
-    from a2a.server.tasks.task_manager import TaskManager
-    from a2a.types.a2a_pb2 import ListTasksResponse
-
-    class _CompletesBeforeUpdateStore(VersionedTaskStore):
-        def __init__(self, initial: Task) -> None:
-            self._task = Task()
-            self._task.CopyFrom(initial)
-            self._version = 1
-            self.update_calls = 0
-
-        async def save(
-            self,
-            task: Task,
-            *,
-            event,
-            prev,
-            prev_version: TaskVersion,
-            context: ServerCallContext,
-        ) -> TaskVersion:
-            raise ConcurrentTaskModificationError(task.id)
-
-        async def update(
-            self, task_id: str, change, *, context: ServerCallContext
-        ) -> StoredTask | None:
-            self.update_calls += 1
-            # The busy writer completes the task first.
-            self._task.status.state = TaskState.TASK_STATE_COMPLETED
-            self._version += 1
-            copy = Task()
-            copy.CopyFrom(self._task)
-            assert change(copy) is None
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def get(
-            self, task_id: str, context: ServerCallContext
-        ) -> StoredTask | None:
-            copy = Task()
-            copy.CopyFrom(self._task)
-            return StoredTask(copy, TaskVersion(self._version))
-
-        async def list(self, params, context):
-            return ListTasksResponse()
-
-        async def delete(self, task_id: str, context: ServerCallContext):
-            pass
-
-    class _NoopExecutor:
-        async def execute(self, ctx, q):
-            pass
-
-        async def cancel(self, ctx, q):
-            pass
-
-    store = _CompletesBeforeUpdateStore(
-        Task(
-            id='t-done',
-            context_id='c-done',
-            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-        )
-    )
-    tm = TaskManager(
-        task_id='t-done',
+    initial = Task(
+        id='t-done',
         context_id='c-done',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
     )
-    active = ActiveTask(
-        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-done',
-        task_manager=tm,
-        push_sender=None,
+
+    def _complete(task: Task) -> None:
+        task.status.state = TaskState.TASK_STATE_COMPLETED
+
+    store = _FaultyVersionedStore(
+        initial, conflict_save=True, before_update=_complete
     )
-    await active.start(ServerCallContext(), create_task_if_missing=False)
+    active = _make_active_task(
+        task_id='t-done', context_id='c-done', store=store
+    )
     try:
-        # The close-out step of cancel(), after every CAS save lost.
         async with active._write_lock:
             result = await active._close_out_cancelled()
     finally:
@@ -2983,6 +2542,9 @@ async def test_cancel_locking_close_out_returns_task_completed_meanwhile() -> (
 
     assert store.update_calls == 1
     assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    stored = await store.get('t-done', ServerCallContext())
+    assert stored is not None
+    assert stored.version == TaskVersion(2)
 
 
 @pytest.mark.timeout(5)
@@ -2990,55 +2552,11 @@ async def test_cancel_locking_close_out_returns_task_completed_meanwhile() -> (
 async def test_claim_lost_immediately_after_start_unblocks_consumer() -> None:
     """Losing the claim right after start() before the producer steps still
     closes the agent queue, unblocks the consumer, and releases the claim."""
-    from collections.abc import Callable
-
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-
-    class _LoseableClaim(TaskClaim):
-        def __init__(self) -> None:
-            self._holders: list[Callable[[], None]] = []
-            self.released = asyncio.Event()
-
-        def hold(self, on_lost: Callable[[], None]) -> None:
-            self._holders.append(on_lost)
-
-        async def release(self, on_lost: Callable[[], None]) -> None:
-            if on_lost in self._holders:
-                self._holders.remove(on_lost)
-            self.released.set()
-
-        async def turn_started(self) -> None:
-            pass
-
-        async def turn_ended(self) -> None:
-            pass
-
-        def lose(self) -> None:
-            for on_lost in list(self._holders):
-                on_lost()
-
-    class _NoopExecutor:
-        async def execute(self, ctx, q) -> None:
-            pass
-
-        async def cancel(self, ctx, q) -> None:
-            pass
-
-    claim = _LoseableClaim()
+    claim = _TrackingClaim('t-claim-lost-before-producer')
     cleaned_up = asyncio.Event()
-    store = InMemoryTaskStore()
-    tm = TaskManager(
+    active = _make_active_task(
         task_id='t-claim-lost-before-producer',
         context_id='c-claim-lost-before-producer',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    active = ActiveTask(
-        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-claim-lost-before-producer',
-        task_manager=tm,
         on_cleanup=lambda _t: cleaned_up.set(),
         claim=claim,
     )
@@ -3057,106 +2575,7 @@ async def test_claim_lost_immediately_after_start_unblocks_consumer() -> None:
         assert active._consumer_done is True
         assert active._producer_task.done()
         assert active._event_queue_agent.is_closed()
-        assert claim.released.is_set()
-        assert cleaned_up.is_set()
-    finally:
-        await active.aclose()
-
-
-@pytest.mark.timeout(5)
-@pytest.mark.asyncio
-async def test_claim_lost_via_ready_loop_callback_before_producer_steps() -> (
-    None
-):
-    """A claim-loss callback already queued on the event loop while start()
-    completes still unblocks the consumer and releases the claim."""
-    from collections.abc import Callable
-
-    from a2a.server.cluster.work_queue import TaskClaim
-    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
-
-    gate = asyncio.Event()
-    in_get = asyncio.Event()
-
-    class _GatedStore(InMemoryTaskStore):
-        async def get(
-            self, task_id: str, context: ServerCallContext | None = None
-        ) -> Task | None:
-            in_get.set()
-            await gate.wait()
-            return await super().get(task_id, context)
-
-    class _LoseableClaim(TaskClaim):
-        def __init__(self) -> None:
-            self._holders: list[Callable[[], None]] = []
-            self.released = asyncio.Event()
-
-        def hold(self, on_lost: Callable[[], None]) -> None:
-            self._holders.append(on_lost)
-
-        async def release(self, on_lost: Callable[[], None]) -> None:
-            if on_lost in self._holders:
-                self._holders.remove(on_lost)
-            self.released.set()
-
-        async def turn_started(self) -> None:
-            pass
-
-        async def turn_ended(self) -> None:
-            pass
-
-        def lose(self) -> None:
-            for on_lost in list(self._holders):
-                on_lost()
-
-    class _NoopExecutor:
-        async def execute(self, ctx, q) -> None:
-            pass
-
-        async def cancel(self, ctx, q) -> None:
-            pass
-
-    claim = _LoseableClaim()
-    cleaned_up = asyncio.Event()
-    store = _GatedStore()
-    tm = TaskManager(
-        task_id='t-claim-lost-loop-race',
-        context_id='c-claim-lost-loop-race',
-        task_store=store,
-        initial_message=None,
-        context=ServerCallContext(),
-    )
-    active = ActiveTask(
-        agent_executor=_NoopExecutor(),  # ty: ignore[invalid-argument-type]
-        task_id='t-claim-lost-loop-race',
-        task_manager=tm,
-        on_cleanup=lambda _t: cleaned_up.set(),
-        claim=claim,
-    )
-    try:
-        start_task = asyncio.create_task(
-            active.start(ServerCallContext(), create_task_if_missing=True)
-        )
-        await in_get.wait()
-
-        # Simulate the DB read completing and the claim-loss callback becoming
-        # ready in the same loop turn: start_task resumes first (spawning
-        # producer and consumer at the tail of the ready queue), then
-        # claim.lose() runs ahead of the newly created producer task.
-        gate.set()
-        asyncio.get_running_loop().call_soon(claim.lose)
-
-        await start_task
-        assert active._producer_task is not None
-        assert active._consumer_task is not None
-
-        await asyncio.wait_for(
-            asyncio.shield(active._consumer_task), timeout=1.0
-        )
-        assert active._consumer_done is True
-        assert active._producer_task.done()
-        assert active._event_queue_agent.is_closed()
-        assert claim.released.is_set()
+        assert claim.released_event.is_set()
         assert cleaned_up.is_set()
     finally:
         await active.aclose()

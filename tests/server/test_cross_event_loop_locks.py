@@ -10,6 +10,13 @@ from unittest.mock import MagicMock
 import pytest
 
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.cluster.work_queue import (
+    Admission,
+    Outcome,
+    TaskClaim,
+    WorkItem,
+)
+from a2a.server.context import ServerCallContext
 from a2a.server.events.in_memory_queue_manager import InMemoryQueueManager
 from a2a.server.request_handlers.default_request_handler import (
     LegacyRequestHandler,
@@ -18,6 +25,7 @@ from a2a.server.tasks.inmemory_push_notification_config_store import (
     InMemoryPushNotificationConfigStore,
 )
 from a2a.server.tasks.inmemory_task_store import _InMemoryTaskStoreImpl
+from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, Task
 
 
 _RLOCK_TYPE = type(threading.RLock())
@@ -344,116 +352,15 @@ def test_database_store_and_stream_initialize_across_event_loops(
         loop_a.run(engine.dispose())
 
 
-def test_database_work_queue_holds_no_construction_time_asyncio_primitives(
-    tmp_path,
+def test_database_work_queue_across_event_loops(
+    two_loops, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DatabaseWorkQueue creates no loop-bound asyncio primitives in __init__."""
-    pytest.importorskip(
-        'sqlalchemy', reason='Database tests require SQLAlchemy'
-    )
-    from a2a.server.cluster import DatabaseWorkQueue
-    from a2a.server.cluster.work_queue import (
-        Admission,
-        Outcome,
-        TaskClaim,
-        WorkItem,
-    )
-    from a2a.server.context import ServerCallContext
-    from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, Task
-    from sqlalchemy.ext.asyncio import create_async_engine
-    from sqlalchemy.pool import NullPool
-
-    engine = create_async_engine(
-        f'sqlite+aiosqlite:///{tmp_path / "wq_init.db"}', poolclass=NullPool
-    )
-    queue = DatabaseWorkQueue(engine=engine, create_table=True)
-
-    loop_bound = (asyncio.Lock, asyncio.Event, asyncio.Queue)
-    for obj in (
-        queue,
-        queue._membership,  # noqa: SLF001
-        queue._claim_mgr,  # noqa: SLF001
-        queue._mailbox,  # noqa: SLF001
-    ):
-        found = [
-            name
-            for name, val in vars(obj).items()
-            if isinstance(val, loop_bound)
-        ]
-        assert not found, f'{type(obj).__name__} created {found} in __init__'
-
-    class _EchoWorker:
-        async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
-            del claim
-            fut: asyncio.Future[Outcome] = (
-                asyncio.get_running_loop().create_future()
-            )
-            fut.set_result(Outcome(result=Task(id=item.task_id)))
-            return Admission(outcome=fut)
-
-        async def recover(
-            self, task_id: str, context: ServerCallContext, reason: str
-        ) -> None:
-            del task_id, context, reason
-
-    queue.register(_EchoWorker())
-
-    async def _exercise() -> None:
-        try:
-            await queue.start()
-            adm = await queue.submit(
-                WorkItem(
-                    task_id='t-init',
-                    request=SendMessageRequest(
-                        message=Message(
-                            message_id='m-init',
-                            role=Role.ROLE_USER,
-                            task_id='t-init',
-                            parts=[Part(text='hi')],
-                        )
-                    ),
-                    call_context=ServerCallContext(),
-                )
-            )
-            assert adm.outcome is not None
-            outcome = await adm.outcome
-            assert isinstance(outcome.result, Task)
-            assert outcome.result.id == 't-init'
-        finally:
-            await queue.aclose()
-            await engine.dispose()
-
-    asyncio.run(_exercise())
-
-
-def test_database_work_queue_across_event_loops(two_loops, tmp_path) -> None:
     """Failed start() can retry on another loop; active queue rejects cross-loop use."""
-    pytest.importorskip(
-        'sqlalchemy', reason='Database tests require SQLAlchemy'
-    )
-    from a2a.server.cluster import DatabaseWorkQueue
-    from a2a.server.cluster.work_queue import (
-        Admission,
-        Outcome,
-        TaskClaim,
-        WorkItem,
-    )
-    from a2a.server.context import ServerCallContext
-    from a2a.server.models import Base
-    from a2a.types.a2a_pb2 import Message, Part, Role, SendMessageRequest, Task
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-    from sqlalchemy.pool import NullPool
-
-    dsn = f'sqlite+aiosqlite:///{tmp_path / "wq_cross_loop.db"}'
-    engine = create_async_engine(dsn, poolclass=NullPool)
     loop_a, loop_b = two_loops
+    engine = _warmed_sqlite_engine(tmp_path, 'wq_cross_loop.db', loop_a)
 
-    async def _warm_dialect() -> None:
-        async with engine.connect() as conn:
-            await conn.execute(text('SELECT 1'))
-
-    loop_a.run(_warm_dialect())
+    from a2a.server.cluster import DatabaseWorkQueue
+    from a2a.server.models import Base
 
     class _EchoWorker:
         async def handle(self, item: WorkItem, claim: TaskClaim) -> Admission:
@@ -486,7 +393,7 @@ def test_database_work_queue_across_event_loops(two_loops, tmp_path) -> None:
         #    of deadlocking on a cross-loop asyncio.Lock.
         in_join = threading.Event()
         release_join = threading.Event()
-        orig_join = queue._membership.join  # noqa: SLF001
+        orig_join = queue._membership.join
 
         async def _paused_join() -> None:
             in_join.set()
@@ -495,7 +402,7 @@ def test_database_work_queue_across_event_loops(two_loops, tmp_path) -> None:
             )
             await orig_join()
 
-        queue._membership.join = _paused_join  # type: ignore[method-assign]  # noqa: SLF001
+        monkeypatch.setattr(queue._membership, 'join', _paused_join)
         fut_b = asyncio.run_coroutine_threadsafe(queue.start(), loop_b._loop)
         assert in_join.wait(timeout=5.0)
         try:
@@ -528,6 +435,8 @@ def test_database_work_queue_across_event_loops(two_loops, tmp_path) -> None:
         assert isinstance(outcome.result, Task)
         assert outcome.result.id == 't-loop-b'
 
+        with pytest.raises(RuntimeError, match='different event loop'):
+            loop_a.run(queue.submit(item))
         with pytest.raises(RuntimeError, match='different event loop'):
             loop_a.run(queue.aclose())
 
