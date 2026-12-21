@@ -4057,20 +4057,26 @@ async def test_failed_cancel_releases_the_parked_task() -> None:
 class _GatedAgent(AgentExecutor):
     """Asks for input, after `gate` opens, naming the message it answers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, initial_artifact: bool = False) -> None:
         self.gate = asyncio.Event()
         self.gate.set()
         # Set when a turn waits for `gate`.
         self.waiting = asyncio.Event()
+        self._initial_artifact = initial_artifact
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
-        if context.current_task is None:
+        is_new = context.current_task is None
+        if is_new:
             await event_queue.enqueue_event(
                 new_task_from_user_message(context.message)
             )
         updater = TaskUpdater(
             event_queue, context.task_id or '', context.context_id or ''
         )
+        if is_new and self._initial_artifact:
+            await updater.add_artifact(
+                [Part(text='artifact')], artifact_id='a1'
+            )
         await updater.start_work()
         self.waiting.set()
         await self.gate.wait()
@@ -4116,12 +4122,30 @@ async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_return_immediately_follow_up_behind_a_running_turn_returns_at_once() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ('config', 'summary_view'),
+    [
+        (
+            SendMessageConfiguration(return_immediately=True, history_length=1),
+            False,
+        ),
+        (
+            SendMessageConfiguration(
+                return_immediately=True,
+                task_view=TaskView.TASK_VIEW_SUMMARY,
+            ),
+            True,
+        ),
+    ],
+    ids=['history_length', 'summary_view'],
+)
+async def test_return_immediately_follow_up_behind_a_running_turn_returns_at_once(
+    config: SendMessageConfiguration,
+    summary_view: bool,
+) -> None:
     """A follow-up with returnImmediately queued behind a silent running turn
-    returns the task as saved with its message; its turn runs afterwards."""
-    agent = _GatedAgent()
+    returns the task shaped by its configuration; its turn runs afterwards."""
+    agent = _GatedAgent(initial_artifact=True)
     handler = _interrupting_handler(agent)
     ctx = create_server_call_context()
     first = await _send(handler, 'm1')
@@ -4134,33 +4158,92 @@ async def test_return_immediately_follow_up_behind_a_running_turn_returns_at_onc
         handler, first.id, ctx, TaskState.TASK_STATE_WORKING
     )
     before = await handler.on_get_task(GetTaskRequest(id=first.id), ctx)
-    request = _follow_up(first, 'm3')
-    request.configuration.CopyFrom(
-        SendMessageConfiguration(return_immediately=True, history_length=1)
-    )
+    assert before is not None
+    assert before.artifacts
+    assert before.history
+    assert before.timeline
 
+    request = _follow_up(first, 'm3')
+    request.configuration.CopyFrom(config)
     result = await asyncio.wait_for(
         handler.on_message_send(request, ctx), timeout=1
     )
 
     assert not running.done()
+    assert isinstance(result, Task)
     assert result.id == first.id
     assert result.status.state == TaskState.TASK_STATE_WORKING
     assert result.generation == before.generation + 1
-    assert [message.message_id for message in result.history] == ['m3']
+    if summary_view:
+        assert not result.history
+        assert not result.artifacts
+        assert not result.timeline
+    else:
+        assert [message.message_id for message in result.history] == ['m3']
+        assert result.artifacts
     agent.gate.set()
     await asyncio.wait_for(running, 5)
     await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    stored: Task | None = None
     for _ in range(500):
         stored = await handler.on_get_task(GetTaskRequest(id=first.id), ctx)
-        if stored.status.message.parts[:1] and (
-            stored.status.message.parts[0].text == 'reply:m3'
+        if (
+            stored is not None
+            and stored.status.message.parts[:1]
+            and stored.status.message.parts[0].text == 'reply:m3'
         ):
             break
         await asyncio.sleep(0.01)
+    assert stored is not None
     assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     assert stored.status.message.parts[0].text == 'reply:m3'
     await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_partial_save_answer_applies_task_view(streaming: bool) -> None:
+    """A follow-up answered after a partial save gets the requested view."""
+    store = FaultInjectingVersionedStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    ctx = ServerCallContext(protocol_version='1.1')
+    try:
+        t1 = await handler.on_message_send(_send_request('m1'), ctx)
+        assert isinstance(t1, Task)
+        store.always_fail_artifacts = {'u2'}
+        req = SendMessageRequest(
+            artifact_updates=[
+                _artifact_update(t1, 'u1', 'kept'),
+                _artifact_update(t1, 'u2', 'lost'),
+            ],
+            configuration=SendMessageConfiguration(
+                task_view=TaskView.TASK_VIEW_SUMMARY
+            ),
+        )
+        if streaming:
+            answers = await _collect(handler.on_message_send_stream(req, ctx))
+        else:
+            answers = [await handler.on_message_send(req, ctx)]
+    finally:
+        await handler.aclose()
+
+    assert len(answers) == 1
+    answer = answers[0]
+    assert isinstance(answer, Task)
+    assert answer.id == t1.id
+    assert answer.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert not answer.history
+    assert not answer.artifacts
+    assert not answer.timeline
+    stored = await store.get(t1.id, ctx)
+    assert stored is not None
+    assert stored.task.history
+    assert [a.artifact_id for a in stored.task.artifacts] == ['u1']
+    assert stored.task.timeline
 
 
 @pytest.mark.asyncio
@@ -8498,6 +8581,73 @@ async def test_joined_send_partial_save_matches_ordinary_path(
             )
             assert await _wait_for_release(handler, task.id)
             assert agent.inputs_read == ['stop']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('case', ['return_immediately', 'stream'])
+async def test_joined_send_applies_task_view_summary(case: str) -> None:
+    """Local joined sends (unary and streaming) apply `TASK_VIEW_SUMMARY`."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_until_text = 'stop'
+    agent.complete_on_turn = 1
+    store = FaultInjectingVersionedStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=_user_artifacts_agent_card(),
+    )
+    ctx = ServerCallContext(protocol_version='1.1')
+    try:
+        init_req = _live_send_request('init', return_immediately=True)
+        init_req.artifact_updates.append(
+            _artifact_update(None, 'seed-art', 'seed')
+        )
+        task = await asyncio.wait_for(
+            handler.on_message_send(init_req, ctx), timeout=5
+        )
+        assert isinstance(task, Task)
+        await asyncio.wait_for(agent.turn_started.wait(), timeout=5)
+        agent.read_gate.set()
+        agent.finish_gate.set()
+
+        req = _live_send_request(
+            'mid', task, return_immediately=(case == 'return_immediately')
+        )
+        req.configuration.task_view = TaskView.TASK_VIEW_SUMMARY
+
+        if case == 'stream':
+            stream = handler.on_message_send_stream(req, ctx)
+            async with contextlib.aclosing(stream):
+                shaped = await asyncio.wait_for(anext(stream), timeout=5)
+        else:
+            shaped = await asyncio.wait_for(
+                handler.on_message_send(req, ctx), timeout=5
+            )
+        assert isinstance(shaped, Task)
+        await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('stop', task, return_immediately=True),
+                ctx,
+            ),
+            timeout=5,
+        )
+        assert await _wait_for_release(handler, task.id)
+
+        assert shaped.id == task.id
+        assert not shaped.history
+        assert not shaped.artifacts
+        assert not shaped.timeline
+
+        stored = await store.get(task.id, ctx)
+        assert stored is not None
+        assert stored.task.history
+        assert [a.artifact_id for a in stored.task.artifacts] == ['seed-art']
+        assert stored.task.timeline
     finally:
         agent.read_gate.set()
         agent.finish_gate.set()
