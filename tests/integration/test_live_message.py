@@ -577,9 +577,10 @@ async def test_invalid_requests_are_declined_and_the_stream_stays_open(
 
 
 @pytest.mark.asyncio
-async def test_errors_and_message_updates_reach_only_live_streams(
+async def test_live_errors_reach_only_sender_while_message_updates_reach_plain_subscribe(
     live: Server,
 ) -> None:
+    """Live errors reach only the sender; message updates reach live and plain 1.1 SubscribeToTask streams."""
     task_id = await _waiting_task(live)
     async with (
         await live.client.send_live_message(
@@ -1762,7 +1763,7 @@ async def test_minimal_custom_request_handler_subclass_still_works() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_streaming_message_never_delivers_message_update_or_error(
+async def test_send_streaming_message_never_delivers_live_error(
     live: Server,
 ) -> None:
     """SendStreamingMessage on the running replica never delivers live error payloads."""

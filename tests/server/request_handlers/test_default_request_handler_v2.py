@@ -5760,38 +5760,190 @@ async def test_subscriber_gets_message_update_only_on_1_1(
     version: str, sees_update: bool
 ) -> None:
     """A follow-up message reaches a local subscriber only on A2A 1.1+."""
-    handler = _interrupting_handler(_InterruptingAgent(linger=1.0))
-    task = await _send(handler, 'book a flight')
-    subscription = handler.on_subscribe_to_task(
-        SubscribeToTaskRequest(id=task.id),
-        ServerCallContext(user=UnauthenticatedUser(), protocol_version=version),
-    )
-    assert isinstance(await anext(subscription), Task)
+    release = asyncio.Event()
+    handler = _interrupting_handler(_InterruptingAgent(release=release))
+    try:
+        task = await _send(handler, 'book a flight')
+        subscription = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=task.id),
+            ServerCallContext(
+                user=UnauthenticatedUser(), protocol_version=version
+            ),
+        )
+        assert isinstance(await anext(subscription), Task)
+        release.set()
 
-    async def collect() -> list:
-        events = []
-        async for event in subscription:
+        async def collect() -> list:
+            events = []
+            async for event in subscription:
+                events.append(event)
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state == TaskState.TASK_STATE_COMPLETED
+                ):
+                    break
+            return events
+
+        collector = asyncio.create_task(collect())
+        await _send(handler, 'Friday', task)
+        events = await asyncio.wait_for(collector, timeout=5)
+        await subscription.aclose()
+
+        updates = [e for e in events if isinstance(e, TaskMessageUpdateEvent)]
+        assert len(updates) == int(sees_update)
+        if sees_update:
+            assert updates[0].message.parts[0].text == 'Friday'
+            assert updates[0].generation > task.generation
+            assert updates[0].HasField('timestamp')
+    finally:
+        release.set()
+        await handler.aclose()
+
+
+class _HoldingTurnsAgent(AgentExecutor):
+    """Asks for input on a new task; later turns wait for their release."""
+
+    def __init__(self) -> None:
+        self.started: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+
+    def events_for(self, text: str) -> tuple[asyncio.Event, asyncio.Event]:
+        return (
+            self.started.setdefault(text, asyncio.Event()),
+            self.release.setdefault(text, asyncio.Event()),
+        )
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if task is None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_input()
+            return
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        started, release = self.events_for(context.get_user_input())
+        started.set()
+        await release.wait()
+        await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+class _RebuildingContextBuilder(SimpleRequestContextBuilder):
+    """Puts a new `ServerCallContext` into the `RequestContext`."""
+
+    def __init__(
+        self, rebuild: Callable[[ServerCallContext], ServerCallContext]
+    ) -> None:
+        super().__init__()
+        self._rebuild = rebuild
+
+    async def build(
+        self,
+        context: ServerCallContext,
+        params: SendMessageRequest | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        task: Task | None = None,
+    ) -> RequestContext:
+        return await super().build(
+            context=self._rebuild(context),
+            params=params,
+            task_id=task_id,
+            context_id=context_id,
+            task=task,
+        )
+
+
+def _four_fields(context: ServerCallContext) -> ServerCallContext:
+    return ServerCallContext(
+        user=context.user,
+        state=context.state,
+        tenant=context.tenant,
+        requested_extensions=context.requested_extensions,
+    )
+
+
+async def _stream_followup_events(
+    handler: DefaultRequestHandlerV2,
+    agent: _HoldingTurnsAgent,
+    context: ServerCallContext,
+) -> list[object]:
+    """Streams turn 1 under `context` while queuing turn 2, returning turn 1's events."""
+    task = await _send(handler, 'start')
+    started, release = agent.events_for('first')
+    stream = handler.on_message_send_stream(
+        _text_request('first', task), context
+    )
+    events: list[object] = [await anext(stream)]
+
+    async def collect() -> None:
+        async for event in stream:
             events.append(event)
             if (
                 isinstance(event, TaskStatusUpdateEvent)
-                and event.status.state == TaskState.TASK_STATE_COMPLETED
+                and event.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
             ):
-                break
-        return events
+                return
 
     collector = asyncio.create_task(collect())
-    await asyncio.sleep(0.05)
-    await _send(handler, 'Friday', task)
-    events = await asyncio.wait_for(collector, timeout=5)
-    await subscription.aclose()
+    await asyncio.wait_for(started.wait(), timeout=5)
+    second = asyncio.create_task(_send(handler, 'second', task))
+    try:
+        for _ in range(500):
+            stored = await handler.task_store.get(task.id, context)
+            if stored and any(
+                m.parts[0].text == 'second' for m in stored.history
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError('follow-up message was not persisted')
+        release.set()
+        await asyncio.wait_for(collector, timeout=5)
+    finally:
+        release.set()
+        if not collector.done():
+            collector.cancel()
+        await stream.aclose()
+        agent.events_for('second')[1].set()
+        await asyncio.wait_for(second, timeout=5)
+    return events
 
-    updates = [e for e in events if isinstance(e, TaskMessageUpdateEvent)]
-    assert len(updates) == int(sees_update)
-    if sees_update:
-        assert updates[0].message.parts[0].text == 'Friday'
-        assert updates[0].generation > task.generation
-        assert updates[0].HasField('timestamp')
-    await handler.aclose()
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_message_updates_follow_the_caller_context_not_the_builder() -> (
+    None
+):
+    """A custom request context builder does not change who gets message updates."""
+    agent = _HoldingTurnsAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        request_context_builder=_RebuildingContextBuilder(_four_fields),
+    )
+    try:
+        events = await _stream_followup_events(
+            handler, agent, ServerCallContext(protocol_version='1.0')
+        )
+    finally:
+        await handler.aclose()
+
+    assert not any(isinstance(e, TaskMessageUpdateEvent) for e in events)
+    last_event = events[-1]
+    assert isinstance(last_event, TaskStatusUpdateEvent)
+    assert last_event.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
 
 class _ScriptedLiveAgent(AgentExecutor):
@@ -6147,30 +6299,33 @@ async def test_joined_send_blocking_returns_failed_task_when_turn_raises() -> (
 
 
 @pytest.mark.asyncio
-async def test_joined_send_streaming_framing_and_completion_rules() -> None:
-    """Streaming joined send opens with shaped Task, omits TaskMessageUpdateEvent, and stops after take."""
+@pytest.mark.parametrize(
+    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+)
+async def test_joined_send_streaming_framing_and_completion_rules(
+    version: str, sees_update: bool
+) -> None:
+    """Streaming joined send opens with shaped Task, filters message updates by caller version, and stops after take."""
     agent = _ScriptedLiveAgent(live=True)
     agent.emit_pre_take_interrupt = True
     agent.emit_post_take_interrupt = True
     agent.read_count = 1
-    handler = DefaultRequestHandlerV2(
-        agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=create_default_agent_card(),
-    )
+    handler = _interrupting_handler(agent)
     context = create_server_call_context()
+    caller_context = ServerCallContext(protocol_version=version)
     try:
         task = await _start_running_turn(handler, agent, context)
         stream = handler.on_message_send_stream(
-            _live_send_request('stream-in', task, history_length=1), context
+            _live_send_request('stream-in', task, history_length=1),
+            caller_context,
         )
         async with contextlib.aclosing(stream):
             first = await asyncio.wait_for(anext(stream), timeout=5)
             assert isinstance(first, Task)
             assert [m.parts[0].text for m in first.history] == ['stream-in']
 
-            # A concurrent second input emits TaskMessageUpdateEvent internally,
-            # which must be filtered out from the joined streaming send.
+            # A concurrent second input emits TaskMessageUpdateEvent, which
+            # reaches the joined stream only on A2A 1.1+.
             second = await asyncio.wait_for(
                 handler.on_message_send(
                     _live_send_request(
@@ -6185,7 +6340,12 @@ async def test_joined_send_streaming_framing_and_completion_rules() -> None:
             agent.read_gate.set()
             rest = [event async for event in stream]
 
-        assert not any(isinstance(e, TaskMessageUpdateEvent) for e in rest)
+        updates = [
+            e.message.parts[0].text
+            for e in rest
+            if isinstance(e, TaskMessageUpdateEvent)
+        ]
+        assert updates == (['other-in'] if sees_update else [])
         states = [
             e.status.state for e in rest if isinstance(e, TaskStatusUpdateEvent)
         ]
@@ -6689,3 +6849,135 @@ async def test_joined_send_blocking_returns_task_with_artifacts_when_turn_emits_
         assert agent.executions == 1
     finally:
         await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_joined_send_message_updates_follow_caller_context_not_builder() -> (
+    None
+):
+    """A custom request context builder does not change message updates on a joined stream."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 1
+    agent.complete_on_turn = 1
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        request_context_builder=_RebuildingContextBuilder(_four_fields),
+    )
+    context = create_server_call_context()
+    caller_context = ServerCallContext(protocol_version='1.0')
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        stream = handler.on_message_send_stream(
+            _live_send_request('stream-in', task), caller_context
+        )
+        async with contextlib.aclosing(stream):
+            assert isinstance(
+                await asyncio.wait_for(anext(stream), timeout=5), Task
+            )
+            second = await asyncio.wait_for(
+                handler.on_message_send(
+                    _live_send_request(
+                        'other-in', task, return_immediately=True
+                    ),
+                    context,
+                ),
+                timeout=5,
+            )
+            assert isinstance(second, Task)
+            agent.read_gate.set()
+            agent.finish_gate.set()
+            rest = [event async for event in stream]
+
+        assert not any(isinstance(e, TaskMessageUpdateEvent) for e in rest)
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ('streaming', 'forwarded'),
+    [
+        pytest.param(True, False, id='local_stream'),
+        pytest.param(False, False, id='unary'),
+        pytest.param(True, True, id='forwarded_stream'),
+    ],
+)
+async def test_handler_passes_caller_context_to_attach_input(
+    streaming: bool, forwarded: bool
+) -> None:
+    """Joined sends pass the request's call context explicitly to `ActiveTask.attach_input`."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 1
+    agent.complete_on_turn = 1
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        request_context_builder=_RebuildingContextBuilder(_four_fields),
+    )
+    attached_contexts: list[ServerCallContext | None] = []
+    original_attach_input = ActiveTask.attach_input
+
+    async def recording_attach_input(
+        self: ActiveTask, queued: Any, **kwargs: Any
+    ) -> AsyncGenerator[Any, None]:
+        attached_contexts.append(kwargs.get('context'))
+        return await original_attach_input(self, queued, **kwargs)
+
+    caller_context = ServerCallContext(protocol_version='1.0')
+    try:
+        task = await _start_running_turn(
+            handler, agent, create_server_call_context()
+        )
+        with patch.object(ActiveTask, 'attach_input', recording_attach_input):
+            if streaming and not forwarded:
+                stream = handler.on_message_send_stream(
+                    _live_send_request('joined', task), caller_context
+                )
+                async with contextlib.aclosing(stream):
+                    first = await asyncio.wait_for(anext(stream), timeout=5)
+                    assert isinstance(first, Task)
+                    agent.read_gate.set()
+                    agent.finish_gate.set()
+                    _ = [event async for event in stream]
+            elif not streaming:
+                agent.read_gate.set()
+                agent.finish_gate.set()
+                result = await asyncio.wait_for(
+                    handler.on_message_send(
+                        _live_send_request(
+                            'joined', task, return_immediately=True
+                        ),
+                        caller_context,
+                    ),
+                    timeout=5,
+                )
+                assert isinstance(result, Task)
+            else:
+                admission = await handler._handle(
+                    WorkItem(
+                        task_id=task.id,
+                        request=_live_send_request('joined', task),
+                        call_context=caller_context,
+                        streaming=True,
+                        forwarded=True,
+                    ),
+                    LOCAL_CLAIM,
+                )
+                assert admission.outcome is not None
+                outcome = await asyncio.wait_for(admission.outcome, timeout=5)
+                assert isinstance(outcome.opening, Task)
+                agent.read_gate.set()
+                agent.finish_gate.set()
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+    assert attached_contexts == [caller_context]

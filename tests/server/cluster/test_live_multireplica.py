@@ -1027,63 +1027,68 @@ async def test_forwarded_joined_send_unary_return_immediately_and_blocking(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+)
 async def test_forwarded_joined_send_streaming_and_decline(
-    tmp_path: Path,
+    tmp_path: Path, version: str, sees_update: bool
 ) -> None:
-    """Forwarded streaming joined send yields opening Task then log events; declines raise errors."""
+    """Forwarded streaming joined send yields opening Task then log events filtered by caller version; declines raise errors."""
     agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
     async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
         replica_a,
         replica_b,
     ):
         context = ServerCallContext()
+        caller_context = ServerCallContext(protocol_version=version)
         owner, task_id = await _working_on_a(replica_a, agent_a, context)
         try:
             await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
-            stored = await replica_a._versioned_store.get(task_id, context)
-            assert stored is not None
-            stale_gen = stored.task.generation + 10
+            if not sees_update:
+                stored = await replica_a._versioned_store.get(task_id, context)
+                assert stored is not None
+                stale_gen = stored.task.generation + 10
+                expected_data = {
+                    'taskId': task_id,
+                    'expectedGeneration': str(stale_gen),
+                    'currentGeneration': str(stored.task.generation),
+                }
 
-            # Decline on forwarded unary and streaming calls: nothing saved, agent sees nothing.
-            bad_unary = _send('bad-unary', task_id)
-            bad_unary.configuration.if_generation_match = stale_gen
-            with pytest.raises(TaskGenerationMismatchError) as unary_exc:
-                await asyncio.wait_for(
-                    replica_b.on_message_send(bad_unary, context), TIMEOUT
+                # Decline on forwarded unary and streaming calls: nothing saved.
+                bad_unary = _send('bad-unary', task_id)
+                bad_unary.configuration.if_generation_match = stale_gen
+                with pytest.raises(TaskGenerationMismatchError) as unary_exc:
+                    await asyncio.wait_for(
+                        replica_b.on_message_send(bad_unary, caller_context),
+                        TIMEOUT,
+                    )
+                assert unary_exc.value.data == expected_data
+
+                bad_stream_req = _send('bad-stream', task_id)
+                bad_stream_req.configuration.if_generation_match = stale_gen
+                bad_stream = replica_b.on_message_send_stream(
+                    bad_stream_req, caller_context
                 )
-            assert unary_exc.value.data == {
-                'taskId': task_id,
-                'expectedGeneration': str(stale_gen),
-                'currentGeneration': str(stored.task.generation),
-            }
+                async with contextlib.aclosing(bad_stream):
+                    with pytest.raises(
+                        TaskGenerationMismatchError
+                    ) as stream_exc:
+                        await asyncio.wait_for(anext(bad_stream), TIMEOUT)
+                assert stream_exc.value.data == expected_data
 
-            bad_stream_req = _send('bad-stream', task_id)
-            bad_stream_req.configuration.if_generation_match = stale_gen
-            bad_stream = replica_b.on_message_send_stream(
-                bad_stream_req, context
-            )
-            async with contextlib.aclosing(bad_stream):
-                with pytest.raises(TaskGenerationMismatchError) as stream_exc:
-                    await asyncio.wait_for(anext(bad_stream), TIMEOUT)
-            assert stream_exc.value.data == {
-                'taskId': task_id,
-                'expectedGeneration': str(stale_gen),
-                'currentGeneration': str(stored.task.generation),
-            }
-
-            after_declines = await replica_a._versioned_store.get(
-                task_id, context
-            )
-            assert after_declines is not None
-            assert [m.parts[0].text for m in after_declines.task.history] == [
-                'read'
-            ]
+                after_declines = await replica_a._versioned_store.get(
+                    task_id, context
+                )
+                assert after_declines is not None
+                assert [
+                    m.parts[0].text for m in after_declines.task.history
+                ] == ['read']
 
             # Duplicate message_id on forwarded streaming ends right after opening Task.
             dup_events = await asyncio.wait_for(
                 _collect_rest(
                     replica_b.on_message_send_stream(
-                        _send('read', task_id), context
+                        _send('read', task_id), caller_context
                     )
                 ),
                 TIMEOUT,
@@ -1095,14 +1100,16 @@ async def test_forwarded_joined_send_streaming_and_decline(
             # Forwarded streaming joined send: opening Task (shaped) then shared log events.
             stream_req = _send('stream-mid', task_id)
             stream_req.configuration.history_length = 1
-            stream = replica_b.on_message_send_stream(stream_req, context)
+            stream = replica_b.on_message_send_stream(
+                stream_req, caller_context
+            )
             first = await asyncio.wait_for(anext(stream), TIMEOUT)
             assert isinstance(first, Task)
             assert first.id == task_id
             assert [m.parts[0].text for m in first.history] == ['stream-mid']
 
             # Complete the running turn with a second forwarded send; its
-            # TaskMessageUpdateEvent must not appear in the joined stream.
+            # TaskMessageUpdateEvent reaches 1.1+ callers and is dropped for 1.0.
             done_req = _send('done', task_id)
             done_req.configuration.return_immediately = True
             await asyncio.wait_for(
@@ -1111,7 +1118,13 @@ async def test_forwarded_joined_send_streaming_and_decline(
             tail = await asyncio.wait_for(_collect_rest(stream), TIMEOUT)
 
             assert tail
-            assert not any(isinstance(e, TaskMessageUpdateEvent) for e in tail)
+            updates = [e for e in tail if isinstance(e, TaskMessageUpdateEvent)]
+            assert [u.message.parts[0].text for u in updates] == (
+                ['done'] if sees_update else []
+            )
+            if sees_update:
+                assert updates[0].generation > first.generation
+                assert updates[0].HasField('timestamp')
             assert isinstance(tail[-1], TaskStatusUpdateEvent)
             assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
