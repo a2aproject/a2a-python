@@ -502,6 +502,9 @@ class _ReadingAgent(AgentExecutor):
             async for item in context.inputs:
                 got = item.message.parts[0].text
                 self.seen.append(got)
+                if got == 'pause':
+                    await updater.requires_input()
+                    return
                 if got == 'done':
                     break
         await updater.complete()
@@ -1028,12 +1031,16 @@ async def test_forwarded_joined_send_unary_return_immediately_and_blocking(
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
-    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+    ('version', 'is_1_1'),
+    [
+        pytest.param('1.0', False, id='1.0'),
+        pytest.param('1.1', True, id='1.1'),
+    ],
 )
 async def test_forwarded_joined_send_streaming_and_decline(
-    tmp_path: Path, version: str, sees_update: bool
+    tmp_path: Path, version: str, is_1_1: bool
 ) -> None:
-    """Forwarded streaming joined send yields opening Task then log events filtered by caller version; declines raise errors."""
+    """Forwarded streaming joined send filters message updates and stream end (including duplicates) by caller version; declines raise errors."""
     agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
     async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
         replica_a,
@@ -1042,9 +1049,10 @@ async def test_forwarded_joined_send_streaming_and_decline(
         context = ServerCallContext()
         caller_context = ServerCallContext(protocol_version=version)
         owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        bg_tasks: list[asyncio.Task[list[object]]] = []
         try:
             await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
-            if not sees_update:
+            if not is_1_1:
                 stored = await replica_a._versioned_store.get(task_id, context)
                 assert stored is not None
                 stale_gen = stored.task.generation + 10
@@ -1084,18 +1092,22 @@ async def test_forwarded_joined_send_streaming_and_decline(
                     m.parts[0].text for m in after_declines.task.history
                 ] == ['read']
 
-            # Duplicate message_id on forwarded streaming ends right after opening Task.
-            dup_events = await asyncio.wait_for(
-                _collect_rest(
-                    replica_b.on_message_send_stream(
-                        _send('read', task_id), caller_context
-                    )
-                ),
-                TIMEOUT,
+            # Duplicate message_id on forwarded streaming: ends right after
+            # opening Task on 1.0; stays open until terminal on 1.1.
+            dup_stream = replica_b.on_message_send_stream(
+                _send('read', task_id), caller_context
             )
-            assert len(dup_events) == 1
-            assert isinstance(dup_events[0], Task)
-            assert [m.message_id for m in dup_events[0].history] == ['m-read']
+            dup_first = await asyncio.wait_for(anext(dup_stream), TIMEOUT)
+            assert isinstance(dup_first, Task)
+            assert [m.message_id for m in dup_first.history] == ['m-read']
+
+            dup_tail_task = asyncio.create_task(_collect_rest(dup_stream))
+            bg_tasks.append(dup_tail_task)
+            if not is_1_1:
+                assert await asyncio.wait_for(dup_tail_task, TIMEOUT) == []
+            else:
+                await asyncio.wait({dup_tail_task}, timeout=0.2)
+                assert not dup_tail_task.done()
 
             # Forwarded streaming joined send: opening Task (shaped) then shared log events.
             stream_req = _send('stream-mid', task_id)
@@ -1108,28 +1120,79 @@ async def test_forwarded_joined_send_streaming_and_decline(
             assert first.id == task_id
             assert [m.parts[0].text for m in first.history] == ['stream-mid']
 
-            # Complete the running turn with a second forwarded send; its
-            # TaskMessageUpdateEvent reaches 1.1+ callers and is dropped for 1.0.
-            done_req = _send('done', task_id)
-            done_req.configuration.return_immediately = True
-            await asyncio.wait_for(
-                replica_b.on_message_send(done_req, context), TIMEOUT
-            )
-            tail = await asyncio.wait_for(_collect_rest(stream), TIMEOUT)
+            tail_task = asyncio.create_task(_collect_rest(stream))
+            bg_tasks.append(tail_task)
 
-            assert tail
-            updates = [e for e in tail if isinstance(e, TaskMessageUpdateEvent)]
-            assert [u.message.parts[0].text for u in updates] == (
-                ['done'] if sees_update else []
+            # Pause turn 1 at INPUT_REQUIRED with a second forwarded send.
+            pause_req = _send('pause', task_id)
+            pause_req.configuration.return_immediately = True
+            await asyncio.wait_for(
+                replica_b.on_message_send(pause_req, context), TIMEOUT
             )
-            if sees_update:
+            await owner.until(_has_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+            if not is_1_1:
+                tail = await asyncio.wait_for(tail_task, TIMEOUT)
+                assert tail
+                assert not any(
+                    isinstance(e, TaskMessageUpdateEvent) for e in tail
+                )
+                assert isinstance(tail[-1], TaskStatusUpdateEvent)
+                assert (
+                    tail[-1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+                )
+                await asyncio.wait_for(
+                    replica_b.on_message_send(
+                        _send('finish', task_id), context
+                    ),
+                    TIMEOUT,
+                )
+            else:
+                # 1.1 streams (both joined and duplicate) stay open at INPUT_REQUIRED.
+                await asyncio.wait({tail_task, dup_tail_task}, timeout=0.2)
+                assert not tail_task.done()
+                assert not dup_tail_task.done()
+
+                await asyncio.wait_for(
+                    replica_b.on_message_send(
+                        _send('finish', task_id), context
+                    ),
+                    TIMEOUT,
+                )
+                tail = await asyncio.wait_for(tail_task, TIMEOUT)
+                dup_tail = await asyncio.wait_for(dup_tail_task, TIMEOUT)
+
+                updates = [
+                    e for e in tail if isinstance(e, TaskMessageUpdateEvent)
+                ]
+                assert [u.message.parts[0].text for u in updates] == [
+                    'pause',
+                    'finish',
+                ]
                 assert updates[0].generation > first.generation
                 assert updates[0].HasField('timestamp')
-            assert isinstance(tail[-1], TaskStatusUpdateEvent)
-            assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+                assert isinstance(tail[-1], TaskStatusUpdateEvent)
+                assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+                dup_updates = [
+                    e for e in dup_tail if isinstance(e, TaskMessageUpdateEvent)
+                ]
+                assert [u.message.parts[0].text for u in dup_updates] == [
+                    'stream-mid',
+                    'pause',
+                    'finish',
+                ]
+                assert isinstance(dup_tail[-1], TaskStatusUpdateEvent)
+                assert (
+                    dup_tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+                )
 
             await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
-            assert agent_a.seen == ['read', 'stream-mid', 'done']
+            assert agent_a.seen == ['read', 'stream-mid', 'pause', 'finish']
             assert agent_b.seen == []
         finally:
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
+                    await asyncio.gather(t, return_exceptions=True)
             await owner.close()

@@ -3,8 +3,9 @@ import contextlib
 import logging
 import time
 import uuid
+import warnings
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from typing import cast
 from unittest.mock import (
     AsyncMock,
@@ -77,6 +78,7 @@ from a2a.types.a2a_pb2 import (
     Role,
     SendMessageConfiguration,
     SendMessageRequest,
+    StreamRequest,
     SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
@@ -4079,3 +4081,322 @@ async def test_legacy_streams_record_no_timeline_fields(agent_card):
         *agent.events,
     ):
         _assert_without_timeline_fields(item)
+
+
+class _FollowUpGatedAgent(AgentExecutor):
+    """Asks for input on a new task; a follow-up waits for `gate`."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if task is None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_input()
+            return
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        self.started.set()
+        await self.gate.wait()
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        raise NotImplementedError
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_legacy_streams_never_carry_message_updates(agent_card) -> None:
+    """The legacy handler's streams never emit TaskMessageUpdateEvent."""
+    from a2a.types.a2a_pb2 import TaskMessageUpdateEvent
+
+    agent = _FollowUpGatedAgent()
+    queue_manager = _SignalingQueueManager()
+    handler = DefaultRequestHandler(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        queue_manager=queue_manager,
+        agent_card=agent_card,
+    )
+    context = ServerCallContext(protocol_version='1.1')
+    task = await handler.on_message_send(
+        SendMessageRequest(
+            message=new_text_message('start', role=Role.ROLE_USER)
+        ),
+        context,
+    )
+    assert isinstance(task, Task)
+    follow_up = new_text_message(
+        'next',
+        role=Role.ROLE_USER,
+        task_id=task.id,
+        context_id=task.context_id,
+    )
+    stream = handler.on_message_send_stream(
+        SendMessageRequest(message=follow_up), context
+    )
+    streamed = [await anext(stream)]
+    await asyncio.wait_for(agent.started.wait(), timeout=5)
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), context
+    )
+    subscribed = [await anext(subscription)]
+    sub_tail = asyncio.create_task(_rest(subscription))
+    await asyncio.wait_for(queue_manager.tapped.wait(), timeout=5)
+    agent.gate.set()
+    streamed.extend(await asyncio.wait_for(_rest(stream), timeout=5))
+    subscribed.extend(await asyncio.wait_for(sub_tail, timeout=5))
+
+    for events in (streamed, subscribed):
+        assert not any(isinstance(e, TaskMessageUpdateEvent) for e in events)
+        assert isinstance(events[-1], TaskStatusUpdateEvent)
+        assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+_WARN_LOGGER = 'a2a.server.request_handlers.default_request_handler'
+
+
+def _expected_1_1_warning(feature: str) -> str:
+    return (
+        f'{feature} is an A2A 1.1 feature. '
+        'LegacyRequestHandler does not guarantee A2A 1.1 support; '
+        'use DefaultRequestHandlerV2.'
+    )
+
+
+async def _make_legacy_handler(
+    agent_card: AgentCard, *, task_store: TaskStore | None = None
+) -> tuple[DefaultRequestHandler, ServerCallContext, Task]:
+    store = task_store or InMemoryTaskStore()
+    context = create_server_call_context()
+    task = create_sample_task(task_id='task-1')
+    if task_store is None:
+        await store.save(task, context)
+    handler = DefaultRequestHandler(
+        agent_executor=HelloAgentExecutor(),
+        task_store=store,
+        agent_card=agent_card,
+        push_config_store=InMemoryPushNotificationConfigStore(),
+    )
+    return handler, context, task
+
+
+@contextlib.contextmanager
+def _capture_legacy_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> Iterator[tuple[list[str], list[str]]]:
+    logs, deps = [], []
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger=_WARN_LOGGER),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter('always')
+        yield logs, deps
+    logs[:] = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _WARN_LOGGER and r.levelno == logging.WARNING
+    ]
+    deps[:] = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, DeprecationWarning)
+    ]
+
+
+def _send_req(
+    cfg: SendMessageConfiguration | None = None,
+    updates: list[TaskArtifactUpdateEvent] | None = None,
+) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=new_text_message('hi', role=Role.ROLE_USER),
+        configuration=cfg,
+        artifact_updates=updates,
+    )
+
+
+def test_warn_on_1_1_features_rejects_unknown_key() -> None:
+    """The decorator factory fails at decoration time for unknown rule keys."""
+    from a2a.server.request_handlers.default_request_handler import (
+        _warn_on_1_1_features,
+    )
+
+    with pytest.raises(KeyError, match='not_a_real_key'):
+        _warn_on_1_1_features('not_a_real_key')
+
+
+_PUSH_V11 = TaskPushNotificationConfig(
+    task_id='task-1',
+    id='cfg-1',
+    url='https://example.com/hook',
+    protocol_version='1.1',
+)
+_SEND_CASES = (
+    (
+        'configuration.ifGenerationMatch',
+        SendMessageConfiguration(if_generation_match=1),
+        None,
+    ),
+    (
+        'configuration.taskPushNotificationConfig.protocolVersion',
+        SendMessageConfiguration(task_push_notification_config=_PUSH_V11),
+        None,
+    ),
+    ('artifactUpdates', None, [TaskArtifactUpdateEvent(task_id='t')]),
+)
+_DECORATED_CASES = [
+    ('on_message_send', _send_req(), None),
+    *(
+        (m, _send_req(cfg, updates), feat)
+        for m in ('on_message_send', 'on_message_send_stream')
+        for feat, cfg, updates in _SEND_CASES
+    ),
+    (
+        'on_get_task',
+        GetTaskRequest(id='task-1', current_generation=0),
+        'currentGeneration',
+    ),
+    (
+        'on_subscribe_to_task',
+        SubscribeToTaskRequest(id='task-1', last_seen_generation=1),
+        'lastSeenGeneration',
+    ),
+    ('on_create_task_push_notification_config', _PUSH_V11, 'protocolVersion'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method_name', 'request_obj', 'feature'),
+    _DECORATED_CASES,
+    ids=[f'{m}:{f or "plain"}' for m, _, f in _DECORATED_CASES],
+)
+async def test_legacy_decorated_methods_warn_on_1_1_features(
+    agent_card: AgentCard,
+    caplog: pytest.LogCaptureFixture,
+    method_name: str,
+    request_obj: object,
+    feature: str | None,
+) -> None:
+    """Every decorated method warns on its 1.1 features and is silent on plain requests."""
+    handler, context, _ = await _make_legacy_handler(agent_card)
+    method = getattr(handler, method_name)
+    guard = (
+        pytest.raises(UnsupportedOperationError)
+        if feature == 'artifactUpdates'
+        else contextlib.nullcontext()
+    )
+    with _capture_legacy_warnings(caplog) as (logs, deps), guard:
+        if method_name == 'on_message_send_stream':
+            _ = [e async for e in method(request_obj, context)]
+        elif method_name == 'on_subscribe_to_task':
+            async with contextlib.aclosing(
+                method(request_obj, context)
+            ) as stream:
+                await anext(stream)
+        else:
+            await method(request_obj, context)
+    expected = [_expected_1_1_warning(feature)] if feature else []
+    assert logs == deps == expected
+
+
+@pytest.mark.asyncio
+async def test_legacy_feature_warning_preserves_result(
+    agent_card: AgentCard, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Warning on a 1.1 feature returns the same result as a plain request."""
+    handler, context, task = await _make_legacy_handler(agent_card)
+    with _capture_legacy_warnings(caplog):
+        plain = await handler.on_get_task(GetTaskRequest(id=task.id), context)
+        with_feature = await handler.on_get_task(
+            GetTaskRequest(id=task.id, current_generation=0), context
+        )
+    assert with_feature == plain == task
+
+
+@pytest.mark.asyncio
+async def test_legacy_feature_warning_once_per_handler_instance(
+    agent_card: AgentCard, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each feature warns once per handler instance, and again on a fresh one."""
+    handler, context, task = await _make_legacy_handler(agent_card)
+    fresh, _, _ = await _make_legacy_handler(
+        agent_card, task_store=handler.task_store
+    )
+    req = GetTaskRequest(id=task.id, current_generation=1)
+    expected = [_expected_1_1_warning('currentGeneration')]
+
+    for target, want in ((handler, expected), (handler, []), (fresh, expected)):
+        with _capture_legacy_warnings(caplog) as (logs, deps):
+            await target.on_get_task(req, context)
+        assert logs == deps == want
+
+
+@pytest.mark.asyncio
+async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
+    agent_card: AgentCard, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A request breaking several rules warns for each in table order."""
+    handler, context, _ = await _make_legacy_handler(agent_card)
+    request = _send_req(
+        SendMessageConfiguration(
+            if_generation_match=1, task_push_notification_config=_PUSH_V11
+        ),
+        updates=[TaskArtifactUpdateEvent(task_id='t')],
+    )
+    expected = [
+        _expected_1_1_warning(f)
+        for f in (
+            'configuration.ifGenerationMatch',
+            'artifactUpdates',
+            'configuration.taskPushNotificationConfig.protocolVersion',
+        )
+    ]
+    with (
+        _capture_legacy_warnings(caplog) as (logs, deps),
+        pytest.raises(UnsupportedOperationError),
+    ):
+        await handler.on_message_send(request, context)
+    assert logs == deps == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'method_name', ['on_send_live_message', 'on_open_live_stream']
+)
+async def test_legacy_live_overrides_warn_and_raise_unsupported(
+    agent_card: AgentCard, caplog: pytest.LogCaptureFixture, method_name: str
+) -> None:
+    """Both live overrides warn and raise without consuming the input stream."""
+    handler, context, _ = await _make_legacy_handler(agent_card)
+    consumed = False
+
+    async def _unconsumed() -> AsyncGenerator[StreamRequest, None]:
+        nonlocal consumed
+        consumed = True
+        yield StreamRequest()
+
+    stream = (
+        handler.on_send_live_message(_unconsumed(), context)
+        if method_name == 'on_send_live_message'
+        else handler.on_open_live_stream(StreamRequest(), context)
+    )
+    with (
+        _capture_legacy_warnings(caplog) as (logs, deps),
+        pytest.raises(UnsupportedOperationError),
+    ):
+        async for _ in stream:
+            pass
+    assert not consumed
+    assert logs == deps == [_expected_1_1_warning('SendLiveMessage')]

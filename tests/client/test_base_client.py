@@ -563,3 +563,122 @@ async def test_stream_skips_unknown_payload(
         for call in interceptor.after.call_args_list
     ]
     assert seen == ['task', 'status_update']
+
+
+class _InterruptedStream:
+    """A transport stream that pauses at INPUT_REQUIRED, then completes.
+
+    Records whether it was closed and how far it was read.
+    """
+
+    def __init__(self, state: TaskState.ValueType) -> None:
+        self.closed = False
+        self.read_past_interrupt = False
+        self._state = state
+
+    async def stream(self, *args, **kwargs):
+        try:
+            yield StreamResponse(
+                task=Task(
+                    id='task-1',
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                )
+            )
+            yield StreamResponse(
+                status_update=TaskStatusUpdateEvent(
+                    task_id='task-1', status=TaskStatus(state=self._state)
+                )
+            )
+            self.read_past_interrupt = True
+            yield StreamResponse(
+                status_update=TaskStatusUpdateEvent(
+                    task_id='task-1',
+                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                )
+            )
+        finally:
+            self.closed = True
+
+
+def _states(events: list[StreamResponse]) -> list[TaskState.ValueType]:
+    return [
+        e.task.status.state
+        if e.HasField('task')
+        else e.status_update.status.state
+        for e in events
+    ]
+
+
+class TestStopOnInterrupted:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+    @pytest.mark.parametrize(
+        'state',
+        [
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_AUTH_REQUIRED,
+        ],
+    )
+    async def test_stream_ends_after_the_interrupted_event(
+        self,
+        base_client: BaseClient,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+        method: str,
+        state: TaskState.ValueType,
+    ) -> None:
+        base_client._config.stop_on_interrupted = True
+        source = _InterruptedStream(state)
+        stream = _open_stream(
+            base_client, mock_transport, method, sample_message, source.stream()
+        )
+
+        events = [event async for event in stream]
+
+        assert _states(events) == [TaskState.TASK_STATE_SUBMITTED, state]
+        assert source.closed
+        assert not source.read_past_interrupt
+
+    @pytest.mark.asyncio
+    async def test_stream_goes_on_by_default(
+        self,
+        base_client: BaseClient,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+    ) -> None:
+        source = _InterruptedStream(TaskState.TASK_STATE_INPUT_REQUIRED)
+        stream = _open_stream(
+            base_client,
+            mock_transport,
+            'send_message',
+            sample_message,
+            source.stream(),
+        )
+
+        events = [event async for event in stream]
+
+        assert _states(events) == [
+            TaskState.TASK_STATE_SUBMITTED,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+    async def test_closing_stream_early_closes_transport_stream(
+        self,
+        base_client: BaseClient,
+        sample_message: Message,
+        mock_transport: AsyncMock,
+        method: str,
+    ) -> None:
+        source = _InterruptedStream(TaskState.TASK_STATE_INPUT_REQUIRED)
+        stream = _open_stream(
+            base_client, mock_transport, method, sample_message, source.stream()
+        )
+
+        await anext(stream)
+        assert not source.closed
+        await stream.aclose()  # type: ignore[attr-defined]
+        assert source.closed
+        assert not source.read_past_interrupt

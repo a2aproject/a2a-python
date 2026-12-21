@@ -3,11 +3,7 @@
 import pytest
 
 from a2a.utils.errors import VersionNotSupportedError
-from a2a.utils.versions import (
-    major_minor,
-    resolve_requested_version,
-    version_supports_message_updates,
-)
+from a2a.utils.versions import major_minor, resolve_requested_version
 from packaging.version import InvalidVersion
 
 
@@ -31,15 +27,6 @@ def test_major_minor_invalid(version: str) -> None:
     """Test that unparsable versions raise InvalidVersion."""
     with pytest.raises(InvalidVersion):
         major_minor(version)
-
-
-@pytest.mark.parametrize(
-    ('version', 'expected'),
-    [('0.3', False), ('1.0', False), ('1.1', True), ('1.2', True)],
-)
-def test_version_supports_message_updates(version: str, expected: bool) -> None:
-    """Test that only 1.1+ clients are sent TaskMessageUpdateEvent."""
-    assert version_supports_message_updates(version) is expected
 
 
 REJECT = None

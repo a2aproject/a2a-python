@@ -2,7 +2,7 @@ from typing import NamedTuple
 
 import pytest
 
-from a2a.client.client import Client, ClientConfig
+from a2a.client.client import Client, ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.server.agent_execution import AgentExecutor, RequestContext
@@ -26,6 +26,7 @@ from a2a.types import (
 )
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.constants import VERSION_HEADER
 from starlette.applications import Starlette
 
 
@@ -155,10 +156,13 @@ async def test_mutation_observability(agent_card: AgentCard, use_copying: bool):
         parts=[Part(text='Init task')],
     )
 
+    # Both turns end while WORKING: a 1.0 stream ends with each turn, a 1.1
+    # stream stays open until a terminal state.
+    v1_0 = ClientCallContext(service_parameters={VERSION_HEADER: '1.0'})
     events = [
         event
         async for event in client.send_message(
-            request=SendMessageRequest(message=message_to_send)
+            request=SendMessageRequest(message=message_to_send), context=v1_0
         )
     ]
 
@@ -176,7 +180,8 @@ async def test_mutation_observability(agent_card: AgentCard, use_copying: bool):
     _ = [
         event
         async for event in client.send_message(
-            request=SendMessageRequest(message=message_to_send_2)
+            request=SendMessageRequest(message=message_to_send_2),
+            context=v1_0,
         )
     ]
 

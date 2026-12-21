@@ -13,6 +13,11 @@ from google.protobuf.json_format import MessageToDict
 
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import (
+    MESSAGE_UPDATE,
+    OPEN_STREAM,
+    server_feature_guard,
+)
 from a2a.server._stream_errors import (
     StreamErrorCode,
     error_for_stream_error,
@@ -92,7 +97,6 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     SubscribeToTaskRequest,
     Task,
-    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -123,7 +127,6 @@ from a2a.utils.task import (
     validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
-from a2a.utils.versions import version_supports_message_updates
 
 
 if TYPE_CHECKING:
@@ -655,6 +658,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         in_use=guard.take(),
                         on_turn_start=started.append,
                         context=item.call_context,
+                        follow_task=True,
                     )
                 )
             except BaseException as e:
@@ -773,6 +777,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                     queued_input,
                     in_use=guard.take(),
                     context=item.call_context,
+                    follow_task=True,
                 )
             except InputRejectedError as e:
                 guard.release()
@@ -908,8 +913,8 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         self._validate_task_id_match(item.task_id, first.id)
         saved_version = await asyncio.shield(queued_input.saved)
-        # A deduplicated input or already-terminal snapshot has no further
-        # events to tail from the shared log.
+        # A deduplicated input ends right after the snapshot on 1.0 streams;
+        # 1.1 streams ignore end_version and follow the task until terminal.
         end_version = (
             saved_version
             if not queued_input.delivered or is_final_event(first)
@@ -1940,26 +1945,23 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> AsyncGenerator[TaskEvent, None]:
         """Yields events from the shared stream until the task stops.
 
-        `TaskMessageUpdateEvent` is yielded only to clients on A2A 1.1 or
-        later, read from `context`.
+        `TaskMessageUpdateEvent` is yielded only when the protocol version
+        of `context` was declared as 1.1 or later.
 
         The stream ends on a Message, or on a status in a terminal or
-        interrupted state. When `replay_through_generation` is set, an
-        interrupted state with a positive generation strictly below that
-        bound is part of the replay and does not end the stream.
+        interrupted state; for a caller on protocol 1.1 or later, only on a
+        terminal state (A2A 1.1 section 3.1.2). When
+        `replay_through_generation` is set, an interrupted state with a
+        positive generation strictly below that bound is part of the replay
+        and does not end the stream.
         """
-        supports_message_updates = (
-            context is not None
-            and version_supports_message_updates(context.protocol_version)
-        )
+        feature_guard = server_feature_guard(context)
+        open_stream = feature_guard.allows(OPEN_STREAM, None)
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                if (
-                    isinstance(versioned.event, TaskMessageUpdateEvent)
-                    and not supports_message_updates
-                ):
+                if not feature_guard.allows(MESSAGE_UPDATE, versioned.event):
                     continue
                 event = cleaned_for(versioned.event, self._versioned_store)
                 yield event
@@ -1972,7 +1974,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                         and 0 < event.generation < replay_through_generation
                     )
                     if state in TERMINAL_TASK_STATES or (
-                        state in INTERRUPTED_TASK_STATES
+                        not open_stream
+                        and state in INTERRUPTED_TASK_STATES
                         and not replayed_interrupted
                     ):
                         return
@@ -2097,7 +2100,7 @@ def _is_failed(event: TaskEvent) -> bool:
     )
 
 
-async def _turn_events(  # noqa: PLR0912
+async def _turn_events(  # noqa: PLR0912, PLR0915
     subscription: AsyncGenerator[VersionedEvent, None],
     admission: Admission,
     *,
@@ -2118,24 +2121,27 @@ async def _turn_events(  # noqa: PLR0912
     of the next turn read before that report is passed on. Once the end is
     known, nothing past it is yielded.
 
-    When `live=True`, keeps the same subscription open across turns until a
-    terminal event or direct `Message`, passing `TaskMessageUpdateEvent` on,
-    so no mid-stream `Task` snapshot is duplicated and no events between
-    turns are dropped. When `live=False`, `TaskMessageUpdateEvent` is passed
-    on only to clients on A2A 1.1 or later, read from `context`.
+    When `live=True`, or when `context` declares protocol 1.1 or later
+    (A2A 1.1 section 3.1.2), the subscription stays open across turns until
+    a terminal state or direct `Message` and passes `TaskMessageUpdateEvent`
+    on, so no mid-stream `Task` snapshot is duplicated and no events between
+    turns are dropped. Otherwise (`live=False` on an earlier or undeclared
+    protocol version), `TaskMessageUpdateEvent` is withheld and the stream
+    ends at the turn's `end_version` or an interrupted state.
 
     When the owner answers early with `Outcome.opening` (a streaming send that
     joined a running turn), `opening` is yielded first and the log is tailed
-    after `start_version`. Because the shared log carries no turn boundaries
-    or input-taken markers, a forwarded joined stream ends at the first
-    interrupted or terminal state after its input was saved, whereas a stream
-    on the owning replica waits until the turn that took the input reaches an
-    interrupted or terminal state or finishes.
+    after `start_version`. For a 1.0 or undeclared caller, because the shared
+    log carries no turn boundaries or input-taken markers, a forwarded joined
+    stream ends at the first interrupted or terminal state after its input was
+    saved, whereas a stream on the owning replica waits until the turn that
+    took the input reaches an interrupted or terminal state or finishes. For a
+    caller declaring protocol 1.1 or later, both stay open until a terminal
+    state.
     """
-    supports_message_updates = (
-        context is not None
-        and version_supports_message_updates(context.protocol_version)
-    )
+    feature_guard = server_feature_guard(context)
+    # Whether the stream ends at a terminal event, not at the turn's end.
+    open_stream = live or feature_guard.allows(OPEN_STREAM, None)
     log = _LogReader(subscription)
     outcome: asyncio.Future[Outcome] = asyncio.ensure_future(
         cast('Awaitable[Outcome]', admission.outcome)
@@ -2161,7 +2167,7 @@ async def _turn_events(  # noqa: PLR0912
         log.drop_through(start)
         last = start
         while True:
-            if not live and _reached_end(outcome, last):
+            if not open_stream and _reached_end(outcome, last):
                 break
             versioned = await log.next_or(outcome)
             if versioned is None:
@@ -2170,19 +2176,17 @@ async def _turn_events(  # noqa: PLR0912
                     # The agent replied with a direct Message after turn_start.
                     yield end.result
                     break
-                if not live and _reached_end(outcome, last):
+                if not open_stream and _reached_end(outcome, last):
                     break
                 versioned = await log.next()
             if not versioned.version.is_after(start):
                 # From an earlier turn, read after this turn's start was known.
                 continue
-            if not live and _past_end(outcome, versioned.version):
+            if not open_stream and _past_end(outcome, versioned.version):
                 break
             last = versioned.version
-            if (
-                not live
-                and not supports_message_updates
-                and isinstance(versioned.event, TaskMessageUpdateEvent)
+            if not live and not feature_guard.allows(
+                MESSAGE_UPDATE, versioned.event
             ):
                 # Client message updates are not sent on 1.0 streams.
                 continue
@@ -2192,10 +2196,10 @@ async def _turn_events(  # noqa: PLR0912
                 # exception reaches the caller even when the log event arrives
                 # before `outcome` resolves.
                 await outcome
-                if not live and _past_end(outcome, versioned.version):
+                if not open_stream and _past_end(outcome, versioned.version):
                     break
             yield versioned.event
-            if _ends_stream(versioned.event, live=live):
+            if _ends_stream(versioned.event, live=open_stream):
                 if (
                     outcome.done()
                     and not outcome.cancelled()

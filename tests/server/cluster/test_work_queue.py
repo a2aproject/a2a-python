@@ -422,7 +422,7 @@ async def test_in_memory_queue_serializes_handle_per_task_in_submit_order() -> (
 
 
 def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
-    """DefaultCallContextCodec preserves protocol_version and defaults old rows."""
+    """DefaultCallContextCodec preserves declared/undeclared protocol_version and defaults old rows."""
     codec = DefaultCallContextCodec()
 
     for version in ('0.3', '1.0', PROTOCOL_VERSION_CURRENT):
@@ -432,6 +432,13 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
         assert encoded['protocol_version'] == version
         decoded = codec.decode(encoded)
         assert decoded.protocol_version == version
+        assert 'protocol_version' in decoded.model_fields_set
+
+    encoded_undeclared = codec.encode(ServerCallContext(tenant='t1'))
+    assert 'protocol_version' not in encoded_undeclared
+    decoded_undeclared = codec.decode(encoded_undeclared)
+    assert 'protocol_version' not in decoded_undeclared.model_fields_set
+    assert decoded_undeclared.protocol_version == PROTOCOL_VERSION_CURRENT
 
     legacy_row = {
         'tenant': 't1',
@@ -439,15 +446,17 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
         'user': 'alice',
         'authenticated': True,
     }
-    decoded_legacy = codec.decode(legacy_row)
-    assert decoded_legacy.protocol_version == PROTOCOL_VERSION_CURRENT
-    assert decoded_legacy.tenant == 't1'
-    assert decoded_legacy.requested_extensions == {'ext-1'}
-    assert decoded_legacy.user.user_name == 'alice'
-    assert decoded_legacy.user.is_authenticated
+    for row in (legacy_row, {**legacy_row, 'protocol_version': None}):
+        decoded_legacy = codec.decode(row)
+        assert decoded_legacy.protocol_version == PROTOCOL_VERSION_CURRENT
+        assert 'protocol_version' not in decoded_legacy.model_fields_set
 
-    decoded_null = codec.decode({**legacy_row, 'protocol_version': None})
-    assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
+    for version in ('1.1', '1.0'):
+        decoded_older = codec.decode(
+            {**legacy_row, 'protocol_version': version}
+        )
+        assert decoded_older.protocol_version == version
+        assert 'protocol_version' in decoded_older.model_fields_set
 
 
 class _RecordingRecoveryPlugin(TaskObserverPlugin):

@@ -366,6 +366,7 @@ async def test_send_message_streaming(  # noqa: PLR0913
         responses[3].artifact_update.task_id
         == sample_task_artifact_update_event.task_id
     )
+    stream.cancel.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -752,3 +753,39 @@ async def test_get_task_bare_rpc_error_stays_client_error(
 
     assert type(excinfo.value) is A2AClientError
     assert str(excinfo.value) == f'gRPC Error {status_code.name}: {details}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+async def test_closing_grpc_stream_early_cancels_call(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    sample_message_send_params: SendMessageRequest,
+    sample_task: Task,
+    method: str,
+) -> None:
+    """Closing a gRPC stream generator early cancels the RPC before aclose returns."""
+    call = MagicMock()
+    call.read = AsyncMock(
+        side_effect=[
+            a2a_pb2.StreamResponse(task=sample_task),
+            a2a_pb2.StreamResponse(task=sample_task),
+        ]
+    )
+    if method == 'send_message_streaming':
+        mock_grpc_stub.SendStreamingMessage.return_value = call
+        stream = grpc_transport.send_message_streaming(
+            sample_message_send_params
+        )
+    else:
+        mock_grpc_stub.SubscribeToTask = MagicMock(return_value=call)
+        stream = grpc_transport.subscribe(
+            a2a_pb2.SubscribeToTaskRequest(id=sample_task.id)
+        )
+
+    event = await anext(stream)
+    assert event.task.id == sample_task.id
+    call.cancel.assert_not_called()
+
+    await stream.aclose()
+    call.cancel.assert_called_once()

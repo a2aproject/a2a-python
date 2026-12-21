@@ -2,7 +2,7 @@ import json
 import re
 
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from a2a.client.client import ClientCallContext
@@ -103,18 +103,24 @@ async def _aiter_sse_lines(
     # CR and LF cannot split a UTF-8 code point, so decode complete lines.
     pieces: list[bytes] = []
     held_cr = False
-    async for chunk in response.aiter_bytes():
-        data = b'\r' + chunk if held_cr else chunk
-        # Hold a trailing CR back: the next chunk may start with its LF.
-        held_cr = data.endswith(b'\r')
-        *lines, rest = _SSE_LINE_END.split(data[:-1] if held_cr else data)
-        if lines:
-            lines[0] = b''.join(pieces) + lines[0]
-            pieces = []
-            for line in lines:
-                yield line.decode('utf-8', errors='replace')
-        if rest:
-            pieces.append(rest)
+    chunks = response.aiter_bytes()
+    try:
+        async for chunk in chunks:
+            data = b'\r' + chunk if held_cr else chunk
+            # Hold a trailing CR back: the next chunk may start with its LF.
+            held_cr = data.endswith(b'\r')
+            *lines, rest = _SSE_LINE_END.split(data[:-1] if held_cr else data)
+            if lines:
+                lines[0] = b''.join(pieces) + lines[0]
+                pieces = []
+                for line in lines:
+                    yield line.decode('utf-8', errors='replace')
+            if rest:
+                pieces.append(rest)
+    finally:
+        close = getattr(chunks, 'aclose', None)
+        if close is not None:
+            await close()
     tail = b''.join(pieces)
     # A held CR at end of stream still ends a line, even an empty one. That
     # blank line is what dispatches the last event, so yield it too.
@@ -132,32 +138,33 @@ async def parse_sse_stream(
     event_name = 'message'
     payload_chunks: list[str] = []
 
-    async for raw_line in _aiter_sse_lines(response):
-        # Empty line denotes the completion of the current event block
-        if not raw_line:
-            if payload_chunks:
-                yield event_name, '\n'.join(payload_chunks)
-            event_name = 'message'
-            payload_chunks = []
-            continue
+    async with aclosing(_aiter_sse_lines(response)) as lines:
+        async for raw_line in lines:
+            # Empty line denotes the completion of the current event block
+            if not raw_line:
+                if payload_chunks:
+                    yield event_name, '\n'.join(payload_chunks)
+                event_name = 'message'
+                payload_chunks = []
+                continue
 
-        # Ignore comment lines
-        if raw_line.startswith(':'):
-            continue
+            # Ignore comment lines
+            if raw_line.startswith(':'):
+                continue
 
-        # Split key and value by first colon
-        parts = raw_line.split(':', 1)
-        key = parts[0]
-        val = parts[1] if len(parts) > 1 else ''
+            # Split key and value by first colon
+            parts = raw_line.split(':', 1)
+            key = parts[0]
+            val = parts[1] if len(parts) > 1 else ''
 
-        # Strip a single optional leading space
-        if val.startswith(' '):
-            val = val[1:]
+            # Strip a single optional leading space
+            if val.startswith(' '):
+                val = val[1:]
 
-        if key == 'event':
-            event_name = val
-        elif key == 'data':
-            payload_chunks.append(val)
+            if key == 'event':
+                event_name = val
+            elif key == 'data':
+                payload_chunks.append(val)
 
 
 async def send_http_stream_request(
@@ -204,12 +211,13 @@ async def send_http_stream_request(
                 yield content.decode('utf-8')
                 return
 
-            async for event_name, data in parse_sse_stream(response):
-                if not data:
-                    continue
-                if event_name == 'error':
-                    sse_error_handler(data)
-                yield data
+            async with aclosing(parse_sse_stream(response)) as events:
+                async for event_name, data in events:
+                    if not data:
+                        continue
+                    if event_name == 'error':
+                        sse_error_handler(data)
+                    yield data
 
 
 class _SSEEventSource:

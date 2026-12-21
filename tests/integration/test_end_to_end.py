@@ -45,6 +45,7 @@ from a2a.types import (
 )
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils.constants import VERSION_HEADER
 from a2a.utils.errors import InvalidParamsError
 from starlette.applications import Starlette
 
@@ -556,10 +557,14 @@ async def test_end_to_end_input_required(transport_setups):
         parts=[Part(text='Need input')],
     )
 
+    # A 1.0 stream ends at INPUT_REQUIRED; a 1.1 stream stays open.
     events = [
         event
         async for event in client.send_message(
-            request=SendMessageRequest(message=message_to_send)
+            request=SendMessageRequest(message=message_to_send),
+            context=ClientCallContext(
+                service_parameters={VERSION_HEADER: '1.0'}
+            ),
         )
     ]
 

@@ -1,11 +1,13 @@
 """Turns the call context of a forwarded work item into JSON and back.
 
-A message that another replica owns is stored in the database and run there,
-so the request's `ServerCallContext` has to be rebuilt from what was stored.
-Only plain fields cross: the tenant, the requested extensions, the protocol
-version, and the user's name and authentication. `state` is not carried; it
-holds request headers, which can contain credentials, and framework objects
-that do not serialize.
+Work for a task owned by another replica is stored in the database and run
+there, so the request's `ServerCallContext` has to be rebuilt from what was
+stored. `DefaultCallContextCodec` carries the tenant, requested extensions,
+protocol version, and user name and authentication flag. The protocol version
+is written only when the caller set it, so a context without one is rebuilt
+without one. `state` is omitted by default because it can hold credentials
+and non-serializable framework objects, though specific keys can be opted in
+via `state_keys`.
 """
 
 from __future__ import annotations
@@ -14,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from a2a.auth.user import User
 from a2a.server.context import ServerCallContext
-from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
 
 
 if TYPE_CHECKING:
@@ -68,8 +69,9 @@ class DefaultCallContextCodec:
             'extensions': sorted(context.requested_extensions),
             'user': context.user.user_name,
             'authenticated': context.user.is_authenticated,
-            'protocol_version': context.protocol_version,
         }
+        if 'protocol_version' in context.model_fields_set:
+            data['protocol_version'] = context.protocol_version
         if self._state_keys:
             carried = {
                 key: context.state[key]
@@ -89,15 +91,14 @@ class DefaultCallContextCodec:
                 for key in self._state_keys
                 if key in raw_state
             }
-        protocol_version = data.get('protocol_version')
-        return ServerCallContext(
+        context = ServerCallContext(
             state=state,
             tenant=data['tenant'],
             requested_extensions=set(data['extensions']),
             user=ForwardedUser(data['user'], data['authenticated']),
-            protocol_version=(
-                protocol_version
-                if isinstance(protocol_version, str)
-                else PROTOCOL_VERSION_CURRENT
-            ),
         )
+        # A missing version stays unset: the caller did not declare one.
+        protocol_version = data.get('protocol_version')
+        if isinstance(protocol_version, str):
+            context.protocol_version = protocol_version
+        return context

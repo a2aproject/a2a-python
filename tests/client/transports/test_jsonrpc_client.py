@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageConfiguration,
     SendMessageRequest,
     SendMessageResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
     TaskState,
@@ -1273,3 +1274,55 @@ class TestJsonRpcProtocolVersionHeader:
                 pass
 
         assert requests[0].headers.get_list('a2a-version') == ['1.0']
+
+
+class _TrackingSSEStream(httpx_lib.AsyncByteStream):
+    """An SSE byte stream that records when httpx closes the HTTP response."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+async def test_closing_jsonrpc_stream_early_closes_http_response(
+    method: str,
+    agent_card: AgentCard,
+) -> None:
+    """Closing a JSON-RPC stream generator early closes the HTTP response before aclose returns."""
+    payload = json.dumps(
+        {'jsonrpc': '2.0', 'id': '1', 'result': {'task': {'id': 't1'}}}
+    )
+    body = f'data: {payload}\n\n'.encode()
+    byte_stream = _TrackingSSEStream([body, body])
+    mock_transport = httpx_lib.MockTransport(
+        lambda request: httpx_lib.Response(
+            200,
+            headers={'content-type': 'text/event-stream'},
+            stream=byte_stream,
+            request=request,
+        )
+    )
+
+    async with httpx_lib.AsyncClient(transport=mock_transport) as http:
+        transport = JsonRpcTransport(
+            http, agent_card, 'http://agent.example.com'
+        )
+        stream = (
+            transport.send_message_streaming(create_send_message_request())
+            if method == 'send_message_streaming'
+            else transport.subscribe(SubscribeToTaskRequest(id='t1'))
+        )
+        first = await anext(stream)
+        assert first.task.id == 't1'
+        assert not byte_stream.closed
+        await stream.aclose()
+        assert byte_stream.closed

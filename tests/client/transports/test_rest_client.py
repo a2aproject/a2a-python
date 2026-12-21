@@ -1302,3 +1302,66 @@ async def test_subscribe_uses_get_and_falls_back_to_post(
     if not allow_get:
         expected.append(('POST', {'lastSeenGeneration': '2'}))
     assert seen == expected
+
+
+class _TrackingSSEStream(httpx_lib.AsyncByteStream):
+    """An SSE byte stream that records when httpx closes the HTTP response."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'fallback_post'),
+    [
+        ('send_message_streaming', False),
+        ('subscribe', False),
+        ('subscribe', True),
+    ],
+)
+async def test_closing_rest_stream_early_closes_http_response(
+    method: str,
+    fallback_post: bool,
+    mock_agent_card: MagicMock,
+) -> None:
+    """Closing a REST stream generator early closes the HTTP response before aclose returns."""
+    body = f'data: {json.dumps({"task": {"id": "t1"}})}\n\n'.encode()
+    byte_stream = _TrackingSSEStream([body, body])
+    mock_transport = httpx_lib.MockTransport(
+        lambda request: (
+            httpx_lib.Response(405, request=request)
+            if fallback_post and request.method == 'GET'
+            else httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                stream=byte_stream,
+                request=request,
+            )
+        )
+    )
+
+    async with httpx_lib.AsyncClient(transport=mock_transport) as http:
+        client = RestTransport(
+            http, mock_agent_card, 'http://agent.example.com'
+        )
+        stream = (
+            client.send_message_streaming(
+                SendMessageRequest(message=new_text_message(text='hi'))
+            )
+            if method == 'send_message_streaming'
+            else client.subscribe(SubscribeToTaskRequest(id='t1'))
+        )
+        first = await anext(stream)
+        assert first.task.id == 't1'
+        assert not byte_stream.closed
+        await stream.aclose()
+        assert byte_stream.closed

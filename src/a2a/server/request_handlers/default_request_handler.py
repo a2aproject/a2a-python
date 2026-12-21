@@ -1,9 +1,11 @@
 import asyncio
+import contextlib
 import logging
 import threading
+import warnings
 
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import cast
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from typing import Any, TypeVar, cast
 
 from a2a.server.agent_execution import (
     AgentExecutor,
@@ -19,8 +21,10 @@ from a2a.server.events import (
     InMemoryQueueManager,
     QueueManager,
 )
+from a2a.server.events.event_queue import TaskEvent
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
+    _check_request_params,
     _refuse_unsupported_send_fields,
     validate,
     validate_request_params,
@@ -49,12 +53,15 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     Message,
     SendMessageRequest,
+    StreamError,
+    StreamRequest,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
     TaskState,
 )
-from a2a.utils.constants import TERMINAL_TASK_STATES
+from a2a.utils._request_features import REQUEST_RULES
+from a2a.utils.constants import PROTOCOL_VERSION_1_0, TERMINAL_TASK_STATES
 from a2a.utils.errors import (
     ExtendedAgentCardNotConfiguredError,
     InternalError,
@@ -65,6 +72,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.extension_validator import validate_required_extensions
+from a2a.utils.feature_guard import FeatureGuard
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -76,6 +84,18 @@ from a2a.utils.telemetry import SpanKind, trace_class
 
 
 logger = logging.getLogger(__name__)
+_T = TypeVar('_T')
+
+
+def _warn_on_1_1_features(key: str) -> Callable[[Callable], Callable]:
+    """Decorator that warns when a request uses A2A 1.1 features under `key`."""
+    if key not in REQUEST_RULES:
+        raise KeyError(f'Unknown request feature key: {key!r}')
+
+    def _check(self: 'LegacyRequestHandler', params: Any) -> None:
+        self._warn_unsupported_features(key, params)
+
+    return _check_request_params(_check)
 
 
 @trace_class(kind=SpanKind.SERVER)
@@ -85,6 +105,11 @@ class LegacyRequestHandler(RequestHandler):
     This handler provides default implementations for all A2A JSON-RPC methods,
     coordinating between the `AgentExecutor`, `TaskStore`, `QueueManager`,
     and optional `PushNotifier`.
+
+    This handler does not guarantee A2A 1.1 support and warns (logging a
+    warning and emitting a `DeprecationWarning`) the first time an instance
+    receives a request using an A2A 1.1 feature. Use `DefaultRequestHandlerV2`
+    for A2A 1.1 support.
     """
 
     _running_agents: dict[str, asyncio.Task]
@@ -171,6 +196,31 @@ class LegacyRequestHandler(RequestHandler):
         # Tracks background tasks (e.g., deferred cleanups) to avoid orphaning
         # asyncio tasks and to surface unexpected exceptions.
         self._background_tasks = set()
+        self._feature_guard = FeatureGuard(PROTOCOL_VERSION_1_0, REQUEST_RULES)
+        self._warned_features: set[str] = set()
+
+    def _warn_unsupported_features(self, key: str, request: Any) -> None:
+        """Warns once per feature per handler instance on A2A 1.1 requests."""
+        for rule in self._feature_guard.unsupported(key, request):
+            if rule.name in self._warned_features:
+                continue
+            self._warned_features.add(rule.name)
+            message = (
+                f'{rule.name} is an A2A {rule.min_version} feature. '
+                'LegacyRequestHandler does not guarantee A2A 1.1 support; '
+                'use DefaultRequestHandlerV2.'
+            )
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+            logger.warning(message)
+
+    async def _defer_live_stream(
+        self, stream: AsyncGenerator[_T, None]
+    ) -> AsyncGenerator[_T, None]:
+        """Warns on a live-message call and defers to the base stream."""
+        self._warn_unsupported_features('send_live_message', None)
+        async with contextlib.aclosing(stream) as events:
+            async for event in events:
+                yield event
 
     async def _reject_unsafe_push_url(self, url: str) -> None:
         """Apply the configured push-URL policy, if any."""
@@ -179,6 +229,7 @@ class LegacyRequestHandler(RequestHandler):
         if not await self._push_url_validator(url):
             raise InvalidParamsError(message='Invalid push notification URL')
 
+    @_warn_on_1_1_features('get_task')
     @validate_request_params
     async def on_get_task(
         self,
@@ -406,6 +457,7 @@ class LegacyRequestHandler(RequestHandler):
                     task_id,
                 )
 
+    @_warn_on_1_1_features('send_message')
     @_refuse_unsupported_send_fields
     @validate_request_params
     async def on_message_send(
@@ -477,6 +529,7 @@ class LegacyRequestHandler(RequestHandler):
 
         return result
 
+    @_warn_on_1_1_features('send_message_streaming')
     @_refuse_unsupported_send_fields
     @validate_request_params
     @validate(
@@ -529,6 +582,26 @@ class LegacyRequestHandler(RequestHandler):
             cleanup_task.set_name(f'cleanup_producer:{task_id}')
             self._track_background_task(cleanup_task)
 
+    def on_send_live_message(
+        self,
+        requests: AsyncIterator[StreamRequest],
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent | StreamError, None]:
+        """Warns on `SendLiveMessage` and defers to `RequestHandler`."""
+        return self._defer_live_stream(
+            super().on_send_live_message(requests, context)
+        )
+
+    def on_open_live_stream(
+        self,
+        params: StreamRequest,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        """Warns on `SendLiveMessage` and defers to `RequestHandler`."""
+        return self._defer_live_stream(
+            super().on_open_live_stream(params, context)
+        )
+
     async def _register_producer(
         self, task_id: str, producer_task: asyncio.Task
     ) -> None:
@@ -575,6 +648,7 @@ class LegacyRequestHandler(RequestHandler):
         with self._running_agents_lock:
             self._running_agents.pop(task_id, None)
 
+    @_warn_on_1_1_features('create_task_push_notification_config')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.push_notifications,
@@ -647,6 +721,7 @@ class LegacyRequestHandler(RequestHandler):
 
         raise TaskNotFoundError
 
+    @_warn_on_1_1_features('subscribe')
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,
