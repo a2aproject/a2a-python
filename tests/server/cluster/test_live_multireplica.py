@@ -114,6 +114,10 @@ class _GenerationStampingStream(DatabaseTaskEventStream):
 class _AskThenFinishAgent(AgentExecutor):
     """Asks for input, and completes the task on 'finish'."""
 
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
     def __init__(self) -> None:
         self.seen: list[str] = []
 
@@ -208,6 +212,10 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
 
 class _HoldingAgent(AgentExecutor):
     """Works until `gate` opens, then completes the task."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.seen: list[str] = []
@@ -313,7 +321,6 @@ async def _replicas(
                     event_stream=stream,
                     work_queue=queue,
                     request_context_builder=builder,
-                    live_input=True,
                 )
             replicas.append(replica)
             if isinstance(queue, DatabaseWorkQueue):
@@ -452,6 +459,10 @@ async def test_forwarded_live_opening_declined_by_a_task_ending_fails_the_call(
 
 class _ReadingAgent(AgentExecutor):
     """'ask' asks for input, 'finish' completes, 'read' reads until 'done'."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.seen: list[str] = []
@@ -670,7 +681,6 @@ async def test_single_process_attach_live_cleans_up_active_task(
         agent_executor=_AskThenFinishAgent(),
         task_store=InMemoryTaskStore(),
         agent_card=_agent_card(),
-        live_input=True,
     )
     context = ServerCallContext()
     try:
@@ -750,6 +760,10 @@ class _PublishingEventStream(TaskEventStream):
 
 class _TwoTurnTaskEmittingAgent(AgentExecutor):
     """Turn 1 creates a Task and pauses for input; Turn 2 re-emits it and completes."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue

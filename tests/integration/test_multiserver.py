@@ -2,7 +2,8 @@ import asyncio
 import contextlib
 import os
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -14,11 +15,16 @@ pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server.agent_execution import SimpleRequestContextBuilder
 from a2a.server.agent_execution.agent_executor import AgentExecutor
+from a2a.server.agent_execution.context import RequestContext
 from a2a.server.cluster import DatabaseWorkQueue
 from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
+from a2a.server.cluster.work_queue import WorkItem
 from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
+from a2a.server.id_generator import IDGenerator, IDGeneratorContext
 from a2a.server.models import Base
 from a2a.server.request_handlers.default_request_handler_v2 import (
     DefaultRequestHandlerV2,
@@ -32,8 +38,12 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
+    StreamRequest,
+    StreamResponse,
     SubscribeToTaskRequest,
+    TaskMessageUpdateEvent,
     TaskState,
 )
 from a2a.utils.errors import (
@@ -42,6 +52,8 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from a2a.utils.proto_utils import to_stream_response
+from google.protobuf.json_format import MessageToDict
 from sqlalchemy.ext.asyncio import create_async_engine
 
 
@@ -253,6 +265,35 @@ class InputRequiredThenCompleteAgent(AgentExecutor):
 # --- simulate multi-replica deployment with 2 DefaultRequestHandlerV2 instances over shared DB
 
 
+class _LiveInputExecutor(AgentExecutor):
+    """Wraps an executor to declare `supports_live_input = True`."""
+
+    def __init__(self, inner: AgentExecutor) -> None:
+        self._inner = inner
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.execute(context, event_queue)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await self._inner.cancel(context, event_queue)
+
+
+class _FixedTaskId(IDGenerator):
+    def __init__(self, task_id: str) -> None:
+        self._task_id = task_id
+
+    def generate(self, context: IDGeneratorContext) -> str:
+        return self._task_id
+
+
 class Cluster:
     """A pair of replicas over one shared database."""
 
@@ -263,15 +304,20 @@ class Cluster:
         agent_b: AgentExecutor,
         *,
         use_work_queue: bool = True,
+        live_input: bool = False,
+        task_id_b: str | None = None,
     ) -> None:
         self._dsn = dsn
         self._use_work_queue = use_work_queue
+        self._live_input = live_input
         self._engines = []
         self._queues: list[DatabaseWorkQueue] = []
         self.replica_a = self._make_replica(agent_a)
-        self.replica_b = self._make_replica(agent_b)
+        self.replica_b = self._make_replica(agent_b, task_id=task_id_b)
 
-    def _make_replica(self, agent: AgentExecutor) -> DefaultRequestHandlerV2:
+    def _make_replica(
+        self, agent: AgentExecutor, *, task_id: str | None = None
+    ) -> DefaultRequestHandlerV2:
         engine = create_async_engine(self._dsn)
         self._engines.append(engine)
         store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
@@ -284,12 +330,19 @@ class Cluster:
                 engine, poll_interval=0.02, create_table=False
             )
             self._queues.append(queue)
+        executor = _LiveInputExecutor(agent) if self._live_input else agent
+        context_builder = (
+            SimpleRequestContextBuilder(task_id_generator=_FixedTaskId(task_id))
+            if task_id is not None
+            else None
+        )
         return DefaultRequestHandlerV2(
-            agent_executor=agent,
+            agent_executor=executor,
             task_store=store,
             agent_card=streaming_agent_card(),
             event_stream=stream,
             work_queue=queue,
+            request_context_builder=context_builder,
         )
 
     async def start(self) -> 'Cluster':
@@ -687,3 +740,834 @@ async def test_absent_and_non_owner_rejected(
             )
     finally:
         await cluster.aclose()
+
+
+# --- Live streams -------------------------------------------------------
+# The cross-replica live stream tests below require `DatabaseWorkQueue`
+# (`use_work_queue=True`, the default of `Cluster`) so live inputs arriving on
+# non-owner replicas are routed to the single replica running the task.
+# Ordinary streaming tests (including the one below) remain parametrized across
+# both `no_work_queue` and `database_work_queue`.
+
+
+class ReadingAgent(AgentExecutor):
+    """Reads live input until `done`, then asks for input again."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.reading = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(self, context, event_queue) -> None:  # noqa: ANN001
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        updater = TaskUpdater(
+            event_queue,
+            str(context.task_id or ''),
+            str(context.context_id or ''),
+        )
+        text = context.get_user_input()
+        self.seen.append(text)
+        await updater.start_work()
+        if text == 'read':
+            self.reading.set()
+            async for item in context.inputs:
+                self.seen.append(item.message.parts[0].text)
+                if item.message.parts[0].text == 'done':
+                    break
+        if text == 'hold':
+            self.reading.set()
+            await self.release.wait()
+        if text == 'finish':
+            await updater.complete()
+            return
+        await updater.requires_input()
+
+    async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
+        pass
+
+
+class LiveCall:
+    """Drives `on_send_live_message` the way a gRPC stream does."""
+
+    def __init__(
+        self,
+        handler: DefaultRequestHandlerV2,
+        first: StreamRequest,
+        context: ServerCallContext,
+    ) -> None:
+        self.events: list[StreamResponse] = []
+        # Requests the handler has read; it then waits for the next one.
+        self.requests_taken = 0
+        self._taken = asyncio.Event()
+        self._requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        self._requests.put_nowait(first)
+        self._changed = asyncio.Event()
+        self._task = asyncio.create_task(
+            self._read(handler.on_send_live_message(self._uplink(), context))
+        )
+
+    async def _uplink(self) -> AsyncGenerator[StreamRequest, None]:
+        while (request := await self._requests.get()) is not None:
+            yield request
+            self.requests_taken += 1
+            self._taken.set()
+
+    async def _read(self, events) -> None:  # noqa: ANN001
+        try:
+            async for event in events:
+                self.events.append(to_stream_response(event))
+                self._changed.set()
+        finally:
+            self._changed.set()
+
+    def send(self, request: SendMessageRequest) -> None:
+        self._requests.put_nowait(StreamRequest(request=request))
+
+    async def wait_taken(self, count: int = 1, timeout: float = 15) -> None:
+        async def wait() -> None:
+            while self.requests_taken < count:
+                self._taken.clear()
+                await self._taken.wait()
+
+        await asyncio.wait_for(wait(), timeout)
+
+    async def until(
+        self,
+        check: Callable[[StreamResponse], bool],
+        timeout: float = 15,
+        *,
+        count: int = 1,
+    ) -> StreamResponse:
+        async def wait() -> StreamResponse:
+            while True:
+                matches = [e for e in self.events if check(e)]
+                if len(matches) >= count:
+                    return matches[count - 1]
+                if self._task.done():
+                    self._task.result()
+                    raise AssertionError('The stream ended')
+                self._changed.clear()
+                await self._changed.wait()
+
+        return await asyncio.wait_for(wait(), timeout)
+
+    async def end(self, timeout: float = 15) -> list[StreamResponse]:
+        await asyncio.wait_for(self._task, timeout)
+        return self.events
+
+    async def close(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
+class _LiveEnv:
+    """Started two-replica cluster that closes every opened LiveCall on exit."""
+
+    def __init__(self, cluster: Cluster, agent_a: Any, agent_b: Any) -> None:
+        self.cluster = cluster
+        self.agent_a = agent_a
+        self.agent_b = agent_b
+        self.ctx = make_context()
+        self._calls: list[LiveCall] = []
+
+    def open(
+        self,
+        handler: DefaultRequestHandlerV2,
+        first: StreamRequest,
+        ctx: ServerCallContext | None = None,
+    ) -> LiveCall:
+        call = LiveCall(handler, first, ctx or self.ctx)
+        self._calls.append(call)
+        return call
+
+    async def aclose(self) -> None:
+        for agent in (self.agent_a, self.agent_b):
+            if isinstance(agent, ReadingAgent):
+                agent.release.set()
+        for call in reversed(self._calls):
+            await call.close()
+        await self.cluster.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _live_cluster(
+    dsn: str,
+    *,
+    live_input: bool = True,
+    agent_factory: Callable[[], AgentExecutor] = ReadingAgent,
+    task_id_b: str | None = None,
+) -> AsyncIterator[_LiveEnv]:
+    agent_a, agent_b = agent_factory(), agent_factory()
+    cluster = Cluster(
+        dsn,
+        agent_a,
+        agent_b,
+        live_input=live_input,
+        task_id_b=task_id_b,
+    )
+    await cluster.start()
+    env = _LiveEnv(cluster, agent_a, agent_b)
+    try:
+        yield env
+    finally:
+        await env.aclose()
+
+
+async def _events(stream) -> list:  # noqa: ANN001
+    return [event async for event in stream]
+
+
+def _status(state: TaskState) -> Callable[[StreamResponse], bool]:
+    return lambda e: (
+        (e.HasField('status_update') and e.status_update.status.state == state)
+        or (e.HasField('task') and e.task.status.state == state)
+    )
+
+
+def _update(text: str) -> Callable[[StreamResponse], bool]:
+    return lambda e: (
+        e.HasField('message_update')
+        and (e.message_update.message.parts[0].text == text)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_stream_on_owner_sees_a_follow_up_sent_to_another_replica(
+    dsn: str,
+) -> None:
+    """The live stream keeps the task on A; B forwards its follow-up there."""
+    async with _live_cluster(dsn) as env:
+        call = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('start', message_id='m1')),
+        )
+        first = await call.until(lambda e: True)
+        await call.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+        result = await env.cluster.replica_b.on_message_send(
+            build_send_request('again', task_id=first.task.id, message_id='m2'),
+            env.ctx,
+        )
+
+        await call.until(_update('again'))
+        await call.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED), count=2)
+        assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert env.agent_a.seen == ['start', 'again']
+        assert env.agent_b.seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_input_on_another_replica_reaches_the_running_turn(
+    dsn: str,
+) -> None:
+    """A stream on B follows A's turn from the log; its input reaches A."""
+    async with _live_cluster(dsn) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('read', message_id='m1')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(env.agent_a.reading.wait(), 15)
+        remote = env.open(
+            env.cluster.replica_b,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+        )
+        assert (await remote.until(lambda e: True)).HasField('task')
+        await remote.until(_status(TaskState.TASK_STATE_WORKING))
+
+        remote.send(build_send_request('x', message_id='mx'))
+        await remote.until(_update('x'))
+        remote.send(SendMessageRequest())
+        await remote.until(lambda e: e.HasField('error'))
+        remote.send(build_send_request('done', message_id='md'))
+        await remote.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await owner.until(_update('done'))
+
+        assert env.agent_a.seen == ['read', 'x', 'done']
+        assert env.agent_b.seen == []
+        assert not any(e.HasField('error') for e in owner.events)
+        errors = [e.error for e in remote.events if e.HasField('error')]
+        assert [e.code for e in errors] == ['INVALID_ARGUMENT']
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('mode', ['followup', 'opening'])
+async def test_live_input_to_a_busy_owner_is_declined_on_the_sender(
+    dsn: str, mode: str
+) -> None:
+    """Without live input, a remote input during A's turn gets UNAVAILABLE."""
+    async with _live_cluster(dsn, live_input=False) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('hold', message_id='m1')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(env.agent_a.reading.wait(), 15)
+        if mode == 'followup':
+            remote = env.open(
+                env.cluster.replica_b,
+                StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+            )
+            await remote.until(lambda e: True)
+            remote.send(build_send_request('busy', message_id='mb'))
+        else:
+            remote = env.open(
+                env.cluster.replica_b,
+                StreamRequest(
+                    request=build_send_request(
+                        'busy', task_id=task_id, message_id='mb'
+                    )
+                ),
+            )
+        error = (await remote.until(lambda e: e.HasField('error'))).error
+        env.agent_a.release.set()
+        await owner.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await remote.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+        stored = await env.cluster.replica_a.task_store.get(task_id, env.ctx)
+
+        assert remote.events[0].HasField('task')
+        assert error.code == 'UNAVAILABLE'
+        assert error.reference_id == 'mb'
+        assert not any(e.HasField('error') for e in owner.events)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1']
+        assert env.agent_a.seen == ['hold']
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_stream_on_another_replica_ends_when_the_owner_stops(
+    dsn: str,
+) -> None:
+    """The owner shuts down mid-turn: B's stream receives FAILED."""
+    agent_a, agent_b = ReadingAgent(), ReadingAgent()
+    cluster = Cluster(dsn, agent_a, agent_b, live_input=True)
+    await cluster.start()
+    ctx = make_context()
+    owner = LiveCall(
+        cluster.replica_a,
+        StreamRequest(request=build_send_request('hold', message_id='m1')),
+        ctx,
+    )
+    remote = None
+    try:
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(agent_a.reading.wait(), 15)
+        remote = LiveCall(
+            cluster.replica_b,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+            ctx,
+        )
+        await remote.until(lambda e: True)
+        await cluster.replica_a.aclose()
+
+        await remote.until(_status(TaskState.TASK_STATE_FAILED))
+        await remote.end()
+    finally:
+        await owner.close()
+        if remote is not None:
+            await remote.close()
+        await cluster.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_stream_opened_elsewhere_with_a_message_for_a_busy_owner(
+    dsn: str,
+) -> None:
+    """B opens with a message while A runs a turn: A takes it, B tails it."""
+    agent_a, agent_b = ReadingAgent(), ReadingAgent()
+    cluster = Cluster(dsn, agent_a, agent_b, live_input=True)
+    await cluster.start()
+    ctx = make_context()
+    owner = LiveCall(
+        cluster.replica_a,
+        StreamRequest(request=build_send_request('read', message_id='m1')),
+        ctx,
+    )
+    remote = None
+    try:
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(agent_a.reading.wait(), 15)
+        remote = LiveCall(
+            cluster.replica_b,
+            StreamRequest(
+                request=build_send_request(
+                    'done', task_id=task_id, message_id='md'
+                )
+            ),
+            ctx,
+        )
+        snapshot = (await remote.until(lambda e: True)).task
+        await remote.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+        assert 'md' in [m.message_id for m in snapshot.history]
+        assert agent_a.seen == ['read', 'done']
+        assert not any(e.HasField('error') for e in remote.events)
+    finally:
+        await owner.close()
+        if remote is not None:
+            await remote.close()
+        await cluster.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_input_to_an_idle_task_on_its_last_replica_runs(
+    dsn: str,
+) -> None:
+    """The idle task is released and recreated; the input must still run."""
+    async with _live_cluster(dsn) as env:
+        task = await env.cluster.replica_a.on_message_send(
+            build_send_request('start', message_id='m1'), env.ctx
+        )
+        registry = env.cluster.replica_a._active_task_registry
+        deadline = asyncio.get_running_loop().time() + 15
+        while await registry.get(task.id) is not None:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.02)
+        call = env.open(
+            env.cluster.replica_a,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id)),
+        )
+        await call.until(lambda e: True)
+        call.send(build_send_request('again', message_id='m2'))
+        await call.until(_update('again'))
+        await call.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED), count=2)
+        assert env.agent_a.seen == ['start', 'again']
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_new_task_live_stream_continuous_across_turns(
+    dsn: str,
+) -> None:
+    """Forwarded new-task live stream yields one Task snapshot across turns."""
+    task_id = 'forwarded-live-new-task'
+    async with _live_cluster(dsn, task_id_b=task_id) as env:
+        # Pre-claim the fresh task ID on A so B forwards the opening live request.
+        queue_a = env.cluster._queues[0]
+        claim = await queue_a._claim_mgr.claim(
+            task_id,
+            queue_a._codec.encode(env.ctx),
+        )
+        assert claim is not None
+        try:
+            call = env.open(
+                env.cluster.replica_b,
+                StreamRequest(
+                    request=build_send_request('turn1', message_id='m1')
+                ),
+            )
+            first = await call.until(lambda e: True)
+            assert first.HasField('task')
+            await call.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+            call.send(build_send_request('finish', message_id='m2'))
+            events = await call.end()
+
+            assert sum(1 for e in events if e.HasField('task')) == 1
+            assert any(_update('finish')(e) for e in events)
+            assert (
+                events[-1].status_update.status.state
+                == TaskState.TASK_STATE_COMPLETED
+            )
+        finally:
+            await claim.unreserve()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_saved_forwarded_live_input_settles_without_error_on_owner_shutdown(
+    dsn: str,
+) -> None:
+    """A forwarded live input already saved settles without StreamError on shutdown."""
+    async with _live_cluster(dsn) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(
+                request=build_send_request('hold', message_id='m-hold')
+            ),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(env.agent_a.reading.wait(), 15)
+
+        admission = await env.cluster.replica_b._submit_work(
+            WorkItem(
+                task_id=task_id,
+                request=build_send_request(
+                    'saved-before-shutdown',
+                    task_id=task_id,
+                    message_id='m-saved',
+                ),
+                call_context=env.ctx,
+                live=True,
+            )
+        )
+        assert admission.turn_start is not None
+        assert admission.outcome is not None
+        assert await asyncio.wait_for(admission.turn_start, 15) is not None
+
+        await env.cluster.replica_a.aclose()
+        outcome = await asyncio.wait_for(admission.outcome, 15)
+        assert outcome.stream_error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_remote_live_attach_does_not_duplicate_append_artifacts(
+    dsn: str,
+) -> None:
+    """Remote live attach anchors to stored.version and never duplicates append chunks."""
+
+    class ChunkAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            task = context.current_task
+            if task is None:
+                assert context.message is not None
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).requires_input()
+                return
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            await updater.add_artifact(
+                [Part(text='chunk1-')],
+                artifact_id='art-1',
+                append=False,
+                last_chunk=False,
+            )
+            await updater.add_artifact(
+                [Part(text='chunk2')],
+                artifact_id='art-1',
+                append=True,
+                last_chunk=True,
+            )
+            await updater.complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    async with _live_cluster(dsn, agent_factory=ChunkAgent) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('init', message_id='m0')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await owner.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+        remote = env.open(
+            env.cluster.replica_b,
+            StreamRequest(
+                request=build_send_request(
+                    'go', task_id=task_id, message_id='m1'
+                )
+            ),
+        )
+        events = await remote.end()
+        assert events[0].HasField('task')
+        parts = [
+            p.text
+            for a in events[0].task.artifacts
+            if a.artifact_id == 'art-1'
+            for p in a.parts
+        ]
+        for ev in events[1:]:
+            if (
+                ev.HasField('artifact_update')
+                and ev.artifact_update.artifact.artifact_id == 'art-1'
+            ):
+                parts.extend(p.text for p in ev.artifact_update.artifact.parts)
+        assert ''.join(parts) == 'chunk1-chunk2'
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_subscribe_resumes_from_last_seen_generation_and_handles_current_gen_without_deadlock(
+    dsn: str,
+) -> None:
+    """Resuming a live subscribe at the current generation starts uplink without deadlock."""
+    async with _live_cluster(dsn) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('turn1', message_id='m1')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await owner.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+        owner.send(build_send_request('turn2', message_id='m2'))
+        await owner.until(_update('turn2'))
+        ir = await owner.until(
+            _status(TaskState.TASK_STATE_INPUT_REQUIRED), count=2
+        )
+        current_gen = ir.status_update.generation
+
+        resumed = env.open(
+            env.cluster.replica_b,
+            StreamRequest(
+                subscribe=SubscribeToTaskRequest(
+                    id=task_id, last_seen_generation=current_gen
+                )
+            ),
+        )
+        await resumed.wait_taken()
+        assert not resumed.events
+        resumed.send(build_send_request('finish', message_id='m3'))
+        events = await resumed.end()
+        assert not events[0].HasField('task')
+        assert any(_update('finish')(e) for e in events)
+        assert (
+            events[-1].status_update.status.state
+            == TaskState.TASK_STATE_COMPLETED
+        )
+        assert events[-1].status_update.generation > current_gen
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_live_if_generation_match_across_replicas(dsn: str) -> None:
+    """Cross-replica mismatched ifGenerationMatch returns ABORTED with metadata."""
+    async with _live_cluster(dsn) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('init', message_id='m1')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        current_gen = (
+            await owner.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+        ).status_update.generation
+
+        remote = env.open(
+            env.cluster.replica_b,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+        )
+        await remote.until(lambda e: True)
+
+        stale = build_send_request('stale', task_id=task_id, message_id='m-bad')
+        stale.configuration.CopyFrom(
+            SendMessageConfiguration(if_generation_match=current_gen + 5)
+        )
+        remote.send(stale)
+        err = (await remote.until(lambda e: e.HasField('error'))).error
+        assert err.code == 'ABORTED'
+        assert err.reference_id == 'm-bad'
+        meta = MessageToDict(err.metadata)
+        assert meta['reason'] == 'TASK_GENERATION_MISMATCH'
+        assert meta['currentGeneration'] == str(current_gen)
+        assert not any(e.HasField('error') for e in owner.events)
+
+        good = build_send_request(
+            'finish', task_id=task_id, message_id='m-good'
+        )
+        good.configuration.CopyFrom(
+            SendMessageConfiguration(if_generation_match=current_gen)
+        )
+        remote.send(good)
+        events = await remote.end()
+        assert (
+            events[-1].status_update.status.state
+            == TaskState.TASK_STATE_COMPLETED
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('protocol_version', ['1.0', '1.1'])
+async def test_ordinary_streams_never_deliver_message_update_or_error_across_replicas(
+    dsn: str, use_work_queue: bool, protocol_version: str
+) -> None:
+    """SendStreamingMessage and SubscribeToTask never emit messageUpdate or StreamError
+    on owner or remote replicas, with or without a shared work queue."""
+    from a2a.types.a2a_pb2 import StreamError, Task
+
+    agent_a, agent_b = ReadingAgent(), ReadingAgent()
+    cluster = Cluster(
+        dsn,
+        agent_a,
+        agent_b,
+        use_work_queue=use_work_queue,
+        live_input=True,
+    )
+    await cluster.start()
+    ctx = make_context()
+    ctx.protocol_version = protocol_version
+    owner_live = None
+    try:
+        send_stream_a: list = []
+        send_started = asyncio.Event()
+
+        async def _consume_send_a() -> None:
+            async for ev in cluster.replica_a.on_message_send_stream(
+                build_send_request('read', message_id='m1'), ctx
+            ):
+                send_stream_a.append(ev)
+                send_started.set()
+
+        send_task_a = asyncio.create_task(_consume_send_a())
+        await asyncio.wait_for(send_started.wait(), 15)
+        await asyncio.wait_for(agent_a.reading.wait(), 15)
+        assert isinstance(send_stream_a[0], Task)
+        task_id = send_stream_a[0].id
+
+        sub_a_events: list = []
+        sub_a_ready = asyncio.Event()
+        sub_a_input_required = asyncio.Event()
+        sub_b_events: list = []
+        sub_b_ready = asyncio.Event()
+
+        async def _consume_sub(
+            handler,  # noqa: ANN001
+            dest: list,
+            ready: asyncio.Event,
+            on_input_required: asyncio.Event | None = None,
+        ) -> None:
+            async for ev in handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task_id), ctx
+            ):
+                dest.append(ev)
+                ready.set()
+                if (
+                    on_input_required is not None
+                    and getattr(ev, 'status', None) is not None
+                    and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    on_input_required.set()
+
+        sub_task_a = asyncio.create_task(
+            _consume_sub(
+                cluster.replica_a,
+                sub_a_events,
+                sub_a_ready,
+                sub_a_input_required,
+            )
+        )
+        sub_task_b = asyncio.create_task(
+            _consume_sub(cluster.replica_b, sub_b_events, sub_b_ready)
+        )
+        await asyncio.wait_for(sub_a_ready.wait(), 15)
+        await asyncio.wait_for(sub_b_ready.wait(), 15)
+
+        owner_live = LiveCall(
+            cluster.replica_a,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+            ctx,
+        )
+        await owner_live.until(lambda _e: True)
+        owner_live.send(SendMessageRequest())
+        await owner_live.until(lambda e: e.HasField('error'))
+        owner_live.send(build_send_request('note', message_id='m-note'))
+        await owner_live.until(_update('note'))
+        owner_live.send(build_send_request('done', message_id='m-done'))
+        await owner_live.until(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+        await asyncio.wait_for(
+            asyncio.gather(
+                send_task_a, sub_task_b, sub_a_input_required.wait()
+            ),
+            15,
+        )
+
+        # Follow-up SendStreamingMessage on replica B (forwarded to A when
+        # use_work_queue=True because owner_live holds ownership on A).
+        if not use_work_queue:
+            sub_task_a.cancel()
+            await asyncio.gather(sub_task_a, return_exceptions=True)
+            await owner_live.close()
+            owner_live = None
+        send_stream_b = await asyncio.wait_for(
+            _events(
+                cluster.replica_b.on_message_send_stream(
+                    build_send_request(
+                        'finish', task_id=task_id, message_id='m-fin'
+                    ),
+                    ctx,
+                )
+            ),
+            15,
+        )
+        if use_work_queue:
+            await asyncio.wait_for(sub_task_a, 15)
+
+        for stream_events in (
+            send_stream_a,
+            sub_a_events,
+            sub_b_events,
+            send_stream_b,
+        ):
+            assert stream_events
+            assert not any(
+                isinstance(e, TaskMessageUpdateEvent | StreamError)
+                for e in stream_events
+            )
+        assert send_stream_b[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    finally:
+        if owner_live is not None:
+            await owner_live.close()
+        await cluster.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_input_saved_for_the_next_turn_is_recovered_on_owner_shutdown(
+    dsn: str,
+) -> None:
+    """The owner stops after a turn that left a saved input for the next one."""
+    async with _live_cluster(dsn) as env:
+        owner = env.open(
+            env.cluster.replica_a,
+            StreamRequest(request=build_send_request('hold', message_id='m1')),
+        )
+        task_id = (await owner.until(lambda e: True)).task.id
+        await asyncio.wait_for(env.agent_a.reading.wait(), 15)
+        remote = env.open(
+            env.cluster.replica_b,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task_id)),
+        )
+        await remote.until(lambda e: True)
+        admission = await env.cluster.replica_b._submit_work(
+            WorkItem(
+                task_id=task_id,
+                request=build_send_request(
+                    'next', task_id=task_id, message_id='m2'
+                ),
+                call_context=env.ctx,
+                live=True,
+            )
+        )
+        assert admission.turn_start is not None
+        await asyncio.wait_for(admission.turn_start, 15)
+
+        # Hold the next turn before it records its start.
+        active = await env.cluster.replica_a._active_task_registry.get(task_id)
+        assert active is not None
+        next_turn_starting = asyncio.Event()
+        never = asyncio.Event()
+
+        async def held_turn_started() -> None:
+            next_turn_starting.set()
+            await never.wait()
+
+        active._claim.turn_started = held_turn_started  # type: ignore[method-assign]  # noqa: SLF001
+        env.agent_a.release.set()
+        await asyncio.wait_for(next_turn_starting.wait(), 15)
+
+        await env.cluster.replica_a.aclose()
+
+        await remote.until(_status(TaskState.TASK_STATE_FAILED))
+        stored = await env.cluster.replica_b.task_store.get(task_id, env.ctx)
+        assert stored is not None
+        assert stored.task.status.state == TaskState.TASK_STATE_FAILED
+        assert [m.message_id for m in stored.task.history][:2] == ['m1', 'm2']
+        assert env.agent_a.seen == ['hold']

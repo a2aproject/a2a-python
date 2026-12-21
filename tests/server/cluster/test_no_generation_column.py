@@ -11,7 +11,8 @@ import logging
 import os
 import uuid
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -28,6 +29,7 @@ from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.cluster import (
     DatabaseTaskEventStream,
+    DatabaseWorkQueue,
     LegacyTaskStoreAdapter,
     StoredTask,
     TaskEventStream,
@@ -35,6 +37,7 @@ from a2a.server.cluster import (
     VersionedDatabaseTaskStore,
     VersionedEvent,
     VersionedTaskStore,
+    WorkQueue,
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
@@ -76,6 +79,8 @@ from a2a.types.a2a_pb2 import (
     Role,
     SendMessageConfiguration,
     SendMessageRequest,
+    StreamError,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -87,7 +92,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.errors import UnsupportedOperationError
 from a2a.utils.proto_utils import to_stream_response
-from sqlalchemy import Table, insert, inspect, select, text
+from sqlalchemy import Table, event, insert, inspect, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, class_mapper
@@ -248,8 +253,18 @@ async def _engine_for(
     drop: tuple[str, ...] = (),
     create_all: bool = False,
     models: tuple[type, ...] = (),
+    wal: bool = False,
 ) -> AsyncGenerator[AsyncEngine, None]:
     engine = create_async_engine(dsn)
+    if wal and dsn.startswith('sqlite'):
+
+        @event.listens_for(engine.sync_engine, 'connect')
+        def _sqlite_pragmas(dbapi_conn: Any, _record: object) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute('PRAGMA journal_mode=WAL')
+            cursor.execute('PRAGMA busy_timeout=5000')
+            cursor.close()
+
     try:
         if create_all or models:
             tables = (
@@ -289,6 +304,7 @@ async def _open_handler(
     stream: TaskEventStream | None = None,
     push_sender: PushNotificationSender | None = None,
     plugin: TaskObserverPlugin | None = None,
+    work_queue: WorkQueue | None = None,
     long_poll_timeout: float = 30.0,
 ) -> AsyncGenerator[DefaultRequestHandlerV2, None]:
     handler = DefaultRequestHandlerV2(
@@ -298,8 +314,11 @@ async def _open_handler(
         event_stream=stream,
         push_sender=push_sender,
         plugins=SequentialPluginManager(plugin) if plugin is not None else None,
+        work_queue=work_queue,
         long_poll_timeout=long_poll_timeout,
     )
+    if work_queue is not None:
+        await work_queue.start()
     try:
         yield handler
     finally:
@@ -2174,3 +2193,348 @@ async def test_fail_task_recovery_stamps_generation_zero_without_column(
             await handler.aclose()
     finally:
         await engine.dispose()
+
+
+class _LiveReadingAgent(AgentExecutor):
+    """Agent that accepts live inputs while working and emits an artifact on finish."""
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.reading = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        updater = TaskUpdater(
+            event_queue,
+            str(context.task_id or ''),
+            str(context.context_id or ''),
+        )
+        text = context.get_user_input()
+        self.seen.append(text)
+        await updater.start_work()
+        if text == 'read':
+            self.reading.set()
+            async for item in context.inputs:
+                part_text = item.message.parts[0].text
+                self.seen.append(part_text)
+                if part_text == 'done':
+                    break
+        if text == 'finish':
+            await updater.add_artifact(
+                [Part(text='result')], artifact_id='art-1'
+            )
+            await updater.complete()
+            return
+        await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+def _live_msg(
+    text: str,
+    message_id: str,
+    task_id: str = '',
+    *,
+    if_generation_match: int | None = None,
+) -> SendMessageRequest:
+    msg = Message(
+        role=Role.ROLE_USER,
+        message_id=message_id,
+        parts=[Part(text=text)],
+    )
+    if task_id:
+        msg.task_id = task_id
+    req = SendMessageRequest(message=msg)
+    if if_generation_match is not None:
+        req.configuration.CopyFrom(
+            SendMessageConfiguration(if_generation_match=if_generation_match)
+        )
+    return req
+
+
+class _LiveDriver:
+    """Drives `DefaultRequestHandlerV2.on_send_live_message` with an async uplink."""
+
+    def __init__(
+        self,
+        handler: DefaultRequestHandlerV2,
+        first: StreamRequest,
+        context: ServerCallContext,
+    ) -> None:
+        self.events: list[TaskEvent | StreamError] = []
+        self._requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+        self._requests.put_nowait(first)
+        self._changed = asyncio.Event()
+        self._task = asyncio.create_task(
+            self._read(handler.on_send_live_message(self._uplink(), context))
+        )
+
+    async def __aenter__(self) -> '_LiveDriver':
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def _uplink(self) -> AsyncIterator[StreamRequest]:
+        while (req := await self._requests.get()) is not None:
+            yield req
+
+    async def _read(
+        self, stream: AsyncIterator[TaskEvent | StreamError]
+    ) -> None:
+        try:
+            async for event in stream:
+                self.events.append(event)
+                self._changed.set()
+        finally:
+            self._changed.set()
+
+    def send(self, req: SendMessageRequest) -> None:
+        self._requests.put_nowait(StreamRequest(request=req))
+
+    async def until(
+        self,
+        predicate: Callable[[TaskEvent | StreamError], bool],
+        timeout: float = 15.0,
+    ) -> TaskEvent | StreamError:
+        async def _wait() -> TaskEvent | StreamError:
+            while True:
+                for ev in self.events:
+                    if predicate(ev):
+                        return ev
+                if self._task.done():
+                    self._task.result()
+                    raise AssertionError('Live stream ended before condition')
+                self._changed.clear()
+                await self._changed.wait()
+
+        return await asyncio.wait_for(_wait(), timeout=timeout)
+
+    async def end(self, timeout: float = 15.0) -> list[TaskEvent | StreamError]:
+        await asyncio.wait_for(self._task, timeout=timeout)
+        return self.events
+
+    async def close(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_live_stream_stamps_generation_zero_without_column(
+    db_dsn: str,
+) -> None:
+    """Live streams produce and forward generation 0 for all events when the generation column is absent."""
+    async with (
+        _engine_for(db_dsn, drop=('tasks', 'task_events'), wal=True) as eng_a,
+        _engine_for(db_dsn, wal=True) as eng_b,
+    ):
+        agent_a = _LiveReadingAgent()
+        async with (
+            _open_handler(
+                VersionedDatabaseTaskStore(engine=eng_a, create_table=False),
+                agent_a,
+                stream=DatabaseTaskEventStream(
+                    engine=eng_a, create_table=False, poll_interval_s=0.02
+                ),
+                work_queue=DatabaseWorkQueue(
+                    eng_a,
+                    replica_name='live-no-gen-a',
+                    create_table=False,
+                    poll_interval=0.02,
+                ),
+            ) as replica_a,
+            _open_handler(
+                VersionedDatabaseTaskStore(engine=eng_b, create_table=False),
+                _LiveReadingAgent(),
+                stream=DatabaseTaskEventStream(
+                    engine=eng_b, create_table=False, poll_interval_s=0.02
+                ),
+                work_queue=DatabaseWorkQueue(
+                    eng_b,
+                    replica_name='live-no-gen-b',
+                    create_table=False,
+                    poll_interval=0.02,
+                ),
+            ) as replica_b,
+        ):
+            ctx = ServerCallContext()
+            async with _LiveDriver(
+                replica_a,
+                StreamRequest(request=_live_msg('read', 'm-1')),
+                ctx,
+            ) as owner:
+                snapshot = await owner.until(lambda e: isinstance(e, Task))
+                assert isinstance(snapshot, Task) and snapshot.generation == 0
+                await asyncio.wait_for(agent_a.reading.wait(), timeout=10)
+
+                async with _LiveDriver(
+                    replica_b,
+                    StreamRequest(
+                        subscribe=SubscribeToTaskRequest(id=snapshot.id)
+                    ),
+                    ctx,
+                ) as remote:
+                    remote_snap = await remote.until(
+                        lambda e: isinstance(e, Task)
+                    )
+                    assert (
+                        isinstance(remote_snap, Task)
+                        and remote_snap.generation == 0
+                    )
+
+                    # Send live input, duplicate it (idempotent), then end the read turn.
+                    remote.send(_live_msg('note', 'm-note'))
+                    await remote.until(
+                        lambda e: (
+                            isinstance(e, TaskMessageUpdateEvent)
+                            and e.message.message_id == 'm-note'
+                        )
+                    )
+                    remote.send(_live_msg('note', 'm-note'))
+                    remote.send(_live_msg('done', 'm-done'))
+                    await remote.until(
+                        lambda e: (
+                            isinstance(e, TaskStatusUpdateEvent)
+                            and e.status.state
+                            == TaskState.TASK_STATE_INPUT_REQUIRED
+                        )
+                    )
+                    remote.send(_live_msg('finish', 'm-finish'))
+                    owner_events = await owner.end()
+                    remote_events = await remote.end()
+
+            assert agent_a.seen == ['read', 'note', 'done', 'finish']
+            for events in (owner_events, remote_events):
+                msg_updates = [
+                    e for e in events if isinstance(e, TaskMessageUpdateEvent)
+                ]
+                assert [e.message.message_id for e in msg_updates] == [
+                    'm-note',
+                    'm-done',
+                    'm-finish',
+                ]
+                assert any(
+                    isinstance(e, TaskArtifactUpdateEvent) for e in events
+                )
+                assert all(_event_generation(e) == 0 for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_live_subscribe_with_last_seen_generation_opens_with_snapshot_without_column() -> (
+    None
+):
+    """Live subscribe with last_seen_generation opens with a snapshot when generation tracking is off."""
+    store = _UntrackedStore()
+    stream = InMemoryTaskEventStream()
+    ctx = ServerCallContext()
+    async with _open_handler(
+        store, _LiveReadingAgent(), stream=stream
+    ) as handler:
+        task = await handler.on_message_send(_live_msg('init', 'm-init'), ctx)
+        assert isinstance(task, Task) and task.generation == 0
+
+        async with _LiveDriver(
+            handler,
+            StreamRequest(
+                subscribe=SubscribeToTaskRequest(
+                    id=task.id, last_seen_generation=1
+                )
+            ),
+            ctx,
+        ) as driver:
+            first = await driver.until(lambda _e: True)
+            assert isinstance(first, Task)
+            assert first.id == task.id and first.generation == 0
+
+            driver.send(_live_msg('finish', 'm-fin'))
+            events = await driver.end()
+
+        assert isinstance(events[0], Task)
+        assert isinstance(events[-1], TaskStatusUpdateEvent)
+        assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+        assert all(_event_generation(e) == 0 for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_live_if_generation_match_rejected_without_column() -> None:
+    """if_generation_match on a live stream without generation tracking fails with UnsupportedOperationError."""
+    store = _UntrackedStore()
+    stream = InMemoryTaskEventStream()
+    ctx = ServerCallContext()
+
+    async def _one(req: StreamRequest) -> AsyncIterator[StreamRequest]:
+        yield req
+
+    async with _open_handler(
+        store, _LiveReadingAgent(), stream=stream
+    ) as handler:
+        task = await handler.on_message_send(_live_msg('init', 'm-init'), ctx)
+        assert isinstance(task, Task) and task.generation == 0
+
+        # Opening live request with if_generation_match fails immediately.
+        opening_req = _live_msg(
+            'bad-open', 'm-bad-open', task_id=task.id, if_generation_match=0
+        )
+        with pytest.raises(
+            UnsupportedOperationError, match='ifGenerationMatch'
+        ):
+            await _collect(
+                handler.on_send_live_message(
+                    _one(StreamRequest(request=opening_req)), ctx
+                )
+            )
+        stored = await store.get(task.id, ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.history] == ['m-init']
+
+        # Later uplink with if_generation_match yields an in-band StreamError;
+        # subsequent uplink without it succeeds.
+        async with _LiveDriver(
+            handler,
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id)),
+            ctx,
+        ) as driver:
+            snap = await driver.until(lambda e: isinstance(e, Task))
+            assert isinstance(snap, Task) and snap.generation == 0
+
+            driver.send(
+                _live_msg(
+                    'bad-up', 'm-bad-up', task_id=task.id, if_generation_match=0
+                )
+            )
+            err = await driver.until(lambda e: isinstance(e, StreamError))
+            assert isinstance(err, StreamError)
+            assert err.code == 'FAILED_PRECONDITION'
+            assert 'ifGenerationMatch' in err.message
+            assert err.reference_id == 'm-bad-up'
+
+            stored = await store.get(task.id, ctx)
+            assert stored is not None
+            assert [m.message_id for m in stored.history] == ['m-init']
+
+            driver.send(_live_msg('finish', 'm-finish'))
+            events = await driver.end()
+
+        assert any(
+            isinstance(e, TaskStatusUpdateEvent)
+            and e.status.state == TaskState.TASK_STATE_COMPLETED
+            for e in events
+        )
+        non_errors = [e for e in events if not isinstance(e, StreamError)]
+        assert all(_event_generation(e) == 0 for e in non_errors)

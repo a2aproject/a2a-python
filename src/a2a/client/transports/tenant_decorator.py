@@ -1,9 +1,13 @@
 import copy
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
 from a2a.client.client import ClientCallContext
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports.base import (
+    ClientTransport,
+    LiveStream,
+    stream_request_tenant,
+)
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -17,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     SendMessageRequest,
     SendMessageResponse,
+    StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
@@ -161,6 +166,18 @@ class TenantTransportDecorator(ClientTransport):
         async for event in self._base.subscribe(request, context=context):
             yield event
 
+    async def send_live_message(
+        self,
+        request: StreamRequest,
+        *,
+        context: ClientCallContext | None = None,
+    ) -> LiveStream:
+        """Opens a live stream; every request on it names the tenant."""
+        request = copy.deepcopy(request)
+        request.tenant = self._resolve_tenant(stream_request_tenant(request))
+        base = await self._base.send_live_message(request, context=context)
+        return _TenantLiveStream(base, self._resolve_tenant)
+
     async def get_extended_agent_card(
         self,
         request: GetExtendedAgentCardRequest,
@@ -177,4 +194,24 @@ class TenantTransportDecorator(ClientTransport):
 
     async def close(self) -> None:
         """Closes the transport."""
+        await self._base.close()
+
+
+class _TenantLiveStream(LiveStream):
+    def __init__(self, base: LiveStream, resolve: Callable[[str], str]):
+        self._base = base
+        self._resolve = resolve
+
+    async def send(self, request: StreamRequest) -> None:
+        request = copy.deepcopy(request)
+        request.tenant = self._resolve(stream_request_tenant(request))
+        await self._base.send(request)
+
+    async def done_sending(self) -> None:
+        await self._base.done_sending()
+
+    def responses(self) -> AsyncIterator[StreamResponse]:
+        return self._base.responses()
+
+    async def close(self) -> None:
         await self._base.close()

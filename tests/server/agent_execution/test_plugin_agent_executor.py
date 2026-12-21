@@ -1,15 +1,32 @@
+import asyncio
+
+from collections.abc import AsyncIterator
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from a2a import plugins
-from a2a.server.agent_execution import AgentExecutor
+from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.agent_execution.plugin_agent_executor import (
     PluginAgentExecutor,
     PluginEventQueue,
 )
+from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
-from a2a.types.a2a_pb2 import Message, Part, Role
+from a2a.server.request_handlers import DefaultRequestHandlerV2
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    StreamError,
+    StreamRequest,
+)
 
 
 class InnerQueue(EventQueue):
@@ -97,3 +114,130 @@ async def test_cancel_delegates_without_hooks():
 
     agent.cancel.assert_awaited_once_with('ctx', queue)
     assert collect.log == []
+
+
+def _stream_req(message_id: str, text: str) -> StreamRequest:
+    return StreamRequest(
+        request=SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id=message_id,
+                parts=[Part(text=text)],
+            )
+        )
+    )
+
+
+class _LiveAgent(AgentExecutor):
+    def __init__(self) -> None:
+        self.working = asyncio.Event()
+        self.live_received: list[str] = []
+
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        updater = TaskUpdater(
+            event_queue,
+            cast('str', context.task_id),
+            cast('str', context.context_id),
+        )
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        await updater.start_work()
+        self.working.set()
+        async for item in context.inputs:
+            if item.message is not None:
+                self.live_received.append(item.message.message_id)
+                break
+        await updater.complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+def test_supports_live_input_forwards_only_exact_true() -> None:
+    class _DefaultAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    class _TruthyAgent(_DefaultAgent):
+        @property
+        def supports_live_input(self) -> bool:
+            return cast('bool', 1)
+
+    manager = plugins.PluginManager()
+    assert (
+        PluginAgentExecutor(_LiveAgent(), manager).supports_live_input is True
+    )
+    assert (
+        PluginAgentExecutor(_DefaultAgent(), manager).supports_live_input
+        is False
+    )
+    assert (
+        PluginAgentExecutor(
+            MagicMock(spec=AgentExecutor), manager
+        ).supports_live_input
+        is False
+    )
+    assert (
+        PluginAgentExecutor(_TruthyAgent(), manager).supports_live_input
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_handler_with_prewrapped_plugin_executor_accepts_live_input() -> (
+    None
+):
+    inner = _LiveAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=PluginAgentExecutor(inner, plugins.PluginManager()),
+        task_store=InMemoryTaskStore(),
+        agent_card=AgentCard(
+            name='plugin-live-agent',
+            capabilities=AgentCapabilities(streaming=True),
+        ),
+    )
+    uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+    uplink.put_nowait(_stream_req('m1', 'start'))
+
+    async def requests() -> AsyncIterator[StreamRequest]:
+        while (request := await uplink.get()) is not None:
+            yield request
+
+    async def send_followup() -> None:
+        await inner.working.wait()
+        uplink.put_nowait(_stream_req('m2', 'live'))
+        uplink.put_nowait(None)
+
+    sender = asyncio.create_task(send_followup())
+    try:
+        events = [
+            event
+            async for event in handler.on_send_live_message(
+                requests(), ServerCallContext()
+            )
+        ]
+        await sender
+    finally:
+        sender.cancel()
+        await handler.aclose()
+
+    assert not any(isinstance(event, StreamError) for event in events)
+    assert inner.live_received == ['m2']

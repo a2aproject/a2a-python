@@ -10,6 +10,7 @@ import warnings
 from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -3689,11 +3690,12 @@ async def test_near_zero_timeout_releases_and_resumes() -> None:
 
 def test_constructor_accepts_all_arguments_positionally() -> None:
     """DefaultRequestHandlerV2.__init__ keeps its 1.x positional argument order
-    with work_queue and live_input appended at the end."""
+    with work_queue appended at the end."""
     params = list(
         inspect.signature(DefaultRequestHandlerV2.__init__).parameters.values()
     )
-    assert [p.name for p in params[1:]] == [
+    param_names = [p.name for p in params[1:]]
+    assert param_names == [
         'agent_executor',
         'task_store',
         'agent_card',
@@ -3711,17 +3713,49 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
         'validate_required_extensions',
         'long_poll_timeout',
         'work_queue',
-        'live_input',
     ]
+    assert 'live_input' not in param_names
     assert all(
         p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params[1:]
     )
     card = create_default_agent_card()
     handler = DefaultRequestHandlerV2(
-        _InterruptingAgent(), InMemoryTaskStore(), card, live_input=True
+        _InterruptingAgent(), InMemoryTaskStore(), card
     )
     assert handler.agent_card is card
-    assert handler._active_task_registry._live_input is True
+    assert handler._active_task_registry._live_input is False
+
+
+@pytest.mark.parametrize(
+    ('executor', 'expected'),
+    [
+        (_InterruptingAgent(), False),
+        (SimpleNamespace(supports_live_input=True), True),
+        (SimpleNamespace(supports_live_input=1), False),
+        (MagicMock(), False),
+        (AsyncMock(), False),
+        (SimpleNamespace(), False),
+    ],
+    ids=[
+        'default',
+        'true',
+        'truthy-int',
+        'magic-mock',
+        'async-mock',
+        'missing-attr',
+    ],
+)
+def test_handler_enables_live_input_from_executor_property_only_for_true(
+    executor: Any, expected: bool
+) -> None:
+    """DefaultRequestHandlerV2 enables live input only when supports_live_input is True."""
+    assert _InterruptingAgent().supports_live_input is False
+    handler = DefaultRequestHandlerV2(
+        agent_executor=executor,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    assert handler._active_task_registry._live_input is expected
 
 
 @pytest.mark.asyncio
