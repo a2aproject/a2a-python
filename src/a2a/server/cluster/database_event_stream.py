@@ -37,6 +37,7 @@ from a2a.server.models import (
     create_task_event_model,
 )
 from a2a.server.owner_resolver import OwnerResolver
+from a2a.server.tasks._timeline import clear_untracked
 from a2a.types.a2a_pb2 import Message, StreamResponse
 
 
@@ -83,17 +84,21 @@ def _logged_event(
 
     Events logged before `generation` existed carry 0 in their payload; the
     migration backfilled only the column. When `clear_generation` is set, any
-    generation carried in the payload is cleared to 0.
+    generation carried in the payload is cleared to 0. Untracked fields are
+    cleared as when the event is written (see `clear_untracked`).
     """
     response = StreamResponse()
     response.ParseFromString(event_data)
     event = stream_response_to_event(response)
     if isinstance(event, Message):
         return event
-    if clear_generation:
-        event.generation = 0
-    elif generation and not event.generation:
+    if not clear_generation and generation and not event.generation:
         event.generation = generation
+    clear_untracked(
+        event,
+        tracks_generations=not clear_generation,
+        tracks_timeline=not clear_generation,
+    )
     return event
 
 

@@ -797,6 +797,59 @@ async def test_keyed_async_locks_rejects_other_event_loop() -> None:
     assert not locks
 
 
+@pytest.mark.asyncio
+async def test_cancel_remote_records_timeline_and_timestamp() -> None:
+    """The remote cancel write records what TaskManager writes record."""
+    from google.protobuf.timestamp_pb2 import Timestamp
+
+    future = Timestamp(seconds=2_000_000_000)
+    store = VersionedInMemoryTaskStore()
+    stream = _HookedStream(AsyncMock())
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id='t-remote',
+            context_id='c1',
+            generation=2,
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            updated_at=future,
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=ctx,
+    )
+    with pytest.warns(UserWarning, match='without a shared work_queue'):
+        handler = DefaultRequestHandlerV2(
+            agent_executor=MagicMock(spec=AgentExecutor),
+            task_store=store,
+            agent_card=AgentCard(),
+            event_stream=stream,
+        )
+    try:
+        res = await handler.on_cancel_task(
+            CancelTaskRequest(id='t-remote'), ctx
+        )
+    finally:
+        await handler.aclose()
+
+    assert res is not None
+    assert res.status.state == TaskState.TASK_STATE_CANCELED
+    stream.on_publish.assert_awaited_once()
+    event = stream.on_publish.await_args.args[1].event
+    assert event.generation == res.generation == 3
+    assert event.timestamp == future
+    assert event.status.timestamp == event.timestamp
+    assert res.updated_at == event.timestamp
+    entry = res.timeline[-1]
+    assert entry.generation == 3
+    assert entry.timestamp == event.timestamp
+    assert entry.status.state == TaskState.TASK_STATE_CANCELED
+    stored = await store.get('t-remote', ctx)
+    assert stored is not None
+    assert stored.task == res
+
+
 def test_wq_codec_round_trips_unavailable_error() -> None:
     from a2a.server.cluster._wq._codec import decode_outcome, encode_error
     from a2a.utils.errors import UnavailableError

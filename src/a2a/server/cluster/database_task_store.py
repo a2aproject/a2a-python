@@ -40,6 +40,7 @@ from a2a.server.models import (
     create_task_version_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
+from a2a.server.tasks._timeline import clear_untracked
 from a2a.server.tasks.database_task_store import DatabaseTaskStore
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types.a2a_pb2 import (
@@ -69,13 +70,22 @@ def _is_transient(error: DBAPIError) -> bool:
     )
 
 
-def _serialize_event(event: TaskEvent, *, clear_generation: bool) -> bytes:
-    """Serializes `event` to StreamResponse bytes, optionally clearing generation."""
+def _serialize_event(
+    event: TaskEvent, *, clear_generation: bool, clear_timeline: bool = False
+) -> bytes:
+    """Serializes `event` to StreamResponse bytes, clearing untracked fields.
+
+    `clear_generation` zeroes `generation`; with either flag the fields of
+    the timeline feature are cleared as well (see `clear_untracked`).
+    """
     response = to_stream_response(event)
-    if clear_generation:
-        which = response.WhichOneof('payload')
-        if which is not None and which != 'message':
-            getattr(response, which).generation = 0
+    which = response.WhichOneof('payload')
+    if which is not None and which != 'error':
+        clear_untracked(
+            getattr(response, which),
+            tracks_generations=not clear_generation,
+            tracks_timeline=not clear_timeline,
+        )
     return response.SerializeToString()
 
 
@@ -140,6 +150,15 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         return self._tracks_generations
 
     @property
+    def tracks_timeline(self) -> bool:
+        """Whether the tasks table also has `timeline`, `created_at` and `updated_at`.
+
+        False whenever `tracks_generations` is false. Reliable at the same
+        point as `tracks_generations`.
+        """
+        return self._tracks_generations and self._db.tracks_timeline
+
+    @property
     def as_task_store(self) -> TaskStore:
         """The underlying non-versioned `TaskStore`."""
         return self._db
@@ -177,6 +196,10 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
     async def _ensure_initialized(self) -> None:
         if not self._initialized:
             await self.initialize()
+
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the schema so tracking flags are reliable."""
+        await self._ensure_initialized()
 
     async def _ensure_cluster_tables(self) -> bool | None:
         event_table_name = self._event_model.__tablename__
@@ -498,7 +521,9 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
             'owner': owner,
             'task_version': version,
             'event_data': _serialize_event(
-                event, clear_generation=not self._tracks_generations
+                event,
+                clear_generation=not self._tracks_generations,
+                clear_timeline=not self.tracks_timeline,
             ),
         }
         if self._tracks_generations:

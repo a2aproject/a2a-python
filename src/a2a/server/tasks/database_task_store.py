@@ -40,6 +40,7 @@ from a2a.server.models import (
     create_task_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
+from a2a.server.tasks._timeline import clear_untracked
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import Task
@@ -104,9 +105,10 @@ class DatabaseTaskStore(TaskStore):
             owner_resolver: Function to resolve the owner from the context.
             core_to_model_conversion: Optional function to convert a Task to a TaskModel.
             model_to_core_conversion: Optional function to convert a TaskModel to a Task.
-                On a database whose tasks table has no `generation` column yet,
-                the hook receives a row object without that column (its
-                `.generation` attribute returns `None`).
+                On a database whose tasks table has not run migration
+                4e8b1f6a2c9d yet, the hook receives a row object without the
+                A2A 1.1 columns (its `.generation`, `.timeline`, `.created_at`
+                and `.updated_at` attributes return `None`).
         """
         logger.debug(
             'Initializing DatabaseTaskStore with existing engine, table: %s',
@@ -133,6 +135,12 @@ class DatabaseTaskStore(TaskStore):
         self._warn_missing_generation = True
         self._missing_generation_warned = False
         self._warn_lock = threading.Lock()
+        if core_to_model_conversion or model_to_core_conversion:
+            logger.info(
+                'DatabaseTaskStore with a custom model conversion does not '
+                'record task timelines, task timestamps or artifact '
+                'generation bounds; the conversion defines the stored format.'
+            )
 
     @property
     def tracks_generations(self) -> bool:
@@ -142,6 +150,22 @@ class DatabaseTaskStore(TaskStore):
         `list`, `delete`) has completed.
         """
         return self._has_generation_column
+
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether this store persists task timelines and timestamps.
+
+        Covers the `timeline`, `created_at`, and `updated_at` columns. False
+        when `tracks_generations` is false or when `core_to_model_conversion`
+        or `model_to_core_conversion` is set (a custom conversion defines the
+        stored format). Reliable once `initialize()` or any store operation
+        has completed.
+        """
+        return (
+            self._has_generation_column
+            and self.core_to_model_conversion is None
+            and self.model_to_core_conversion is None
+        )
 
     def _disable_generation_tracking(self) -> None:
         table = class_mapper(self.task_model).local_table
@@ -198,14 +222,18 @@ class DatabaseTaskStore(TaskStore):
         if not self._initialized:
             await self.initialize()
 
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the schema so tracking flags are reliable."""
+        await self._ensure_initialized()
+
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
             task_for_conversion = task
-            if not self._has_generation_column:
+            if not self.tracks_timeline:
                 task_for_conversion = Task()
                 task_for_conversion.CopyFrom(task)
-                task_for_conversion.generation = 0
+                self._drop_untracked_fields(task_for_conversion)
             db_task = self.core_to_model_conversion(task_for_conversion, owner)
             if not self._has_generation_column and not isinstance(
                 db_task, self._query_model
@@ -231,7 +259,7 @@ class DatabaseTaskStore(TaskStore):
             ),
             'status': MessageToDict(task.status),
             'artifacts': [
-                MessageToDict(artifact) for artifact in task.artifacts
+                self._artifact_to_dict(artifact) for artifact in task.artifacts
             ],
             'history': [MessageToDict(history) for history in task.history],
             'task_metadata': (
@@ -241,14 +269,65 @@ class DatabaseTaskStore(TaskStore):
         }
         if self._has_generation_column:
             kwargs['generation'] = task.generation
+        if self.tracks_timeline:
+            kwargs['timeline'] = [
+                MessageToDict(entry) for entry in task.timeline
+            ]
+            kwargs['created_at'] = (
+                task.created_at.ToDatetime()
+                if task.HasField('created_at')
+                else None
+            )
+            kwargs['updated_at'] = (
+                task.updated_at.ToDatetime()
+                if task.HasField('updated_at')
+                else None
+            )
         return self._query_model(**kwargs)
+
+    def _artifact_to_dict(self, artifact: a2a_pb2.Artifact) -> dict[str, Any]:
+        """Serializes an artifact.
+
+        Without timeline tracking the artifact's generation bounds and
+        `updated_at` are left out, so older releases can read the JSON.
+        """
+        if self.tracks_timeline:
+            return MessageToDict(artifact)
+        untracked = a2a_pb2.Artifact()
+        untracked.CopyFrom(artifact)
+        clear_untracked(
+            untracked,
+            tracks_generations=self._has_generation_column,
+            tracks_timeline=False,
+        )
+        return MessageToDict(untracked)
+
+    def _drop_untracked_fields(self, task: Task) -> None:
+        """Clears the fields this store does not track."""
+        clear_untracked(
+            task,
+            tracks_generations=self._has_generation_column,
+            tracks_timeline=self.tracks_timeline,
+        )
+
+    @staticmethod
+    def _read_timeline_columns(task: Task, task_model: TaskModel) -> None:
+        """Copies the `timeline`, `created_at` and `updated_at` columns to `task`."""
+        if task_model.timeline:
+            for entry_dict in task_model.timeline:
+                ParseDict(
+                    cast('dict[str, Any]', entry_dict), task.timeline.add()
+                )
+        if task_model.created_at:
+            task.created_at.FromDatetime(task_model.created_at)
+        if task_model.updated_at:
+            task.updated_at.FromDatetime(task_model.updated_at)
 
     def _from_orm(self, task_model: TaskModel) -> Task:
         """Maps a SQLAlchemy TaskModel to a Proto Task instance."""
         if self.model_to_core_conversion:
             task = self.model_to_core_conversion(task_model)
-            if not self._has_generation_column:
-                task.generation = 0
+            self._drop_untracked_fields(task)
             return task
 
         generation = (
@@ -276,11 +355,15 @@ class DatabaseTaskStore(TaskStore):
                     ParseDict(cast('dict[str, Any]', msg_dict), msg)
             if task_model.task_metadata:
                 task.metadata.update(task_model.task_metadata)
+            if self.tracks_timeline:
+                self._read_timeline_columns(task, task_model)
+            self._drop_untracked_fields(task)
             return task
 
         # Legacy conversion
         task = compat_task_model_to_core(task_model)
         task.generation = generation
+        self._drop_untracked_fields(task)
         return task
 
     async def save(self, task: Task, context: ServerCallContext) -> None:

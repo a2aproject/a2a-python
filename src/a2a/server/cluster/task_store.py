@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import TaskEvent
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks.task_store import (
+    TaskStore,
+    ensure_store_tracking_ready,
+)
 from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
 
 
@@ -42,6 +45,27 @@ class VersionedTaskStore(ABC):
         should forward this property to the wrapped store.
         """
         return True
+
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether this store persists task timelines and task timestamps.
+
+        Covers `Task.timeline`, `Task.created_at` and `Task.updated_at`. False
+        whenever `tracks_generations` is false. Reliable at the same point as
+        `tracks_generations`. A store that wraps another store should forward
+        this property to the wrapped store.
+        """
+        return self.tracks_generations
+
+    async def _ensure_tracking_ready(self) -> None:  # noqa: B027
+        """Makes `tracks_generations` and `tracks_timeline` reliable.
+
+        Called through `ensure_store_tracking_ready` before the flags are
+        read on a store that may not have been used yet. Does nothing by
+        default. A store that learns the flags lazily (for example from the
+        database schema on its first operation) overrides this to do that
+        step; a store that wraps another forwards the call.
+        """
 
     @abstractmethod
     async def save(
@@ -151,6 +175,17 @@ class LegacyTaskStoreAdapter(VersionedTaskStore):
     def tracks_generations(self) -> bool:
         """Whether the wrapped store persists and tracks task generations."""
         return bool(getattr(self._store, 'tracks_generations', True))
+
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether the wrapped store persists task timelines and timestamps."""
+        return self.tracks_generations and bool(
+            getattr(self._store, 'tracks_timeline', True)
+        )
+
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the wrapped store when it prepares tracking lazily."""
+        await ensure_store_tracking_ready(self._store)
 
     async def save(
         self,

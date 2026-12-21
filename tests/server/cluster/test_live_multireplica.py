@@ -111,8 +111,12 @@ class _GenerationStampingStream(DatabaseTaskEventStream):
         async for versioned in super().subscribe(
             task_id, after=after, context=context
         ):
-            if not isinstance(versioned.event, Message):
-                versioned.event.generation = 7
+            event = versioned.event
+            if not isinstance(event, Message):
+                event.generation = 7
+            if isinstance(event, Task):
+                event.created_at.FromSeconds(1_000)
+                event.timeline.add(generation=7)
             yield versioned
 
 
@@ -213,6 +217,10 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
             == TaskState.TASK_STATE_COMPLETED
         )
         assert [e.generation for e in events] == [0] * len(events)  # type: ignore[attr-defined]
+        for event in events:
+            if isinstance(event, Task):
+                assert not event.timeline
+                assert not event.HasField('created_at')
 
 
 class _HoldingAgent(AgentExecutor):

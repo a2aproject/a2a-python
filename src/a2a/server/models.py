@@ -15,7 +15,7 @@ else:
         return func
 
 
-from a2a.types.a2a_pb2 import Artifact, Message, TaskStatus
+from a2a.types.a2a_pb2 import Artifact, Message, TaskStatus, TimelineEntry
 
 
 try:
@@ -76,6 +76,11 @@ class TaskMixin:
         String(16), nullable=True
     )
     generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    timeline: Mapped[list[TimelineEntry] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Using declared_attr to avoid conflict with Pydantic's metadata
     @declared_attr
@@ -299,7 +304,7 @@ class _LegacyBase(DeclarativeBase):
 
 
 class _LegacyTaskMixin:
-    """`TaskMixin` without the `generation` column for un-migrated tables."""
+    """`TaskMixin` without the A2A 1.1 columns for un-migrated tables."""
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, index=True)
     context_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -330,6 +335,21 @@ class _LegacyTaskMixin:
         """Un-migrated task tables have no `generation` column."""
         return None
 
+    @property
+    def timeline(self) -> list[TimelineEntry] | None:
+        """Un-migrated task tables have no `timeline` column."""
+        return None
+
+    @property
+    def created_at(self) -> datetime | None:
+        """Un-migrated task tables have no `created_at` column."""
+        return None
+
+    @property
+    def updated_at(self) -> datetime | None:
+        """Un-migrated task tables have no `updated_at` column."""
+        return None
+
 
 _LEGACY_MODEL_LOCK = threading.Lock()
 _LEGACY_TASK_MODELS: dict[tuple[str, str | None], type[Any]] = {}
@@ -338,7 +358,7 @@ _LEGACY_TASK_MODELS: dict[tuple[str, str | None], type[Any]] = {}
 def _get_legacy_task_model(
     table_name: str, schema: str | None = None
 ) -> type[Any]:
-    """Returns a cached ORM model for `(table_name, schema)` omitting `generation`."""
+    """Returns a cached ORM model for `(table_name, schema)` omitting the A2A 1.1 columns."""
     key = (table_name, schema)
     with _LEGACY_MODEL_LOCK:
         cached = _LEGACY_TASK_MODELS.get(key)

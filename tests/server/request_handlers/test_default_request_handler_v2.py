@@ -5696,6 +5696,62 @@ async def test_unsafe_push_url_on_missing_task_raises_task_not_found() -> None:
         await handler.aclose()
 
 
+@pytest.mark.asyncio
+async def test_forwarded_events_clear_untracked_timeline_fields() -> None:
+    """Events read from the log for a forwarded turn lose untracked fields."""
+    from a2a.types.a2a_pb2 import TaskArtifactUpdateEvent
+
+    class _PreTimelineStore(InMemoryTaskStore):
+        @property
+        def tracks_timeline(self) -> bool:
+            return False
+
+    async def _fake_events(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield Task(
+            id='fwd',
+            generation=2,
+            created_at={'seconds': 1_000},
+            timeline=[{'generation': 1}],
+            artifacts=[
+                Artifact(artifact_id='a', start_generation=1, end_generation=2)
+            ],
+        )
+        yield TaskArtifactUpdateEvent(
+            task_id='fwd',
+            generation=3,
+            artifact=Artifact(
+                artifact_id='a',
+                start_generation=1,
+                end_generation=3,
+                updated_at={'seconds': 2_000},
+            ),
+        )
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=MagicMock(),
+        task_store=_PreTimelineStore(),
+        agent_card=create_default_agent_card(),
+        event_stream=_NoopEventStream(),
+    )
+    with patch(
+        'a2a.server.request_handlers.default_request_handler_v2._turn_events',
+        _fake_events,
+    ):
+        events = await _collect(
+            handler._forwarded_events(
+                'fwd', TaskVersion.MISSING, MagicMock(), ServerCallContext()
+            )
+        )
+    await handler.aclose()
+
+    assert events == [
+        Task(id='fwd', generation=2, artifacts=[Artifact(artifact_id='a')]),
+        TaskArtifactUpdateEvent(
+            task_id='fwd', generation=3, artifact=Artifact(artifact_id='a')
+        ),
+    ]
+
+
 class _ScriptedLiveAgent(AgentExecutor):
     """Configurable live-input executor for joined-send tests."""
 

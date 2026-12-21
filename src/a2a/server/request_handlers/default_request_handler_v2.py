@@ -67,12 +67,14 @@ from a2a.server.request_handlers.request_handler import (
     validate,
     validate_request_params,
 )
+from a2a.server.tasks._timeline import cleaned_for
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
 from a2a.server.tasks.push_notification_sender import send_push_notification
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.server.tasks.task_manager import update_non_terminal_status
+from a2a.server.tasks.task_store import ensure_store_tracking_ready
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -1721,13 +1723,18 @@ class DefaultRequestHandlerV2(RequestHandler):
         subscription = self._task_streams.subscribe_raw(
             task_id, snapshot_version, context
         )
-        clear_generation = not self._versioned_store.tracks_generations
+        try:
+            # A forwarded new task has not touched the store on this replica.
+            # Initialize lazy stores so `cleaned_for` drops untracked fields.
+            await ensure_store_tracking_ready(self._versioned_store)
+        except BaseException:
+            await subscription.aclose()
+            raise
         async with aclosing(
             _turn_events(subscription, admission, live=live)
         ) as events:
-            async for event in events:
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
+            async for raw_event in events:
+                event = cleaned_for(raw_event, self._versioned_store)
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
                 yield event
@@ -1920,17 +1927,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         interrupted state with a positive generation strictly below that
         bound is part of the replay and does not end the stream.
         """
-        clear_generation = not self._versioned_store.tracks_generations
         async with aclosing(subscription):
             async for versioned in subscription:
                 if after is not None and not versioned.version.is_after(after):
                     continue
-                event = versioned.event
-                if isinstance(event, TaskMessageUpdateEvent):
+                if isinstance(versioned.event, TaskMessageUpdateEvent):
                     # Not sent to subscribers yet.
                     continue
-                if clear_generation and not isinstance(event, Message):
-                    event.generation = 0
+                event = cast(
+                    'Event',
+                    cleaned_for(versioned.event, self._versioned_store),
+                )
                 yield event
                 if isinstance(event, Message):
                     return

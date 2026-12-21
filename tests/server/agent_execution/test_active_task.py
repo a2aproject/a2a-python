@@ -4,7 +4,7 @@ import logging
 
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any, Literal
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -23,6 +23,8 @@ from a2a.server.agent_execution.active_task import (
     EventConsumer,
     _InputTaken,
     _TurnEventQueue,
+    _canceled_event,
+    _server_status,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.agent_executor import AgentExecutor
@@ -73,6 +75,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from google.protobuf.json_format import MessageToDict
+from google.protobuf.timestamp_pb2 import Timestamp
 
 
 logger = logging.getLogger(__name__)
@@ -2102,7 +2105,32 @@ async def test_cancel_fallback_stamps_timestamp_and_preserves_status_message() -
     assert result.status.HasField('timestamp')
     assert not result.status.HasField('message')
     assert [m.message_id for m in result.history] == ['agent-prompt']
+    # The cancel is a timeline write like any other.
+    assert result.updated_at == result.status.timestamp
+    assert result.timeline[-1].status.state == TaskState.TASK_STATE_CANCELED
+    assert result.timeline[-1].generation == result.generation
+    assert result.timeline[-1].timestamp == result.updated_at
     await active.aclose()
+
+
+def test_terminal_status_event_carries_the_last_write_time() -> None:
+    from a2a.server.agent_execution.active_task import _terminal_status_event
+    from google.protobuf.timestamp_pb2 import Timestamp
+
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED,
+            timestamp=Timestamp(seconds=100),
+        ),
+        generation=4,
+        updated_at=Timestamp(seconds=200),
+    )
+    assert _terminal_status_event(task).timestamp == Timestamp(seconds=200)
+
+    task.ClearField('updated_at')
+    assert _terminal_status_event(task).timestamp == Timestamp(seconds=100)
 
 
 @pytest.mark.asyncio
@@ -2137,10 +2165,12 @@ async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses() ->
 ):
     """When CAS save keeps conflicting, ActiveTask.cancel falls back to store.update()
     without writing FAILED and delivers all notifications."""
+    future = Timestamp(seconds=2_000_000_000)
     initial = Task(
         id='t-busy',
         context_id='c-busy',
         generation=3,
+        updated_at=future,
         status=TaskStatus(
             state=TaskState.TASK_STATE_WORKING,
             message=Message(
@@ -2178,11 +2208,20 @@ async def test_cancel_close_out_falls_back_to_locking_update_when_cas_loses() ->
     assert cancelled.generation == 4
     assert [m.message_id for m in cancelled.history] == ['m-status']
     assert len(stream.published) == 1
-    assert isinstance(stream.published[0].event, TaskStatusUpdateEvent)
-    assert (
-        stream.published[0].event.status.state == TaskState.TASK_STATE_CANCELED
-    )
-    assert stream.published[0].event.generation == 4
+    event = stream.published[0].event
+    assert isinstance(event, TaskStatusUpdateEvent)
+    assert event.status.state == TaskState.TASK_STATE_CANCELED
+    assert event.generation == 4
+    assert event.HasField('timestamp')
+    assert event.status.timestamp == event.timestamp == future
+    assert cancelled.status.timestamp == cancelled.updated_at == future
+    entry = cancelled.timeline[-1]
+    assert entry.generation == 4
+    assert entry.timestamp == future
+    assert entry.status.state == TaskState.TASK_STATE_CANCELED
+    stored = await store.get('t-busy', ServerCallContext())
+    assert stored is not None
+    assert stored.task == cancelled
     assert len(push.send_notification.await_args_list) == 1
     assert push.send_notification.await_args_list[0].args[0] == 't-busy'
     assert len(plugin.infos) == 1
@@ -2767,6 +2806,263 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
     assert live_result[0].status.state == TaskState.TASK_STATE_CANCELED
     assert isinstance(ordinary_result[-1], Task)
     assert ordinary_result[-1].status.state == TaskState.TASK_STATE_CANCELED
+
+
+def test_terminal_status_event_carries_timestamp() -> None:
+    """The synthesized terminal event has the time of the task's last write."""
+    from a2a.server.agent_execution.active_task import _terminal_status_event
+    from google.protobuf.timestamp_pb2 import Timestamp
+
+    status_time = Timestamp(seconds=1_000)
+    updated = Timestamp(seconds=2_000)
+    task = Task(
+        id='t-term',
+        context_id='c-term',
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_CANCELED, timestamp=status_time
+        ),
+        generation=3,
+    )
+    assert _terminal_status_event(task).timestamp == status_time
+
+    task.updated_at.CopyFrom(updated)
+    event = _terminal_status_event(task)
+    assert event.timestamp == updated
+    assert event.status.timestamp == updated
+    assert task.status.timestamp == status_time
+    assert event.generation == 3
+
+    task.status.ClearField('timestamp')
+    event = _terminal_status_event(task)
+    assert event.timestamp == updated
+    assert event.status.timestamp == updated
+    assert not task.status.HasField('timestamp')
+
+    task.ClearField('updated_at')
+    assert not _terminal_status_event(task).HasField('timestamp')
+
+
+async def _future_task_manager(
+    *, record_timeline: bool = True
+) -> tuple[TaskManager, object]:
+    store = InMemoryTaskStore()
+    await store.save(
+        Task(
+            id='t-srv',
+            context_id='c-srv',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=2,
+            updated_at=Timestamp(seconds=2_000_000_000),
+        ),
+        ServerCallContext(),
+    )
+    tm = TaskManager(
+        task_id='t-srv',
+        context_id='c-srv',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+        record_timeline=record_timeline,
+    )
+    return tm, store
+
+
+def _assert_one_write_time(task: Task, event: TaskStatusUpdateEvent) -> None:
+    future = Timestamp(seconds=2_000_000_000)
+    assert event.status.timestamp == event.timestamp == future
+    assert task.status.timestamp == task.updated_at == event.timestamp
+    assert task.timeline[-1].timestamp == event.timestamp
+    assert task.timeline[-1].status.timestamp == event.timestamp
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path', ['cancel_unlocked', 'cancel_consumer', 'failed']
+)
+async def test_server_cancel_status_uses_the_write_time(path: str) -> None:
+    """A server-written CANCELED or FAILED status carries the write time."""
+    tm, _ = await _future_task_manager()
+    active = ActiveTask(agent_executor=Mock(), task_id='t-srv', task_manager=tm)
+    if path == 'cancel_unlocked':
+        result = await active._write_canceled_unlocked()
+        assert result is not None
+        task, event = result
+        assert event is not None
+        expected_state = TaskState.TASK_STATE_CANCELED
+    elif path == 'cancel_consumer':
+        # The event the cancel path enqueues; the consumer saves it.
+        current = await tm.get_task()
+        assert current is not None
+        event = _canceled_event(current, tm)
+        assert not event.status.HasField('timestamp')
+        saved = await tm.save_task_event(event)
+        assert saved is not None
+        task = saved
+        expected_state = TaskState.TASK_STATE_CANCELED
+    else:
+        saved, failed_event = await EventConsumer(active)._write_failed_status()
+        assert isinstance(failed_event, TaskStatusUpdateEvent)
+        assert saved is not None
+        task, event = saved, failed_event
+        expected_state = TaskState.TASK_STATE_FAILED
+    assert task.status.state == expected_state
+    _assert_one_write_time(task, event)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_server_failed_new_task_status_uses_the_creation_time() -> None:
+    """A FAILED task created by the failure path has one creation time."""
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+
+    tm = TaskManager(
+        task_id='t-new',
+        context_id='c-new',
+        task_store=InMemoryTaskStore(),
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+    active = ActiveTask(agent_executor=Mock(), task_id='t-new', task_manager=tm)
+    consumer = EventConsumer(active)
+    consumer.producer_failed = True
+    task, event = await consumer._write_failed_status()
+
+    assert isinstance(event, Task)
+    assert task is event
+    assert task.status.state == TaskState.TASK_STATE_FAILED
+    assert task.status.HasField('timestamp')
+    assert task.status.timestamp == task.updated_at == task.created_at
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_server_statuses_keep_a_timestamp_without_timelines() -> None:
+    """Without timeline recording (or on mock managers) server statuses set timestamp."""
+    tm, _ = await _future_task_manager(record_timeline=False)
+    current = await tm.get_task()
+    assert current is not None
+    assert _canceled_event(current, tm).status.HasField('timestamp')
+    active = ActiveTask(agent_executor=Mock(), task_id='t-srv', task_manager=tm)
+    task, event = await EventConsumer(active)._write_failed_status()
+
+    assert isinstance(event, TaskStatusUpdateEvent)
+    assert task is not None
+    assert event.status.HasField('timestamp')
+    assert task.status.timestamp == event.status.timestamp
+    assert not event.HasField('timestamp')
+    assert not task.timeline
+
+    managers: tuple[Any, ...] = (
+        Mock(),
+        MagicMock(),
+        AsyncMock(spec=TaskManager),
+    )
+    for manager in managers:
+        status = _server_status(TaskState.TASK_STATE_CANCELED, manager)
+        assert status.state == TaskState.TASK_STATE_CANCELED
+        assert status.HasField('timestamp')
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_consumer_retry_after_a_conflict_uses_the_retry_write_time() -> (
+    None
+):
+    """A status saved again after a conflict carries the retry's write time."""
+    future = Timestamp(seconds=2_000_000_000)
+
+    async def conflict_once(_task: Task) -> None:
+        store.before_save = None
+        assert store._task is not None
+        store._task.generation += 1
+        store._task.updated_at.CopyFrom(future)
+        store._version += 1
+        raise ConcurrentTaskModificationError('t-retry')
+
+    store = _FaultyVersionedStore(
+        Task(
+            id='t-retry',
+            context_id='c-retry',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=2,
+        ),
+        before_save=conflict_once,
+    )
+    active = _make_active_task(
+        task_id='t-retry', context_id='c-retry', store=store
+    )
+    tm = active._task_manager
+    event = TaskStatusUpdateEvent(
+        task_id='t-retry',
+        context_id='c-retry',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+    )
+    assert not event.status.HasField('timestamp')
+    consumer = EventConsumer(active)
+    consumer.task_mode = True
+    active._task_created.set()
+    await active._event_queue_agent.enqueue_event(event)
+    assert await active._event_queue_agent.dequeue_event() is event
+
+    assert await consumer._process_event_locked(event) is False
+
+    task = await tm.get_task()
+    assert task is not None
+    assert task.status.state == event.status.state
+    assert task.generation == event.generation == 4
+    _assert_one_write_time(task, event)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_server_status_on_a_store_without_timelines_has_a_timestamp() -> (
+    None
+):
+    """With record_timeline on a store without timelines the status is stamped."""
+    from a2a.server.agent_execution.active_task import _canceled_event
+    from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+
+    class _PreTimelineStore(InMemoryTaskStore):
+        @property
+        def tracks_timeline(self) -> bool:
+            return False
+
+    store = _PreTimelineStore()
+    await store.save(
+        Task(
+            id='t-pre',
+            context_id='c-pre',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        ),
+        ServerCallContext(),
+    )
+    tm = TaskManager(
+        task_id='t-pre',
+        context_id='c-pre',
+        task_store=store,
+        initial_message=None,
+        context=ServerCallContext(),
+    )
+    current = await tm.get_task()
+    assert current is not None
+    canceled = await tm.save_task_event(_canceled_event(current, tm))
+    assert canceled is not None
+    assert canceled.status.HasField('timestamp')
+    assert not canceled.timeline
+
+    tm.invalidate()
+    await store.save(current, ServerCallContext())
+    active = ActiveTask(agent_executor=Mock(), task_id='t-pre', task_manager=tm)
+    task, event = await EventConsumer(active)._write_failed_status()
+    assert isinstance(event, TaskStatusUpdateEvent)
+    assert task is not None
+    assert event.status.HasField('timestamp')
+    assert task.status.timestamp == event.status.timestamp
+    stored = await store.get('t-pre', ServerCallContext())
+    assert stored is not None
+    assert stored.status.HasField('timestamp')
+    assert not stored.timeline
 
 
 @pytest.mark.timeout(10)

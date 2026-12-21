@@ -1,6 +1,8 @@
 """TaskManager assigns `generation`: 1 at creation, +1 on every write."""
 
 import asyncio
+import gc
+import weakref
 
 import pytest
 
@@ -10,8 +12,10 @@ from a2a.server.cluster import (
     TaskVersion,
     VersionedTaskStore,
 )
+from a2a.server.cluster.recovery import fail_task
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskManager
+from a2a.server.tasks._timeline import record_status_change
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
@@ -25,7 +29,10 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TimelineEntry,
 )
+from a2a.utils.errors import InvalidParamsError
+from google.protobuf.timestamp_pb2 import Timestamp
 from tests.server.cluster.conftest import VersionedInMemoryTaskStore
 
 
@@ -327,16 +334,20 @@ def _agent_message(message_id: str, text: str) -> Message:
     )
 
 
-class _UntrackedStore(_RecordingVersionedStore):
-    """Versioned store with configurable generation tracking."""
+class _UntrackedTimelineStore(_RecordingVersionedStore):
+    """Tracks generations (optionally) but not timelines."""
 
-    def __init__(self, *, tracks_generations: bool = False) -> None:
+    def __init__(self, *, tracks_generations: bool = True) -> None:
         super().__init__()
         self._tracks_generations = tracks_generations
 
     @property
     def tracks_generations(self) -> bool:
         return self._tracks_generations
+
+    @property
+    def tracks_timeline(self) -> bool:
+        return False
 
 
 class _RacingStore(VersionedInMemoryTaskStore):
@@ -452,7 +463,7 @@ async def test_update_non_terminal_status_writes_status_and_archives_message() -
 async def test_update_non_terminal_status_stamps_zero_generation_when_untracked() -> (
     None
 ):
-    store = _UntrackedStore(tracks_generations=False)
+    store = _UntrackedTimelineStore(tracks_generations=False)
     ctx = ServerCallContext()
     await _seed_versioned_task(store, context=ctx)
 
@@ -518,22 +529,21 @@ async def test_update_non_terminal_status_resets_result_on_retry(
 @pytest.mark.asyncio
 async def test_client_message_with_a_seen_id_is_saved_by_default() -> None:
     tm = _manager()
-    initial = _user_message('m-1')
-    await tm.save_task_event(
-        Task(
-            id='t-1',
-            context_id='c-1',
-            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-            history=[initial],
-        )
-    )
-    reused = _user_message('m-1')
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    first = _user_message('m-2')
+    reused = _user_message('m-2')
+    await tm.append_client_message(first)
     await tm.append_client_message(reused)
 
     task = await tm.get_task()
     assert task is not None
-    assert list(task.history) == [initial, reused]
-    assert task.generation == 2
+    assert list(task.history) == [first, reused]
+    assert task.generation == 3
+    assert [(e.generation, e.WhichOneof('entry')) for e in task.timeline] == [
+        (1, 'status'),
+        (2, 'message'),
+        (3, 'message'),
+    ]
 
 
 @pytest.mark.asyncio
@@ -569,3 +579,914 @@ async def test_deduplicate_skips_only_a_seen_id_of_the_same_role() -> None:
 
     assert list(task.history[-2:]) == [agent_id, no_id]
     assert task.generation == 3
+
+
+def _ts(seconds: int) -> Timestamp:
+    return Timestamp(seconds=seconds)
+
+
+FUTURE = 2_000_000_000
+
+
+def _manager_with_request(store=None) -> TaskManager:
+    return TaskManager(
+        task_store=store or InMemoryTaskStore(),
+        context=ServerCallContext(),
+        task_id='t-1',
+        context_id='c-1',
+        initial_message=_user_message('m-1'),
+    )
+
+
+@pytest.mark.asyncio
+async def test_timeline_records_messages_and_statuses_by_generation() -> None:
+    tm = _manager_with_request()
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        )
+    )
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    await tm.save_task_event(_artifact())
+    task = await tm.append_client_message(_user_message('m-2'))
+
+    # Generation 3 is the artifact update, which leaves a gap in the timeline.
+    assert [(e.generation, e.WhichOneof('entry')) for e in task.timeline] == [
+        (1, 'message'),
+        (2, 'status'),
+        (4, 'message'),
+    ]
+    assert task.timeline[0].message.message_id == 'm-1'
+    assert task.timeline[1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert task.timeline[2].message.message_id == 'm-2'
+
+
+@pytest.mark.asyncio
+async def test_agent_task_timeline_and_artifact_bounds_are_reset() -> None:
+    tm = _manager_with_request()
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        artifacts=[Artifact(artifact_id='a-1', start_generation=7)],
+        timeline=[TimelineEntry(generation=42)],
+    )
+    await tm.save_task_event(task)
+
+    assert [(e.generation, e.message.message_id) for e in task.timeline] == [
+        (1, 'm-1')
+    ]
+    assert task.artifacts[0].start_generation == 1
+    assert task.artifacts[0].end_generation == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_client_message_adds_no_entry() -> None:
+    # A repeated message_id is skipped only with deduplicate=True.
+    tm = _manager()
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    await tm.append_client_message(_user_message('m-2'), deduplicate=True)
+    task = await tm.append_client_message(
+        _user_message('m-2'), deduplicate=True
+    )
+
+    assert task.generation == 2
+    assert len(task.timeline) == 2
+
+
+@pytest.mark.asyncio
+async def test_artifact_keeps_start_generation_on_append_and_overwrite() -> (
+    None
+):
+    tm = _manager()
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    created = _artifact()
+    await tm.save_task_event(created)
+    chunk = _artifact()
+    chunk.append = True
+    await tm.save_task_event(chunk)
+    overwrite = _artifact()
+    task = await tm.save_task_event(overwrite)
+
+    bounds = [
+        (e.artifact.start_generation, e.artifact.end_generation)
+        for e in (created, chunk, overwrite)
+    ]
+    assert bounds == [(2, 2), (2, 3), (2, 4)]
+    assert task is not None
+    stored = task.artifacts[0]
+    assert (stored.start_generation, stored.end_generation) == (2, 4)
+    assert len(stored.parts) == 1
+
+
+@pytest.mark.asyncio
+async def test_append_sets_start_generation_of_pre_1_1_artifact() -> None:
+    store = _RecordingVersionedStore()
+    store.task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        artifacts=[Artifact(artifact_id='a-1', parts=[Part(text='x')])],
+        generation=5,
+    )
+    store.version = TaskVersion(5)
+    chunk = _artifact()
+    chunk.append = True
+    task = await _manager(store).save_task_event(chunk)
+
+    assert task is not None
+    assert task.artifacts[0].start_generation == 6
+    assert task.artifacts[0].end_generation == 6
+    assert chunk.artifact.start_generation == 6
+
+
+@pytest.mark.asyncio
+async def test_status_timestamps_match_and_never_go_back() -> None:
+    tm = _manager()
+    late = _status(TaskState.TASK_STATE_WORKING)
+    late.status.timestamp.CopyFrom(_ts(FUTURE))
+    await tm.save_task_event(late)
+
+    early = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    early.status.timestamp.CopyFrom(_ts(1_000))
+    task = await tm.save_task_event(early)
+
+    assert task is not None
+    entry = task.timeline[-1]
+    assert early.timestamp == _ts(FUTURE)
+    # The agent's earlier status time is raised: the times the server
+    # records do not go back, and `status.timestamp` equals them.
+    assert early.status.timestamp == early.timestamp
+    assert task.status.timestamp == early.timestamp
+    assert entry.timestamp == early.timestamp
+    assert entry.status.timestamp == early.timestamp
+    assert task.updated_at == early.timestamp
+
+
+@pytest.mark.asyncio
+async def test_message_and_artifact_writes_set_updated_at() -> None:
+    store = _RecordingVersionedStore()
+    tm = _manager(store)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    task = await tm.append_client_message(_user_message('m-2'))
+
+    message_event = store.events[-1]
+    assert message_event.HasField('timestamp')
+    assert task.timeline[-1].timestamp == message_event.timestamp
+    assert task.updated_at == message_event.timestamp
+
+    artifact_event = _artifact()
+    task = await tm.save_task_event(artifact_event)
+    assert task is not None
+    assert artifact_event.artifact.HasField('updated_at')
+    assert task.artifacts[0].updated_at == artifact_event.artifact.updated_at
+    assert task.updated_at == artifact_event.artifact.updated_at
+    assert len(task.timeline) == 2
+
+
+@pytest.mark.asyncio
+async def test_created_at_is_set_once_and_agent_status_time_is_kept() -> None:
+    tm = _manager_with_request()
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_SUBMITTED, timestamp=_ts(1_000)
+        ),
+    )
+    await tm.save_task_event(task)
+    created = Timestamp()
+    created.CopyFrom(task.created_at)
+
+    assert task.HasField('created_at')
+    assert task.updated_at == created
+    assert task.timeline[0].timestamp == created
+    assert task.status.timestamp == _ts(1_000)
+
+    later = await tm.save_task_event(_status(TaskState.TASK_STATE_COMPLETED))
+    assert later is not None
+    assert later.created_at == created
+
+
+@pytest.mark.asyncio
+async def test_fail_task_appends_entry_with_event_timestamp() -> None:
+    store = _RecordingVersionedStore()
+    store.task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=3,
+        updated_at=_ts(FUTURE),
+    )
+    store.version = TaskVersion(3)
+
+    failed = await fail_task(store, 't-1', ServerCallContext())
+
+    assert failed is not None
+    entry = failed.task.timeline[-1]
+    assert entry.generation == failed.event.generation == 4
+    assert entry.status.state == TaskState.TASK_STATE_FAILED
+    assert failed.event.timestamp == _ts(FUTURE)
+    assert entry.timestamp == failed.event.timestamp
+    assert failed.event.status.timestamp == failed.event.timestamp
+    assert failed.task.updated_at == failed.event.timestamp
+
+
+def test_record_status_change_sets_timeline_fields() -> None:
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=3,
+        updated_at=_ts(FUTURE),
+    )
+    status = TaskStatus(state=TaskState.TASK_STATE_CANCELED)
+
+    generation, ts = record_status_change(
+        task, status, tracks_generations=True, tracks_timeline=True
+    )
+
+    assert generation == task.generation == 4
+    assert ts == _ts(FUTURE)
+    assert task.status.state == TaskState.TASK_STATE_CANCELED
+    assert task.status.timestamp == ts
+    assert task.updated_at == ts
+    assert task.timeline[-1].generation == 4
+    assert task.timeline[-1].timestamp == ts
+
+
+def test_record_status_change_without_generations() -> None:
+    task = Task(id='t-1', generation=5)
+
+    generation, ts = record_status_change(
+        task,
+        TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        tracks_generations=False,
+        tracks_timeline=False,
+    )
+
+    assert generation == task.generation == 0
+    assert not task.timeline
+    assert not task.HasField('updated_at')
+    assert task.status.timestamp == ts
+
+
+def _assert_no_timeline_fields(task: Task) -> None:
+    assert not task.timeline
+    assert not task.HasField('created_at')
+    assert not task.HasField('updated_at')
+    for artifact in task.artifacts:
+        assert artifact.start_generation == artifact.end_generation == 0
+        assert not artifact.HasField('updated_at')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tracks_generations', [True, False])
+async def test_untracked_timeline_leaves_timeline_fields_unset(
+    tracks_generations: bool,
+) -> None:
+    store = _UntrackedTimelineStore(tracks_generations=tracks_generations)
+    tm = _manager_with_request(store)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    message_task = await tm.append_client_message(_user_message('m-2'))
+    artifact_event = _artifact()
+    task = await tm.save_task_event(artifact_event)
+
+    assert task is not None
+    for t in (message_task, task, store.task, await tm.get_task()):
+        assert t is not None
+        _assert_no_timeline_fields(t)
+    assert task.generation == (3 if tracks_generations else 0)
+    assert (
+        artifact_event.artifact.start_generation,
+        artifact_event.artifact.end_generation,
+    ) == (0, 0)
+    assert not artifact_event.artifact.HasField('updated_at')
+    assert store.events[0].HasField('timestamp')
+    assert store.events[1].HasField('timestamp')
+
+
+@pytest.mark.asyncio
+async def test_fail_task_untracked_timeline_records_generation_only() -> None:
+    store = _UntrackedTimelineStore()
+    store.task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=3,
+    )
+    store.version = TaskVersion(3)
+
+    failed = await fail_task(store, 't-1', ServerCallContext())
+
+    assert failed is not None
+    assert failed.task.generation == failed.event.generation == 4
+    assert not failed.task.timeline
+    assert not failed.task.HasField('updated_at')
+    assert failed.event.HasField('timestamp')
+    assert failed.event.status.timestamp == failed.event.timestamp
+
+
+@pytest.mark.asyncio
+async def test_untracked_timeline_keeps_first_event_agent_timestamps() -> None:
+    # Without timelines nothing is clamped, so the first event of a new task
+    # is treated like every later one.
+    store = _UntrackedTimelineStore()
+    tm = _manager(store)
+    first = _status(TaskState.TASK_STATE_WORKING)
+    first.status.timestamp.CopyFrom(_ts(1_000))
+    await tm.save_task_event(first)
+    second = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    second.status.timestamp.CopyFrom(_ts(2_000))
+    task = await tm.save_task_event(second)
+
+    assert task is not None
+    assert first.status.timestamp == first.timestamp == _ts(1_000)
+    assert second.status.timestamp == second.timestamp == _ts(2_000)
+    assert store.task is not None
+    assert store.task.status.timestamp == _ts(2_000)
+    _assert_no_timeline_fields(task)
+
+
+@pytest.mark.asyncio
+async def test_status_timestamp_is_the_event_timestamp() -> None:
+    tm = _manager()
+    unset = _status(TaskState.TASK_STATE_WORKING)
+    task = await tm.save_task_event(unset)
+    assert task is not None
+    assert unset.status.HasField('timestamp')
+    assert unset.status.timestamp == unset.timestamp == task.updated_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('supplied_ts', 'clamped'),
+    [(1_000, True), (FUTURE, False)],
+    ids=['earlier-clamped', 'future-kept'],
+)
+async def test_replacement_task_status_timestamp_is_the_write_time(
+    supplied_ts: int, clamped: bool
+) -> None:
+    tm = _manager_with_request()
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    replacement = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(
+            state=TaskState.TASK_STATE_COMPLETED, timestamp=_ts(supplied_ts)
+        ),
+    )
+    task = await tm.save_task_event(replacement)
+
+    assert task is not None
+    if clamped:
+        assert task.updated_at.seconds > supplied_ts
+    else:
+        assert task.updated_at == _ts(supplied_ts)
+    assert task.status.timestamp == task.updated_at
+    assert task.timeline[-1].timestamp == task.updated_at
+    stored = await tm.task_store.get('t-1', ServerCallContext())
+    assert stored is not None
+    assert stored.status.timestamp == task.updated_at
+
+
+def test_record_status_change_sets_status_timestamp_to_write_time() -> None:
+    task = Task(
+        id='t-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=2,
+        updated_at=_ts(FUTURE),
+    )
+    status = TaskStatus(state=TaskState.TASK_STATE_FAILED, timestamp=_ts(5))
+
+    generation, ts = record_status_change(
+        task, status, tracks_generations=True, tracks_timeline=True
+    )
+
+    assert generation == 3
+    assert ts == task.updated_at == _ts(FUTURE)
+    assert status.timestamp == task.status.timestamp == ts
+    assert task.timeline[-1].timestamp == ts
+    assert task.timeline[-1].status.timestamp == ts
+
+
+@pytest.mark.asyncio
+async def test_second_task_event_keeps_created_at_timeline_and_starts() -> None:
+    tm = _manager_with_request()
+    first = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        artifacts=[Artifact(artifact_id='a-1')],
+    )
+    await tm.save_task_event(first)
+    created = Timestamp()
+    created.CopyFrom(first.created_at)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+
+    replacement = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        artifacts=[Artifact(artifact_id='a-1'), Artifact(artifact_id='a-2')],
+        timeline=[TimelineEntry(generation=42)],
+    )
+    task = await tm.save_task_event(replacement)
+
+    assert task is not None
+    assert task.generation == 3
+    assert task.created_at == created
+    assert [(e.generation, e.WhichOneof('entry')) for e in task.timeline] == [
+        (1, 'message'),
+        (2, 'status'),
+        (3, 'status'),
+    ]
+    assert task.timeline[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    assert task.timeline[-1].timestamp == task.updated_at
+    assert [
+        (a.artifact_id, a.start_generation, a.end_generation)
+        for a in task.artifacts
+    ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+
+
+@pytest.mark.asyncio
+async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
+    store = _RecordingVersionedStore()
+    tm = _manager(store)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    await tm.save_task_event(_artifact())
+
+    status = _status(TaskState.TASK_STATE_COMPLETED)
+    store.reject_next_save = True
+    with pytest.raises(ConcurrentTaskModificationError):
+        await tm.save_task_event(status)
+    assert not status.status.HasField('timestamp')
+    assert not status.HasField('timestamp')
+    # As before the timeline, the event keeps the generation it was given.
+    assert status.generation == 3
+
+    artifact = _artifact()
+    artifact.artifact.metadata['k'] = 'v'
+    store.reject_next_save = True
+    with pytest.raises(ConcurrentTaskModificationError):
+        await tm.save_task_event(artifact)
+    assert not artifact.artifact.HasField('updated_at')
+    assert artifact.artifact.start_generation == 0
+    assert artifact.artifact.end_generation == 0
+    assert artifact.artifact.metadata['k'] == 'v'
+    assert artifact.generation == 3
+
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        artifacts=[Artifact(artifact_id='a-1')],
+    )
+    store.reject_next_save = True
+    with pytest.raises(ConcurrentTaskModificationError):
+        await tm.save_task_event(task)
+    assert not task.status.HasField('timestamp')
+    assert not task.timeline
+    assert not task.HasField('created_at')
+    assert not task.HasField('updated_at')
+    assert not task.artifacts[0].HasField('updated_at')
+    assert task.artifacts[0].start_generation == 0
+    assert task.generation == 3
+
+    saved = await tm.save_task_event(status)
+    assert saved is not None
+    assert status.status.timestamp == status.timestamp == saved.updated_at
+
+
+@pytest.mark.asyncio
+async def test_event_is_restored_on_any_exception_from_the_write() -> None:
+    class _Boom(BaseException):
+        pass
+
+    class _CancelledSaveStore(_RecordingVersionedStore):
+        async def save(self, task, *, event, prev, prev_version, context):
+            raise _Boom
+
+    tm = _manager(_CancelledSaveStore())
+    event = _status(TaskState.TASK_STATE_WORKING)
+    with pytest.raises(_Boom):
+        await tm.save_task_event(event)
+    assert not event.status.HasField('timestamp')
+    assert not event.HasField('timestamp')
+    assert event.generation == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_client_message_leaves_no_timestamp_on_its_event() -> None:
+    store = _RecordingVersionedStore()
+    tm = _manager(store)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    event = TaskMessageUpdateEvent(
+        task_id='t-1', context_id='c-1', message=_user_message('m-2')
+    )
+    store.reject_next_save = True
+    with pytest.raises(ConcurrentTaskModificationError):
+        await tm.append_client_message(_user_message('m-2'), event=event)
+    assert not event.HasField('timestamp')
+    assert event.generation == 2
+
+    task = await tm.append_client_message(_user_message('m-2'), event=event)
+    assert event.timestamp == task.updated_at
+
+
+class _HookPlugins:
+    """Plugin manager whose task hook runs `hook` with each event."""
+
+    has_task_hooks = True
+
+    def __init__(self, hook=None) -> None:
+        self.hook = hook
+
+    async def on_task_event(self, info) -> None:
+        if self.hook is not None:
+            hook, self.hook = self.hook, None
+            await hook(info)
+
+
+async def _hook_cancelled(tm: TaskManager, info) -> None:
+    raise asyncio.CancelledError
+
+
+async def _hook_reenters_then_cancelled(tm: TaskManager, info) -> None:
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    raise asyncio.CancelledError
+
+
+def _save_status(tm: TaskManager):
+    event = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    return event, tm.save_task_event(event)
+
+
+def _append_message(tm: TaskManager):
+    event = TaskMessageUpdateEvent(
+        task_id='t-1', context_id='c-1', message=_user_message('m-2')
+    )
+    return event, tm.append_client_message(_user_message('m-2'), event=event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('write', [_save_status, _append_message])
+@pytest.mark.parametrize(
+    'hook', [_hook_cancelled, _hook_reenters_then_cancelled]
+)
+async def test_failure_after_the_store_accepted_the_write_keeps_the_stamps(
+    write, hook
+) -> None:
+    store = _RecordingVersionedStore()
+    plugins = _HookPlugins()
+    tm = _manager(store, plugins=plugins)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_SUBMITTED))
+
+    async def run_hook(info) -> None:
+        await hook(tm, info)
+
+    plugins.hook = run_hook
+    event, call = write(tm)
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert store.events[1] is event
+    assert event.HasField('timestamp')
+    assert event.generation == 2
+    if isinstance(event, TaskStatusUpdateEvent):
+        assert event.status.HasField('timestamp')
+    assert store.task is not None
+    stored = [e for e in store.task.timeline if e.generation == 2]
+    assert stored[0].timestamp == event.timestamp
+
+
+@pytest.mark.asyncio
+async def test_concurrent_save_does_not_restore_an_accepted_event() -> None:
+    store = _RecordingVersionedStore()
+    plugins = _HookPlugins()
+    tm = _manager(store, plugins=plugins)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_SUBMITTED))
+
+    in_hook = asyncio.Event()
+    release = asyncio.Event()
+
+    async def first_hook(info) -> None:
+        in_hook.set()
+        await release.wait()
+        raise RuntimeError('hook failed')
+
+    plugins.hook = first_hook
+    first = _status(TaskState.TASK_STATE_WORKING)
+    second = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    first_save = asyncio.create_task(tm.save_task_event(first))
+    await in_hook.wait()
+    await tm.save_task_event(second)
+    release.set()
+    with pytest.raises(RuntimeError):
+        await first_save
+
+    assert first.HasField('timestamp')
+    assert first.status.HasField('timestamp')
+    assert first.generation == 2
+    assert second.HasField('timestamp')
+    assert second.generation == 3
+
+
+@pytest.mark.asyncio
+async def test_task_started_in_a_hook_keeps_no_manager_or_event() -> None:
+    release = asyncio.Event()
+    workers: list[asyncio.Task[None]] = []
+
+    async def worker() -> None:
+        await release.wait()
+
+    async def hook(_info) -> None:
+        workers.append(asyncio.create_task(worker()))
+
+    tm = _manager(InMemoryTaskStore(), plugins=_HookPlugins(hook))
+    tm_ref = weakref.ref(tm)
+    await tm.save_task_event(_status(TaskState.TASK_STATE_SUBMITTED))
+    del tm
+    gc.collect()
+    try:
+        assert tm_ref() is None
+    finally:
+        release.set()
+        await workers[0]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_cached_task_back_keeps_its_timeline() -> None:
+    tm = _manager_with_request()
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+            artifacts=[Artifact(artifact_id='a-1')],
+        )
+    )
+    await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    cur = await tm.get_task()
+    assert cur is not None
+    created = Timestamp()
+    created.CopyFrom(cur.created_at)
+    before = list(cur.timeline)
+    cur.status.state = TaskState.TASK_STATE_COMPLETED
+    cur.status.ClearField('timestamp')
+    cur.artifacts.add(artifact_id='a-2')
+
+    task = await tm.save_task_event(cur)
+
+    assert task is cur
+    assert task.created_at == created
+    assert list(task.timeline[:-1]) == before
+    assert [(e.generation, e.WhichOneof('entry')) for e in task.timeline] == [
+        (1, 'message'),
+        (2, 'status'),
+        (3, 'status'),
+    ]
+    assert task.timeline[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    assert task.timeline[-1].timestamp == task.updated_at
+    assert [
+        (a.artifact_id, a.start_generation, a.end_generation)
+        for a in task.artifacts
+    ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+
+
+class _SpyVersionedStore(_RecordingVersionedStore):
+    """Records every store call by name."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    async def save(self, task, *, event, prev, prev_version, context):
+        self.calls.append('save')
+        self.prev_versions = [*getattr(self, 'prev_versions', []), prev_version]
+        return await super().save(
+            task,
+            event=event,
+            prev=prev,
+            prev_version=prev_version,
+            context=context,
+        )
+
+    async def get(self, task_id, context):
+        self.calls.append('get')
+        return await super().get(task_id, context)
+
+
+@pytest.mark.asyncio
+async def test_task_event_on_a_fresh_manager_does_not_read_the_store() -> None:
+    # A manager that does not hold the task stamps a Task event as a new
+    # task and keeps the create-only version check of a versioned store.
+    store = _SpyVersionedStore()
+    store.task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        generation=4,
+        created_at=_ts(1_000),
+        timeline=[TimelineEntry(generation=1)],
+    )
+    store.version = TaskVersion(4)
+    tm = _manager(store)
+    task = await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
+        )
+    )
+
+    assert store.calls == ['save']
+    assert store.prev_versions == [TaskVersion.MISSING]
+    assert task is not None
+    assert task.generation == 1
+    assert task.created_at != _ts(1_000)
+    assert not task.timeline
+
+
+class _LearnsFlagsInSaveStore(_RecordingVersionedStore):
+    """Reports tracking until its first `save()`, like a lazy database store.
+
+    The table has no timeline columns: the stored copy drops what is
+    untracked, as `DatabaseTaskStore._to_orm` does.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.saves = 0
+        self.gets = 0
+
+    @property
+    def tracks_timeline(self) -> bool:
+        return self.saves == 0
+
+    async def save(self, task, *, event, prev, prev_version, context):
+        self.saves += 1
+        version = await super().save(
+            task,
+            event=event,
+            prev=prev,
+            prev_version=prev_version,
+            context=context,
+        )
+        assert self.task is not None
+        self.task.ClearField('timeline')
+        self.task.ClearField('created_at')
+        self.task.ClearField('updated_at')
+        for artifact in self.task.artifacts:
+            artifact.ClearField('start_generation')
+            artifact.ClearField('end_generation')
+            artifact.ClearField('updated_at')
+        return version
+
+    async def get(self, task_id, context):
+        self.gets += 1
+        return await super().get(task_id, context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entry', ['save_task_event', 'ensure_task_id'])
+async def test_lazy_store_first_write_clears_untracked_timeline(
+    entry: str,
+) -> None:
+    store = _LearnsFlagsInSaveStore()
+    tm = TaskManager(
+        task_store=store,
+        context=ServerCallContext(),
+        task_id=None,
+        context_id=None,
+        initial_message=_user_message('m-1'),
+    )
+    if entry == 'save_task_event':
+        task = Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            artifacts=[Artifact(artifact_id='a-1')],
+        )
+        returned = await tm.save_task_event(task)
+        assert returned is task
+        assert store.events == [task]
+    else:
+        returned = await tm.ensure_task_id('t-1', 'c-1')
+
+    assert store.gets == 0
+    assert store.saves == 1
+    assert store.task is not None
+    for t in (returned, store.task, await tm.get_task()):
+        assert t is not None
+        _assert_no_timeline_fields(t)
+    assert returned.status.HasField('timestamp')
+
+
+@pytest.mark.asyncio
+async def test_task_manager_never_calls_initialize_on_a_store() -> None:
+    class _StartupHookStore(InMemoryTaskStore):
+        calls = 0
+
+        async def initialize(self, config) -> None:  # noqa: ANN001
+            type(self).calls += 1
+
+    store = _StartupHookStore()
+    tm = _manager_with_request(store)
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
+    )
+    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
+    await tm.append_client_message(_user_message('m-2'))
+    await tm.save_task_event(_artifact())
+    other = TaskManager(
+        task_store=store,
+        context=ServerCallContext(),
+        task_id=None,
+        context_id=None,
+        initial_message=None,
+    )
+    await other.ensure_task_id('t-2', 'c-2')
+
+    assert _StartupHookStore.calls == 0
+
+
+def test_base_tracks_timeline_follows_tracks_generations() -> None:
+    from a2a.server.tasks.task_store import TaskStore
+
+    plain_cls = type('_Plain', (TaskStore,), {'tracks_generations': False})
+    plain_cls.__abstractmethods__ = frozenset()
+
+    class _Versioned(_RecordingVersionedStore):
+        tracks_generations = False
+
+    assert plain_cls().tracks_timeline is False
+    assert _Versioned().tracks_timeline is False
+    assert _RecordingVersionedStore().tracks_timeline is True
+
+
+@pytest.mark.asyncio
+async def test_record_timeline_false_adds_nothing_of_the_timeline() -> None:
+    store = _RecordingVersionedStore()
+    tm = TaskManager(
+        task_store=store,
+        context=ServerCallContext(),
+        task_id=None,
+        context_id=None,
+        initial_message=_user_message('m-1'),
+        record_timeline=False,
+    )
+    first = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        artifacts=[Artifact(artifact_id='a-1')],
+    )
+    await tm.save_task_event(first)
+    status = _status(TaskState.TASK_STATE_WORKING)
+    await tm.save_task_event(status)
+    artifact = _artifact()
+    await tm.save_task_event(artifact)
+    chunk = _artifact()
+    chunk.append = True
+    await tm.save_task_event(chunk)
+    message = await tm.append_client_message(_user_message('m-2'))
+    again = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        artifacts=[Artifact(artifact_id='a-1')],
+    )
+    await tm.save_task_event(again)
+
+    for task in (first, message, again, store.task):
+        assert task is not None
+        _assert_no_timeline_fields(task)
+        assert not task.status.HasField('timestamp')
+    for event in store.events:
+        if not isinstance(event, Task | TaskArtifactUpdateEvent):
+            assert not event.HasField('timestamp')
+    assert not status.status.HasField('timestamp')
+    assert not artifact.artifact.HasField('updated_at')
+    assert artifact.generation == 3
+
+
+@pytest.mark.asyncio
+async def test_append_client_message_missing_task_raises() -> None:
+    with pytest.raises(InvalidParamsError):
+        await _manager().append_client_message(_user_message('m-1'))
+
+
+@pytest.mark.asyncio
+async def test_ensure_task_id_loads_existing_task_from_store() -> None:
+    store = _RecordingVersionedStore()
+    await _seed_versioned_task(store, generation=3)
+    store.events.clear()
+    task = await _manager(store).ensure_task_id('t-1', 'c-1')
+    assert task.generation == 3
+    assert store.events == []

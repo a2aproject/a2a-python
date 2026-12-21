@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
-from a2a.server.tasks.task_store import TaskStore
+from a2a.server.tasks.task_store import (
+    TaskStore,
+    ensure_store_tracking_ready,
+)
 from a2a.types.a2a_pb2 import ListTasksRequest, ListTasksResponse, Task
 
 
@@ -28,6 +31,17 @@ class CopyingTaskStoreAdapter(TaskStore):
     def tracks_generations(self) -> bool:
         """Whether the underlying store persists and tracks task generations."""
         return bool(getattr(self._store, 'tracks_generations', True))
+
+    @property
+    def tracks_timeline(self) -> bool:
+        """Whether the underlying store persists task timelines and timestamps."""
+        return self.tracks_generations and bool(
+            getattr(self._store, 'tracks_timeline', True)
+        )
+
+    async def _ensure_tracking_ready(self) -> None:
+        """Initializes the underlying store when it prepares tracking lazily."""
+        await ensure_store_tracking_ready(self._store)
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
         """Saves a copy of the task to the underlying store."""

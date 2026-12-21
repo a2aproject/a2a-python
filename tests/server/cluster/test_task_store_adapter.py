@@ -163,3 +163,44 @@ async def test_list_delegates_to_inner() -> None:
         )
     response = await adapter.list(ListTasksRequest(), TEST_CONTEXT)
     assert {t.id for t in response.tasks} == {'task-0', 'task-1', 'task-2'}
+
+
+class _FlagStore:
+    """A bare store object with optional tracking flags."""
+
+    def __init__(self, **flags: bool) -> None:
+        for name, value in flags.items():
+            setattr(self, name, value)
+
+
+@pytest.mark.parametrize(
+    ('flags', 'expected'),
+    [
+        ({}, True),
+        ({'tracks_generations': True, 'tracks_timeline': True}, True),
+        ({'tracks_generations': True, 'tracks_timeline': False}, False),
+        ({'tracks_generations': False}, False),
+        ({'tracks_generations': False, 'tracks_timeline': True}, False),
+    ],
+)
+def test_wrappers_forward_tracks_timeline(
+    flags: dict[str, bool], expected: bool
+) -> None:
+    """A wrapped store without the attribute counts as tracking."""
+    from a2a.server.tasks.copying_task_store import CopyingTaskStoreAdapter
+
+    inner = _FlagStore(**flags)
+    copying = CopyingTaskStoreAdapter(inner)  # type: ignore[arg-type]
+    assert copying.tracks_timeline is expected
+    assert LegacyTaskStoreAdapter(inner).tracks_timeline is expected  # type: ignore[arg-type]
+    assert LegacyTaskStoreAdapter(copying).tracks_timeline is expected
+
+    in_memory = InMemoryTaskStore(use_copying=True)
+    in_memory._store = copying  # noqa: SLF001
+    assert in_memory.tracks_timeline is expected
+
+
+def test_in_memory_store_tracks_timeline() -> None:
+    assert InMemoryTaskStore().tracks_timeline is True
+    assert InMemoryTaskStore(use_copying=False).tracks_timeline is True
+    assert LegacyTaskStoreAdapter(InMemoryTaskStore()).tracks_timeline is True
