@@ -33,8 +33,14 @@ _LOGGER = 'a2a.server.request_handlers.default_request_handler'
 _DONE = pb.TaskState.TASK_STATE_COMPLETED
 
 
-def _msg(text: str = 'ok') -> pb.Message:
-    return new_text_message(text, role=pb.Role.ROLE_USER)
+def _msg(
+    text: str = 'ok',
+    task_id: str | None = None,
+    context_id: str | None = None,
+) -> pb.Message:
+    return new_text_message(
+        text, role=pb.Role.ROLE_USER, task_id=task_id, context_id=context_id
+    )
 
 
 @contextlib.contextmanager
@@ -69,9 +75,11 @@ class _TestAgent(AgentExecutor):
         )
         if context.current_task is None:
             await event_queue.enqueue_event(task)
-        await tasks.TaskUpdater(
-            event_queue, task.id, task.context_id
-        ).complete()
+        updater = tasks.TaskUpdater(event_queue, task.id, task.context_id)
+        if context.get_user_input() == 'ask':
+            await updater.requires_input()
+            return
+        await updater.complete()
 
     async def cancel(
         self, context: RequestContext, event_queue: EventQueue
@@ -113,7 +121,9 @@ async def _serve_client(
             name='Agent',
             description='Test.',
             version='1.0.0',
-            capabilities=pb.AgentCapabilities(streaming=True),
+            capabilities=pb.AgentCapabilities(
+                streaming=True, user_artifacts=True
+            ),
             skills=[
                 pb.AgentSkill(id='t', name='T', description='T', tags=['t'])
             ],
@@ -176,6 +186,7 @@ async def _serve_client(
                 ),
                 httpx_client=http,
                 streaming=True,
+                stop_on_interrupted=True,
                 supported_protocol_bindings=[binding],
             )
         ).create(card)
@@ -193,6 +204,23 @@ async def _exercise(
         )
         events = [e async for e in client.send_message(req)]
         assert events[-1].status_update.status.state == _DONE
+    elif feature == 'artifactUpdates':
+        ask = pb.SendMessageRequest(message=_msg('ask'))
+        waiting = [e async for e in client.send_message(ask)][0].task
+        art = pb.Artifact(artifact_id='u1', parts=[pb.Part(text='doc')])
+        update = pb.TaskArtifactUpdateEvent(
+            task_id=waiting.id, context_id=waiting.context_id, artifact=art
+        )
+        req = pb.SendMessageRequest(
+            message=_msg('ok', waiting.id, waiting.context_id),
+            artifact_updates=[update],
+        )
+        if is_legacy:
+            with pytest.raises(UnsupportedOperationError):
+                _ = [e async for e in client.send_message(req)]
+        else:
+            events = [e async for e in client.send_message(req)]
+            assert events[-1].status_update.status.state == _DONE
     elif feature == 'currentGeneration':
         req = pb.GetTaskRequest(id=task.id, current_generation=0)
         assert (await client.get_task(req)).id == task.id
@@ -236,6 +264,7 @@ async def test_legacy_handler_feature_warnings_end_to_end(
 
         for feature in (
             'configuration.ifGenerationMatch',
+            'artifactUpdates',
             'currentGeneration',
             'SendLiveMessage',
         ):

@@ -68,7 +68,7 @@ from a2a.server.request_handlers.live_session import (
 )
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
-    _refuse_unsupported_send_fields,
+    _check_request_params,
     validate,
     validate_request_params,
 )
@@ -121,10 +121,10 @@ from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
     apply_history_length,
+    get_task_context_id,
     is_final_event,
     validate_history_length,
     validate_page_size,
-    validate_supported_send_fields,
 )
 from a2a.utils.telemetry import SpanKind, trace_class
 
@@ -195,6 +195,9 @@ class DefaultRequestHandlerV2(RequestHandler):
     ``current_generation`` waits for the task to change before it returns
     the current state; it must be greater than 0. HTTP clients have their
     own read timeout, which a long-polling caller has to raise above it.
+
+    ``allow_artifact_collaboration`` defaults to ``True``: specifies whether
+    the agent and the client may both write to the same artifact.
     """
 
     _background_tasks: set[asyncio.Task]
@@ -222,6 +225,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_required_extensions: bool = False,
         long_poll_timeout: float = DEFAULT_LONG_POLL_TIMEOUT_S,
         work_queue: WorkQueue | None = None,
+        allow_artifact_collaboration: bool = True,
     ) -> None:
         if (
             interrupted_task_timeout is not None
@@ -327,6 +331,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             plugins=self._plugins,
             change_notifier=self._change_notifier,
             live_input=live_input,
+            allow_artifact_collaboration=allow_artifact_collaboration,
         )
         self._task_streams = TaskStreams(
             self._active_task_registry,
@@ -615,8 +620,13 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
+        # Live input cannot carry artifact updates yet; let sends carrying
+        # `artifact_updates` take the ordinary save-and-queue path instead.
         joins = (
-            is_followup and not item.live and active_task.delivers_input_live
+            is_followup
+            and not item.live
+            and not item.request.artifact_updates
+            and active_task.delivers_input_live
         )
         if joins:
             return await self._admit_joined_send(
@@ -1146,7 +1156,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         carrying the generated `context_id` in case the item is forwarded.
         """
         validate_history_length(params.configuration)
-        validate_supported_send_fields(params)
+        self._validate_artifact_updates(params)
         if strict_push_config and (
             params.configuration.HasField('task_push_notification_config')
             and (
@@ -1164,7 +1174,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 call_context.requested_extensions, self._agent_card
             )
 
-        task_id = params.message.task_id
+        task_id, context_id = get_task_context_id(params)
         if task_id:
             stored = await self._versioned_store.get(task_id, call_context)
             if stored is None:
@@ -1172,7 +1182,6 @@ class DefaultRequestHandlerV2(RequestHandler):
             task = stored.task
             # Agents must reject a message whose contextId differs from that
             # of the task it names.
-            context_id = params.message.context_id
             if context_id and task.context_id != context_id:
                 raise InvalidParamsError(
                     message=(
@@ -1182,7 +1191,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
-            params.message.context_id = task.context_id
+            if params.HasField('message'):
+                params.message.context_id = task.context_id
             if (
                 params.configuration.HasField('if_generation_match')
                 and not self._versioned_store.tracks_generations
@@ -1262,6 +1272,39 @@ class DefaultRequestHandlerV2(RequestHandler):
             await self._reject_unsafe_push_url(
                 params.configuration.task_push_notification_config.url
             )
+
+    def _check_user_artifacts_supported(self, req: SendMessageRequest) -> None:
+        if (
+            req.artifact_updates
+            and not self._agent_card.capabilities.user_artifacts
+        ):
+            raise UnsupportedOperationError(
+                message='The agent does not accept client-written artifacts'
+            )
+
+    def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
+        """Checks `artifact_updates`.
+
+        They need `capabilities.user_artifacts` on the agent card, a request
+        that creates a task needs a `message`, and every update names the
+        request's task and context.
+        """
+        if not req.artifact_updates:
+            return
+        self._check_user_artifacts_supported(req)
+        task_id, context_id = get_task_context_id(req)
+        if not task_id and not req.HasField('message'):
+            raise InvalidParamsError(
+                message='message is required to create a task'
+            )
+        for update in req.artifact_updates:
+            if update.task_id != task_id or (
+                context_id and update.context_id != context_id
+            ):
+                raise InvalidParamsError(
+                    message='Every artifact update must name the task and '
+                    'context of the request'
+                )
 
     async def _activate(
         self, item: WorkItem, claim: TaskClaim
@@ -1363,7 +1406,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     @server_plugin_hooks('send_message')
-    @_refuse_unsupported_send_fields
+    # Run before `validate_request_params` so unsupported `artifact_updates`
+    # raise `UnsupportedOperationError` even with missing required fields.
+    @_check_request_params(
+        lambda self, params: self._check_user_artifacts_supported(params)
+    )
     @validate_request_params
     async def on_message_send(  # noqa: D102
         self,
@@ -1569,7 +1616,11 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
 
     @server_plugin_hooks('send_message_streaming')
-    @_refuse_unsupported_send_fields
+    # Run before `validate_request_params` so unsupported `artifact_updates`
+    # raise `UnsupportedOperationError` even with missing required fields.
+    @_check_request_params(
+        lambda self, params: self._check_user_artifacts_supported(params)
+    )
     @validate_request_params
     @validate(
         lambda self: self._agent_card.capabilities.streaming,

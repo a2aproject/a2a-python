@@ -162,6 +162,8 @@ def test_feature_rule_ignores_other_request_types(rule: FeatureRule) -> None:
         ('send_message', _with_send_push_protocol_version),
         ('send_live_message', SendMessageRequest),
         ('send_live_message', lambda: SubscribeToTaskRequest(id='t')),
+        ('send_live_message', _with_if_generation_match),
+        ('send_live_message', _with_last_seen_generation),
         ('get_task', _with_current_generation),
         ('subscribe', _with_last_seen_generation),
         ('create_task_push_notification_config', _with_push_protocol_version),
@@ -171,7 +173,12 @@ def test_feature_guard_enforces_default_rules(
     method: str, make_request
 ) -> None:
     """Verify every guarded method rejects its 1.1-only field by default."""
-    with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+    match = (
+        'SendLiveMessage requires A2A 1.1'
+        if method == 'send_live_message'
+        else 'requires A2A 1.1'
+    )
+    with pytest.raises(A2AClientError, match=match):
         ClientFeatureGuard('1.0').check(method, make_request())
 
 

@@ -1178,6 +1178,58 @@ async def test_0_3_model_conversion_roundtrips_generation(
         await store.delete(task_id, TEST_CONTEXT)
 
 
+@pytest.mark.asyncio
+async def test_0_3_model_conversions_store_and_return_no_artifact_role(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """With conversion hooks the store does not track timelines: no `role`."""
+    converted: list[Task] = []
+
+    def to_model(task: Task, owner: str) -> TaskModel:
+        converted.append(task)
+        return core_to_compat_task_model(task, owner)
+
+    def to_core(model: TaskModel) -> Task:
+        task = compat_task_model_to_core(model)
+        for artifact in task.artifacts:
+            artifact.role = Role.ROLE_USER
+        return task
+
+    store = DatabaseTaskStore(
+        engine=db_store_parameterized.engine,
+        create_table=False,
+        core_to_model_conversion=to_model,
+        model_to_core_conversion=to_core,
+    )
+    task_id = 'v03-hooks-no-role'
+    original_task = Task(
+        id=task_id,
+        context_id='v03-context',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        artifacts=[
+            Artifact(
+                artifact_id='a-1',
+                parts=[Part(text='x')],
+                role=Role.ROLE_AGENT,
+            )
+        ],
+    )
+    try:
+        await store.save(original_task, TEST_CONTEXT)
+        retrieved_task = await store.get(task_id, context=TEST_CONTEXT)
+    finally:
+        await store.delete(task_id, TEST_CONTEXT)
+
+    assert not store.tracks_timeline
+    assert [[a.role for a in t.artifacts] for t in converted] == [
+        [Role.ROLE_UNSPECIFIED]
+    ]
+    assert original_task.artifacts[0].role == Role.ROLE_AGENT
+    assert retrieved_task is not None
+    assert [a.artifact_id for a in retrieved_task.artifacts] == ['a-1']
+    assert [a.role for a in retrieved_task.artifacts] == [Role.ROLE_UNSPECIFIED]
+
+
 def test_compat_task_model_to_core_roundtrips_generation() -> None:
     """Direct v0.3 conversion round-trip keeps generation and tolerates missing attribute."""
     from types import SimpleNamespace

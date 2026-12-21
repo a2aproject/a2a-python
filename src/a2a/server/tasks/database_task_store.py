@@ -288,8 +288,9 @@ class DatabaseTaskStore(TaskStore):
     def _artifact_to_dict(self, artifact: a2a_pb2.Artifact) -> dict[str, Any]:
         """Serializes an artifact.
 
-        Without timeline tracking the artifact's generation bounds and
-        `updated_at` are left out, so older releases can read the JSON.
+        Without timeline tracking the artifact's generation bounds,
+        `updated_at` and `role` are left out, so older releases can read the
+        JSON.
         """
         if self.tracks_timeline:
             return MessageToDict(artifact)

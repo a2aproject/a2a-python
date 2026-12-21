@@ -250,6 +250,7 @@ def _assert_no_timeline_fields(task: Task) -> None:
         assert artifact.start_generation == 0
         assert artifact.end_generation == 0
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 def _assert_payload_without_timeline_fields(payload: object) -> None:
@@ -259,6 +260,7 @@ def _assert_payload_without_timeline_fields(payload: object) -> None:
         assert payload.artifact.start_generation == 0
         assert payload.artifact.end_generation == 0
         assert not payload.artifact.HasField('updated_at')
+        assert payload.artifact.role == Role.ROLE_UNSPECIFIED
 
 
 def _migration_warnings(
@@ -1091,6 +1093,7 @@ def test_timeline_columns_missing_then_added_by_alembic_upgrade(
                 assert done.artifacts[0].start_generation == 5
                 assert done.artifacts[0].end_generation == 5
                 assert done.artifacts[0].HasField('updated_at')
+                assert done.artifacts[0].role == Role.ROLE_AGENT
                 assert done.updated_at == done.timeline[-1].timestamp
 
                 fresh = await handler.on_message_send(
@@ -1616,6 +1619,7 @@ def _timeline_task(task_id: str) -> Task:
                 start_generation=2,
                 end_generation=3,
                 updated_at={'seconds': 2_000},
+                role=Role.ROLE_AGENT,
             )
         ],
     )
@@ -2503,26 +2507,33 @@ async def _stored_artifact_dicts(engine: AsyncEngine) -> list[dict]:
     return dicts
 
 
+@pytest.mark.parametrize('migrated', [False, True])
 @pytest.mark.timeout(30)
 def test_untracked_timeline_stores_only_fields_older_releases_read(
-    tmp_path,
+    tmp_path: Path, migrated: bool
 ) -> None:
-    """Without migration 4e8b1f6a2c9d the artifacts JSON has only older keys.
+    """Artifacts JSON, roles, and timeline fields follow schema migration state.
 
-    `b5e3d1c8a2f7` is the newest table shape of release 1.4.0 (no A2A 1.1
-    columns).
+    At release 1.4.0 (`b5e3d1c8a2f7`), both TaskManager and DatabaseTaskStore
+    omit timeline fields and artifact `role`. With the timeline columns,
+    agent artifacts carry `ROLE_AGENT` and timeline fields across reads,
+    artifacts JSON, and event logs.
     """
-    pytest.importorskip('alembic', reason='Alembic required for migration test')
-    db_path = tmp_path / 'legacy.db'
+    db_path = tmp_path / f'timeline_{migrated}.db'
     async_url = f'sqlite+aiosqlite:///{db_path}'
-    _create_pre_migration_tables(db_path)
-    _upgrade(async_url, 'b5e3d1c8a2f7')
+    if not migrated:
+        pytest.importorskip(
+            'alembic', reason='Alembic required for migration test'
+        )
+        _create_pre_migration_tables(db_path)
+        _upgrade(async_url, 'b5e3d1c8a2f7')
 
-    async def _run() -> list[Task]:
-        engine = create_async_engine(async_url)
-        store = VersionedDatabaseTaskStore(engine=engine, create_table=False)
-        ctx = ServerCallContext()
-        try:
+    async def _run() -> None:
+        async with _engine_for(async_url, create_all=migrated) as engine:
+            store = VersionedDatabaseTaskStore(
+                engine=engine, create_table=False
+            )
+            ctx = ServerCallContext()
             tm = TaskManager(
                 task_store=store,
                 context=ctx,
@@ -2534,7 +2545,13 @@ def test_untracked_timeline_stores_only_fields_older_releases_read(
                 id='leg-1',
                 context_id='ctx',
                 status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                artifacts=[Artifact(artifact_id='a-0', parts=[Part(text='0')])],
+                artifacts=[
+                    Artifact(
+                        artifact_id='a-0',
+                        parts=[Part(text='0')],
+                        role=Role.ROLE_USER,
+                    )
+                ],
             )
             await tm.save_task_event(created)
             await tm.save_task_event(
@@ -2544,40 +2561,105 @@ def test_untracked_timeline_stores_only_fields_older_releases_read(
                     status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
                 )
             )
-            await tm.save_task_event(
-                TaskArtifactUpdateEvent(
-                    task_id='leg-1',
-                    context_id='ctx',
-                    artifact=Artifact(
-                        artifact_id='a-1', parts=[Part(text='x')]
-                    ),
-                )
+            new = TaskArtifactUpdateEvent(
+                task_id='leg-1',
+                context_id='ctx',
+                artifact=Artifact(
+                    artifact_id='a-1',
+                    parts=[Part(text='x')],
+                    role=Role.ROLE_USER,
+                ),
             )
-            returned = await tm.save_task_event(
-                TaskArtifactUpdateEvent(
-                    task_id='leg-1',
-                    context_id='ctx',
-                    append=True,
-                    artifact=Artifact(
-                        artifact_id='a-1', parts=[Part(text='y')]
-                    ),
-                )
+            after_new = await tm.save_task_event(new)
+            chunk = TaskArtifactUpdateEvent(
+                task_id='leg-1',
+                context_id='ctx',
+                append=True,
+                artifact=Artifact(
+                    artifact_id='a-1',
+                    parts=[Part(text='y')],
+                    role=Role.ROLE_AGENT,
+                ),
             )
-            assert returned is not None
+            returned = await tm.save_task_event(chunk)
+            assert after_new is not None and returned is not None
+            replacement = Task()
+            replacement.CopyFrom(returned)
+            replacement.artifacts.add(
+                artifact_id='a-2', parts=[Part(text='z')], role=Role.ROLE_USER
+            )
+            await tm.save_task_event(replacement)
             stored = await store.get('leg-1', ctx)
             assert stored is not None
-            dicts = await _stored_artifact_dicts(engine)
-            assert len(dicts) == 2
-            for artifact in dicts:
-                assert set(artifact) <= _LEGACY_ARTIFACT_KEYS
-            for payload in await _logged_payloads(engine):
-                _assert_payload_without_timeline_fields(payload)
-            return [created, returned, stored.task]
-        finally:
-            await engine.dispose()
 
-    for task in asyncio.run(_run()):
-        _assert_no_timeline_fields(task)
+            assert store.tracks_timeline is migrated
+            expected_role = (
+                Role.ROLE_AGENT if migrated else Role.ROLE_UNSPECIFIED
+            )
+            for event in (new, chunk):
+                assert event.artifact.role == expected_role
+            tasks = [created, after_new, returned, replacement, stored.task]
+            payloads = await _logged_payloads(engine)
+            assert payloads
+
+            if migrated:
+                for task in tasks:
+                    assert task.artifacts
+                    assert task.timeline
+                    assert task.HasField('created_at')
+                    assert task.HasField('updated_at')
+                    for artifact in task.artifacts:
+                        assert artifact.role == Role.ROLE_AGENT
+                        assert artifact.start_generation > 0
+                        assert (
+                            artifact.end_generation >= artifact.start_generation
+                        )
+                        assert artifact.HasField('updated_at')
+                dicts = await _stored_artifact_dicts(engine)
+                assert len(dicts) == 3
+                for artifact in dicts:
+                    assert artifact['role'] == 'ROLE_AGENT'
+                for payload in payloads:
+                    if isinstance(payload, Task):
+                        assert all(
+                            a.role == Role.ROLE_AGENT for a in payload.artifacts
+                        )
+                    elif isinstance(payload, TaskArtifactUpdateEvent):
+                        assert payload.artifact.role == Role.ROLE_AGENT
+            else:
+                for task in tasks:
+                    _assert_no_timeline_fields(task)
+                for payload in payloads:
+                    _assert_payload_without_timeline_fields(payload)
+
+                # DatabaseTaskStore.save itself omits role and timeline keys.
+                plain = DatabaseTaskStore(engine=engine, create_table=False)
+                await plain.save(
+                    Task(
+                        id='role-direct',
+                        context_id='ctx',
+                        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                        artifacts=[
+                            Artifact(
+                                artifact_id='a-direct',
+                                parts=[Part(text='d')],
+                                role=Role.ROLE_USER,
+                            )
+                        ],
+                    ),
+                    ctx,
+                )
+                direct = await plain.get('role-direct', ctx)
+                assert direct is not None
+                _assert_no_timeline_fields(direct)
+
+                dicts = await _stored_artifact_dicts(engine)
+                assert len(dicts) == 4
+                for artifact in dicts:
+                    assert 'role' not in artifact
+                    assert set(artifact) <= _LEGACY_ARTIFACT_KEYS
+
+    asyncio.run(_run())
 
 
 @pytest.mark.asyncio

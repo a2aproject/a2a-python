@@ -15,7 +15,7 @@ from a2a.server.cluster import (
 from a2a.server.cluster.recovery import fail_task
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskManager
-from a2a.server.tasks._timeline import record_status_change
+from a2a.server.tasks._timeline import cleaned_for, record_status_change
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.server.tasks.task_manager import update_non_terminal_status
 from a2a.types.a2a_pb2 import (
@@ -833,6 +833,27 @@ def test_record_status_change_without_generations() -> None:
     assert task.status.timestamp == ts
 
 
+def _role_artifact(
+    artifact_id: str = 'a-1',
+    role: Role = Role.ROLE_UNSPECIFIED,
+    *,
+    append: bool = False,
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id='t-1',
+        context_id='c-1',
+        append=append,
+        artifact=Artifact(
+            artifact_id=artifact_id, parts=[Part(text='x')], role=role
+        ),
+    )
+
+
+def _roles(task: Task | None) -> dict[str, int]:
+    assert task is not None
+    return {a.artifact_id: a.role for a in task.artifacts}
+
+
 def _assert_no_timeline_fields(task: Task) -> None:
     assert not task.timeline
     assert not task.HasField('created_at')
@@ -840,6 +861,7 @@ def _assert_no_timeline_fields(task: Task) -> None:
     for artifact in task.artifacts:
         assert artifact.start_generation == artifact.end_generation == 0
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio
@@ -849,23 +871,54 @@ async def test_untracked_timeline_leaves_timeline_fields_unset(
 ) -> None:
     store = _UntrackedTimelineStore(tracks_generations=tracks_generations)
     tm = _manager_with_request(store)
+    first = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+        artifacts=[Artifact(artifact_id='a-0', role=Role.ROLE_USER)],
+    )
+    await tm.save_task_event(first)
     await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
     message_task = await tm.append_client_message(_user_message('m-2'))
-    artifact_event = _artifact()
-    task = await tm.save_task_event(artifact_event)
+    created = _role_artifact(role=Role.ROLE_USER)
+    await tm.save_task_event(created)
+    chunk = _role_artifact(role=Role.ROLE_AGENT, append=True)
+    task = await tm.save_task_event(chunk)
+    again = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        artifacts=[Artifact(artifact_id='a-1', role=Role.ROLE_AGENT)],
+    )
+    replaced = await tm.save_task_event(again)
 
     assert task is not None
-    for t in (message_task, task, store.task, await tm.get_task()):
+    assert replaced is not None
+    for t in (
+        first,
+        message_task,
+        task,
+        replaced,
+        store.task,
+        await tm.get_task(),
+    ):
         assert t is not None
         _assert_no_timeline_fields(t)
-    assert task.generation == (3 if tracks_generations else 0)
-    assert (
-        artifact_event.artifact.start_generation,
-        artifact_event.artifact.end_generation,
-    ) == (0, 0)
-    assert not artifact_event.artifact.HasField('updated_at')
-    assert store.events[0].HasField('timestamp')
+    assert replaced.generation == (6 if tracks_generations else 0)
+    for event in (created, chunk):
+        assert (
+            event.artifact.start_generation,
+            event.artifact.end_generation,
+        ) == (0, 0)
+        assert not event.artifact.HasField('updated_at')
+        assert event.artifact.role == Role.ROLE_UNSPECIFIED
     assert store.events[1].HasField('timestamp')
+    assert store.events[2].HasField('timestamp')
+    for event in store.events:
+        if isinstance(event, Task):
+            assert all(a.role == Role.ROLE_UNSPECIFIED for a in event.artifacts)
+        elif isinstance(event, TaskArtifactUpdateEvent):
+            assert event.artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio
@@ -974,7 +1027,8 @@ def test_record_status_change_sets_status_timestamp_to_write_time() -> None:
 
 @pytest.mark.asyncio
 async def test_second_task_event_keeps_created_at_timeline_and_starts() -> None:
-    tm = _manager_with_request()
+    store = _RecordingVersionedStore()
+    tm = _manager_with_request(store)
     first = Task(
         id='t-1',
         context_id='c-1',
@@ -985,12 +1039,22 @@ async def test_second_task_event_keeps_created_at_timeline_and_starts() -> None:
     created = Timestamp()
     created.CopyFrom(first.created_at)
     await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    assert store.task is not None
+    store.task.artifacts.add(artifact_id='client', role=Role.ROLE_USER)
+    store.task.artifacts.add(artifact_id='older')
+    tm = _manager(store)
+    assert await tm.get_task() is not None
 
     replacement = Task(
         id='t-1',
         context_id='c-1',
         status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
-        artifacts=[Artifact(artifact_id='a-1'), Artifact(artifact_id='a-2')],
+        artifacts=[
+            Artifact(artifact_id='a-1'),
+            Artifact(artifact_id='client', role=Role.ROLE_AGENT),
+            Artifact(artifact_id='older', role=Role.ROLE_USER),
+            Artifact(artifact_id='a-2', role=Role.ROLE_USER),
+        ],
         timeline=[TimelineEntry(generation=42)],
     )
     task = await tm.save_task_event(replacement)
@@ -1008,7 +1072,28 @@ async def test_second_task_event_keeps_created_at_timeline_and_starts() -> None:
     assert [
         (a.artifact_id, a.start_generation, a.end_generation)
         for a in task.artifacts
+        if a.artifact_id in ('a-1', 'a-2')
     ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+    expected_roles = {
+        'a-1': Role.ROLE_AGENT,
+        'client': Role.ROLE_USER,
+        'older': Role.ROLE_AGENT,
+        'a-2': Role.ROLE_AGENT,
+    }
+    assert _roles(task) == expected_roles
+    assert _roles(store.task) == expected_roles
+
+    store.task.ClearField('created_at')
+    tm = _manager(store)
+    assert await tm.get_task() is not None
+    cleared = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        created_at=_ts(1_000),
+    )
+    await tm.save_task_event(cleared)
+    assert not cleared.HasField('created_at')
 
 
 @pytest.mark.asyncio
@@ -1017,6 +1102,11 @@ async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
     tm = _manager(store)
     await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
     await tm.save_task_event(_artifact())
+    assert store.task is not None
+    store.task.artifacts.add(artifact_id='client', role=Role.ROLE_USER)
+    store.task.artifacts.add(artifact_id='older')
+    tm = _manager(store)
+    assert await tm.get_task() is not None
 
     status = _status(TaskState.TASK_STATE_COMPLETED)
     store.reject_next_save = True
@@ -1042,7 +1132,12 @@ async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
         id='t-1',
         context_id='c-1',
         status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
-        artifacts=[Artifact(artifact_id='a-1')],
+        artifacts=[
+            Artifact(artifact_id='a-1'),
+            Artifact(artifact_id='client'),
+            Artifact(artifact_id='older'),
+            Artifact(artifact_id='new'),
+        ],
     )
     store.reject_next_save = True
     with pytest.raises(ConcurrentTaskModificationError):
@@ -1054,10 +1149,28 @@ async def test_failed_save_leaves_no_server_stamp_on_the_event() -> None:
     assert not task.artifacts[0].HasField('updated_at')
     assert task.artifacts[0].start_generation == 0
     assert task.generation == 3
+    assert _roles(task) == {
+        'a-1': Role.ROLE_UNSPECIFIED,
+        'client': Role.ROLE_UNSPECIFIED,
+        'older': Role.ROLE_UNSPECIFIED,
+        'new': Role.ROLE_UNSPECIFIED,
+    }
 
-    saved = await tm.save_task_event(status)
-    assert saved is not None
-    assert status.status.timestamp == status.timestamp == saved.updated_at
+    saved_status = await tm.save_task_event(status)
+    assert saved_status is not None
+    assert (
+        status.status.timestamp == status.timestamp == saved_status.updated_at
+    )
+
+    saved_task = await tm.save_task_event(task)
+    expected_roles = {
+        'a-1': Role.ROLE_AGENT,
+        'client': Role.ROLE_USER,
+        'older': Role.ROLE_AGENT,
+        'new': Role.ROLE_AGENT,
+    }
+    assert _roles(saved_task) == expected_roles
+    assert _roles(store.task) == expected_roles
 
 
 @pytest.mark.asyncio
@@ -1218,7 +1331,8 @@ async def test_task_started_in_a_hook_keeps_no_manager_or_event() -> None:
 
 @pytest.mark.asyncio
 async def test_saving_the_cached_task_back_keeps_its_timeline() -> None:
-    tm = _manager_with_request()
+    store = _RecordingVersionedStore()
+    tm = _manager_with_request(store)
     await tm.save_task_event(
         Task(
             id='t-1',
@@ -1228,6 +1342,10 @@ async def test_saving_the_cached_task_back_keeps_its_timeline() -> None:
         )
     )
     await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    assert store.task is not None
+    store.task.artifacts.add(artifact_id='client', role=Role.ROLE_USER)
+    store.task.artifacts.add(artifact_id='older')
+    tm = _manager(store)
     cur = await tm.get_task()
     assert cur is not None
     created = Timestamp()
@@ -1252,7 +1370,16 @@ async def test_saving_the_cached_task_back_keeps_its_timeline() -> None:
     assert [
         (a.artifact_id, a.start_generation, a.end_generation)
         for a in task.artifacts
+        if a.artifact_id in ('a-1', 'a-2')
     ] == [('a-1', 1, 3), ('a-2', 3, 3)]
+    expected_roles = {
+        'a-1': Role.ROLE_AGENT,
+        'client': Role.ROLE_USER,
+        'older': Role.ROLE_AGENT,
+        'a-2': Role.ROLE_AGENT,
+    }
+    assert _roles(task) == expected_roles
+    assert _roles(store.task) == expected_roles
 
 
 class _SpyVersionedStore(_RecordingVersionedStore):
@@ -1342,6 +1469,7 @@ class _LearnsFlagsInSaveStore(_RecordingVersionedStore):
             artifact.ClearField('start_generation')
             artifact.ClearField('end_generation')
             artifact.ClearField('updated_at')
+            artifact.ClearField('role')
         return version
 
     async def get(self, task_id, context):
@@ -1473,6 +1601,8 @@ async def test_record_timeline_false_adds_nothing_of_the_timeline() -> None:
             assert not event.HasField('timestamp')
     assert not status.status.HasField('timestamp')
     assert not artifact.artifact.HasField('updated_at')
+    assert artifact.artifact.role == Role.ROLE_UNSPECIFIED
+    assert chunk.artifact.role == Role.ROLE_UNSPECIFIED
     assert artifact.generation == 3
 
 
@@ -1490,3 +1620,48 @@ async def test_ensure_task_id_loads_existing_task_from_store() -> None:
     task = await _manager(store).ensure_task_id('t-1', 'c-1')
     assert task.generation == 3
     assert store.events == []
+
+
+@pytest.mark.asyncio
+async def test_untracked_timeline_skips_collaboration_check() -> None:
+    store = _UntrackedTimelineStore()
+    store.task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        artifacts=[Artifact(artifact_id='a-1', role=Role.ROLE_USER)],
+        generation=1,
+    )
+    store.version = TaskVersion(1)
+    tm = _manager(store, allow_artifact_collaboration=False)
+
+    event = _role_artifact(append=True)
+    task = await tm.save_task_event(event)
+    assert task is not None
+    assert event.artifact.role == Role.ROLE_UNSPECIFIED
+    assert _roles(task) == {'a-1': Role.ROLE_UNSPECIFIED}
+    assert _roles(store.task) == {'a-1': Role.ROLE_UNSPECIFIED}
+
+
+def test_cleaned_for_untracked_timeline_drops_a_role_only_artifact() -> None:
+    store = _UntrackedTimelineStore()
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        artifacts=[Artifact(artifact_id='a-1', role=Role.ROLE_USER)],
+    )
+    event = _role_artifact(role=Role.ROLE_USER)
+
+    for item in (task, event):
+        before = type(item)()
+        before.CopyFrom(item)
+        cleaned = cleaned_for(item, store)
+        assert cleaned is not item
+        assert item == before
+        artifacts = (
+            cleaned.artifacts
+            if isinstance(cleaned, Task)
+            else [cleaned.artifact]
+        )
+        assert [a.role for a in artifacts] == [Role.ROLE_UNSPECIFIED]
+        assert [a.artifact_id for a in artifacts] == ['a-1']

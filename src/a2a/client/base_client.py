@@ -10,6 +10,7 @@ from a2a.client.client import (
     ClientCallContext,
     ClientConfig,
 )
+from a2a.client.errors import A2AClientError
 from a2a.client.interceptors import (
     AfterArgs,
     BeforeArgs,
@@ -108,6 +109,10 @@ class BaseClient(Client):
             An async iterator of `StreamResponse`
         """
         self._apply_client_config(request)
+        # Check protocol version before `user_artifacts` so a 1.0 interface
+        # fails with the version error instead of the capability error.
+        self._feature_guard.check('send_message', request)
+        self._check_user_artifacts(request)
         if not self._config.streaming or not self._card.capabilities.streaming:
             response = await self._execute_with_interceptors(
                 input_data=request,
@@ -424,7 +429,8 @@ class BaseClient(Client):
             NotImplementedError: If the client, agent, or transport does not
                 support live streaming, or an interceptor returns early.
             A2AClientError: If the negotiated agent interface uses a protocol
-                version older than 1.1.
+                version older than 1.1, or `artifact_updates` is set without
+                `capabilities.user_artifacts` on the agent card.
         """
         if not self._config.streaming or not self._card.capabilities.streaming:
             raise NotImplementedError(
@@ -435,6 +441,7 @@ class BaseClient(Client):
         if isinstance(request, SubscribeToTaskRequest):
             first.subscribe.CopyFrom(request)
         else:
+            self._check_user_artifacts(request)
             first.request.CopyFrom(request)
             self._apply_client_config(first.request, apply_polling=False)
         stream = await self._open_live(first, context)
@@ -443,6 +450,17 @@ class BaseClient(Client):
             to_request=self._live_request,
         )
 
+    def _check_user_artifacts(self, request: SendMessageRequest) -> None:
+        """Raises `A2AClientError` if `artifact_updates` lacks card support."""
+        if (
+            request.artifact_updates
+            and not self._card.capabilities.user_artifacts
+        ):
+            raise A2AClientError(
+                'artifactUpdates requires the agent card to set '
+                'capabilities.userArtifacts.'
+            )
+
     def _live_request(self, request: SendMessageRequest) -> StreamRequest:
         """Wraps a later `SendMessageRequest` as a `StreamRequest`.
 
@@ -450,6 +468,8 @@ class BaseClient(Client):
         `push_notification_config` applies only to the opening request, and
         `polling` does not apply to live streams.
         """
+        self._feature_guard.check(_LIVE, request)
+        self._check_user_artifacts(request)
         live = StreamRequest()
         live.request.CopyFrom(request)
         if (

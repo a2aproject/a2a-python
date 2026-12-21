@@ -3888,6 +3888,7 @@ def _assert_without_timeline_fields(item: object) -> None:
     for artifact in artifacts:
         assert artifact.start_generation == artifact.end_generation == 0
         assert not artifact.HasField('updated_at')
+        assert artifact.role == Role.ROLE_UNSPECIFIED
 
 
 @pytest.mark.asyncio

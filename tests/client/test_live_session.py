@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from a2a import plugins
+from a2a.client._feature_guard import ClientFeatureGuard
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.errors import A2AClientError
@@ -21,13 +22,21 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     StreamError,
     StreamRequest,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
 )
+from a2a.utils._request_features import (
+    ARTIFACT_UPDATES,
+    IF_GENERATION_MATCH,
+    SEND_LIVE_MESSAGE,
+)
+from a2a.utils.feature_guard import FeatureRule
 
 
 class FakeStream(LiveStream):
@@ -608,3 +617,60 @@ async def test_minimal_custom_client_transport_and_client_subclasses_still_work(
         )()
         with pytest.raises(NotImplementedError, match=match):
             await sub.send_live_message(arg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('rule_name', 'is_used', 'flagged', 'check_opening'),
+    [
+        (
+            'configuration.ifGenerationMatch',
+            IF_GENERATION_MATCH.is_used,
+            SendMessageRequest(
+                message=_send('flagged').message,
+                configuration=SendMessageConfiguration(if_generation_match=1),
+            ),
+            True,
+        ),
+        (
+            'artifactUpdates',
+            ARTIFACT_UPDATES.is_used,
+            SendMessageRequest(
+                message=_send('flagged').message,
+                artifact_updates=[TaskArtifactUpdateEvent(task_id='t-1')],
+            ),
+            False,
+        ),
+    ],
+)
+async def test_live_session_feature_guard_checks_opening_and_later_requests(
+    rule_name: str,
+    is_used: Any,
+    flagged: SendMessageRequest,
+    check_opening: bool,
+) -> None:
+    """Feature guard checks opening and later live requests before capability checks."""
+    rule = FeatureRule(name=rule_name, is_used=is_used, min_version='1.2')
+    stream = FakeStream([])
+    client = _client(_transport(stream))
+    client._feature_guard = ClientFeatureGuard(
+        '1.1', rules={'send_live_message': (SEND_LIVE_MESSAGE, rule)}
+    )
+    expected = f'{rule_name} requires A2A 1.2'
+
+    if check_opening:
+        with pytest.raises(A2AClientError, match=expected):
+            await client.send_live_message(flagged)
+        assert stream.first is None
+
+    async with await client.send_live_message(_send('a')) as session:
+        with pytest.raises(A2AClientError, match=expected):
+            await session.send(flagged)
+        assert stream.sent == []
+        if check_opening:
+            await session.send(_send('b'))
+
+    assert stream.first is not None
+    assert stream.first.request.message == _send('a').message
+    expected_sent = [_send('b').message] if check_opening else []
+    assert [r.request.message for r in stream.sent] == expected_sent

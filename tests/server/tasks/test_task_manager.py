@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -509,3 +510,108 @@ def test_append_artifact_to_task():
         match='append=True for nonexistent artifact_id',
     ):
         append_artifact_to_task(task, append_event_5)
+
+
+def test_append_artifact_to_task_role() -> None:
+    task = create_minimal_task()
+    agent_event = TaskArtifactUpdateEvent(
+        artifact=Artifact(artifact_id='a', parts=[Part(text='x')])
+    )
+    append_artifact_to_task(task, agent_event)
+    assert task.artifacts[0].role == Role.ROLE_AGENT
+
+    # A client replacement keeps the role the artifact was created with.
+    client_event = TaskArtifactUpdateEvent(
+        artifact=Artifact(artifact_id='a', parts=[Part(text='y')])
+    )
+    append_artifact_to_task(task, client_event, sender_role=Role.ROLE_USER)
+    assert task.artifacts[0].role == Role.ROLE_AGENT
+    assert client_event.artifact.role == Role.ROLE_AGENT
+    assert task.artifacts[0].parts[0].text == 'y'
+
+    with pytest.raises(InvalidParamsError, match='collaboration is disabled'):
+        append_artifact_to_task(
+            task,
+            client_event,
+            sender_role=Role.ROLE_USER,
+            allow_collaboration=False,
+        )
+
+
+def _role_update(
+    role: Role = Role.ROLE_UNSPECIFIED, append: bool = False
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id='task-abc',
+        context_id='session-xyz',
+        append=append,
+        artifact=Artifact(
+            artifact_id='art-1', parts=[Part(text='x')], role=role
+        ),
+    )
+
+
+def test_append_artifact_to_task_without_timeline_sets_no_role() -> None:
+    task = create_minimal_task()
+    for update in (
+        _role_update(),
+        _role_update(append=True),
+        _role_update(),
+    ):
+        append_artifact_to_task(task, update, record_timeline=False)
+        assert update.artifact.role == Role.ROLE_UNSPECIFIED
+        assert task.artifacts[0].role == Role.ROLE_UNSPECIFIED
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(artifact=Artifact(artifact_id='art-2')),
+        record_timeline=False,
+        sender_role=Role.ROLE_USER,
+    )
+    assert task.artifacts[1].role == Role.ROLE_UNSPECIFIED
+
+
+@pytest.mark.parametrize('record_timeline', [True, False])
+def test_append_artifact_to_task_collaboration_needs_recorded_roles(
+    record_timeline: bool,
+) -> None:
+    task = create_minimal_task()
+    append_artifact_to_task(
+        task,
+        _role_update(append=False),
+        sender_role=Role.ROLE_USER,
+        allow_collaboration=False,
+        record_timeline=record_timeline,
+    )
+    expected_role = Role.ROLE_USER if record_timeline else Role.ROLE_UNSPECIFIED
+    assert task.artifacts[0].role == expected_role
+
+    expectation = (
+        pytest.raises(
+            InvalidAgentResponseError, match='collaboration is disabled'
+        )
+        if record_timeline
+        else nullcontext()
+    )
+    with expectation:
+        append_artifact_to_task(
+            task,
+            _role_update(append=True),
+            sender_role=Role.ROLE_AGENT,
+            allow_collaboration=False,
+            record_timeline=record_timeline,
+        )
+    assert len(task.artifacts[0].parts) == (1 if record_timeline else 2)
+    assert task.artifacts[0].role == expected_role
+
+
+def test_append_artifact_to_task_nonexistent_append_leaves_role_unset() -> None:
+    task = create_minimal_task()
+    missing = _role_update(append=True)
+    with pytest.raises(
+        InvalidAgentResponseError,
+        match='append=True for nonexistent artifact_id',
+    ):
+        append_artifact_to_task(task, missing)
+    assert missing.artifact.role == Role.ROLE_UNSPECIFIED
+    assert missing.artifact.start_generation == 0
+    assert missing.artifact.end_generation == 0
