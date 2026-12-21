@@ -6,8 +6,6 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
-from google.protobuf.message import Message as ProtoMessage
-
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
 from a2a.types.a2a_pb2 import (
@@ -29,6 +27,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils.errors import UnsupportedOperationError
 from a2a.utils.proto_utils import validate_proto_required_fields
+from a2a.utils.task import validate_supported_send_fields
 
 
 class RequestHandler(ABC):
@@ -244,47 +243,71 @@ class RequestHandler(ABC):
         """
 
 
-def validate_request_params(method: Callable) -> Callable:
-    """Decorator for RequestHandler methods to validate required fields on incoming requests."""
-    if inspect.isasyncgenfunction(method):
+def _check_request_params(
+    check: Callable[[Any, Any], None],
+) -> Callable[[Callable], Callable]:
+    def decorator(method: Callable) -> Callable:
+        if inspect.isasyncgenfunction(method):
+
+            @functools.wraps(method)
+            async def async_gen_wrapper(
+                self: RequestHandler,
+                params: Any,
+                context: ServerCallContext,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                if params is not None:
+                    check(self, params)
+                # Ensure the inner async generator is closed explicitly;
+                # bare async-for does not call aclose() on GeneratorExit,
+                # which on Python 3.12+ prevents the except/finally blocks
+                # in on_message_send_stream from running on client disconnect
+                # (background_consume and cleanup_producer tasks are never created).
+                inner = method(self, params, context, *args, **kwargs)
+                try:
+                    async for item in inner:
+                        yield item
+                finally:
+                    await inner.aclose()
+
+            return async_gen_wrapper
 
         @functools.wraps(method)
-        async def async_gen_wrapper(
+        async def async_wrapper(
             self: RequestHandler,
-            params: ProtoMessage,
+            params: Any,
             context: ServerCallContext,
             *args: Any,
             **kwargs: Any,
         ) -> Any:
             if params is not None:
-                validate_proto_required_fields(params)
-            # Ensure the inner async generator is closed explicitly;
-            # bare async-for does not call aclose() on GeneratorExit,
-            # which on Python 3.12+ prevents the except/finally blocks
-            # in on_message_send_stream from running on client disconnect
-            # (background_consume and cleanup_producer tasks are never created).
-            inner = method(self, params, context, *args, **kwargs)
-            try:
-                async for item in inner:
-                    yield item
-            finally:
-                await inner.aclose()
+                check(self, params)
+            return await method(self, params, context, *args, **kwargs)
 
-        return async_gen_wrapper
+        return async_wrapper
 
-    @functools.wraps(method)
-    async def async_wrapper(
-        self: RequestHandler,
-        params: ProtoMessage,
-        context: ServerCallContext,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        if params is not None:
-            validate_proto_required_fields(params)
-        return await method(self, params, context, *args, **kwargs)
+    return decorator
 
-    return async_wrapper
+
+def _refuse_unsupported_send_fields(method: Callable) -> Callable:
+    """Rejects `artifact_updates` for handlers that do not accept them.
+
+    For the SDK's own handlers only; apply outside `validate_request_params`
+    so that a request with `artifact_updates` gets UnsupportedOperationError
+    even when an update omits the ids the required-field check asks for.
+    Custom handlers that use `validate_request_params` are not affected.
+    """
+    return _check_request_params(
+        lambda _self, params: validate_supported_send_fields(params)
+    )(method)
+
+
+def validate_request_params(method: Callable) -> Callable:
+    """Decorator for RequestHandler methods to validate required fields on incoming requests."""
+    return _check_request_params(
+        lambda _self, params: validate_proto_required_fields(params)
+    )(method)
 
 
 def validate(

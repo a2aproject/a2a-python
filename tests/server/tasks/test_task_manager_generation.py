@@ -513,3 +513,59 @@ async def test_update_non_terminal_status_resets_result_on_retry(
         assert transition is not None
         assert transition.from_state == raced_state
         assert transition.event.generation == expected_gen
+
+
+@pytest.mark.asyncio
+async def test_client_message_with_a_seen_id_is_saved_by_default() -> None:
+    tm = _manager()
+    initial = _user_message('m-1')
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            history=[initial],
+        )
+    )
+    reused = _user_message('m-1')
+    await tm.append_client_message(reused)
+
+    task = await tm.get_task()
+    assert task is not None
+    assert list(task.history) == [initial, reused]
+    assert task.generation == 2
+
+
+@pytest.mark.asyncio
+async def test_deduplicate_skips_only_a_seen_id_of_the_same_role() -> None:
+    tm = _manager()
+    await tm.save_task_event(
+        Task(
+            id='t-1',
+            context_id='c-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+            history=[
+                _user_message('m-1'),
+                Message(
+                    message_id='agent-1',
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text='ask')],
+                ),
+                Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
+            ],
+        )
+    )
+
+    skipped = await tm.append_client_message(
+        _user_message('m-1'), deduplicate=True
+    )
+    assert skipped.generation == 1
+    assert len(skipped.history) == 3
+
+    agent_id = _user_message('agent-1')
+    no_id = Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])
+    await tm.append_client_message(agent_id, deduplicate=True)
+    task = await tm.append_client_message(no_id, deduplicate=True)
+
+    assert list(task.history[-2:]) == [agent_id, no_id]
+    assert task.generation == 3
