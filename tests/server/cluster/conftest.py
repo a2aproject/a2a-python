@@ -3,8 +3,10 @@ import contextlib
 import threading
 
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_task_from_user_message
@@ -16,6 +18,7 @@ from a2a.server.cluster import (
     TaskVersion,
     VersionedEvent,
     VersionedTaskStore,
+    WorkQueue,
 )
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
@@ -24,6 +27,7 @@ from a2a.server.request_handlers.default_request_handler_v2 import (
     DefaultRequestHandlerV2,
 )
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+from a2a.server.tasks.push_notification_sender import PushNotificationSender
 from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -53,9 +57,15 @@ class VersionedInMemoryTaskStore(VersionedTaskStore):
     """
 
     def __init__(
-        self, owner_resolver: OwnerResolver = resolve_user_scope
+        self,
+        owner_resolver: OwnerResolver = resolve_user_scope,
+        *,
+        enforce_terminal_state: bool = True,
     ) -> None:
         self._owner_resolver = owner_resolver
+        # False models a store written against the contract before terminal
+        # states were required to be final.
+        self._enforce_terminal_state = enforce_terminal_state
         self._store = InMemoryTaskStore()
         # Maps owner to a mapping of task_id to its current integer version.
         self._versions: dict[str, dict[str, int]] = {}
@@ -76,29 +86,29 @@ class VersionedInMemoryTaskStore(VersionedTaskStore):
         """Persists `task`, bumping its version, with a compare-and-swap.
 
         Raises `ConcurrentTaskModificationError` if `prev_version` does not
-        match the currently stored version. `TaskVersion.MISSING` skips the
-        check; a write moving `task` to CANCELED overwrites a non-terminal
-        stored task without a version check, and raises when it is terminal
-        or absent.
+        match the currently stored version or if the stored task is already
+        terminal. Tasks are copied in and out, like a database row.
         """
         del event, prev  # in-memory store keeps no event log
         owner = self._owner_resolver(context)
         with self._lock:
             stored = self._current_version_locked(owner, task_id=task.id)
-            if task.status.state == TaskState.TASK_STATE_CANCELED:
-                current = await self._store.get(task.id, context)
-                if (
-                    current is None
-                    or current.status.state in TERMINAL_TASK_STATES
-                ):
-                    raise ConcurrentTaskModificationError(task.id)
-            elif not prev_version.is_missing:
+            current = await self._store.get(task.id, context)
+            if not prev_version.is_missing:
                 if stored == 0:
                     raise ConcurrentTaskModificationError(task.id)
                 if TaskVersion(stored) != prev_version:
                     raise ConcurrentTaskModificationError(task.id)
+                if (
+                    self._enforce_terminal_state
+                    and current is not None
+                    and current.status.state in TERMINAL_TASK_STATES
+                ):
+                    raise ConcurrentTaskModificationError(task.id)
             new_version = stored + 1
-            await self._store.save(task, context)
+            copy = Task()
+            copy.CopyFrom(task)
+            await self._store.save(copy, context)
             self._versions.setdefault(owner, {})[task.id] = new_version
             return TaskVersion(new_version)
 
@@ -111,8 +121,10 @@ class VersionedInMemoryTaskStore(VersionedTaskStore):
             task = await self._store.get(task_id, context)
             if task is None:
                 return None
+            copy = Task()
+            copy.CopyFrom(task)
             stored = self._current_version_locked(owner, task_id)
-            return StoredTask(task, TaskVersion(stored))
+            return StoredTask(copy, TaskVersion(stored))
 
     async def list(
         self,
@@ -386,6 +398,8 @@ def make_replica(
     store: VersionedTaskStore,
     stream: TaskEventStream,
     agent: AgentExecutor,
+    push_sender: PushNotificationSender | None = None,
+    work_queue: WorkQueue | None = None,
 ) -> DefaultRequestHandlerV2:
     """Builds a handler ('replica') wired to a shared store and stream."""
     return DefaultRequestHandlerV2(
@@ -393,10 +407,93 @@ def make_replica(
         task_store=store,
         agent_card=streaming_agent_card(),
         event_stream=stream,
+        push_sender=push_sender,
+        work_queue=work_queue,
     )
 
 
+class ReplicaBuilder:
+    """Creates replicas either without a work queue or sharing a DatabaseWorkQueue."""
+
+    def __init__(self, *, use_work_queue: bool, db_path: Path) -> None:
+        self.use_work_queue = use_work_queue
+        self._db_path = db_path
+        self._engines: list = []
+        self._schema_ready = False
+        self._count = 0
+
+    async def __call__(
+        self,
+        store: VersionedTaskStore,
+        stream: TaskEventStream,
+        agent: AgentExecutor,
+        push_sender: PushNotificationSender | None = None,
+    ) -> DefaultRequestHandlerV2:
+        if not self.use_work_queue:
+            return make_replica(store, stream, agent, push_sender=push_sender)
+
+        pytest.importorskip('sqlalchemy')
+        pytest.importorskip('aiosqlite')
+        from a2a.server.cluster import DatabaseWorkQueue
+        from a2a.server.models import Base
+        from sqlalchemy import event as sa_event
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        dsn = f'sqlite+aiosqlite:///{self._db_path}'
+        engine = create_async_engine(dsn)
+
+        @sa_event.listens_for(engine.sync_engine, 'connect')
+        def _sqlite_pragmas(dbapi_conn, _record) -> None:  # noqa: ANN001
+            cursor = dbapi_conn.cursor()
+            cursor.execute('PRAGMA journal_mode=WAL')
+            cursor.execute('PRAGMA busy_timeout=5000')
+            cursor.close()
+
+        self._engines.append(engine)
+        if not self._schema_ready:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            self._schema_ready = True
+
+        self._count += 1
+        queue = DatabaseWorkQueue(
+            engine,
+            replica_name=f'replica-{self._count}',
+            create_table=False,
+            poll_interval=0.02,
+        )
+        handler = make_replica(
+            store, stream, agent, push_sender=push_sender, work_queue=queue
+        )
+        await queue.start()
+        return handler
+
+    async def aclose(self) -> None:
+        for engine in self._engines:
+            await engine.dispose()
+        self._engines.clear()
+
+
 # --- Fixtures ----------------------------------------------------------------
+
+
+@pytest_asyncio.fixture(
+    params=[
+        pytest.param(False, id='no_work_queue'),
+        pytest.param(True, id='database_work_queue'),
+    ]
+)
+async def replica_builder(
+    request, tmp_path: Path
+) -> AsyncGenerator[ReplicaBuilder, None]:
+    """Yields a replica factory parametrized over no work queue and DatabaseWorkQueue."""
+    builder = ReplicaBuilder(
+        use_work_queue=bool(request.param), db_path=tmp_path / 'wq.db'
+    )
+    try:
+        yield builder
+    finally:
+        await builder.aclose()
 
 
 @pytest.fixture

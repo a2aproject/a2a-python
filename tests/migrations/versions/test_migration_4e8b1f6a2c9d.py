@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import os
 import sqlite3
@@ -158,26 +159,7 @@ def test_migration_4e8b1f6a2c9d_full_cycle(temp_db: str) -> None:
     finally:
         conn.close()
     assert TIMELINE_COLUMNS <= _columns(temp_db, 'tasks')
-    assert _columns(temp_db, 'a2a_replicas') == {'replica_id', 'beat', 'dead'}
-    assert _columns(temp_db, 'a2a_task_claims') == {
-        'task_id',
-        'replica_id',
-        'epoch',
-        'context',
-        'turn_running',
-    }
-    assert _columns(temp_db, 'a2a_work_items') == {
-        'id',
-        'task_id',
-        'state',
-        'submitter',
-        'kind',
-        'streaming',
-        'request',
-        'context',
-        'turn_start',
-        'result',
-    }
+    assert (WORK_QUEUE_TABLES | {'tasks'}) <= _tables(temp_db)
     assert 'ix_a2a_task_claims_replica_id' in _indexes(
         temp_db, 'a2a_task_claims'
     )
@@ -185,7 +167,6 @@ def test_migration_4e8b1f6a2c9d_full_cycle(temp_db: str) -> None:
         'ix_a2a_work_items_task_id',
         'ix_a2a_work_items_state_task_id',
     } <= _indexes(temp_db, 'a2a_work_items')
-    assert 'tasks' in _tables(temp_db)
 
     _run(db_url, 'downgrade', PREV_REVISION)
 
@@ -362,8 +343,33 @@ def test_migration_4e8b1f6a2c9d_mysql_events_table_offline(
     assert 'BLOB' not in downgrade_sql
 
 
+def _custom_queue(db_url: str):
+    from a2a.server.cluster import DatabaseWorkQueue
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(db_url)
+    queue = DatabaseWorkQueue(
+        engine,
+        replica_name='migration-check',
+        create_table=False,
+        replica_table_name='my_replicas',
+        claim_table_name='my_claims',
+        work_item_table_name='my_items',
+    )
+    return engine, queue
+
+
+async def _start_and_close_custom_queue(db_url: str) -> None:
+    engine, queue = _custom_queue(db_url)
+    try:
+        await queue.start()
+        await queue.aclose()
+    finally:
+        await engine.dispose()
+
+
 def test_migration_4e8b1f6a2c9d_custom_table_names(temp_db: str) -> None:
-    """Custom work queue table names are created and dropped."""
+    """Custom work queue table names are created, used and dropped."""
     db_url = f'sqlite+aiosqlite:///{temp_db}'
     _setup_previous_head(temp_db, db_url)
 
@@ -377,11 +383,43 @@ def test_migration_4e8b1f6a2c9d_custom_table_names(temp_db: str) -> None:
         temp_db, 'my_items'
     )
 
+    asyncio.run(_start_and_close_custom_queue(db_url))
+
     _run(db_url, 'downgrade', PREV_REVISION, *_CUSTOM_WORK_QUEUE_FLAGS)
 
     tables = _tables(temp_db)
     assert not {'my_replicas', 'my_claims', 'my_items'} & tables
     assert {'task_versions', 'task_events'} <= tables
+
+
+def test_migration_4e8b1f6a2c9d_work_queue_matches_the_models(
+    temp_db: str,
+) -> None:
+    """The migration creates the same columns as the ORM models."""
+    from a2a.server.models import ReplicaModel, TaskClaimModel, WorkItemModel
+
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_previous_head(temp_db, db_url)
+    _run(db_url, 'upgrade', REVISION)
+    for model in (ReplicaModel, TaskClaimModel, WorkItemModel):
+        table = model.__table__
+        assert _columns(temp_db, table.name) == set(table.columns.keys())
+
+
+def test_start_without_custom_tables_names_the_migration_flags(
+    temp_db: str,
+) -> None:
+    """The missing-table error tells how to migrate the custom table names."""
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(_start_and_close_custom_queue(db_url))
+
+    message = str(exc_info.value)
+    assert "'my_replicas', 'my_claims', 'my_items'" in message
+    assert (
+        'a2a-db upgrade --replicas-table my_replicas '
+        '--task-claims-table my_claims --work-items-table my_items'
+    ) in message
 
 
 def test_migration_4e8b1f6a2c9d_custom_tasks_table(temp_db: str) -> None:

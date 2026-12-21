@@ -1,11 +1,16 @@
 import asyncio
+import contextlib
 import contextvars
+import inspect
 import logging
 import time
 import uuid
 import warnings
 
+from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,11 +26,32 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
+from a2a.server.agent_execution.active_task import ActiveTask
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.cluster import (
+    ConcurrentTaskModificationError,
+    StoredTask,
+    TaskEventStream,
+    TaskVersion,
+    VersionedTaskStore,
+)
+from a2a.server.cluster.event_stream import VersionedEvent
+from a2a.server.cluster.work_queue import (
+    LOCAL_CLAIM,
+    Admission,
+    Outcome,
+    TaskWorker,
+    WorkItem,
+    WorkQueue,
+)
 from a2a.server.context import ServerCallContext
 from a2a.server.events import Event, EventQueue, InMemoryQueueManager
 from a2a.server.events.event_queue_v2 import EventQueueSource
+from a2a.server.id_generator import IDGenerator, IDGeneratorContext
 from a2a.server.request_handlers import DefaultRequestHandlerV2
+from a2a.server.request_handlers.default_request_handler_v2 import (
+    _turn_events,
+)
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
     InMemoryTaskStore,
@@ -45,6 +71,7 @@ from a2a.types import (
     InvalidAgentResponseError,
     InvalidParamsError,
     PushNotificationNotSupportedError,
+    TaskNotCancelableError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -69,6 +96,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -2124,13 +2152,17 @@ async def test_on_message_send_stream_task_id_mismatch():
 
     mismatched_task = create_sample_task(task_id=result_task_id)
 
-    async def mock_subscribe(request=None, include_initial_task=False):
+    async def mock_subscribe():
         yield mismatched_task
 
+    async def mock_attach(**kwargs):
+        return mock_subscribe()
+
     mock_active_task = MagicMock()
-    mock_active_task.subscribe.side_effect = mock_subscribe
+    mock_active_task.attach.side_effect = mock_attach
     mock_active_task.start = AsyncMock()
     mock_active_task.enqueue_request = AsyncMock()
+    mock_active_task.release_if_idle = AsyncMock()
 
     with (
         patch.object(
@@ -3490,10 +3522,12 @@ class _InterruptingAgent(AgentExecutor):
         state: TaskState = TaskState.TASK_STATE_INPUT_REQUIRED,
         complete_on_follow_up: bool = True,
         linger: float = 0,
+        release: asyncio.Event | None = None,
     ) -> None:
         self.state = state
         self.complete_on_follow_up = complete_on_follow_up
         self.linger = linger
+        self.release = release
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -3510,7 +3544,10 @@ class _InterruptingAgent(AgentExecutor):
             return
         await updater.update_status(self.state)
         # Keeps the request running after the interruption was delivered.
-        await asyncio.sleep(self.linger)
+        if self.release is not None:
+            await self.release.wait()
+        else:
+            await asyncio.sleep(self.linger)
 
     async def cancel(
         self, context: RequestContext, event_queue: EventQueue
@@ -3519,7 +3556,7 @@ class _InterruptingAgent(AgentExecutor):
 
 
 def _interrupting_handler(
-    agent: AgentExecutor, interrupted_task_timeout: float | None
+    agent: AgentExecutor, interrupted_task_timeout: float | None = None
 ) -> DefaultRequestHandlerV2:
     return DefaultRequestHandlerV2(
         agent_executor=agent,
@@ -3546,6 +3583,20 @@ async def _send(
     return result
 
 
+async def _wait_for_stored_task(
+    handler: DefaultRequestHandlerV2, timeout: float = 2.0
+) -> str:
+    """Waits until the handler runs a task that is saved; returns its id."""
+    context = create_server_call_context()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for task_id in list(handler._active_task_registry._active_tasks):
+            if await handler.task_store.get(task_id, context) is not None:
+                return task_id
+        await asyncio.sleep(0.01)
+    raise AssertionError('No task was saved in time')
+
+
 async def _wait_for_release(
     handler: DefaultRequestHandlerV2, task_id: str, timeout: float = 2.0
 ) -> bool:
@@ -3559,17 +3610,6 @@ async def _wait_for_release(
 
 
 @pytest.mark.asyncio
-async def test_interrupted_task_stays_active_without_timeout() -> None:
-    """The default keeps today's behavior: no timeout, the ActiveTask waits."""
-    handler = _interrupting_handler(_InterruptingAgent(), None)
-
-    task = await _send(handler, 'book a flight')
-
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'state',
     [TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED],
@@ -3577,8 +3617,10 @@ async def test_interrupted_task_stays_active_without_timeout() -> None:
 async def test_interrupted_task_released_after_timeout(
     state: TaskState,
 ) -> None:
-    """A parked task's runtime is released, but the stored task is kept."""
-    handler = _interrupting_handler(_InterruptingAgent(state), 0.1)
+    """A parked task's runtime is released (even when deprecated timeout is passed),
+    and the stored task is kept."""
+    with pytest.warns(DeprecationWarning, match='interrupted_task_timeout'):
+        handler = _interrupting_handler(_InterruptingAgent(state), 0.1)
     baseline = asyncio.all_tasks()
 
     task = await _send(handler, 'book a flight')
@@ -3600,10 +3642,90 @@ async def test_interrupted_task_released_after_timeout(
     await handler.aclose()
 
 
+@pytest.mark.parametrize('timeout', [0, -1])
+def test_interrupted_task_timeout_must_be_positive(timeout: float) -> None:
+    """A timeout of 0 or less is rejected."""
+    with pytest.raises(
+        ValueError, match='interrupted_task_timeout must be greater than 0.'
+    ):
+        _interrupting_handler(_InterruptingAgent(), timeout)
+
+
+def test_interrupted_task_timeout_deprecation_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Positive interrupted_task_timeout emits one DeprecationWarning and log;
+    None emits no warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', DeprecationWarning)
+        _interrupting_handler(_InterruptingAgent(), None)
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.warns(
+            DeprecationWarning, match=r'interrupted_task_timeout.*ignored'
+        ) as caught,
+    ):
+        _interrupting_handler(_InterruptingAgent(), 5.0)
+    assert sum(issubclass(w.category, DeprecationWarning) for w in caught) == 1
+    assert 'interrupted_task_timeout' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_near_zero_timeout_releases_and_resumes() -> None:
+    """A tiny deprecated timeout still releases and a follow-up resumes."""
+    with pytest.warns(DeprecationWarning, match='interrupted_task_timeout'):
+        handler = _interrupting_handler(_InterruptingAgent(), 1e-9)
+    task = await _send(handler, 'book a flight')
+
+    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert await _wait_for_release(handler, task.id)
+    result = await _send(handler, 'Friday', task)
+
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    await handler.aclose()
+
+
+def test_constructor_accepts_all_arguments_positionally() -> None:
+    """DefaultRequestHandlerV2.__init__ keeps its 1.x positional argument order
+    with work_queue appended at the end."""
+    params = list(
+        inspect.signature(DefaultRequestHandlerV2.__init__).parameters.values()
+    )
+    assert [p.name for p in params[1:]] == [
+        'agent_executor',
+        'task_store',
+        'agent_card',
+        'queue_manager',
+        'push_config_store',
+        'push_sender',
+        'request_context_builder',
+        'extended_agent_card',
+        'extended_card_modifier',
+        'push_url_validator',
+        'validate_input_modes',
+        'event_stream',
+        'interrupted_task_timeout',
+        'plugins',
+        'validate_required_extensions',
+        'long_poll_timeout',
+        'work_queue',
+    ]
+    assert all(
+        p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params[1:]
+    )
+    card = create_default_agent_card()
+    handler = DefaultRequestHandlerV2(
+        _InterruptingAgent(), InMemoryTaskStore(), card
+    )
+    assert handler.agent_card is card
+
+
 @pytest.mark.asyncio
 async def test_follow_up_after_release_resumes_from_store() -> None:
     """A follow-up to a released task recreates its ActiveTask from the store."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
+    handler = _interrupting_handler(_InterruptingAgent())
     task = await _send(handler, 'book a flight')
     assert await _wait_for_release(handler, task.id)
 
@@ -3618,33 +3740,19 @@ async def test_follow_up_after_release_resumes_from_store() -> None:
 
 
 @pytest.mark.asyncio
-async def test_follow_up_resets_interrupted_task_timeout() -> None:
-    """A follow-up that interrupts again restarts the timer."""
-    handler = _interrupting_handler(
-        _InterruptingAgent(complete_on_follow_up=False), 0.5
-    )
-    task = await _send(handler, 'book a flight')
-    await asyncio.sleep(0.3)
-
-    await _send(handler, 'Friday', task)
-
-    # 0.6s after the first request, but only 0.3s after the follow-up.
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    assert await _wait_for_release(handler, task.id)
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
 async def test_subscriber_keeps_interrupted_task_active() -> None:
-    """The timer only counts while no subscriber is attached."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
-    task = await _send(handler, 'book a flight')
+    """A task is not released while a subscriber is attached."""
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.3))
+    first = asyncio.create_task(_send(handler, 'book a flight'))
+    # A task is registered before it is saved, and subscribing reads it.
+    task_id = await _wait_for_stored_task(handler)
 
     subscription = handler.on_subscribe_to_task(
-        SubscribeToTaskRequest(id=task.id), create_server_call_context()
+        SubscribeToTaskRequest(id=task_id), create_server_call_context()
     )
     await anext(subscription)
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
+    task = await first
+    assert not await _wait_for_release(handler, task.id, timeout=0.5)
 
     await subscription.aclose()
     assert await _wait_for_release(handler, task.id)
@@ -3653,19 +3761,24 @@ async def test_subscriber_keeps_interrupted_task_active() -> None:
 
 @pytest.mark.asyncio
 async def test_running_request_keeps_interrupted_task_active() -> None:
-    """The timer only counts once the executor has returned."""
-    handler = _interrupting_handler(_InterruptingAgent(linger=0.4), 0.1)
-    task = await _send(handler, 'book a flight')
+    """A task is not released while its executor is still running."""
+    release = asyncio.Event()
+    handler = _interrupting_handler(_InterruptingAgent(release=release))
+    try:
+        task = await _send(handler, 'book a flight')
 
-    assert not await _wait_for_release(handler, task.id, timeout=0.3)
-    assert await _wait_for_release(handler, task.id)
-    await handler.aclose()
+        assert not await _wait_for_release(handler, task.id, timeout=0.2)
+        release.set()
+        assert await _wait_for_release(handler, task.id)
+    finally:
+        release.set()
+        await handler.aclose()
 
 
 @pytest.mark.asyncio
 async def test_follow_up_replaces_finished_registered_active_task() -> None:
     """A finished ActiveTask still in the registry must not reject a follow-up."""
-    handler = _interrupting_handler(_InterruptingAgent(), None)
+    handler = _interrupting_handler(_InterruptingAgent(linger=0.3))
     task = await _send(handler, 'book a flight')
     active_task = handler._active_task_registry._active_tasks[task.id]
     # Finish it the way a release does, before its registry cleanup has run.
@@ -3678,79 +3791,42 @@ async def test_follow_up_replaces_finished_registered_active_task() -> None:
     await handler.aclose()
 
 
-@pytest.mark.parametrize('timeout', [0, -1])
-def test_interrupted_task_timeout_must_be_positive(timeout: float) -> None:
-    """A timeout of 0 or less is rejected."""
-    with pytest.raises(ValueError, match='greater than 0'):
-        _interrupting_handler(_InterruptingAgent(), timeout)
+@pytest.mark.asyncio
+async def test_get_or_create_keeps_task_until_the_caller_subscribes() -> None:
+    """Resolving a parked task for a request keeps it from being released."""
+    release = asyncio.Event()
+    handler = _interrupting_handler(_InterruptingAgent(release=release))
+    try:
+        task = await _send(handler, 'book a flight')
+        registry = handler._active_task_registry
+        existing = await registry.get(task.id)
+        active_task = await registry.get_or_create(
+            task.id, call_context=create_server_call_context(), in_use=True
+        )
+        assert active_task is existing
+
+        release.set()
+        assert not await _wait_for_release(handler, task.id, timeout=0.2)
+        active_task.stop_using()
+        await active_task.release_if_idle()
+        assert await _wait_for_release(handler, task.id)
+    finally:
+        release.set()
+        await handler.aclose()
 
 
 @pytest.mark.asyncio
-async def test_near_zero_timeout_releases_and_resumes() -> None:
-    """A tiny timeout releases right after the request; a follow-up resumes."""
-    handler = _interrupting_handler(_InterruptingAgent(), 1e-9)
+async def test_failed_cancel_releases_the_parked_task() -> None:
+    """A cancel that fails leaves no runtime behind for the parked task."""
+    handler = _interrupting_handler(_InterruptingAgent())
     task = await _send(handler, 'book a flight')
-
-    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     assert await _wait_for_release(handler, task.id)
-    result = await _send(handler, 'Friday', task)
-
-    assert result.status.state == TaskState.TASK_STATE_COMPLETED
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_cancels_idle_release() -> None:
-    """Resolving a parked task for a request stops its timer."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.2)
-    task = await _send(handler, 'book a flight')
-    # Lets the first request's cleanup start the timer before it is cancelled.
-    await asyncio.sleep(0.05)
-    registry = handler._active_task_registry
-
-    active_task = await registry.get_or_create(
-        task.id, call_context=create_server_call_context()
-    )
-
-    assert active_task._idle_release_task is None
-    assert not await _wait_for_release(handler, task.id, timeout=0.5)
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_idle_release_check_failure_keeps_task(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A failing store read is logged and leaves the task in place."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
-    task = await _send(handler, 'book a flight')
-    active_task = handler._active_task_registry._active_tasks[task.id]
-
-    with patch.object(
-        active_task._task_manager,
-        'get_task',
-        AsyncMock(side_effect=RuntimeError('store down')),
-    ):
-        assert not await _wait_for_release(handler, task.id, timeout=0.3)
-
-    assert 'Idle release check failed' in caplog.text
-    await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_failed_cancel_restarts_idle_release() -> None:
-    """A cancel that fails leaves the parked task to be released later."""
-    handler = _interrupting_handler(_InterruptingAgent(), 0.1)
-    task = await _send(handler, 'book a flight')
-    # Lets the first request's cleanup start the timer before it is cancelled.
-    await asyncio.sleep(0.05)
-    active_task = handler._active_task_registry._active_tasks[task.id]
 
     with (
         patch.object(
-            active_task, 'cancel', AsyncMock(side_effect=RuntimeError('boom'))
+            ActiveTask, 'cancel', AsyncMock(side_effect=RuntimeError('boom'))
         ),
-        pytest.raises(RuntimeError),
+        pytest.raises(RuntimeError, match='boom'),
     ):
         await handler.on_cancel_task(
             CancelTaskRequest(id=task.id), create_server_call_context()
@@ -3760,11 +3836,236 @@ async def test_failed_cancel_restarts_idle_release() -> None:
     await handler.aclose()
 
 
+class _GatedAgent(AgentExecutor):
+    """Asks for input, after `gate` opens, naming the message it answers."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.gate.set()
+        # Set when a turn waits for `gate`.
+        self.waiting = asyncio.Event()
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        updater = TaskUpdater(
+            event_queue, context.task_id or '', context.context_id or ''
+        )
+        await updater.start_work()
+        self.waiting.set()
+        await self.gate.wait()
+        await updater.requires_input(
+            message=updater.new_agent_message(
+                [Part(text=f'reply:{context.message.message_id}')]
+            )
+        )
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
+    """A follow-up waiting behind a running turn must not take that turn's
+    result as its own."""
+    agent = _GatedAgent()
+    handler = _interrupting_handler(agent)
+    ctx = create_server_call_context()
+    task = await _send(handler, 'm1')
+    agent.gate.clear()
+    agent.waiting.clear()
+
+    second = asyncio.create_task(
+        handler.on_message_send(_follow_up(task, 'm2'), ctx)
+    )
+    await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    third = asyncio.create_task(
+        handler.on_message_send(_follow_up(task, 'm3'), ctx)
+    )
+    await _wait_for_queued_turns(handler, task.id, 2)
+    agent.gate.set()
+    r2, r3 = await asyncio.gather(second, third)
+
+    assert isinstance(r2, Task)
+    assert isinstance(r3, Task)
+    assert r2.status.message.parts[0].text == 'reply:m2'
+    assert r3.status.message.parts[0].text == 'reply:m3'
+    await handler.aclose()
+
+
+class _HeldThenCompletingAgent(AgentExecutor):
+    """Its first turn works until `gate` opens, then completes the task.
+
+    A later turn records its call and completes the task again.
+    """
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.working = asyncio.Event()
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        task = context.current_task
+        self.calls.append(
+            (
+                context.message.message_id,
+                None if task is None else task.status.state,
+            )
+        )
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            self.working.set()
+            await self.gate.wait()
+            await updater.complete()
+            return
+        await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+async def _start_completing_task(
+    handler: DefaultRequestHandlerV2, agent: _HeldThenCompletingAgent
+) -> Task:
+    task = await handler.on_message_send(
+        SendMessageRequest(
+            message=Message(
+                message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
+            ),
+            configuration=SendMessageConfiguration(return_immediately=True),
+        ),
+        create_server_call_context(),
+    )
+    await asyncio.wait_for(agent.working.wait(), timeout=5)
+    return task
+
+
+def _follow_up(task: Task, message_id: str) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            message_id=message_id,
+            role=Role.ROLE_USER,
+            parts=[Part(text='more')],
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+    )
+
+
+async def _wait_for_queued_turns(
+    handler: DefaultRequestHandlerV2, task_id: str, count: int
+) -> None:
+    active_task = await handler._active_task_registry.get(task_id)
+    assert active_task is not None
+    for _ in range(500):
+        if active_task._unfinished_turns >= count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError('the follow-up was not queued')
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_send_queued_behind_a_turn_that_completes_the_task() -> None:
+    """The queued turn never runs; its caller gets the completed task, and a
+    subscriber ends cleanly at the completion."""
+    agent = _HeldThenCompletingAgent()
+    handler = _interrupting_handler(agent)
+    task = await _start_completing_task(handler, agent)
+    ctx = create_server_call_context()
+    subscription = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), ctx
+    )
+    assert isinstance(await anext(subscription), Task)
+
+    async def rest() -> list:
+        return [event async for event in subscription]
+
+    subscribed = asyncio.create_task(rest())
+    queued = asyncio.create_task(
+        handler.on_message_send(_follow_up(task, 'm2'), ctx)
+    )
+    await _wait_for_queued_turns(handler, task.id, 2)
+    agent.gate.set()
+
+    result = await asyncio.wait_for(queued, 5)
+    events = await asyncio.wait_for(subscribed, 5)
+
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    assert 'm2' in [message.message_id for message in result.history]
+    assert agent.calls == [('m1', None)]
+    assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_queued_behind_a_turn_that_completes_the_task() -> None:
+    """A streaming caller whose turn never ran gets an error, not the
+    other turn's events."""
+    agent = _HeldThenCompletingAgent()
+    handler = _interrupting_handler(agent)
+    task = await _start_completing_task(handler, agent)
+
+    async def stream() -> list:
+        return [
+            event
+            async for event in handler.on_message_send_stream(
+                _follow_up(task, 'm2'), create_server_call_context()
+            )
+        ]
+
+    streamed = asyncio.create_task(stream())
+    await _wait_for_queued_turns(handler, task.id, 2)
+    agent.gate.set()
+
+    with pytest.raises(UnsupportedOperationError, match='ended before'):
+        await asyncio.wait_for(streamed, 5)
+    assert agent.calls == [('m1', None)]
+    await handler.aclose()
+
+
 class SilentExecutor(AgentExecutor):
     """Returns normally without producing any event (issue #1330)."""
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         return None
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+class _RecordingPushSender(PushNotificationSender):
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, int]] = []
+
+    async def send_notification(self, task_id, event) -> None:
+        self.sent.append((task_id, event.status.state))
+
+
+class _FailingAgent(AgentExecutor):
+    """Raises before or after creating its task."""
+
+    def __init__(self, create_task_first: bool) -> None:
+        self.create_task_first = create_task_first
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        if self.create_task_first:
+            assert context.message is not None
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            updater = TaskUpdater(
+                event_queue, str(context.task_id), str(context.context_id)
+            )
+            await updater.start_work()
+        raise RuntimeError('agent failed')
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue):
         pass
@@ -3819,3 +4120,1449 @@ async def test_on_message_send_stream_raises_when_agent_produces_no_events():
             params, create_server_call_context()
         ):
             pass
+
+
+class _InputRequiredAgent(AgentExecutor):
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        assert context.message is not None
+        await event_queue.enqueue_event(
+            new_task_from_user_message(context.message)
+        )
+        updater = TaskUpdater(
+            event_queue, str(context.task_id), str(context.context_id)
+        )
+        await updater.requires_input()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+def _send_request(message_id: str) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER, message_id=message_id, parts=[Part(text='hi')]
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('create_task_first', [True, False])
+async def test_executor_failure_sends_failed_push(create_task_first: bool):
+    """The FAILED state written after an executor raises is pushed too."""
+    push_sender = _RecordingPushSender()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_FailingAgent(create_task_first),
+        task_store=task_store,
+        push_sender=push_sender,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    with pytest.raises(RuntimeError, match='agent failed'):
+        await handler.on_message_send(_send_request('m1'), context)
+
+    task_id, last_state = push_sender.sent[-1]
+    assert last_state == TaskState.TASK_STATE_FAILED
+    stored = await task_store.get(task_id, context)
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_FAILED
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_waiting_task_sends_canceled_push() -> None:
+    """Cancelling a task that waits for input closes it out as CANCELED
+    without the agent writing anything; that write is pushed too."""
+    push_sender = _RecordingPushSender()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=InMemoryTaskStore(),
+        push_sender=push_sender,
+        agent_card=create_default_agent_card(),
+    )
+    task = await _send(handler, 'hi')
+    assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+    cancelled = await handler.on_cancel_task(
+        CancelTaskRequest(id=task.id), create_server_call_context()
+    )
+
+    assert cancelled is not None
+    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+    assert push_sender.sent[-1] == (task.id, TaskState.TASK_STATE_CANCELED)
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_raising_push_sender_does_not_break_sdk_terminal_writes():
+    task_store = InMemoryTaskStore()
+    context = create_server_call_context()
+    failing = DefaultRequestHandlerV2(
+        agent_executor=_FailingAgent(create_task_first=True),
+        task_store=task_store,
+        push_sender=RaisingPushSender(),
+        agent_card=create_default_agent_card(),
+    )
+    with pytest.raises(RuntimeError, match='agent failed'):
+        await failing.on_message_send(_send_request('m1'), context)
+    await failing.aclose()
+
+    waiting = DefaultRequestHandlerV2(
+        agent_executor=_InputRequiredAgent(),
+        task_store=task_store,
+        push_sender=RaisingPushSender(),
+        agent_card=create_default_agent_card(),
+    )
+    task = await waiting.on_message_send(_send_request('m2'), context)
+    cancelled = await waiting.on_cancel_task(
+        CancelTaskRequest(id=task.id), context
+    )
+    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+    await waiting.aclose()
+
+
+def _status_event(
+    version: int,
+    state: TaskState = TaskState.TASK_STATE_WORKING,
+    text: str | None = None,
+    *,
+    task_id: str = 't1',
+    context_id: str = '',
+) -> VersionedEvent:
+    status = (
+        TaskStatus(state=state, message=new_text_message(text))
+        if text is not None
+        else TaskStatus(state=state)
+    )
+    return VersionedEvent(
+        event=TaskStatusUpdateEvent(
+            task_id=task_id, context_id=context_id, status=status
+        ),
+        version=TaskVersion(version),
+    )
+
+
+def _make_admission(
+    start: TaskVersion | int | None = None,
+    outcome_value: Outcome | None = None,
+) -> Admission:
+    loop = asyncio.get_running_loop()
+    turn_start: asyncio.Future[TaskVersion] = loop.create_future()
+    if start is not None:
+        turn_start.set_result(
+            start if isinstance(start, TaskVersion) else TaskVersion(start)
+        )
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    if outcome_value is not None:
+        outcome.set_result(outcome_value)
+    return Admission(outcome=outcome, turn_start=turn_start)
+
+
+@pytest.mark.asyncio
+async def test_forwarded_turn_skips_earlier_events_read_after_its_start() -> (
+    None
+):
+    """The log can deliver an earlier turn's event after the start is known."""
+
+    async def log() -> AsyncGenerator[VersionedEvent, None]:
+        yield _status_event(2, text='earlier turn')
+        yield _status_event(3, text='this turn')
+
+    admission = _make_admission(2, Outcome(end_version=TaskVersion(3)))
+    events = [e async for e in _turn_events(log(), admission)]
+
+    assert [
+        e.status.message.parts[0].text
+        for e in events
+        if isinstance(e, TaskStatusUpdateEvent)
+    ] == ['this turn']
+
+
+@pytest.mark.asyncio
+async def test_turn_events_yields_direct_message_after_turn_start() -> None:
+    """Forwarded streaming direct Message reply yields the Message and returns."""
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion.MISSING)
+    outcome = asyncio.get_running_loop().create_future()
+    reply = new_text_message('direct reply')
+    outcome.set_result(Outcome(result=reply))
+
+    async def empty_log():
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = [e async for e in _turn_events(empty_log(), admission)]
+    assert events == [reply]
+
+
+@pytest.mark.asyncio
+async def test_turn_events_missing_end_version_returns_without_hang() -> None:
+    """end_version == last == MISSING terminates instead of hanging."""
+    started = asyncio.get_running_loop().create_future()
+    started.set_result(TaskVersion.MISSING)
+    outcome = asyncio.get_running_loop().create_future()
+    outcome.set_result(
+        Outcome(
+            start_version=TaskVersion.MISSING,
+            end_version=TaskVersion.MISSING,
+        )
+    )
+
+    async def empty_log():
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    admission = Admission(outcome=outcome, turn_start=started)
+    events = await asyncio.wait_for(
+        _collect(_turn_events(empty_log(), admission)), timeout=2
+    )
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_turn_events_stops_at_interrupted_state() -> None:
+    """A forwarded plain stream stops at INPUT_REQUIRED instead of leaking turn 2."""
+
+    async def log() -> AsyncGenerator[VersionedEvent, None]:
+        yield _status_event(2, TaskState.TASK_STATE_WORKING)
+        yield _status_event(3, TaskState.TASK_STATE_INPUT_REQUIRED)
+        yield _status_event(4, TaskState.TASK_STATE_WORKING)
+
+    events = [e async for e in _turn_events(log(), _make_admission(1))]
+    assert [
+        e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)
+    ] == [
+        TaskState.TASK_STATE_WORKING,
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+    ]
+
+
+async def _collect(gen):
+    return [item async for item in gen]
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_before_iteration_releases_pending_user() -> None:
+    """Closing a local stream admission before its first `__anext__`
+    detaches its subscription, releases the idle task, and allows follow-ups."""
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = ServerCallContext()
+    try:
+        task_id, prepared, wire_request, _ = await handler._validate_send(
+            _send_request('m-early'), context
+        )
+        admission = await handler._submit_work(
+            WorkItem(
+                task_id=task_id,
+                request=wire_request,
+                call_context=context,
+                streaming=True,
+            ),
+            prepared,
+        )
+        assert admission.events is not None
+        await admission.events.aclose()
+
+        assert await _wait_for_release(handler, task_id)
+        stored = await task_store.get(task_id, context)
+        assert stored is not None
+        assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+        follow_up = await _send(handler, 'next', stored)
+        assert follow_up.status.state == TaskState.TASK_STATE_COMPLETED
+        assert [m.parts[0].text for m in follow_up.history] == ['hi', 'next']
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_cancel_with_paused_streaming_sender() -> None:
+    """on_cancel_task completes even when the streaming sender stopped reading."""
+    agent = _GatedAgent()
+    agent.gate.clear()
+    handler = _interrupting_handler(agent)
+    context = ServerCallContext()
+    try:
+        stream = handler.on_message_send_stream(
+            _send_request('m-slow-stream'), context
+        )
+        first = await asyncio.wait_for(anext(stream), timeout=2.0)
+        assert isinstance(first, Task)
+        await asyncio.wait_for(agent.waiting.wait(), timeout=2.0)
+
+        cancelled = await asyncio.wait_for(
+            handler.on_cancel_task(CancelTaskRequest(id=first.id), context),
+            timeout=2.0,
+        )
+        assert cancelled is not None
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+
+        remaining = [e async for e in stream]
+        assert [
+            e.status.state
+            for e in remaining
+            if isinstance(e, TaskStatusUpdateEvent)
+        ] == [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_CANCELED]
+    finally:
+        agent.gate.set()
+        await handler.aclose()
+
+
+class _SeqGen(IDGenerator):
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        self.n = 0
+
+    def generate(self, context: IDGeneratorContext) -> str:
+        del context
+        self.n += 1
+        return f'{self.prefix}-{self.n}'
+
+
+class _GetCountingStore(InMemoryTaskStore):
+    """Counts `get()` calls per task id."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.get_calls: list[str] = []
+
+    async def get(
+        self, task_id: str, context: ServerCallContext | None = None
+    ) -> Task | None:
+        self.get_calls.append(task_id)
+        return await super().get(task_id, context)
+
+
+class _MemoryVersionedStore(VersionedTaskStore):
+    def __init__(
+        self,
+        *,
+        on_save: Callable[[Task], None] | None = None,
+        on_update: Callable[[Task], None] | None = None,
+    ) -> None:
+        self._tasks: dict[str, tuple[Task, int]] = {}
+        self.conflict_when: Callable[[Task], bool] | None = None
+        self._on_save = on_save
+        self._on_update = on_update
+
+    async def save(
+        self,
+        task: Task,
+        *,
+        event: Any,
+        prev: Task | None,
+        prev_version: TaskVersion,
+        context: ServerCallContext,
+    ) -> TaskVersion:
+        del event, prev, prev_version, context
+        if self.conflict_when is not None and self.conflict_when(task):
+            raise ConcurrentTaskModificationError(task.id)
+        copy = Task()
+        copy.CopyFrom(task)
+        next_v = self._tasks.get(task.id, (None, 0))[1] + 1
+        self._tasks[task.id] = (copy, next_v)
+        if self._on_save is not None:
+            self._on_save(copy)
+        return TaskVersion(next_v)
+
+    async def update(
+        self,
+        task_id: str,
+        change: Callable[[Task], Any],
+        *,
+        context: ServerCallContext,
+    ) -> StoredTask | None:
+        del context
+        entry = self._tasks.get(task_id)
+        if entry is None:
+            return None
+        copy = Task()
+        copy.CopyFrom(entry[0])
+        if change(copy) is None:
+            return StoredTask(copy, TaskVersion(entry[1]))
+        next_v = entry[1] + 1
+        self._tasks[task_id] = (copy, next_v)
+        if self._on_update is not None:
+            self._on_update(copy)
+        return StoredTask(copy, TaskVersion(next_v))
+
+    async def get(
+        self, task_id: str, context: ServerCallContext
+    ) -> StoredTask | None:
+        del context
+        entry = self._tasks.get(task_id)
+        if entry is None:
+            return None
+        copy = Task()
+        copy.CopyFrom(entry[0])
+        return StoredTask(copy, TaskVersion(entry[1]))
+
+    async def list(
+        self, params: ListTasksRequest, context: ServerCallContext
+    ) -> ListTasksResponse:
+        del params, context
+        return ListTasksResponse()
+
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        del context
+        self._tasks.pop(task_id, None)
+
+
+class _LogStream(TaskEventStream):
+    def __init__(self) -> None:
+        self._log: dict[str, list[VersionedEvent]] = {}
+        self._notify: dict[str, asyncio.Condition] = {}
+
+    def _cond(self, task_id: str) -> asyncio.Condition:
+        return self._notify.setdefault(task_id, asyncio.Condition())
+
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        *,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        del context
+        cond = self._cond(task_id)
+        async with cond:
+            self._log.setdefault(task_id, []).append(event)
+            cond.notify_all()
+
+    async def subscribe(
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        del context
+        cond = self._cond(task_id)
+        idx = 0
+        while True:
+            async with cond:
+                while idx >= len(self._log.get(task_id, ())):
+                    await cond.wait()
+                batch = list(self._log[task_id][idx:])
+                idx += len(batch)
+            for versioned in batch:
+                if versioned.version.is_after(after):
+                    yield versioned
+
+    async def destroy(self, task_id: str) -> None:
+        self._log.pop(task_id, None)
+
+
+class _TargetQueue(WorkQueue):
+    def __init__(self) -> None:
+        self.worker: TaskWorker | None = None
+
+    def register(self, worker: TaskWorker) -> None:
+        self.worker = worker
+
+    async def submit(self, item: WorkItem) -> Admission:
+        assert self.worker is not None
+        return await self.worker.handle(item, LOCAL_CLAIM)
+
+
+class _ForwardingQueue(WorkQueue):
+    def __init__(self, target: _TargetQueue) -> None:
+        self._target = target
+
+    def register(self, worker: TaskWorker) -> None:
+        del worker
+
+    async def submit(self, item: WorkItem) -> Admission:
+        assert isinstance(item.request, SendMessageRequest)
+        copy = SendMessageRequest()
+        copy.ParseFromString(item.request.SerializeToString())
+        assert self._target.worker is not None
+        return await self._target.worker.handle(
+            WorkItem(
+                task_id=item.task_id,
+                request=copy,
+                call_context=item.call_context,
+                streaming=item.streaming,
+                forwarded=True,
+            ),
+            LOCAL_CLAIM,
+        )
+
+
+class _RecordingCompleteAgent(AgentExecutor):
+    def __init__(self) -> None:
+        self.contexts: list[RequestContext] = []
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.contexts.append(context)
+        assert context.message is not None
+        task = new_task_from_user_message(context.message)
+        await event_queue.enqueue_event(task)
+        await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_new_task_calls_request_context_builder_once(
+    streaming: bool,
+) -> None:
+    """New tasks build RequestContext once, preserving generated IDs and referred reads."""
+    store = _GetCountingStore()
+    await store.save(
+        Task(
+            id='ref-1',
+            context_id='c-ref',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        ),
+        ServerCallContext(),
+    )
+    tgen, cgen = _SeqGen('task'), _SeqGen('ctx')
+    agent = _RecordingCompleteAgent()
+    builder = SimpleRequestContextBuilder(
+        should_populate_referred_tasks=True,
+        task_store=store,
+        task_id_generator=tgen,
+        context_id_generator=cgen,
+    )
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+        request_context_builder=builder,
+    )
+    try:
+        params = SendMessageRequest(
+            message=Message(
+                message_id='m-once',
+                role=Role.ROLE_USER,
+                parts=[Part(text='hi')],
+                reference_task_ids=['ref-1'],
+            )
+        )
+        with patch.object(builder, 'build', wraps=builder.build) as spy_build:
+            if streaming:
+                events = await _collect(
+                    handler.on_message_send_stream(params, ServerCallContext())
+                )
+                assert events
+            else:
+                result = await handler.on_message_send(
+                    params, ServerCallContext()
+                )
+                assert isinstance(result, Task)
+                assert (result.id, result.context_id) == ('task-1', 'ctx-1')
+
+        spy_build.assert_awaited_once()
+        assert spy_build.await_args is not None
+        assert spy_build.await_args.kwargs['task_id'] is None
+        assert spy_build.await_args.kwargs['context_id'] is None
+        assert (tgen.n, cgen.n) == (1, 1)
+        assert store.get_calls.count('ref-1') == 1
+        assert len(agent.contexts) == 1
+        ctx = agent.contexts[0]
+        assert ctx.message is not None
+        assert (ctx.task_id, ctx.context_id) == ('task-1', 'ctx-1')
+        assert (ctx.message.task_id, ctx.message.context_id) == (
+            'task-1',
+            'ctx-1',
+        )
+        assert [t.id for t in ctx.related_tasks] == ['ref-1']
+        assert (params.message.task_id, params.message.context_id) == (
+            'task-1',
+            'ctx-1',
+        )
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_forwarded_new_task_preserves_generated_ids(
+    streaming: bool,
+) -> None:
+    """When a new task is forwarded to another replica, the owner keeps both generated IDs."""
+    shared_store = _MemoryVersionedStore()
+    shared_stream = _LogStream()
+    target_queue = _TargetQueue()
+    front_queue = _ForwardingQueue(target_queue)
+    agent = _RecordingCompleteAgent()
+    tgen_owner, cgen_owner = _SeqGen('owner-task'), _SeqGen('owner-ctx')
+    tgen_front, cgen_front = _SeqGen('front-task'), _SeqGen('front-ctx')
+
+    owner = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=shared_store,
+        agent_card=create_default_agent_card(),
+        request_context_builder=SimpleRequestContextBuilder(
+            task_id_generator=tgen_owner, context_id_generator=cgen_owner
+        ),
+        event_stream=shared_stream,
+        work_queue=target_queue,
+    )
+    front = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=shared_store,
+        agent_card=create_default_agent_card(),
+        request_context_builder=SimpleRequestContextBuilder(
+            task_id_generator=tgen_front, context_id_generator=cgen_front
+        ),
+        event_stream=shared_stream,
+        work_queue=front_queue,
+    )
+    try:
+        params = _send_request('m-fwd-new')
+        if streaming:
+            events = await _collect(
+                front.on_message_send_stream(params, ServerCallContext())
+            )
+            assert events and isinstance(events[0], Task)
+            task = events[0]
+        else:
+            result = await front.on_message_send(params, ServerCallContext())
+            assert isinstance(result, Task)
+            task = result
+
+        assert (task.id, task.context_id) == ('front-task-1', 'front-ctx-1')
+        assert (tgen_front.n, cgen_front.n, tgen_owner.n, cgen_owner.n) == (
+            1,
+            1,
+            0,
+            0,
+        )
+        assert [
+            (
+                c.task_id,
+                c.context_id,
+                c.message.task_id if c.message else '',
+                c.message.context_id if c.message else '',
+            )
+            for c in agent.contexts
+        ] == [('front-task-1', 'front-ctx-1', 'front-task-1', 'front-ctx-1')]
+        assert (params.message.task_id, params.message.context_id) == (
+            'front-task-1',
+            'front-ctx-1',
+        )
+        assert front._prepared_contexts == {}
+    finally:
+        await front.aclose()
+        await owner.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize('mode', ['stream_updater', 'blocking_sdk'])
+async def test_cancel_updater_under_contention_ends_canceled_and_notifies_stream(
+    mode: str,
+) -> None:
+    """Cancellation under CAS contention falls back to store.update(), ends CANCELED,
+    and notifies streaming and blocking callers."""
+    update_done = asyncio.Event()
+    working_saved = asyncio.Event()
+    never = asyncio.Event()
+    working_task_id: str | None = None
+
+    def _on_save(task: Task) -> None:
+        nonlocal working_task_id
+        if task.status.state == TaskState.TASK_STATE_WORKING:
+            working_task_id = task.id
+            working_saved.set()
+
+    class _WorkingAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).start_work()
+            await never.wait()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            if mode == 'stream_updater':
+                await TaskUpdater(
+                    event_queue, context.task_id or '', context.context_id or ''
+                ).cancel()
+                # Keep cancel() in flight while the consumer handles the conflict.
+                await asyncio.wait_for(update_done.wait(), timeout=2.0)
+
+    store = _MemoryVersionedStore(
+        on_save=_on_save, on_update=lambda _: update_done.set()
+    )
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_WorkingAgent(),
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    stream_states: list[TaskState] = []
+    bg_task: asyncio.Task[object] | None = None
+    try:
+        if mode == 'stream_updater':
+            stream = handler.on_message_send_stream(
+                _send_request('m-cancel-updater'), ServerCallContext()
+            )
+            first = await asyncio.wait_for(anext(stream), timeout=2.0)
+            assert isinstance(first, Task)
+            stream_states.append(first.status.state)
+
+            async def _drain() -> None:
+                async for ev in stream:
+                    if isinstance(ev, Task | TaskStatusUpdateEvent):
+                        stream_states.append(ev.status.state)
+
+            bg_task = asyncio.create_task(_drain())
+        else:
+            bg_task = asyncio.create_task(
+                handler.on_message_send(
+                    _send_request('m-blocking-cancel'), ServerCallContext()
+                )
+            )
+
+        await asyncio.wait_for(working_saved.wait(), timeout=2.0)
+        assert working_task_id is not None
+        store.conflict_when = (
+            (lambda t: t.status.state == TaskState.TASK_STATE_CANCELED)
+            if mode == 'stream_updater'
+            else (lambda _: True)
+        )
+
+        result = await asyncio.wait_for(
+            handler.on_cancel_task(
+                CancelTaskRequest(id=working_task_id), ServerCallContext()
+            ),
+            timeout=2.0,
+        )
+        bg_result = await asyncio.wait_for(bg_task, timeout=2.0)
+
+        assert result is not None
+        assert result.status.state == TaskState.TASK_STATE_CANCELED
+        stored = await store.get(working_task_id, ServerCallContext())
+        assert stored is not None
+        assert stored.task.status.state == TaskState.TASK_STATE_CANCELED
+        if mode == 'stream_updater':
+            assert stream_states == [
+                TaskState.TASK_STATE_SUBMITTED,
+                TaskState.TASK_STATE_WORKING,
+                TaskState.TASK_STATE_CANCELED,
+            ]
+        else:
+            assert isinstance(bg_result, Task)
+            assert bg_result.status.state == TaskState.TASK_STATE_CANCELED
+    finally:
+        never.set()
+        update_done.set()
+        if bg_task is not None and not bg_task.done():
+            bg_task.cancel()
+            with contextlib.suppress(BaseException):
+                await bg_task
+        await handler.aclose()
+
+
+class _NoopEventStream(TaskEventStream):
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        *,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        pass
+
+    async def subscribe(
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        if False:
+            yield VersionedEvent(event=Task(), version=after)
+
+    async def destroy(self, task_id: str) -> None:
+        pass
+
+
+class _CancelRecordingAgent(_InterruptingAgent):
+    def __init__(
+        self,
+        state: TaskState = TaskState.TASK_STATE_INPUT_REQUIRED,
+        *,
+        reject_cancel: bool = False,
+        release: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__(state=state, release=release)
+        self.cancel_calls = 0
+        self._reject_cancel = reject_cancel
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        if self.state == TaskState.TASK_STATE_AUTH_REQUIRED:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_auth()
+            return
+        await super().execute(context, event_queue)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.cancel_calls += 1
+        if self._reject_cancel:
+            raise UnsupportedOperationError('cannot cancel')
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'interrupted_state',
+    [TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED],
+)
+@pytest.mark.parametrize('reject_cancel', [False, True])
+async def test_cancel_parked_interrupted_task_with_event_stream_invokes_executor_cancel(
+    interrupted_state: TaskState,
+    reject_cancel: bool,
+) -> None:
+    """With the default queue and an event_stream, cancelling an idle task
+    parked in an interrupted state still runs AgentExecutor.cancel() and
+    honors UnsupportedOperationError refusals."""
+    agent = _CancelRecordingAgent(
+        state=interrupted_state, reject_cancel=reject_cancel
+    )
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        event_stream=_NoopEventStream(),
+    )
+    try:
+        res = await _send(handler, 'hi')
+        assert res.status.state == interrupted_state
+        assert await _wait_for_release(handler, res.id)
+
+        if reject_cancel:
+            with pytest.raises(TaskNotCancelableError):
+                await handler.on_cancel_task(
+                    CancelTaskRequest(id=res.id), create_server_call_context()
+                )
+        else:
+            cancelled = await handler.on_cancel_task(
+                CancelTaskRequest(id=res.id), create_server_call_context()
+            )
+            assert cancelled is not None
+            assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        assert agent.cancel_calls == 1
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_cancel_always_uses_submit_for_user_supplied_in_memory_work_queue() -> (
+    None
+):
+    """A user-supplied InMemoryWorkQueue receives CancelTaskRequest through
+    submit() rather than taking the direct store path."""
+    from a2a.server.cluster import InMemoryWorkQueue
+
+    store = InMemoryTaskStore()
+    agent = _CancelRecordingAgent()
+    wq = InMemoryWorkQueue()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+        event_stream=_NoopEventStream(),
+        work_queue=wq,
+    )
+    try:
+        working_task = Task(
+            id='t-working-explicit-wq',
+            context_id='ctx-explicit-wq',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
+        await store.save(working_task, ServerCallContext())
+
+        with patch.object(wq, 'submit', wraps=wq.submit) as spy_submit:
+            cancelled = await handler.on_cancel_task(
+                CancelTaskRequest(id=working_task.id), ServerCallContext()
+            )
+
+        assert cancelled is not None
+        assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        spy_submit.assert_awaited_once()
+        assert isinstance(
+            spy_submit.call_args.args[0].request, CancelTaskRequest
+        )
+        assert agent.cancel_calls == 1
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_remote_cancel_with_idle_local_subscriber_wins_against_busy_writer_and_notifies_stream(
+    tmp_path: Path,
+) -> None:
+    """In two-replica default-queue mode, cancelling on a replica that still
+    holds an idle ActiveTask for a passive subscriber while another replica
+    actively runs the next turn must cancel remotely (not invoke cancel() on
+    the idle replica), deliver CANCELED to the local subscriber, and end
+    cleanly without hanging."""
+    pytest.importorskip('sqlalchemy')
+    pytest.importorskip('aiosqlite')
+
+    from a2a.server.cluster import (
+        DatabaseTaskEventStream,
+        VersionedDatabaseTaskStore,
+    )
+    from a2a.server.models import Base
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    db_path = tmp_path / 'remote_cancel_idle_sub.db'
+
+    def _make_engine():
+        eng = create_async_engine(f'sqlite+aiosqlite:///{db_path}')
+
+        @sa_event.listens_for(eng.sync_engine, 'connect')
+        def _pragmas(dbapi_conn, _rec) -> None:
+            cur = dbapi_conn.cursor()
+            cur.execute('PRAGMA journal_mode=WAL')
+            cur.execute('PRAGMA busy_timeout=5000')
+            cur.close()
+
+        return eng
+
+    eng_a, eng_b = _make_engine(), _make_engine()
+    async with eng_a.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    t1_gate = asyncio.Event()
+    b_started = asyncio.Event()
+    b_stop = asyncio.Event()
+    b_cancel_calls = 0
+
+    class _BusyWriterB(AgentExecutor):
+        async def execute(self, context: RequestContext, event_queue) -> None:
+            assert context.current_task is not None
+            updater = TaskUpdater(
+                event_queue,
+                context.current_task.id,
+                context.current_task.context_id,
+            )
+            await updater.start_work()
+            b_started.set()
+            tick = 0
+            while not b_stop.is_set():
+                await updater.update_status(
+                    TaskState.TASK_STATE_WORKING,
+                    updater.new_agent_message([Part(text=f'tick-{tick}')]),
+                )
+                tick += 1
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(b_stop.wait(), timeout=0.005)
+            await updater.complete()
+
+        async def cancel(self, context: RequestContext, event_queue) -> None:
+            nonlocal b_cancel_calls
+            b_cancel_calls += 1
+
+    def _make_handler(eng, agent: AgentExecutor):
+        store = VersionedDatabaseTaskStore(engine=eng, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine=eng, create_table=False, poll_interval_s=0.02
+        )
+        handler = DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=store,
+            agent_card=create_default_agent_card(),
+            event_stream=stream,
+        )
+        return store, handler
+
+    agent_a = _CancelRecordingAgent(release=t1_gate)
+    store_a, handler_a = _make_handler(eng_a, agent_a)
+    _, handler_b = _make_handler(eng_b, _BusyWriterB())
+
+    ctx = ServerCallContext()
+    sub_task: asyncio.Task[None] | None = None
+    b_turn: asyncio.Task[Message | Task] | None = None
+    try:
+        s1 = handler_a.on_message_send_stream(
+            SendMessageRequest(
+                message=Message(
+                    message_id='m-turn1',
+                    role=Role.ROLE_USER,
+                    parts=[Part(text='turn1')],
+                )
+            ),
+            ctx,
+        )
+        first = await asyncio.wait_for(anext(s1), timeout=5.0)
+        assert isinstance(first, Task)
+
+        # Attach a passive subscriber on A before turn 1 releases.
+        sub_a = handler_a.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=first.id), ctx
+        )
+        first_sub = await asyncio.wait_for(anext(sub_a), timeout=5.0)
+        assert isinstance(first_sub, Task)
+        sub_a_states: list[TaskState] = [first_sub.status.state]
+
+        async def _drain_sub_a() -> None:
+            async for ev in sub_a:
+                if isinstance(ev, Task | TaskStatusUpdateEvent):
+                    sub_a_states.append(ev.status.state)
+
+        sub_task = asyncio.create_task(_drain_sub_a())
+
+        # Finish turn 1 on A as INPUT_REQUIRED; ActiveTask remains held by sub_a.
+        t1_gate.set()
+        async for _ in s1:
+            pass
+        local_a = await handler_a._active_task_registry.get(first.id)
+        assert local_a is not None
+        await wait_until(
+            lambda: not local_a.has_active_turn, timeout=2.0, interval=0.005
+        )
+
+        # Start turn 2 as a busy writer on B and wait until WORKING is persisted.
+        b_turn = asyncio.create_task(
+            handler_b.on_message_send(_follow_up(first, 'm-turn2'), ctx)
+        )
+        await asyncio.wait_for(b_started.wait(), timeout=5.0)
+
+        async def _wait_working() -> None:
+            while True:
+                stored = await store_a.get(first.id, ctx)
+                if (
+                    stored is not None
+                    and stored.task.status.state == TaskState.TASK_STATE_WORKING
+                ):
+                    return
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(_wait_working(), timeout=5.0)
+
+        # Cancel on A must take _cancel_remote, beat BusyWriterB, and notify sub_a.
+        cancel_res = await asyncio.wait_for(
+            handler_a.on_cancel_task(CancelTaskRequest(id=first.id), ctx),
+            timeout=5.0,
+        )
+        assert cancel_res is not None
+        assert cancel_res.status.state == TaskState.TASK_STATE_CANCELED
+        assert agent_a.cancel_calls == 0
+        assert b_cancel_calls == 0
+
+        await asyncio.wait_for(sub_task, timeout=5.0)
+        assert TaskState.TASK_STATE_CANCELED in sub_a_states
+
+        b_stop.set()
+        b_res = await asyncio.wait_for(b_turn, timeout=5.0)
+        assert isinstance(b_res, Task)
+        assert b_res.status.state == TaskState.TASK_STATE_CANCELED
+        assert await _wait_for_release(handler_a, first.id)
+    finally:
+        t1_gate.set()
+        b_stop.set()
+        for bg in (sub_task, b_turn):
+            if bg is not None and not bg.done():
+                bg.cancel()
+                with contextlib.suppress(BaseException):
+                    await bg
+        await handler_a.aclose()
+        await handler_b.aclose()
+        await eng_a.dispose()
+        await eng_b.dispose()
+
+
+def _task_event(version: int, state: TaskState) -> VersionedEvent:
+    return VersionedEvent(
+        event=Task(id='t1', context_id='c1', status=TaskStatus(state=state)),
+        version=TaskVersion(version),
+    )
+
+
+async def _buffered_log(
+    events: list[VersionedEvent],
+    buffered: asyncio.Event,
+) -> AsyncGenerator[VersionedEvent, None]:
+    for event in events:
+        yield event
+    buffered.set()
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('events', 'outcome_value', 'expected_states'),
+    [
+        pytest.param(
+            [_task_event(1, TaskState.TASK_STATE_FAILED)],
+            None,
+            [],
+            id='failed-task-raises',
+        ),
+        pytest.param(
+            [
+                _task_event(1, TaskState.TASK_STATE_SUBMITTED),
+                _status_event(2, TaskState.TASK_STATE_WORKING, context_id='c1'),
+                _status_event(3, TaskState.TASK_STATE_FAILED, context_id='c1'),
+            ],
+            None,
+            [TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING],
+            id='failed-status-raises',
+        ),
+        pytest.param(
+            [
+                _task_event(1, TaskState.TASK_STATE_SUBMITTED),
+                _status_event(2, TaskState.TASK_STATE_FAILED, context_id='c1'),
+            ],
+            Outcome(
+                start_version=TaskVersion.MISSING,
+                end_version=TaskVersion(2),
+            ),
+            [TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_FAILED],
+            id='clean-failed-yields',
+        ),
+    ],
+)
+async def test_turn_events_raises_exception_when_failed_arrives_before_outcome(
+    events: list[VersionedEvent],
+    outcome_value: Outcome | None,
+    expected_states: list[TaskState],
+) -> None:
+    """FAILED waits for outcome: raises agent exception or yields cleanly."""
+    loop = asyncio.get_running_loop()
+    turn_start: asyncio.Future[TaskVersion] = loop.create_future()
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    turn_start.set_result(TaskVersion.MISSING)
+    failed_yielded = asyncio.Event()
+
+    async def log() -> AsyncGenerator[VersionedEvent, None]:
+        for i, event in enumerate(events):
+            if i == len(events) - 1:
+                loop.call_soon(failed_yielded.set)
+            yield event
+        await asyncio.Event().wait()
+
+    async def finish_outcome() -> None:
+        await failed_yielded.wait()
+        await asyncio.sleep(0)
+        if not outcome.done():
+            if outcome_value is None:
+                outcome.set_exception(RuntimeError('agent boom'))
+            else:
+                outcome.set_result(outcome_value)
+
+    finish_task = asyncio.create_task(finish_outcome())
+    admission = Admission(outcome=outcome, turn_start=turn_start)
+    seen: list[TaskState] = []
+    expectation = (
+        pytest.raises(RuntimeError, match='agent boom')
+        if outcome_value is None
+        else contextlib.nullcontext()
+    )
+    try:
+        with expectation:
+            async for event in _turn_events(log(), admission):
+                if isinstance(event, Task | TaskStatusUpdateEvent):
+                    seen.append(event.status.state)
+    finally:
+        await finish_task
+
+    assert seen == expected_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('events', 'end_version', 'expected_texts'),
+    [
+        pytest.param(
+            [
+                _status_event(2, text='turn 1', context_id='c1'),
+                VersionedEvent(
+                    event=TaskMessageUpdateEvent(
+                        task_id='t1',
+                        context_id='c1',
+                        message=new_text_message('follow-up'),
+                    ),
+                    version=TaskVersion(3),
+                ),
+                _status_event(4, text='turn 2 leaked', context_id='c1'),
+            ],
+            3,
+            ['turn 1'],
+            id='message-update-at-end',
+        ),
+        pytest.param(
+            [
+                _status_event(2, text='turn 1', context_id='c1'),
+                _status_event(4, text='turn 2 leaked', context_id='c1'),
+            ],
+            3,
+            ['turn 1'],
+            id='past-known-end-version',
+        ),
+        pytest.param(
+            [_status_event(2, text='turn 2 leaked', context_id='c1')],
+            1,
+            [],
+            id='zero-event-turn',
+        ),
+    ],
+)
+async def test_turn_events_stops_at_message_update_at_end_version(
+    events: list[VersionedEvent],
+    end_version: int,
+    expected_texts: list[str],
+) -> None:
+    """Turn events stop at end_version without leaking later-turn events."""
+    loop = asyncio.get_running_loop()
+    turn_start: asyncio.Future[TaskVersion] = loop.create_future()
+    outcome: asyncio.Future[Outcome] = loop.create_future()
+    all_buffered = asyncio.Event()
+
+    async def release_bounds() -> None:
+        await all_buffered.wait()
+        outcome.set_result(
+            Outcome(
+                start_version=TaskVersion(1),
+                end_version=TaskVersion(end_version),
+            )
+        )
+        turn_start.set_result(TaskVersion(1))
+
+    release_task = asyncio.create_task(release_bounds())
+    admission = Admission(outcome=outcome, turn_start=turn_start)
+    try:
+        received = await asyncio.wait_for(
+            _collect(
+                _turn_events(_buffered_log(events, all_buffered), admission)
+            ),
+            timeout=2.0,
+        )
+    finally:
+        await release_task
+
+    assert [
+        e.status.message.parts[0].text
+        for e in received
+        if isinstance(e, TaskStatusUpdateEvent) and e.status.HasField('message')
+    ] == expected_texts
+    assert len(received) == len(expected_texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'outcome_value',
+    [
+        pytest.param(
+            Outcome(start_version=TaskVersion(1), end_version=TaskVersion(2)),
+            id='after-outcome',
+        ),
+        pytest.param(
+            Outcome(start_version=TaskVersion(1), end_version=None),
+            id='without-end-version',
+        ),
+        pytest.param(None, id='before-outcome'),
+    ],
+)
+async def test_turn_events_early_stream_end_after_outcome_raises_internal_error(
+    outcome_value: Outcome | None,
+) -> None:
+    """An early subscription end raises InternalError regardless of outcome state."""
+
+    async def empty_log() -> AsyncGenerator[VersionedEvent, None]:
+        if False:
+            yield  # pragma: no cover
+
+    admission = _make_admission(1, outcome_value)
+    with pytest.raises(
+        InternalError, match='The task event stream ended early'
+    ):
+        async for _ in _turn_events(empty_log(), admission):
+            pass
+
+
+class _RecordingInputAgent(AgentExecutor):
+    """Records each message it runs and parks the task in INPUT_REQUIRED."""
+
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        assert context.message is not None
+        self.executed.append(context.message.parts[0].text)
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        await updater.requires_input()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+def _text_request(text: str, task: Task | None = None) -> SendMessageRequest:
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id=str(uuid.uuid4()),
+            parts=[Part(text=text)],
+            task_id=task.id if task else '',
+            context_id=task.context_id if task else '',
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_streaming', [True, False])
+async def test_work_queue_items_run_in_submit_order(
+    first_streaming: bool,
+) -> None:
+    """A follow-up admitted later never runs before one admitted earlier."""
+    agent = _RecordingInputAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await handler.on_message_send(_text_request('init'), context)
+        assert isinstance(task, Task)
+        first = await handler._work_queue.submit(
+            WorkItem(
+                task_id=task.id,
+                request=_text_request('first', task),
+                call_context=context,
+                streaming=first_streaming,
+            )
+        )
+        active_task = await handler._active_task_registry.get(task.id)
+        assert active_task is not None
+        assert active_task.has_active_turn
+        second = await handler._work_queue.submit(
+            WorkItem(
+                task_id=task.id,
+                request=_text_request('second', task),
+                call_context=context,
+            )
+        )
+        await second.outcome
+        if first.events is not None:
+            await _collect(first.events)
+        else:
+            await first.outcome
+    finally:
+        await handler.aclose()
+
+    assert agent.executed == ['init', 'first', 'second']
+
+
+@pytest.mark.asyncio
+async def test_send_admitted_after_cancel_does_not_run() -> None:
+    """A cancel admitted first wins over a follow-up admitted after it."""
+    agent = _RecordingInputAgent()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await handler.on_message_send(_text_request('init'), context)
+        assert isinstance(task, Task)
+        cancel = await handler._work_queue.submit(
+            WorkItem(
+                task_id=task.id,
+                request=CancelTaskRequest(id=task.id),
+                call_context=context,
+            )
+        )
+        try:
+            send = await handler._work_queue.submit(
+                WorkItem(
+                    task_id=task.id,
+                    request=_text_request('after cancel', task),
+                    call_context=context,
+                )
+            )
+            assert send.outcome is not None
+            outcome = await send.outcome
+        except UnsupportedOperationError:
+            pass
+        else:
+            assert isinstance(outcome.result, Task)
+            assert outcome.result.status.state == TaskState.TASK_STATE_CANCELED
+        assert cancel.outcome is not None
+        canceled = (await cancel.outcome).result
+        stored = await task_store.get(task.id, context)
+    finally:
+        await handler.aclose()
+
+    assert agent.executed == ['init']
+    assert isinstance(canceled, Task)
+    assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_unsafe_push_url_on_missing_task_raises_task_not_found() -> None:
+    """A missing task is reported before the push-URL policy is applied."""
+
+    async def reject_all(url: str) -> bool:
+        del url
+        return False
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_InterruptingAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+        push_config_store=InMemoryPushNotificationConfigStore(),
+        push_url_validator=reject_all,
+    )
+    context = create_server_call_context()
+    request = _text_request('hi')
+    request.message.task_id = 'missing-task'
+    request.configuration.task_push_notification_config.url = (
+        'http://169.254.169.254/'
+    )
+    try:
+        with pytest.raises(TaskNotFoundError):
+            await handler.on_message_send(request, context)
+        # The policy still applies to a new task.
+        request.message.task_id = ''
+        with pytest.raises(InvalidParamsError):
+            await handler.on_message_send(request, context)
+    finally:
+        await handler.aclose()
