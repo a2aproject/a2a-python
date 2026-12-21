@@ -66,7 +66,7 @@ class _WriteMarker:
 
 
 # The write of the current call that restores its event on failure. Held per
-# call (each asyncio task has its own context) so that a re-entrant or
+# call (each asyncio task has its own context) so that a reentrant or
 # concurrent call on the same manager does not change another call's outcome.
 _current_write: contextvars.ContextVar[_WriteMarker | None] = (
     contextvars.ContextVar('_current_write', default=None)
