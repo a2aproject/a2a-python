@@ -14,6 +14,7 @@ from a2a.client.transports.jsonrpc import JsonRpcTransport
 from a2a.client.transports.rest import RestTransport
 from a2a.types.a2a_pb2 import (
     AgentCard,
+    Artifact,
     Message,
     Part,
     Role,
@@ -23,6 +24,7 @@ from a2a.types.a2a_pb2 import (
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -570,3 +572,51 @@ async def test_unrecognized_first_response_does_not_unblock_send() -> None:
 
     assert len(sent) == 1
     assert got == [TASK, DONE]
+
+
+@pytest.mark.asyncio
+async def test_http_live_opening_and_send_with_artifact_updates() -> None:
+    """HTTP live stream learns task ID from artifact updates, binds later updates, and rejects wrong task IDs."""
+
+    def _art(artifact_id: str, task_id: str = '') -> TaskArtifactUpdateEvent:
+        return TaskArtifactUpdateEvent(
+            task_id=task_id,
+            artifact=Artifact(
+                artifact_id=artifact_id, parts=[Part(text=artifact_id)]
+            ),
+        )
+
+    opening = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('open', 't-1')])
+    )
+    msg_and_art = _message('hi')
+    msg_and_art.request.artifact_updates.append(_art('a-1'))
+    art_only = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('a-2')])
+    )
+    wrong_art_only = StreamRequest(
+        request=SendMessageRequest(artifact_updates=[_art('bad', 't-2')])
+    )
+    wrong_art_with_msg = _message('hi2')
+    wrong_art_with_msg.request.artifact_updates.append(_art('bad2', 't-2'))
+
+    stream, _, sent, _, _ = _live_stream(opening, TASK)
+    # Task ID is known right from the opening request's artifact updates,
+    # before even reading the first SSE event.
+    await stream.send(msg_and_art)
+    await stream.send(art_only)
+    for bad in (wrong_art_only, wrong_art_with_msg):
+        with pytest.raises(A2AClientError, match='bound to task'):
+            await stream.send(bad)
+    await stream.close()
+
+    assert len(sent) == 2
+    assert sent[0].configuration.return_immediately is True
+    assert sent[0].message.task_id == 't-1'
+    assert [u.task_id for u in sent[0].artifact_updates] == ['t-1']
+
+    assert sent[1].configuration.return_immediately is True
+    assert not sent[1].HasField('message')
+    assert [
+        (u.task_id, u.artifact.artifact_id) for u in sent[1].artifact_updates
+    ] == [('t-1', 'a-2')]

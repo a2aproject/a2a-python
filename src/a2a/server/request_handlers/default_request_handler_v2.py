@@ -586,9 +586,10 @@ class DefaultRequestHandlerV2(RequestHandler):
         Returns once the item is queued on its `ActiveTask`, so an item
         handled later cannot overtake it.
         """
-        loop = asyncio.get_running_loop()
-        queued: asyncio.Future[None] = loop.create_future()
         if isinstance(item.request, CancelTaskRequest):
+            queued: asyncio.Future[None] = (
+                asyncio.get_running_loop().create_future()
+            )
             try:
                 active_task = await self._active_task_registry.get_or_create(
                     item.task_id,
@@ -626,21 +627,29 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
-        # Live input cannot carry artifact updates yet, so sends with
-        # `artifact_updates` take the ordinary path (saved and queued as a
-        # next turn) instead of joining.
         joins = (
-            is_followup
-            and not item.live
-            and not item.request.artifact_updates
-            and active_task.delivers_input_live
+            is_followup and not item.live and active_task.delivers_input_live
         )
         if joins:
             return await self._admit_joined_send(
                 item, active_task, request_context, guard
             )
+        return await self._admit_ordinary_send(
+            item, request_context, guard, is_followup=is_followup
+        )
+
+    async def _admit_ordinary_send(
+        self,
+        item: WorkItem,
+        request_context: RequestContext,
+        guard: _UseGuard,
+        *,
+        is_followup: bool,
+    ) -> Admission:
+        """Admits a non-joining send or live request on its owning replica."""
+        active_task = guard.active_task
         try:
-            saved = await self._save_followup(
+            saved, incomplete = await self._save_followup(
                 item,
                 active_task,
                 request_context,
@@ -651,6 +660,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise InternalError(
                 message='Task ownership was lost during execution'
             ) from e
+        loop = asyncio.get_running_loop()
+        if incomplete:
+            if guard.release():
+                await active_task.release_if_idle()
+            return self._partial_save_admission(loop, item, cast('Task', saved))
         # Live input to an existing task; a new task gets an opening turn instead.
         is_input = item.live and (
             not item.streaming or active_task.task_created
@@ -662,49 +676,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         if item.live:
             await self._save_push_config(
                 item.task_id,
-                item.request,
+                cast('SendMessageRequest', item.request),
                 item.call_context,
             )
         if item.streaming and not item.forwarded:
-            started: list[TaskVersion] = []
-            try:
-                subscription: AsyncGenerator[Any, None] = (
-                    await active_task.attach_follow(
-                        request=request_context, in_use=guard.take()
-                    )
-                    if item.live
-                    else await active_task.attach(
-                        request=request_context,
-                        include_initial_task=False,
-                        in_use=guard.take(),
-                        on_turn_start=started.append,
-                        context=item.call_context,
-                        follow_task=True,
-                    )
-                )
-            except BaseException as e:
-                guard.release()
-                await active_task.release_if_idle()
-                if isinstance(e, ClaimLostError):
-                    raise InternalError(
-                        message='Task ownership was lost during execution'
-                    ) from e
-                raise
-            inner: AsyncGenerator[Any, None] = (
-                self._live_events(
-                    active_task, request_context, guard, subscription
-                )
-                if item.live
-                else self._send_events(
-                    active_task,
-                    request_context,
-                    item.request,
-                    guard,
-                    subscription,
-                    started,
-                )
-            )
-            return Admission(events=_GuardedStream(guard, inner, subscription))
+            return await self._admit_local_stream(item, request_context, guard)
+        queued: asyncio.Future[None] = loop.create_future()
         if not item.streaming:
             return Admission(
                 outcome=await self._admit(
@@ -731,6 +708,82 @@ class DefaultRequestHandlerV2(RequestHandler):
             ),
             turn_start=turn_start,
         )
+
+    async def _admit_local_stream(
+        self,
+        item: WorkItem,
+        request_context: RequestContext,
+        guard: _UseGuard,
+    ) -> Admission:
+        """Attaches a local streaming or live send to its owning `ActiveTask`."""
+        active_task = guard.active_task
+        started: list[TaskVersion] = []
+        try:
+            subscription: AsyncGenerator[Any, None] = (
+                await active_task.attach_follow(
+                    request=request_context, in_use=guard.take()
+                )
+                if item.live
+                else await active_task.attach(
+                    request=request_context,
+                    include_initial_task=False,
+                    in_use=guard.take(),
+                    on_turn_start=started.append,
+                    context=item.call_context,
+                    follow_task=True,
+                )
+            )
+        except BaseException as e:
+            guard.release()
+            await active_task.release_if_idle()
+            if isinstance(e, ClaimLostError):
+                raise InternalError(
+                    message='Task ownership was lost during execution'
+                ) from e
+            raise
+        inner: AsyncGenerator[Any, None] = (
+            self._live_events(active_task, request_context, guard, subscription)
+            if item.live
+            else self._send_events(
+                active_task,
+                request_context,
+                cast('SendMessageRequest', item.request),
+                guard,
+                subscription,
+                started,
+            )
+        )
+        return Admission(events=_GuardedStream(guard, inner, subscription))
+
+    def _partial_save_admission(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        item: WorkItem,
+        saved: Task,
+    ) -> Admission:
+        """Builds an admission for a follow-up that stopped after a partial save.
+
+        No error is returned and no turn starts: the caller gets the task as
+        reloaded after the partial save.
+        """
+        params = cast('SendMessageRequest', item.request)
+        trimmed = apply_history_length(saved, params.configuration)
+        if item.streaming and not item.forwarded:
+
+            async def _partial_stream() -> AsyncGenerator[TaskEvent, None]:
+                yield trimmed
+
+            return Admission(events=_partial_stream())
+        done_outcome: asyncio.Future[Outcome] = loop.create_future()
+        if item.streaming:
+            # The receiving replica cleans the forwarded events for its store
+            # (`_forwarded_events`) and applies `history_length` itself.
+            done_outcome.set_result(Outcome(result=saved))
+            cancelled_start: asyncio.Future[TaskVersion] = loop.create_future()
+            cancelled_start.cancel()
+            return Admission(outcome=done_outcome, turn_start=cancelled_start)
+        done_outcome.set_result(Outcome(result=trimmed))
+        return Admission(outcome=done_outcome)
 
     async def _admit(
         self,
@@ -767,7 +820,12 @@ class DefaultRequestHandlerV2(RequestHandler):
         )
         config = params.configuration
         return QueuedInput(
-            ClientInput(params.message, item.call_context, metadata=metadata),
+            ClientInput(
+                request_context.message,
+                item.call_context,
+                metadata=metadata,
+                artifact_updates=tuple(params.artifact_updates),
+            ),
             request_context,
             if_generation_match=(
                 config.if_generation_match
@@ -933,6 +991,10 @@ class DefaultRequestHandlerV2(RequestHandler):
                 message='Task stream ended before producing a task'
             )
         self._validate_task_id_match(item.task_id, first.id)
+        if queued_input.partial_save:
+            # Match `_partial_save_admission`: no turn started, so the caller's
+            # replica yields the partially saved task and ends for every version.
+            return Outcome(result=first)
         saved_version = await asyncio.shield(queued_input.saved)
         # A deduplicated input ends right after the snapshot on 1.0 streams;
         # 1.1 streams ignore end_version and follow the task until terminal.
@@ -1187,56 +1249,14 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         task_id, context_id = get_task_context_id(params)
         if task_id:
-            stored = await self._versioned_store.get(task_id, call_context)
-            if stored is None:
-                raise TaskNotFoundError(f'Task {task_id} not found')
-            task = stored.task
-            # Agents must reject a message whose contextId differs from that
-            # of the task it names.
-            if context_id and task.context_id != context_id:
-                raise InvalidParamsError(
-                    message=(
-                        f'Context {context_id} does not match '
-                        f'context {task.context_id} of task {task_id}'
-                    )
-                )
-            # A missing update context is inferred from the task, like a message's.
-            if any(
-                (update.context_id or task.context_id) != task.context_id
-                for update in params.artifact_updates
-            ):
-                raise InvalidParamsError(
-                    message=f'Artifact updates must name context '
-                    f'{task.context_id} of task {task_id}'
-                )
-            # Agents must infer the contextId from the task when the message
-            # names only a taskId.
-            if params.HasField('message'):
-                params.message.context_id = task.context_id
-            if (
-                params.configuration.HasField('if_generation_match')
-                and not self._versioned_store.tracks_generations
-            ):
-                raise UnsupportedOperationError(
-                    message=UNTRACKED_GENERATION_MESSAGE
-                )
-            await self._reject_unsafe_send_push_url(params)
-            if task.status.state in TERMINAL_TASK_STATES:
-                raise UnsupportedOperationError(
-                    message=f'Task {task_id} is in terminal state: '
-                    f'{TaskState.Name(task.status.state)}'
-                )
-            if live and await self._runs_on_another_replica(
-                task_id, task.status.state
-            ):
-                raise UnsupportedOperationError(
-                    message=(
-                        f'Task {task_id} is running on another replica; live '
-                        'sessions across replicas need a shared work queue '
-                        'such as DatabaseWorkQueue'
-                    )
-                )
-            return task_id, None, params, stored.version
+            version = await self._validate_followup_send(
+                params,
+                task_id,
+                context_id,
+                call_context,
+                live=live,
+            )
+            return task_id, None, params, version
 
         request_context = await self._request_context_builder.build(
             params=params,
@@ -1260,6 +1280,69 @@ class DefaultRequestHandlerV2(RequestHandler):
         ):
             wire_request.message.context_id = request_context.context_id
         return new_task_id, request_context, wire_request, TaskVersion.MISSING
+
+    async def _validate_followup_send(
+        self,
+        params: SendMessageRequest,
+        task_id: str,
+        context_id: str,
+        call_context: ServerCallContext,
+        *,
+        live: bool,
+    ) -> TaskVersion:
+        """Validates a follow-up request against the stored task and infers context IDs."""
+        stored = await self._versioned_store.get(task_id, call_context)
+        if stored is None:
+            raise TaskNotFoundError(f'Task {task_id} not found')
+        task = stored.task
+        # Agents must reject a message whose contextId differs from that
+        # of the task it names.
+        if context_id and task.context_id != context_id:
+            raise InvalidParamsError(
+                message=(
+                    f'Context {context_id} does not match '
+                    f'context {task.context_id} of task {task_id}'
+                )
+            )
+        # A missing update context is inferred from the task, like a message's.
+        if any(
+            (update.context_id or task.context_id) != task.context_id
+            for update in params.artifact_updates
+        ):
+            raise InvalidParamsError(
+                message=f'Artifact updates must name context '
+                f'{task.context_id} of task {task_id}'
+            )
+        # Agents must infer the contextId from the task when the message
+        # or artifact updates name only a taskId.
+        if params.HasField('message'):
+            params.message.context_id = task.context_id
+        for update in params.artifact_updates:
+            update.context_id = task.context_id
+        if (
+            params.configuration.HasField('if_generation_match')
+            and not self._versioned_store.tracks_generations
+        ):
+            raise UnsupportedOperationError(
+                message=UNTRACKED_GENERATION_MESSAGE
+            )
+        await self._reject_unsafe_send_push_url(params)
+        if task.status.state in TERMINAL_TASK_STATES:
+            raise UnsupportedOperationError(
+                message=f'Task {task_id} is in terminal state: '
+                f'{TaskState.Name(task.status.state)}'
+            )
+        if live and await self._runs_on_another_replica(
+            task_id, task.status.state
+        ):
+            raise UnsupportedOperationError(
+                message=(
+                    f'Task {task_id} is running on another replica; live '
+                    'sessions across replicas need a shared work queue '
+                    'such as DatabaseWorkQueue'
+                )
+            )
+        return stored.version
 
     async def _runs_on_another_replica(
         self, task_id: str, state: TaskState
@@ -1390,14 +1473,17 @@ class DefaultRequestHandlerV2(RequestHandler):
         guard: _UseGuard,
         *,
         is_followup: bool,
-    ) -> Task | None:
+    ) -> tuple[Task | None, bool]:
         """Saves a non-joining follow-up message and its push config.
 
-        Returns a copy of the task as saved with the follow-up message, or None
-        when no message was saved here. Releases `guard` on failure.
+        Returns `(saved, incomplete)`: a copy of the task after saving a
+        follow-up (or `None` when nothing was saved here), and whether that
+        save stopped after a partial save without completing all steps.
+        Releases `guard` on failure.
         """
         params = cast('SendMessageRequest', item.request)
         saved: Task | None = None
+        incomplete = False
         try:
             if is_followup and not item.live:
                 # Save a non-live follow-up before its turn starts so the
@@ -1407,19 +1493,18 @@ class DefaultRequestHandlerV2(RequestHandler):
                 # checks live inputs before the first write, so declined
                 # inputs do not mutate the task.
                 config = params.configuration
-                saved = Task()
-                saved.CopyFrom(
-                    await active_task.append_client_message(
-                        request_context.message,
-                        config.if_generation_match
-                        if config.HasField('if_generation_match')
-                        else None,
-                        item.call_context,
-                        artifact_updates=params.artifact_updates,
-                    )
+                appended, incomplete = await active_task.append_client_message(
+                    request_context.message,
+                    config.if_generation_match
+                    if config.HasField('if_generation_match')
+                    else None,
+                    item.call_context,
+                    artifact_updates=params.artifact_updates,
                 )
+                saved = Task()
+                saved.CopyFrom(appended)
 
-            if not item.live:
+            if not item.live and not incomplete:
                 # Saved after append so a rejected follow-up leaves push
                 # configs untouched. The two stores are not atomic: if
                 # saving the push config fails, the follow-up is already
@@ -1433,7 +1518,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                 await active_task.release_if_idle()
             raise
 
-        return saved
+        return saved, incomplete
 
     async def _save_push_config(
         self,
@@ -1787,6 +1872,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             task_streams=self._task_streams,
             validate_send=self._validate_send_request,
             submit_work=self._submit_work,
+            check_user_artifacts=self._check_user_artifacts_supported,
             forwarded_new_task_events=lambda task_id, admission, ctx: (
                 self._forwarded_events(
                     task_id, TaskVersion.MISSING, admission, ctx, live=True
@@ -2252,7 +2338,8 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
             # never started.
             end = await outcome
             if end.start_version is None:
-                # The agent replied with a Message, which never reaches the log.
+                # No turn started. The result is the agent's direct `Message`,
+                # which never reaches the log, or the task of a partial save.
                 if end.result is not None:
                     yield end.result
                 return

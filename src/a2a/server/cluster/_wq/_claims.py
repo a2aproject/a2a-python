@@ -60,6 +60,11 @@ class DatabaseClaim(TaskClaim):
         self.epoch = epoch
         self.context = context
         self.turn_running = False
+        # The value the latest `set_turn` call asked for. Writes serialize on
+        # `turn_lock` and each applies this value, so an abandoned write left
+        # behind by a cancelled caller cannot overwrite a newer call.
+        self.turn_wanted = False
+        self.turn_lock = asyncio.Lock()
         # True while this claim holds an unrecovered turn inherited from a dead
         # replica; cleared once recovery succeeds.
         self.needs_recovery = False
@@ -374,6 +379,7 @@ class ClaimManager:
             )
             claim = DatabaseClaim(self, task_id, epoch, row.context)
             claim.turn_running = turn_running
+            claim.turn_wanted = turn_running
             claim.needs_recovery = turn_running
             return claim
         return None
@@ -386,16 +392,17 @@ class ClaimManager:
             not claim.active or not await self._membership.hold_lease()
         ):
             raise ClaimLostError(claim.task_id)
-        await self._rt.run_in_task(self._set_turn(claim, running))
+        claim.turn_wanted = running
+        await self._rt.run_in_task(self._set_turn(claim))
 
-    async def _set_turn(self, claim: DatabaseClaim, running: bool) -> None:
+    async def _set_turn(self, claim: DatabaseClaim) -> None:
         claim_model = self._rt.models.claim
         replica_model = self._rt.models.replica
         self_alive = select(replica_model.replica_id).where(
             self._membership.alive_predicate()
         )
 
-        async def write() -> int:
+        async def write(running: bool) -> int:
             predicate = self.is_mine_predicate(claim)
             if running:
                 predicate = and_(predicate, self_alive.exists())
@@ -407,10 +414,12 @@ class ClaimManager:
                 )
             return result.rowcount  # ty:ignore[unresolved-attribute]
 
-        if await self._rt.retry(write) != 1:
-            claim.lose()
-            raise ClaimLostError(claim.task_id)
-        claim.turn_running = running
+        async with claim.turn_lock:
+            running = claim.turn_wanted
+            if await self._rt.retry(functools.partial(write, running)) != 1:
+                claim.lose()
+                raise ClaimLostError(claim.task_id)
+            claim.turn_running = running
 
     async def release_if_idle(self, claim: DatabaseClaim) -> None:
         """Deletes the claim when idle, with no running turn or waiting work.

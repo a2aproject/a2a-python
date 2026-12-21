@@ -21,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     StreamResponse,
 )
+from a2a.utils.task import get_task_context_id
 
 
 OpenStream = Callable[[StreamRequest], AsyncGenerator[StreamResponse]]
@@ -87,7 +88,7 @@ class HttpLiveStream(LiveStream):
             ):
                 self._opened.set()
         elif payload == 'request':
-            self._task_id = first.request.message.task_id
+            self._task_id = get_task_context_id(first.request)[0]
         else:
             self._task_id = ''
         self._tenant = stream_request_tenant(first)
@@ -144,10 +145,14 @@ class HttpLiveStream(LiveStream):
     def _build_send_request(self, request: StreamRequest) -> SendMessageRequest:
         """Validates `request` and builds a fresh `SendMessageRequest` for it."""
         if request.WhichOneof('payload') != 'request':
-            raise A2AClientError("send() needs a message for the stream's task")
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         inner = request.request
-        if not inner.HasField('message'):
-            raise A2AClientError("send() needs a message for the stream's task")
+        if not inner.HasField('message') and not inner.artifact_updates:
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         if request.tenant and inner.tenant and request.tenant != inner.tenant:
             raise A2AClientError(
                 'The request and its payload name different tenants'
@@ -163,22 +168,35 @@ class HttpLiveStream(LiveStream):
                 f'The live stream has no tenant; cannot send for tenant '
                 f'{tenant!r}'
             )
-        task_id = inner.message.task_id
-        if task_id and self._task_id and task_id != self._task_id:
+        named_tasks = {
+            tid
+            for tid in (
+                inner.message.task_id if inner.HasField('message') else '',
+                *(u.task_id for u in inner.artifact_updates),
+            )
+            if tid
+        }
+        if self._task_id and any(tid != self._task_id for tid in named_tasks):
             raise A2AClientError(
                 f'The live stream is bound to task {self._task_id!r}'
             )
-        resolved_task_id = task_id or self._task_id
+        if len(named_tasks) > 1:
+            raise A2AClientError('The request names more than one task')
+        resolved_task_id = self._task_id or get_task_context_id(inner)[0]
         if not resolved_task_id:
-            raise A2AClientError("send() needs a message for the stream's task")
+            raise A2AClientError(
+                "send() needs a message or artifact update for the stream's task"
+            )
         bound = SendMessageRequest()
         bound.CopyFrom(inner)
         bound.configuration.return_immediately = True
         resolved_tenant = tenant or self._tenant
         if resolved_tenant:
             bound.tenant = resolved_tenant
-        if not bound.message.task_id:
+        if bound.HasField('message') and not bound.message.task_id:
             bound.message.task_id = resolved_task_id
+        for update in bound.artifact_updates:
+            update.task_id = update.task_id or resolved_task_id
         return bound
 
     async def done_sending(self) -> None:

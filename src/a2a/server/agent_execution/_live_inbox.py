@@ -85,6 +85,9 @@ class QueuedInput:
     # duplicate message_id already in the history) ends its sender's wait at
     # once.
     delivered: bool = False
+    # True when part of the input was saved and the save stopped early
+    # without delivering to the agent or starting a turn.
+    partial_save: bool = False
     # True once the agent took this input via `take()`.
     taken: bool = False
 
@@ -219,10 +222,13 @@ class LiveInbox:
             return
         queued.delivered = True
         self._delivered.append(queued)
-        if self._inbox is None or not self._inbox._put(queued):  # noqa: SLF001
-            self._pending.append(queued)
+        if self._inbox is not None and self._inbox._put(queued):  # noqa: SLF001
+            return
+        self._pending.append(queued)
         if self._inbox is None:
             self._queue_live_turn()
+        # Otherwise the inbox closed while the current turn is still
+        # finishing; close_turn() queues the next turn for pending inputs.
 
     def pop_next_taken(self) -> QueuedInput | None:
         """Pops the oldest delivered input that the agent has taken."""
