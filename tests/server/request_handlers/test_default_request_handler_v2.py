@@ -3689,7 +3689,7 @@ async def test_near_zero_timeout_releases_and_resumes() -> None:
 
 def test_constructor_accepts_all_arguments_positionally() -> None:
     """DefaultRequestHandlerV2.__init__ keeps its 1.x positional argument order
-    with work_queue appended at the end."""
+    with work_queue and live_input appended at the end."""
     params = list(
         inspect.signature(DefaultRequestHandlerV2.__init__).parameters.values()
     )
@@ -3711,15 +3711,17 @@ def test_constructor_accepts_all_arguments_positionally() -> None:
         'validate_required_extensions',
         'long_poll_timeout',
         'work_queue',
+        'live_input',
     ]
     assert all(
         p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params[1:]
     )
     card = create_default_agent_card()
     handler = DefaultRequestHandlerV2(
-        _InterruptingAgent(), InMemoryTaskStore(), card
+        _InterruptingAgent(), InMemoryTaskStore(), card, live_input=True
     )
     assert handler.agent_card is card
+    assert handler._active_task_registry._live_input is True
 
 
 @pytest.mark.asyncio

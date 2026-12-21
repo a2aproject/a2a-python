@@ -52,6 +52,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils._async_queue_compat import QueueShutDown, create_async_queue
 from a2a.utils.errors import (
     InternalError,
+    InvalidAgentResponseError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -2583,100 +2584,63 @@ async def test_claim_lost_immediately_after_start_unblocks_consumer() -> None:
         await active.aclose()
 
 
-class _InvalidFirstEventThenWorkExecutor(AgentExecutor):
-    """Enqueues a status update before any Task, then keeps working."""
-
-    def __init__(self) -> None:
-        self.release = asyncio.Event()
-        self.finished = asyncio.Event()
-        self.cancelled = asyncio.Event()
-
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        await event_queue.enqueue_event(
-            TaskStatusUpdateEvent(
-                task_id=context.task_id or 't',
-                context_id=context.context_id or 'c',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-            )
-        )
-        try:
-            await self.release.wait()
-        except asyncio.CancelledError:
-            self.cancelled.set()
-            raise
-        self.finished.set()
-
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        pass
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('live_input', [False, True])
 async def test_consumer_failure_cancels_the_executor_only_with_live_input(
     live_input: bool,
 ) -> None:
-    from a2a.server.request_handlers.default_request_handler_v2 import (
-        DefaultRequestHandlerV2,
-    )
-    from a2a.server.tasks import InMemoryTaskStore
-    from a2a.types.a2a_pb2 import (
-        AgentCard,
-        Part,
-        Role,
-        SendMessageRequest,
-    )
-    from a2a.utils.errors import InvalidAgentResponseError
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    cancelled = asyncio.Event()
 
-    executor = _InvalidFirstEventThenWorkExecutor()
-    # Once the subscriber queue is closed, the failed consumer decides
-    # whether to cancel the executor and then waits for it.
-    consumer_closed = asyncio.Event()
-    close_subscriber_queue = ActiveTask._close_subscriber_queue
+    async def _run(
+        context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=context.task_id or 't-cf',
+                context_id=context.context_id or 'c-cf',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finished.set()
 
-    async def close_and_signal(self: ActiveTask) -> None:
-        await close_subscriber_queue(self)
-        consumer_closed.set()
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=executor,
-        task_store=InMemoryTaskStore(),
-        agent_card=AgentCard(name='t', description='t', version='1.0'),
+    claim = _TrackingClaim('t-cf')
+    active = _make_active_task(
+        _FuncExecutor(_run),
+        task_id='t-cf',
+        context_id='c-cf',
+        claim=claim,
         live_input=live_input,
     )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
     try:
-        with patch.object(
-            ActiveTask, '_close_subscriber_queue', close_and_signal
-        ):
-            with pytest.raises(InvalidAgentResponseError):
-                await asyncio.wait_for(
-                    handler.on_message_send(
-                        SendMessageRequest(
-                            message=Message(
-                                message_id='m-1',
-                                role=Role.ROLE_USER,
-                                parts=[Part(text='hi')],
-                            )
-                        ),
-                        ServerCallContext(),
-                    ),
-                    timeout=10,
-                )
-            await asyncio.wait_for(consumer_closed.wait(), timeout=10)
+        with pytest.raises(InvalidAgentResponseError):
+            await asyncio.wait_for(
+                _collect(
+                    active.subscribe(request=_request_context('t-cf', 'c-cf'))
+                ),
+                timeout=10,
+            )
+        # Consumer ends the turn right before deciding whether to cancel the
+        # still-running producer and awaiting it.
+        await asyncio.wait_for(claim.turn_ended_event.wait(), timeout=10)
         if live_input:
-            await asyncio.wait_for(executor.cancelled.wait(), timeout=10)
+            await asyncio.wait_for(cancelled.wait(), timeout=10)
         else:
-            executor.release.set()
-            await asyncio.wait_for(executor.finished.wait(), timeout=10)
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=10)
     finally:
-        executor.release.set()
-        await handler.aclose()
+        release.set()
+        await active.aclose()
 
-    assert executor.cancelled.is_set() is live_input
-    assert executor.finished.is_set() is not live_input
+    assert cancelled.is_set() is live_input
+    assert finished.is_set() is not live_input
 
 
 class _GatedTurnsExecutor(AgentExecutor):

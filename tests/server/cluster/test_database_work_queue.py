@@ -2074,7 +2074,7 @@ async def test_forwarded_streaming_direct_message_and_silent_agent(
         )
         admission = await b.queue.submit(item)
         stream = b.handler._forwarded_events(
-            task_id, TaskVersion.MISSING, admission, req, _ctx()
+            task_id, TaskVersion.MISSING, admission, _ctx()
         )
         if mode == 'message':
             events = [e async for e in stream]
@@ -3907,17 +3907,31 @@ async def test_clean_up_batches_stale_item_deletes(tmp_path: Path) -> None:
 class _ForwardedOutcomeWorker(RecordingWorker):
     """Holds local claims; leaves the outcome of forwarded items to the test."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, with_turn_start: bool = False) -> None:
         super().__init__()
+        self._with_turn_start = with_turn_start
         self.forwarded: asyncio.Future[Outcome] | None = None
+        self.turn_start: asyncio.Future[TaskVersion] | None = None
         self.got_forwarded = asyncio.Event()
+        self.awaiting_turn_start = asyncio.Event()
+
+    async def _wait_turn_start(
+        self, future: asyncio.Future[TaskVersion]
+    ) -> TaskVersion:
+        self.awaiting_turn_start.set()
+        return await future
 
     async def handle(self, item, claim):  # noqa: ANN001, ANN201
         if not item.forwarded:
             return await super().handle(item, claim)
-        self.forwarded = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        self.forwarded = loop.create_future()
+        turn_start: Awaitable[TaskVersion] | None = None
+        if self._with_turn_start:
+            self.turn_start = loop.create_future()
+            turn_start = self._wait_turn_start(self.turn_start)
         self.got_forwarded.set()
-        return Admission(outcome=self.forwarded)
+        return Admission(outcome=self.forwarded, turn_start=turn_start)
 
 
 async def _owner_queue(dsn: str, worker: RecordingWorker) -> DatabaseWorkQueue:
@@ -4265,3 +4279,91 @@ async def test_join_retries_transient_contention_and_integrity_collisions(
     finally:
         monkeypatch.setattr(q, '_transaction', orig_tx)
         await _stop_queue(q)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ('live', 'start_turn'),
+    [(False, True), (True, False), (True, True)],
+    ids=['streaming', 'live_pending', 'live_writing'],
+)
+async def test_shutdown_flushes_only_a_live_turn_start_being_written(
+    sqlite_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool,
+    start_turn: bool,
+) -> None:
+    from a2a.server.cluster import database_work_queue as dwq_module
+
+    worker = _ForwardedOutcomeWorker(with_turn_start=True)
+    a = await _owner_queue(sqlite_dsn, worker)
+    b, _ = await _queue(sqlite_dsn, 'replica-b')
+    writing = asyncio.Event()
+    write_gate = asyncio.Event()
+    flushing = asyncio.Event()
+    retry = a._retry
+
+    async def gated_retry(operation: Any) -> Any:
+        if '_report_turn_start' in getattr(operation, '__qualname__', ''):
+            writing.set()
+            await write_gate.wait()
+        return await retry(operation)
+
+    orig_flush = a._mailbox.flush_turn_starts
+
+    async def track_flush(timeout: float = 2.0) -> None:
+        flushing.set()
+        await orig_flush(timeout=timeout)
+
+    monkeypatch.setattr(dwq_module, '_SHUTDOWN_WAIT_TIMEOUT', 10.0)
+    monkeypatch.setattr(a, '_retry', gated_retry)
+    monkeypatch.setattr(a._mailbox, 'flush_turn_starts', track_flush)
+    try:
+        await a.submit(_item('t1'))
+        admission = await b.submit(
+            WorkItem(
+                task_id='t1',
+                request=_send('next'),
+                call_context=_ctx(),
+                streaming=not live,
+                live=live,
+            )
+        )
+        assert admission.outcome is not None
+        assert admission.turn_start is not None
+        await asyncio.wait_for(worker.awaiting_turn_start.wait(), 5)
+        assert worker.turn_start is not None
+
+        if start_turn:
+            worker.turn_start.set_result(TaskVersion(1))
+            await asyncio.wait_for(writing.wait(), 5)
+
+        if live and start_turn:
+            close_task = asyncio.create_task(a.aclose())
+            flush_wait = asyncio.create_task(flushing.wait())
+            await asyncio.wait(
+                {close_task, flush_wait},
+                timeout=5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            flush_wait.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await flush_wait
+            assert flushing.is_set()
+            assert not close_task.done()
+            assert a._stop_event is not None and not a._stop_event.is_set()
+            write_gate.set()
+            await asyncio.wait_for(close_task, 5)
+            assert await asyncio.wait_for(
+                admission.turn_start, 5
+            ) == TaskVersion(1)
+            assert await asyncio.wait_for(admission.outcome, 5) == Outcome()
+        else:
+            await asyncio.wait_for(a.aclose(), 2)
+            with pytest.raises(InternalError, match=SHUTDOWN_REASON):
+                await asyncio.wait_for(admission.outcome, 5)
+    finally:
+        write_gate.set()
+        await _stop_queue(b)
+        await _stop_queue(a)
