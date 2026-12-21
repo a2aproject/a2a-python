@@ -6597,38 +6597,6 @@ async def test_artifact_updates_followup_accepted_when_user_artifacts_enabled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mismatch', ['task_id', 'context_id'])
-async def test_artifact_updates_mismatched_ids_rejected_when_user_artifacts_enabled(
-    mismatch: str,
-) -> None:
-    """Mismatched update ids raise InvalidParamsError rather than UnsupportedOperationError."""
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_InterruptingAgent(),
-        task_store=InMemoryTaskStore(),
-        agent_card=_user_artifacts_agent_card(),
-    )
-    context = create_server_call_context()
-    try:
-        task = await _send(handler, 'start')
-        request = _text_request('follow up', task)
-        request.artifact_updates.append(
-            TaskArtifactUpdateEvent(
-                task_id='other-task' if mismatch == 'task_id' else task.id,
-                context_id=(
-                    'other-ctx' if mismatch == 'context_id' else task.context_id
-                ),
-                artifact=Artifact(
-                    artifact_id='client-art', parts=[Part(text='draft')]
-                ),
-            )
-        )
-        with pytest.raises(InvalidParamsError):
-            await handler.on_message_send(request, context)
-    finally:
-        await handler.aclose()
-
-
-@pytest.mark.asyncio
 async def test_client_artifact_updates_on_existing_task() -> None:
     """Artifacts-only requests are validated, saved as ROLE_USER, then run a turn."""
     seen: list[tuple[bool, int]] = []
@@ -6861,6 +6829,10 @@ async def test_client_artifact_updates_on_new_task(
             'or omit task and context for a new task',
         ),
         (
+            'existing_task_wrong_context_id',
+            'Artifact updates must name context ',
+        ),
+        (
             'new_task_unexpected_task_id',
             'Artifact updates must name the task of an existing task, '
             'or omit task and context for a new task',
@@ -6896,6 +6868,12 @@ async def test_client_artifact_update_validation_messages(
         if case == 'existing_task_wrong_task_id':
             message.task_id = 'task-1'
             update.task_id = 'task-2'
+        elif case == 'existing_task_wrong_context_id':
+            task = await _send(handler, 'start')
+            message.task_id = task.id
+            message.context_id = task.context_id
+            update.task_id = task.id
+            update.context_id = 'other-ctx'
         elif case == 'new_task_unexpected_task_id':
             update.task_id = 'task-1'
         elif case == 'new_task_unexpected_context_id':

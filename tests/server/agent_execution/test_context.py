@@ -5,10 +5,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from a2a.server.agent_execution import (
-    RequestContext,
-    SimpleRequestContextBuilder,
-)
+from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.id_generator import IDGenerator
 from a2a.types.a2a_pb2 import (
@@ -416,55 +413,26 @@ class TestRequestContext:
             ]
         )
 
-    def test_init_raises_error_on_task_id_mismatch_artifacts_only(
-        self,
+    @pytest.mark.parametrize(
+        ('task_id', 'context_id', 'match'),
+        [
+            ('wrong-task-id', 'context-456', 'bad task id'),
+            ('task-123', 'wrong-context-id', 'bad context id'),
+        ],
+    )
+    def test_init_raises_error_on_id_mismatch_artifacts_only(
+        self, task_id: str, context_id: str, match: str
     ) -> None:
-        """Test that an artifacts-only request rejects mismatched task_id."""
+        """Test that an artifacts-only request rejects mismatched task or context IDs."""
         task = Task(id='task-123', context_id='context-456')
-        request = self._artifacts_only_request('wrong-task-id', 'context-456')
+        request = self._artifacts_only_request(task_id, context_id)
 
-        with pytest.raises(InvalidParamsError, match='bad task id'):
+        with pytest.raises(InvalidParamsError, match=match):
             RequestContext(
                 ServerCallContext(),
                 request=request,
-                task_id='wrong-task-id',
-                context_id='context-456',
-                task=task,
-            )
-        assert not request.HasField('message')
-
-    def test_init_raises_error_on_context_id_mismatch_artifacts_only(
-        self,
-    ) -> None:
-        """Test that an artifacts-only request rejects mismatched context_id."""
-        task = Task(id='task-123', context_id='context-456')
-        request = self._artifacts_only_request('task-123', 'wrong-context-id')
-
-        with pytest.raises(InvalidParamsError, match='bad context id'):
-            RequestContext(
-                ServerCallContext(),
-                request=request,
-                task_id='task-123',
-                context_id='wrong-context-id',
-                task=task,
-            )
-        assert not request.HasField('message')
-
-    @pytest.mark.asyncio
-    async def test_simple_builder_raises_error_on_id_mismatch_artifacts_only(
-        self,
-    ) -> None:
-        """Test that SimpleRequestContextBuilder rejects mismatched task_id on artifacts-only requests."""
-        builder = SimpleRequestContextBuilder()
-        task = Task(id='task-123', context_id='context-456')
-        request = self._artifacts_only_request('wrong-task-id', 'context-456')
-
-        with pytest.raises(InvalidParamsError, match='bad task id'):
-            await builder.build(
-                ServerCallContext(),
-                params=request,
-                task_id='wrong-task-id',
-                context_id='context-456',
+                task_id=task_id,
+                context_id=context_id,
                 task=task,
             )
         assert not request.HasField('message')
