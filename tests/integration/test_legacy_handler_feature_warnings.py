@@ -6,7 +6,7 @@ import logging
 import socket
 import warnings
 
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
 import grpc
 import pytest
@@ -31,16 +31,27 @@ from starlette.applications import Starlette
 TIMEOUT = 10
 _LOGGER = 'a2a.server.request_handlers.default_request_handler'
 _DONE = pb.TaskState.TASK_STATE_COMPLETED
+_SUMMARY = pb.TaskView.TASK_VIEW_SUMMARY
 
 
 def _msg(
-    text: str = 'ok',
-    task_id: str | None = None,
-    context_id: str | None = None,
+    text: str = 'ok', tid: str | None = None, cid: str | None = None
 ) -> pb.Message:
     return new_text_message(
-        text, role=pb.Role.ROLE_USER, task_id=task_id, context_id=context_id
+        text, role=pb.Role.ROLE_USER, task_id=tid, context_id=cid
     )
+
+
+async def _drain(
+    stream: AsyncIterator[pb.StreamResponse], *, expect_error: bool = False
+) -> list[pb.StreamResponse]:
+    if expect_error:
+        with pytest.raises(UnsupportedOperationError):
+            _ = [e async for e in stream]
+        return []
+    events = [e async for e in stream]
+    assert events[-1].status_update.status.state == _DONE
+    return events
 
 
 @contextlib.contextmanager
@@ -117,25 +128,22 @@ async def _serve_client(
             stack.callback(sock.close)
             url = f'http://127.0.0.1:{sock.getsockname()[1]}'
 
+        iface = pb.AgentInterface(
+            protocol_binding=binding,
+            url=url,
+            protocol_version=PROTOCOL_VERSION_1_1,
+        )
+        caps = pb.AgentCapabilities(streaming=True, user_artifacts=True)
+        skill = pb.AgentSkill(id='t', name='T', description='T', tags=['t'])
         card = pb.AgentCard(
             name='Agent',
             description='Test.',
             version='1.0.0',
-            capabilities=pb.AgentCapabilities(
-                streaming=True, user_artifacts=True
-            ),
-            skills=[
-                pb.AgentSkill(id='t', name='T', description='T', tags=['t'])
-            ],
+            capabilities=caps,
+            skills=[skill],
             default_input_modes=['text/plain'],
             default_output_modes=['text/plain'],
-            supported_interfaces=[
-                pb.AgentInterface(
-                    protocol_binding=binding,
-                    url=url,
-                    protocol_version=PROTOCOL_VERSION_1_1,
-                )
-            ],
+            supported_interfaces=[iface],
         )
         cls = (
             rh.LegacyRequestHandler if is_legacy else rh.DefaultRequestHandlerV2
@@ -163,10 +171,13 @@ async def _serve_client(
                 if binding == TransportProtocol.JSONRPC
                 else routes.create_rest_routes(request_handler=handler)
             )
-            cfg = uvicorn.Config(
-                Starlette(routes=app_routes), log_level='error', lifespan='off'
+            srv = _ReadyServer(
+                uvicorn.Config(
+                    Starlette(routes=app_routes),
+                    log_level='error',
+                    lifespan='off',
+                )
             )
-            srv = _ReadyServer(cfg)
             serving = asyncio.create_task(srv.serve(sockets=[sock]))
             await asyncio.wait_for(srv.ready.wait(), timeout=TIMEOUT)
 
@@ -179,17 +190,14 @@ async def _serve_client(
                 httpx_lib.AsyncClient(timeout=TIMEOUT)
             )
 
-        client = ClientFactory(
-            ClientConfig(
-                grpc_channel_factory=(
-                    grpc.aio.insecure_channel if is_grpc else None
-                ),
-                httpx_client=http,
-                streaming=True,
-                stop_on_interrupted=True,
-                supported_protocol_bindings=[binding],
-            )
-        ).create(card)
+        cfg = ClientConfig(
+            grpc_channel_factory=grpc.aio.insecure_channel if is_grpc else None,
+            httpx_client=http,
+            streaming=True,
+            stop_on_interrupted=True,
+            supported_protocol_bindings=[binding],
+        )
+        client = ClientFactory(cfg).create(card)
         stack.push_async_callback(client.close)
         yield client
 
@@ -198,43 +206,41 @@ async def _exercise(
     client: Client, task: pb.Task, feature: str, *, is_legacy: bool
 ) -> None:
     if feature == 'configuration.ifGenerationMatch':
-        req = pb.SendMessageRequest(
-            message=_msg(),
-            configuration=pb.SendMessageConfiguration(if_generation_match=1),
+        cfg = pb.SendMessageConfiguration(if_generation_match=1)
+        await _drain(
+            client.send_message(
+                pb.SendMessageRequest(message=_msg(), configuration=cfg)
+            )
         )
-        events = [e async for e in client.send_message(req)]
-        assert events[-1].status_update.status.state == _DONE
     elif feature == 'artifactUpdates':
         ask = pb.SendMessageRequest(message=_msg('ask'))
         waiting = [e async for e in client.send_message(ask)][0].task
         art = pb.Artifact(artifact_id='u1', parts=[pb.Part(text='doc')])
-        update = pb.TaskArtifactUpdateEvent(
+        upd = pb.TaskArtifactUpdateEvent(
             task_id=waiting.id, context_id=waiting.context_id, artifact=art
         )
         req = pb.SendMessageRequest(
             message=_msg('ok', waiting.id, waiting.context_id),
-            artifact_updates=[update],
+            artifact_updates=[upd],
         )
-        if is_legacy:
-            with pytest.raises(UnsupportedOperationError):
-                _ = [e async for e in client.send_message(req)]
-        else:
-            events = [e async for e in client.send_message(req)]
-            assert events[-1].status_update.status.state == _DONE
+        await _drain(client.send_message(req), expect_error=is_legacy)
+    elif feature == 'configuration.taskView':
+        cfg = pb.SendMessageConfiguration(task_view=_SUMMARY)
+        await _drain(
+            client.send_message(
+                pb.SendMessageRequest(message=_msg(), configuration=cfg)
+            )
+        )
     elif feature == 'currentGeneration':
         req = pb.GetTaskRequest(id=task.id, current_generation=0)
         assert (await client.get_task(req)).id == task.id
+    elif feature == 'view':
+        page = await client.list_tasks(pb.ListTasksRequest(view=_SUMMARY))
+        assert any(t.id == task.id for t in page.tasks)
     elif feature == 'SendLiveMessage':
         req = pb.SendMessageRequest(message=_msg())
         async with await client.send_live_message(req) as session:
-            if is_legacy:
-                with pytest.raises(UnsupportedOperationError):
-                    _ = [e async for e in session]
-            else:
-                events = [e async for e in session]
-                assert events[-1].status_update.status.state == _DONE
-    else:
-        raise AssertionError(f'Unexpected feature: {feature}')
+            await _drain(session, expect_error=is_legacy)
 
 
 @pytest.mark.asyncio
@@ -256,16 +262,20 @@ async def test_legacy_handler_feature_warnings_end_to_end(
 ) -> None:
     """LegacyRequestHandler warns on 1.1 features over every binding; V2 does not."""
     async with _serve_client(binding, is_legacy=is_legacy) as client:
-        req = pb.SendMessageRequest(message=_msg())
         with _capture_warnings(caplog) as (plain_logs, plain_deps):
-            events = [e async for e in client.send_message(req)]
+            task = (
+                await _drain(
+                    client.send_message(pb.SendMessageRequest(message=_msg()))
+                )
+            )[0].task
         assert plain_logs == plain_deps == []
-        task = events[0].task
 
         for feature in (
             'configuration.ifGenerationMatch',
             'artifactUpdates',
+            'configuration.taskView',
             'currentGeneration',
+            'view',
             'SendLiveMessage',
         ):
             with _capture_warnings(caplog) as (logs, deps):

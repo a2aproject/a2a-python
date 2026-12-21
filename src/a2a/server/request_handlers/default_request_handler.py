@@ -248,6 +248,7 @@ class LegacyRequestHandler(RequestHandler):
 
         return apply_get_task_view(task, params)
 
+    @_warn_on_1_1_features('list_tasks')
     @validate_request_params
     async def on_list_tasks(
         self,

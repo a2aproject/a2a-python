@@ -4291,9 +4291,7 @@ def _capture_legacy_warnings(
         if r.name == _WARN_LOGGER and r.levelno == logging.WARNING
     ]
     deps[:] = [
-        str(w.message)
-        for w in caught
-        if issubclass(w.category, DeprecationWarning)
+        str(w.message) for w in caught if w.category is DeprecationWarning
     ]
 
 
@@ -4324,6 +4322,7 @@ _PUSH_V11 = TaskPushNotificationConfig(
     url='https://example.com/hook',
     protocol_version='1.1',
 )
+_SUMMARY = TaskView.TASK_VIEW_SUMMARY
 _SEND_CASES = (
     (
         'configuration.ifGenerationMatch',
@@ -4336,6 +4335,11 @@ _SEND_CASES = (
         None,
     ),
     ('artifactUpdates', None, [TaskArtifactUpdateEvent(task_id='t')]),
+    (
+        'configuration.taskView',
+        SendMessageConfiguration(task_view=_SUMMARY),
+        None,
+    ),
 )
 _DECORATED_CASES = [
     ('on_message_send', _send_req(), None),
@@ -4349,6 +4353,8 @@ _DECORATED_CASES = [
         GetTaskRequest(id='task-1', current_generation=0),
         'currentGeneration',
     ),
+    ('on_get_task', GetTaskRequest(id='task-1', view=_SUMMARY), 'view'),
+    ('on_list_tasks', ListTasksRequest(view=_SUMMARY), 'view'),
     (
         'on_subscribe_to_task',
         SubscribeToTaskRequest(id='task-1', last_seen_generation=1),
@@ -4411,7 +4417,7 @@ async def test_legacy_feature_warning_preserves_result(
 async def test_legacy_feature_warning_once_per_handler_instance(
     agent_card: AgentCard, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Each feature warns once per handler instance, and again on a fresh one."""
+    """Warnings fire once per feature per handler, including shared `view`, and again on a fresh instance."""
     handler, context, task = await _make_legacy_handler(agent_card)
     fresh, _, _ = await _make_legacy_handler(
         agent_card, task_store=handler.task_store
@@ -4424,6 +4430,15 @@ async def test_legacy_feature_warning_once_per_handler_instance(
             await target.on_get_task(req, context)
         assert logs == deps == want
 
+    with _capture_legacy_warnings(caplog) as (view_logs, view_deps):
+        await handler.on_get_task(
+            GetTaskRequest(id=task.id, view=_SUMMARY), context
+        )
+    assert view_logs == view_deps == [_expected_1_1_warning('view')]
+    with _capture_legacy_warnings(caplog) as (list_logs, list_deps):
+        await handler.on_list_tasks(ListTasksRequest(view=_SUMMARY), context)
+    assert list_logs == list_deps == []
+
 
 @pytest.mark.asyncio
 async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
@@ -4433,7 +4448,9 @@ async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
     handler, context, _ = await _make_legacy_handler(agent_card)
     request = _send_req(
         SendMessageConfiguration(
-            if_generation_match=1, task_push_notification_config=_PUSH_V11
+            if_generation_match=1,
+            task_push_notification_config=_PUSH_V11,
+            task_view=_SUMMARY,
         ),
         updates=[TaskArtifactUpdateEvent(task_id='t')],
     )
@@ -4443,6 +4460,7 @@ async def test_legacy_send_warns_for_every_broken_rule_in_one_request(
             'configuration.ifGenerationMatch',
             'artifactUpdates',
             'configuration.taskPushNotificationConfig.protocolVersion',
+            'configuration.taskView',
         )
     ]
     with (
