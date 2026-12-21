@@ -16,6 +16,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageConfiguration,
     SendMessageRequest,
     Task,
+    TaskArtifactUpdateEvent,
 )
 from a2a.utils.errors import InvalidParamsError
 
@@ -70,19 +71,23 @@ class RequestContext:
         )
         self._inputs = TaskInputs(closed=True)
         # If the task id and context id were provided, make sure they
-        # match the request. Otherwise, create them
+        # match the task. Otherwise, create them when a message is present;
+        # a request with only artifact updates has no message to write them to.
         if self._params:
+            has_message = self._params.HasField('message')
             if task_id:
-                self._params.message.task_id = task_id
+                if has_message:
+                    self._params.message.task_id = task_id
                 if task and task.id != task_id:
                     raise InvalidParamsError(message='bad task id')
-            else:
+            elif has_message:
                 self._check_or_generate_task_id()
             if context_id:
-                self._params.message.context_id = context_id
+                if has_message:
+                    self._params.message.context_id = context_id
                 if task and task.context_id != context_id:
                     raise InvalidParamsError(message='bad context id')
-            else:
+            elif has_message:
                 self._check_or_generate_context_id()
 
     def get_user_input(self, delimiter: str = '\n') -> str:
@@ -96,10 +101,10 @@ class RequestContext:
             joined by the specified delimiter. Returns an empty string if no
             user message is present or if it contains no text parts.
         """
-        if not self._params:
+        if self.message is None:
             return ''
 
-        return get_message_text(self._params.message, delimiter)
+        return get_message_text(self.message, delimiter)
 
     def attach_related_task(self, task: Task) -> None:
         """Attaches a related task to the context.
@@ -114,8 +119,20 @@ class RequestContext:
 
     @property
     def message(self) -> Message | None:
-        """The incoming `Message` object from the request, if available."""
-        return self._params.message if self._params else None
+        """The incoming `Message` object from the request, if available.
+
+        `None` for a request that carries only `artifact_updates`.
+        """
+        if self._params is None or not self._params.HasField('message'):
+            return None
+        return self._params.message
+
+    @property
+    def artifact_updates(self) -> list[TaskArtifactUpdateEvent]:
+        """Client-written artifact updates as sent; the task holds the saved ones."""
+        if self._params is None:
+            return []
+        return list(self._params.artifact_updates)
 
     @property
     def inputs(self) -> TaskInputs:

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Sequence
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.agent_execution.agent_executor import AgentExecutor
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from a2a.server.tasks.push_notification_sender import PushNotificationSender
     from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
     from a2a.server.tasks.task_store import TaskStore
-    from a2a.types.a2a_pb2 import Message
+    from a2a.types.a2a_pb2 import Message, TaskArtifactUpdateEvent
 
 from a2a.server.agent_execution.active_task import ActiveTask
 from a2a.server.cluster.task_store import StoredTask
@@ -87,6 +87,7 @@ class ActiveTaskRegistry:
         claim: TaskClaim = LOCAL_CLAIM,
         *,
         in_use: bool = False,
+        initial_artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
     ) -> ActiveTask:
         """Retrieves an existing ActiveTask or creates a new one.
 
@@ -118,6 +119,7 @@ class ActiveTaskRegistry:
                         context_id=context_id,
                         task_store=self._task_store,
                         initial_message=initial_message,
+                        initial_artifact_updates=initial_artifact_updates,
                         context=call_context,
                         plugins=self._plugins,
                         change_notifier=self._change_notifier,

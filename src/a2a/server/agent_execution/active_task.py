@@ -64,7 +64,7 @@ from a2a.server.agent_execution.context import RequestContext
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
@@ -771,6 +771,9 @@ class EventConsumer:
                     self.active_task._event_queue_agent.task_done()
                     return
             updated_task = await self._handle_task_event(event)
+            if isinstance(event, Task):
+                # Sends the saved task, which includes initial client artifacts.
+                event = updated_task
             handled_event = updated_task if isinstance(event, Task) else event
 
         if updated_task is not None and handled_event is not None:
@@ -1015,6 +1018,9 @@ class EventConsumer:
             )
         else:
             await self.active_task._task_manager.save_task_event(event)
+        # Client artifacts from the creating request are saved before anyone
+        # sees the task; a retry after a conflict saves those still held.
+        await self.active_task._task_manager.save_initial_artifacts()
 
     async def _handle_task_modification_event(
         self,
@@ -2810,13 +2816,15 @@ class ActiveTask:
 
     async def append_client_message(
         self,
-        message: Message,
+        message: Message | None,
         if_generation_match: int | None,
         call_context: ServerCallContext,
+        artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
     ) -> Task:
-        """Adds a follow-up client message to the task as one change.
+        """Adds follow-up client input to the task before its turn starts.
 
-        The message is saved before its turn starts. Raises
+        `message` (if any) is saved first, then each artifact update in
+        order, one change and one event each (A2A 1.1 section 3.2.1). Raises
         `TaskGenerationMismatchError` if `if_generation_match` is set and
         differs from the task's generation, and `UnsupportedOperationError`
         if the task is terminal; in both cases nothing is saved.
@@ -2846,6 +2854,10 @@ class ActiveTask:
                                     if_generation_match,
                                     task.generation,
                                 )
+                        # Rejects a bad update before anything is saved.
+                        self._task_manager.check_client_artifacts(
+                            task, artifact_updates
+                        )
                         prev_gen = task.generation
                         prev_version = self._task_manager.current_version
                         prev_epoch = self._task_manager._cache_epoch
@@ -2859,6 +2871,8 @@ class ActiveTask:
                                 await self._task_manager.append_client_message(
                                     message, event=update
                                 )
+                                if message is not None
+                                else task
                             )
                         except ConcurrentTaskModificationError:
                             # Another replica wrote in between; re-check.
@@ -2870,12 +2884,15 @@ class ActiveTask:
                             or self._task_manager._cache_epoch != prev_epoch
                         )
                         if saved_change:
-                            saved_copy = Task()
-                            saved_copy.CopyFrom(saved)
-                            await self._event_queue_subscribers.enqueue_event(
-                                cast('Event', (update, saved_copy, None))
+                            await self._fan_out(update, saved)
+                        for client_update in artifact_updates:
+                            (
+                                event,
+                                saved,
+                            ) = await self._task_manager.save_client_artifact(
+                                client_update
                             )
-                            await self._publish(update)
+                            await self._fan_out(event, saved)
                         return saved
                 finally:
                     self._task_manager._call_context = request_context
@@ -2888,6 +2905,17 @@ class ActiveTask:
         raise InternalError(
             message=f'Task {self._task_id} kept changing; message not saved'
         )
+
+    async def _fan_out(self, event: TaskEvent, saved: Task) -> None:
+        """Sends a saved client change to subscribers, other replicas and push."""
+        saved_copy = Task()
+        saved_copy.CopyFrom(saved)
+        await self._event_queue_subscribers.enqueue_event(
+            cast('Event', (event, saved_copy, None))
+        )
+        await self._publish(event)
+        if isinstance(event, TaskArtifactUpdateEvent):
+            await send_push_notification(self._push_sender, saved.id, event)
 
     async def _publish(self, event: TaskEvent) -> None:
         """Sends a saved event to other replicas."""

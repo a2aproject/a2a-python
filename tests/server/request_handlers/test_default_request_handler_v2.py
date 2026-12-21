@@ -6597,11 +6597,261 @@ async def test_artifact_updates_followup_accepted_when_user_artifacts_enabled(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mismatch', ['task_id', 'context_id'])
-async def test_artifact_updates_mismatched_ids_rejected_when_user_artifacts_enabled(
-    mismatch: str,
+async def test_client_artifact_updates_on_existing_task() -> None:
+    """Artifacts-only requests are validated, saved as ROLE_USER, then run a turn."""
+    seen: list[tuple[bool, int]] = []
+
+    class _Agent(_InterruptingAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            seen.append(
+                (context.message is not None, len(context.artifact_updates))
+            )
+            if context.current_task is None:
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)
+                await TaskUpdater(
+                    event_queue, task.id, task.context_id
+                ).add_artifact([Part(text='agent')], artifact_id='agent-a')
+            await super().execute(context, event_queue)
+
+    card = create_default_agent_card()
+    card.capabilities.user_artifacts = True
+    store = InMemoryTaskStore()
+    push_sender = AsyncMock(spec=PushNotificationSender)
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(complete_on_follow_up=False),
+        task_store=store,
+        agent_card=card,
+        push_sender=push_sender,
+    )
+    task = await _send(handler, 'start')
+    context = create_server_call_context()
+
+    def update(artifact_id: str, *, append: bool = False, **ids: str):
+        event = TaskArtifactUpdateEvent(
+            task_id=ids.get('task_id', task.id),
+            context_id=ids.get('context_id', task.context_id),
+            artifact=Artifact(artifact_id=artifact_id, parts=[Part(text='x')]),
+            append=append,
+        )
+        return SendMessageRequest(artifact_updates=[event])
+
+    await handler.on_message_send(update('a1'), context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert [(a.artifact_id, a.role) for a in stored.artifacts] == [
+        ('agent-a', Role.ROLE_AGENT),
+        ('a1', Role.ROLE_USER),
+    ]
+    assert seen[-1] == (False, 1)
+    # Collaboration is on by default: the client may update an agent
+    # artifact, which keeps its role.
+    await handler.on_message_send(update('agent-a'), context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert stored.artifacts[0].role == Role.ROLE_AGENT
+    strict = DefaultRequestHandlerV2(
+        agent_executor=_Agent(complete_on_follow_up=False),
+        task_store=store,
+        agent_card=card,
+        allow_artifact_collaboration=False,
+    )
+    with pytest.raises(InvalidParamsError, match='collaboration is disabled'):
+        await strict.on_message_send(update('agent-a'), context)
+    await strict.aclose()
+    assert any(
+        isinstance(call.args[1], TaskArtifactUpdateEvent)
+        for call in push_sender.send_notification.call_args_list
+    )
+
+    # A bad update rejects the whole request, so its message isn't saved.
+    bad = update('nope', append=True)
+    bad.message.CopyFrom(
+        Message(
+            message_id='m-bad',
+            role=Role.ROLE_USER,
+            parts=[Part(text='x')],
+            task_id=task.id,
+        )
+    )
+    with pytest.raises(InvalidParamsError, match='nonexistent artifact_id'):
+        await handler.on_message_send(bad, context)
+    stored = await store.get(task.id, context)
+    assert stored is not None
+    assert 'm-bad' not in [m.message_id for m in stored.history]
+    mixed = update('a2')
+    mixed.artifact_updates.extend(
+        update('a2', context_id='other').artifact_updates
+    )
+    with pytest.raises(InvalidParamsError, match='must name context'):
+        await handler.on_message_send(mixed, context)
+    follow_up = update('a2', context_id='other')
+    follow_up.message.CopyFrom(
+        Message(
+            message_id='m2',
+            role=Role.ROLE_USER,
+            parts=[Part(text='more')],
+            task_id=task.id,
+        )
+    )
+    with pytest.raises(InvalidParamsError, match='must name context'):
+        await handler.on_message_send(follow_up, context)
+    no_task = update('a3', task_id='')
+    with pytest.raises(InvalidParamsError):
+        await handler.on_message_send(no_task, context)
+    # A missing context is inferred from the task.
+    await handler.on_message_send(update('a3', context_id=''), context)
+
+    card.capabilities.user_artifacts = False
+    with pytest.raises(UnsupportedOperationError, match='client-written'):
+        await handler.on_message_send(update('a4'), context)
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.parametrize('reply_with_task', [True, False])
+async def test_client_artifact_updates_on_new_task(
+    reply_with_task: bool,
+    streaming: bool,
 ) -> None:
-    """Mismatched update ids raise InvalidParamsError rather than UnsupportedOperationError."""
+    """New-task artifacts are saved after the agent's Task, and dropped for a Message reply."""
+
+    class _Agent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            if not reply_with_task:
+                await event_queue.enqueue_event(
+                    new_text_message('hi', role=Role.ROLE_AGENT)
+                )
+                return
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            await TaskUpdater(
+                event_queue, context.task_id, context.context_id
+            ).complete()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    card = create_default_agent_card()
+    card.capabilities.user_artifacts = True
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=_Agent(), task_store=store, agent_card=card
+    )
+    context = create_server_call_context()
+    request = SendMessageRequest(
+        # The first Task returned must already carry the client artifacts.
+        configuration=SendMessageConfiguration(return_immediately=True),
+        message=Message(
+            message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
+        ),
+        artifact_updates=[
+            TaskArtifactUpdateEvent(
+                artifact=Artifact(artifact_id='a1', parts=[Part(text='x')])
+            )
+        ],
+    )
+
+    # IDs the server would overwrite, and appends with nothing to append
+    # to, are rejected with messages stating what is wrong.
+    for field, value, expected_match in (
+        (
+            'task_id',
+            'other',
+            'must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'context_id',
+            'other',
+            'must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        ('append', True, "append=True for nonexistent artifact_id='a1'"),
+    ):
+        bad = SendMessageRequest()
+        bad.CopyFrom(request)
+        setattr(bad.artifact_updates[0], field, value)
+        with pytest.raises(InvalidParamsError, match=expected_match):
+            await handler.on_message_send(bad, context)
+    # Appending to an artifact created earlier in the same request is fine.
+    request.artifact_updates.add(
+        artifact=Artifact(artifact_id='a1', parts=[Part(text='y')]),
+        append=True,
+    )
+
+    if streaming:
+        events = [
+            event
+            async for event in handler.on_message_send_stream(request, context)
+        ]
+        result = events[0]
+    else:
+        result = await handler.on_message_send(request, context)
+
+    if not reply_with_task:
+        assert isinstance(result, Message)
+        listed = await store.list(ListTasksRequest(), context)
+        assert not listed.tasks
+        await handler.aclose()
+        return
+    assert isinstance(result, Task)
+    assert [a.artifact_id for a in result.artifacts] == ['a1']
+    assert await _wait_for_release(handler, result.id)
+    stored = await store.get(result.id, context)
+    assert stored is not None
+    assert stored.status.state == TaskState.TASK_STATE_COMPLETED
+    assert stored.timeline[0].generation == 1
+    assert stored.timeline[0].HasField('message')
+    [artifact] = stored.artifacts
+    assert (artifact.artifact_id, artifact.role) == ('a1', Role.ROLE_USER)
+    assert [p.text for p in artifact.parts] == ['x', 'y']
+    assert artifact.start_generation == 2
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('case', 'expected_match'),
+    [
+        (
+            'existing_task_wrong_task_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'existing_task_wrong_context_id',
+            'Artifact updates must name context ',
+        ),
+        (
+            'new_task_unexpected_task_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'new_task_unexpected_context_id',
+            'Artifact updates must name the task of an existing task, '
+            'or omit task and context for a new task',
+        ),
+        (
+            'new_task_append_nonexistent',
+            "append=True for nonexistent artifact_id='a1'",
+        ),
+    ],
+)
+async def test_client_artifact_update_validation_messages(
+    case: str, expected_match: str
+) -> None:
+    """Validation errors distinguish ID mismatches from nonexistent new-task appends."""
     handler = DefaultRequestHandlerV2(
         agent_executor=_InterruptingAgent(),
         task_store=InMemoryTaskStore(),
@@ -6609,20 +6859,33 @@ async def test_artifact_updates_mismatched_ids_rejected_when_user_artifacts_enab
     )
     context = create_server_call_context()
     try:
-        task = await _send(handler, 'start')
-        request = _text_request('follow up', task)
-        request.artifact_updates.append(
-            TaskArtifactUpdateEvent(
-                task_id='other-task' if mismatch == 'task_id' else task.id,
-                context_id=(
-                    'other-ctx' if mismatch == 'context_id' else task.context_id
-                ),
-                artifact=Artifact(
-                    artifact_id='client-art', parts=[Part(text='draft')]
-                ),
-            )
+        message = Message(
+            message_id='m1', role=Role.ROLE_USER, parts=[Part(text='hi')]
         )
-        with pytest.raises(InvalidParamsError):
+        update = TaskArtifactUpdateEvent(
+            artifact=Artifact(artifact_id='a1', parts=[Part(text='draft')])
+        )
+        if case == 'existing_task_wrong_task_id':
+            message.task_id = 'task-1'
+            update.task_id = 'task-2'
+        elif case == 'existing_task_wrong_context_id':
+            task = await _send(handler, 'start')
+            message.task_id = task.id
+            message.context_id = task.context_id
+            update.task_id = task.id
+            update.context_id = 'other-ctx'
+        elif case == 'new_task_unexpected_task_id':
+            update.task_id = 'task-1'
+        elif case == 'new_task_unexpected_context_id':
+            message.context_id = 'ctx-1'
+            update.context_id = 'ctx-2'
+        elif case == 'new_task_append_nonexistent':
+            update.append = True
+        request = SendMessageRequest(
+            message=message,
+            artifact_updates=[update],
+        )
+        with pytest.raises(InvalidParamsError, match=expected_match):
             await handler.on_message_send(request, context)
     finally:
         await handler.aclose()
@@ -6635,6 +6898,7 @@ class _ScriptedLiveAgent(AgentExecutor):
         self._live = live
         self.executions: list[str] = []
         self.inputs_read: list[str] = []
+        self.turn_artifacts: list[tuple[list[str], list[str]]] = []
         self.turn_started = asyncio.Event()
         self.read_gate = asyncio.Event()
         self.finish_gate = asyncio.Event()
@@ -6657,14 +6921,20 @@ class _ScriptedLiveAgent(AgentExecutor):
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
-        assert context.message is not None
         text = context.get_user_input()
         self.executions.append(text)
         turn = len(self.executions)
         task = context.current_task
         if task is None:
+            assert context.message is not None
             task = new_task_from_user_message(context.message)
             await event_queue.enqueue_event(task)
+        self.turn_artifacts.append(
+            (
+                [u.artifact.artifact_id for u in context.artifact_updates],
+                [a.artifact_id for a in task.artifacts],
+            )
+        )
         updater = TaskUpdater(event_queue, task.id, task.context_id)
         await updater.start_work()
         self.turn_started.set()
@@ -7447,11 +7717,18 @@ async def test_joined_send_message_updates_follow_caller_context_not_builder() -
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'with_message',
+    [
+        pytest.param(True, id='message_and_artifacts'),
+        pytest.param(False, id='artifacts_only'),
+    ],
+)
 @pytest.mark.parametrize('mode', ['return_immediately', 'blocking', 'stream'])
 async def test_send_with_artifact_updates_does_not_join_running_turn(
-    mode: str,
+    with_message: bool, mode: str
 ) -> None:
-    """A send carrying `artifact_updates` takes the ordinary queued-turn path instead of joining."""
+    """Sends carrying `artifact_updates` (with or without a message) save artifacts and queue a next turn."""
     agent = _ScriptedLiveAgent(live=True)
     agent.read_until_text = 'stop'
     agent.complete_on_turn = 2
@@ -7480,31 +7757,42 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
         assert agent.executions == ['init']
         assert agent.inputs_read == ['plain']
 
-        req = _live_send_request(
-            'with-art',
-            task,
-            return_immediately=(mode == 'return_immediately'),
+        update = TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='client-art', parts=[Part(text='draft')]
+            ),
         )
-        req.artifact_updates.append(
-            TaskArtifactUpdateEvent(
-                task_id=task.id,
-                context_id=task.context_id,
-                artifact=Artifact(
-                    artifact_id='client-art', parts=[Part(text='draft')]
+        if with_message:
+            req = _live_send_request(
+                'with-art',
+                task,
+                return_immediately=(mode == 'return_immediately'),
+            )
+            req.artifact_updates.append(update)
+        else:
+            req = SendMessageRequest(
+                artifact_updates=[update],
+                configuration=SendMessageConfiguration(
+                    return_immediately=(mode == 'return_immediately')
                 ),
             )
-        )
 
         if mode == 'return_immediately':
             ans = await asyncio.wait_for(
                 handler.on_message_send(req, context), timeout=5
             )
             assert isinstance(ans, Task)
-            assert [m.parts[0].text for m in ans.history] == [
-                'init',
-                'plain',
-                'with-art',
-            ]
+            assert [a.artifact_id for a in ans.artifacts] == ['client-art']
+            assert ans.artifacts[0].role == Role.ROLE_USER
+            assert [p.text for p in ans.artifacts[0].parts] == ['draft']
+            expected_history = (
+                ['init', 'plain', 'with-art']
+                if with_message
+                else ['init', 'plain']
+            )
+            assert [m.parts[0].text for m in ans.history] == expected_history
             await asyncio.wait_for(
                 handler.on_message_send(
                     _live_send_request('stop', task, return_immediately=True),
@@ -7527,13 +7815,13 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
 
                 call = asyncio.create_task(_drain_stream())
 
-            # Wait until 'with-art' is persisted before ending turn 1.
+            # Wait until 'client-art' is persisted before ending turn 1.
             with handler._change_notifier.watch(task.id) as changed:
                 while True:
                     changed.clear()
                     stored = await store.get(task.id, context)
                     if stored is not None and any(
-                        m.parts[0].text == 'with-art' for m in stored.history
+                        a.artifact_id == 'client-art' for a in stored.artifacts
                     ):
                         break
                     await asyncio.wait_for(changed.wait(), timeout=5)
@@ -7549,14 +7837,27 @@ async def test_send_with_artifact_updates_does_not_join_running_turn(
             if mode == 'blocking':
                 assert isinstance(result, Task)
                 assert result.status.state == TaskState.TASK_STATE_COMPLETED
+                assert [a.artifact_id for a in result.artifacts] == [
+                    'client-art'
+                ]
             else:
                 assert isinstance(result[-1], TaskStatusUpdateEvent)
                 assert result[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
-        # Took the ordinary queued-turn path: turn 1 never saw 'with-art' on
-        # context.inputs, and turn 2 ran for 'with-art'.
-        assert agent.executions == ['init', 'with-art']
+        final = await store.get(task.id, context)
+        assert final is not None
+        assert [a.artifact_id for a in final.artifacts] == ['client-art']
+        assert final.artifacts[0].role == Role.ROLE_USER
+        assert [p.text for p in final.artifacts[0].parts] == ['draft']
+
+        # Took the ordinary queued-turn path: turn 1 never saw it on
+        # context.inputs, and turn 2 ran with the saved client artifact.
+        assert agent.executions == ['init', 'with-art' if with_message else '']
         assert agent.inputs_read == ['plain', 'stop']
+        assert agent.turn_artifacts == [
+            ([], []),
+            (['client-art'], ['client-art']),
+        ]
     finally:
         agent.read_gate.set()
         agent.finish_gate.set()

@@ -5,7 +5,7 @@ import contextvars
 import logging
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from a2a.plugins.types import TaskEventInfo
 from a2a.server.tasks._timeline import (
@@ -32,7 +32,7 @@ from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from a2a.plugins.manager import PluginManager
     from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
@@ -162,7 +162,7 @@ def append_artifact_to_task(
         InvalidAgentResponseError: If the agent updates a client artifact while
             collaboration is disabled, or appends to a nonexistent artifact.
         InvalidParamsError: If a client updates an agent artifact while
-            collaboration is disabled.
+            collaboration is disabled, or appends to a nonexistent artifact.
     """
     new_artifact_data: Artifact = event.artifact
     artifact_id: str = new_artifact_data.artifact_id
@@ -184,12 +184,18 @@ def append_artifact_to_task(
             # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
             #   "append — If true, the content of this artifact should be
             #    appended to a previously sent artifact."
-            # append=True with no prior artifact of this ID is an agent
-            # protocol violation (#1038).
-            raise InvalidAgentResponseError(
+            message = (
                 f'append=True for nonexistent artifact_id={artifact_id!r} '
                 f'in task {task.id!r}. The artifact must be created (append=False) '
                 f'before appending parts to it.'
+            )
+            # From a client this is a bad request; from the agent, with no
+            # prior artifact of this ID, it is an agent protocol violation
+            # (#1038).
+            raise (
+                InvalidParamsError(message=message)
+                if sender_role == Role.ROLE_USER
+                else InvalidAgentResponseError(message)
             )
         # On the event first: a new artifact is copied from it below.
         # Like the generation bounds, the role is stored only where the
@@ -324,6 +330,7 @@ class TaskManager:
         plugins: PluginManager | None = None,
         change_notifier: TaskChangeNotifier | None = None,
         allow_artifact_collaboration: bool = True,
+        initial_artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
         *,
         record_timeline: bool = True,
     ):
@@ -342,6 +349,8 @@ class TaskManager:
             change_notifier: Signaled after every successful task write.
             allow_artifact_collaboration: Whether an artifact update may
                 target an artifact created with a different `role`.
+            initial_artifact_updates: Client artifact updates saved once the
+                agent creates the task.
             record_timeline: Whether to populate timeline and write-time
                 fields: `timeline`, `created_at`, and `updated_at` on the
                 task; `start_generation`, `end_generation`, `updated_at`, and
@@ -373,6 +382,7 @@ class TaskManager:
         self.task_id = task_id
         self.context_id = context_id
         self._initial_message = initial_message
+        self._initial_artifact_updates = list(initial_artifact_updates)
         self._current_task: Task | None = None
         # Version of `_current_task` as last read/written. MISSING until a
         # versioned store reports a real version.
@@ -491,7 +501,10 @@ class TaskManager:
         return None
 
     async def save_task_event(
-        self, event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+        self,
+        event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
+        *,
+        sender_role: Role = Role.ROLE_AGENT,
     ) -> Task | None:
         """Processes a task-related event (Task, Status, Artifact) and saves the updated task state.
 
@@ -499,6 +512,8 @@ class TaskManager:
 
         Args:
             event: The task-related event (`Task`, `TaskStatusUpdateEvent`, or `TaskArtifactUpdateEvent`).
+            sender_role: Who sent a `TaskArtifactUpdateEvent`: `ROLE_AGENT`
+                for the agent, `ROLE_USER` for a client-written artifact.
 
         Returns:
             The updated `Task` object after processing the event.
@@ -530,9 +545,9 @@ class TaskManager:
             task_id_from_event,
         )
         if not self._record_timeline:
-            return await self._apply_and_save(event)
+            return await self._apply_and_save(event, sender_role)
         with self._restore_on_failure(event):
-            return await self._apply_and_save(event)
+            return await self._apply_and_save(event, sender_role)
 
     @contextlib.contextmanager
     def _restore_on_failure(
@@ -579,7 +594,9 @@ class TaskManager:
         event.generation = generation
 
     async def _apply_and_save(
-        self, event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+        self,
+        event: Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent,
+        sender_role: Role,
     ) -> Task:
         """Applies `event` and saves the resulting task."""
         if isinstance(event, Task):
@@ -601,7 +618,7 @@ class TaskManager:
         if isinstance(event, TaskStatusUpdateEvent):
             self._apply_status_event(task, event)
         else:
-            self._apply_artifact_event(task, event)
+            self._apply_artifact_event(task, event, sender_role)
 
         self._pending_event = event
         try:
@@ -666,7 +683,7 @@ class TaskManager:
         task.status.CopyFrom(event.status)
 
     def _apply_artifact_event(
-        self, task: Task, event: TaskArtifactUpdateEvent
+        self, task: Task, event: TaskArtifactUpdateEvent, sender_role: Role
     ) -> None:
         """Applies an artifact update to `task`, a copy of the current task."""
         logger.debug('Appending artifact to task %s', task.id)
@@ -679,8 +696,55 @@ class TaskManager:
             task,
             event,
             record_timeline=timeline,
+            sender_role=sender_role,
             allow_collaboration=self._allow_artifact_collaboration,
         )
+
+    async def save_initial_artifacts(self) -> Task | None:
+        """Saves the held client artifact updates, one change each."""
+        task = await self.get_task()
+        while task is not None and self._initial_artifact_updates:
+            _, task = await self.save_client_artifact(
+                self._initial_artifact_updates[0]
+            )
+            # Dropped only once saved, so a retried save keeps the rest.
+            self._initial_artifact_updates.pop(0)
+        return task
+
+    def check_client_artifacts(
+        self, task: Task, updates: Sequence[TaskArtifactUpdateEvent]
+    ) -> None:
+        """Raises `InvalidParamsError` unless all `updates` apply to `task`, without saving."""
+        if not updates:
+            return
+        probe = Task()
+        probe.CopyFrom(task)
+        for update in updates:
+            event = TaskArtifactUpdateEvent()
+            event.CopyFrom(update)
+            append_artifact_to_task(
+                probe,
+                event,
+                sender_role=Role.ROLE_USER,
+                allow_collaboration=self._allow_artifact_collaboration,
+            )
+
+    async def save_client_artifact(
+        self, update: TaskArtifactUpdateEvent
+    ) -> tuple[TaskArtifactUpdateEvent, Task]:
+        """Saves one client-written artifact update as one change."""
+        task = await self.get_task()
+        if task is None:
+            raise InvalidParamsError(message=f'Task {self.task_id} not found')
+        event = TaskArtifactUpdateEvent()
+        event.CopyFrom(update)
+        event.task_id = task.id
+        event.context_id = task.context_id
+        # Ignore any client-supplied timestamp; `_apply_artifact_event` passes
+        # `updated_at` to `mutation_time` as a proposed time.
+        event.artifact.ClearField('updated_at')
+        saved = await self.save_task_event(event, sender_role=Role.ROLE_USER)
+        return event, cast('Task', saved)
 
     async def append_client_message(
         self,

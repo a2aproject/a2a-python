@@ -612,16 +612,23 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         # Read before `_activate`: building a `RequestContext` for a forwarded
         # new task populates `item.request.message.task_id` in place.
-        is_followup = bool(item.request.message.task_id)
+        task_id, context_id = get_task_context_id(item.request)
+        is_followup = bool(task_id)
         try:
-            active_task, request_context = await self._activate(item, claim)
+            active_task, request_context = await self._activate(
+                item,
+                claim,
+                context_id=context_id or None,
+                is_followup=is_followup,
+            )
         except ClaimLostError as e:
             raise InternalError(
                 message='Task ownership was lost during execution'
             ) from e
         guard = _UseGuard(active_task)
-        # Live input cannot carry artifact updates yet; let sends carrying
-        # `artifact_updates` take the ordinary save-and-queue path instead.
+        # Live input cannot carry artifact updates yet, so sends with
+        # `artifact_updates` take the ordinary path (saved and queued as a
+        # next turn) instead of joining.
         joins = (
             is_followup
             and not item.live
@@ -634,7 +641,11 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         try:
             saved = await self._save_followup(
-                item, active_task, guard, is_followup=is_followup
+                item,
+                active_task,
+                request_context,
+                guard,
+                is_followup=is_followup,
             )
         except ClaimLostError as e:
             raise InternalError(
@@ -1189,6 +1200,15 @@ class DefaultRequestHandlerV2(RequestHandler):
                         f'context {task.context_id} of task {task_id}'
                     )
                 )
+            # A missing update context is inferred from the task, like a message's.
+            if any(
+                (update.context_id or task.context_id) != task.context_id
+                for update in params.artifact_updates
+            ):
+                raise InvalidParamsError(
+                    message=f'Artifact updates must name context '
+                    f'{task.context_id} of task {task_id}'
+                )
             # Agents must infer the contextId from the task when the message
             # names only a taskId.
             if params.HasField('message'):
@@ -1283,12 +1303,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
 
     def _validate_artifact_updates(self, req: SendMessageRequest) -> None:
-        """Checks `artifact_updates`.
-
-        They need `capabilities.user_artifacts` on the agent card, a request
-        that creates a task needs a `message`, and every update names the
-        request's task and context.
-        """
+        """Checks `artifact_updates` against the agent card and the request's task and context."""
         if not req.artifact_updates:
             return
         self._check_user_artifacts_supported(req)
@@ -1297,17 +1312,43 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise InvalidParamsError(
                 message='message is required to create a task'
             )
+        created: set[str] = set()
         for update in req.artifact_updates:
-            if update.task_id != task_id or (
-                context_id and update.context_id != context_id
-            ):
-                raise InvalidParamsError(
-                    message='Every artifact update must name the task and '
-                    'context of the request'
+            if task_id:
+                # The context is checked against the stored task later.
+                ids_match = update.task_id == task_id
+            else:
+                # An update for a new task may omit the IDs the server assigns.
+                ids_match = not update.task_id and update.context_id in (
+                    '',
+                    context_id,
                 )
+            if not ids_match:
+                raise InvalidParamsError(
+                    message='Artifact updates must name the task of an '
+                    'existing task, or omit task and context for a new task'
+                )
+            if task_id:
+                continue
+            # A new task has only the artifacts this request creates.
+            if update.append and update.artifact.artifact_id not in created:
+                raise InvalidParamsError(
+                    message=(
+                        f'append=True for nonexistent '
+                        f'artifact_id={update.artifact.artifact_id!r}. '
+                        'The artifact must be created (append=False) '
+                        'before appending parts to it.'
+                    )
+                )
+            created.add(update.artifact.artifact_id)
 
     async def _activate(
-        self, item: WorkItem, claim: TaskClaim
+        self,
+        item: WorkItem,
+        claim: TaskClaim,
+        *,
+        context_id: str | None,
+        is_followup: bool,
     ) -> tuple[ActiveTask, RequestContext]:
         """Builds the turn's request context and the task's `ActiveTask`."""
         params = cast('SendMessageRequest', item.request)
@@ -1320,7 +1361,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request_context = await self._request_context_builder.build(
                 params=params,
                 task_id=item.task_id,
-                context_id=params.message.context_id or None,
+                context_id=context_id,
                 # We will get the task when we have to process the request to avoid concurrent read/write issues.
                 task=None,
                 context=item.call_context,
@@ -1334,6 +1375,9 @@ class DefaultRequestHandlerV2(RequestHandler):
             initial_message=request_context.message,
             claim=claim,
             in_use=True,
+            initial_artifact_updates=(
+                () if is_followup else params.artifact_updates
+            ),
         )
 
         return active_task, request_context
@@ -1342,6 +1386,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         self,
         item: WorkItem,
         active_task: ActiveTask,
+        request_context: RequestContext,
         guard: _UseGuard,
         *,
         is_followup: bool,
@@ -1365,11 +1410,12 @@ class DefaultRequestHandlerV2(RequestHandler):
                 saved = Task()
                 saved.CopyFrom(
                     await active_task.append_client_message(
-                        params.message,
+                        request_context.message,
                         config.if_generation_match
                         if config.HasField('if_generation_match')
                         else None,
                         item.call_context,
+                        artifact_updates=params.artifact_updates,
                     )
                 )
 

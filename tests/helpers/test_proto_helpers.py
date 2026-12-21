@@ -415,6 +415,9 @@ def test_new_client_artifact_update() -> None:
     assert event.append is True
     assert event.artifact.role == Role.ROLE_USER
     assert event.generation == 0
+    # IDs default to empty for an update sent with a task-creating message.
+    new_task = new_client_artifact_update(artifact)
+    assert (new_task.task_id, new_task.context_id) == ('', '')
 
 
 def test_new_text_artifact_update_event_with_id() -> None:

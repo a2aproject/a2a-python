@@ -9,10 +9,13 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.id_generator import IDGenerator
 from a2a.types.a2a_pb2 import (
+    Artifact,
     CancelTaskRequest,
     Message,
+    Part,
     SendMessageRequest,
     Task,
+    TaskArtifactUpdateEvent,
 )
 from a2a.utils.errors import InvalidParamsError
 from google.protobuf import struct_pb2
@@ -393,3 +396,43 @@ class TestRequestContext:
 
         assert context.metadata == {}
         assert context.message is None
+
+    def _artifacts_only_request(
+        self, task_id: str, context_id: str
+    ) -> SendMessageRequest:
+        return SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=task_id,
+                    context_id=context_id,
+                    artifact=Artifact(
+                        artifact_id='a-1',
+                        parts=[Part(text='draft')],
+                    ),
+                )
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        ('task_id', 'context_id', 'match'),
+        [
+            ('wrong-task-id', 'context-456', 'bad task id'),
+            ('task-123', 'wrong-context-id', 'bad context id'),
+        ],
+    )
+    def test_init_raises_error_on_id_mismatch_artifacts_only(
+        self, task_id: str, context_id: str, match: str
+    ) -> None:
+        """Test that an artifacts-only request rejects mismatched task or context IDs."""
+        task = Task(id='task-123', context_id='context-456')
+        request = self._artifacts_only_request(task_id, context_id)
+
+        with pytest.raises(InvalidParamsError, match=match):
+            RequestContext(
+                ServerCallContext(),
+                request=request,
+                task_id=task_id,
+                context_id=context_id,
+                task=task,
+            )
+        assert not request.HasField('message')

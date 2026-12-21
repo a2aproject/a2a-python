@@ -399,8 +399,6 @@ class TestValidateProtoRequiredFields:
         errors = exc_info.value.data['errors']
         assert [e['field'] for e in errors] == ['message']
 
-        # artifact_updates-only requests pass required-field check so
-        # validate_supported_send_fields raises UnsupportedOperationError.
         proto_utils.validate_proto_required_fields(
             SendMessageRequest(
                 artifact_updates=[
@@ -414,6 +412,26 @@ class TestValidateProtoRequiredFields:
                 ]
             )
         )
+
+        # Update IDs are checked by the request handler, not here.
+        no_ids = TaskArtifactUpdateEvent(
+            artifact=Artifact(artifact_id='a1', parts=[Part(text='hi')])
+        )
+        message = Message(
+            message_id='m1', role=Role.ROLE_USER, parts=[Part(text='go')]
+        )
+        proto_utils.validate_proto_required_fields(
+            SendMessageRequest(message=message, artifact_updates=[no_ids])
+        )
+        with pytest.raises(InvalidParamsError) as exc_info:
+            proto_utils.validate_proto_required_fields(
+                SendMessageRequest(
+                    artifact_updates=[TaskArtifactUpdateEvent(task_id='t1')]
+                )
+            )
+        assert [e['field'] for e in exc_info.value.data['errors']] == [
+            'artifact_updates[0].artifact'
+        ]
 
     def test_repeated_nested_message_validation(self):
         """Test _recurse_validation for repeated message fields (Task.history)."""
