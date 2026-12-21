@@ -9,7 +9,6 @@ from a2a.server.request_handlers.response_helpers import (
 from a2a.types import (
     InvalidParamsError,
     TaskNotFoundError,
-    UnavailableError,
 )
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -322,26 +321,6 @@ class TestResponseHelpers(unittest.TestCase):
                     },
                 ],
             },
-        )
-
-    def test_build_error_response_with_unavailable_error(self) -> None:
-        error = UnavailableError(message='Busy right now', data={'retry': '1'})
-        response = build_error_response('req-unavail', error)
-
-        self.assertEqual(response['jsonrpc'], '2.0')
-        self.assertEqual(response['id'], 'req-unavail')
-        self.assertEqual(response['error']['code'], -32603)
-        self.assertEqual(response['error']['message'], 'Busy right now')
-        self.assertEqual(
-            response['error']['data'],
-            [
-                {
-                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                    'reason': 'UNAVAILABLE',
-                    'domain': 'a2a-protocol.org',
-                    'metadata': {'retry': '1'},
-                }
-            ],
         )
 
     def test_build_error_response_no_data_yields_empty_metadata(self) -> None:

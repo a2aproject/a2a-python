@@ -27,7 +27,7 @@ from a2a.server.agent_execution import (
     RequestContextBuilder,
     SimpleRequestContextBuilder,
 )
-from a2a.server.agent_execution.active_task import ActiveTask
+from a2a.server.agent_execution.active_task import ActiveTask, EventConsumer
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.cluster import (
     ConcurrentTaskModificationError,
@@ -72,8 +72,10 @@ from a2a.types import (
     InvalidAgentResponseError,
     InvalidParamsError,
     PushNotificationNotSupportedError,
+    TaskGenerationMismatchError,
     TaskNotCancelableError,
     TaskNotFoundError,
+    UnavailableError,
     UnsupportedOperationError,
 )
 from a2a.types.a2a_pb2 import (
@@ -5690,5 +5692,902 @@ async def test_unsafe_push_url_on_missing_task_raises_task_not_found() -> None:
         request.message.task_id = ''
         with pytest.raises(InvalidParamsError):
             await handler.on_message_send(request, context)
+    finally:
+        await handler.aclose()
+
+
+class _ScriptedLiveAgent(AgentExecutor):
+    """Configurable live-input executor for joined-send tests."""
+
+    def __init__(self, *, live: bool = True) -> None:
+        self._live = live
+        self.executions: list[str] = []
+        self.inputs_read: list[str] = []
+        self.turn_started = asyncio.Event()
+        self.read_gate = asyncio.Event()
+        self.finish_gate = asyncio.Event()
+        self.pre_take_interrupted = asyncio.Event()
+        self.post_take_interrupted = asyncio.Event()
+        self.input_received = asyncio.Event()
+        self.emit_pre_take_interrupt = False
+        self.emit_post_take_interrupt = False
+        self.read_count = 0
+        self.read_until_text: str | None = None
+        self.complete_on_turn: int | None = None
+        self.fail_after_read = False
+        self.leave_working_on_turn: int | None = None
+
+    @property
+    def supports_live_input(self) -> bool:
+        return self._live
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        text = context.get_user_input()
+        self.executions.append(text)
+        turn = len(self.executions)
+        task = context.current_task
+        if task is None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        self.turn_started.set()
+
+        if turn == 1:
+            if self.emit_pre_take_interrupt:
+                await self.read_gate.wait()
+                await updater.requires_input()
+                self.pre_take_interrupted.set()
+            if self.read_until_text is not None:
+                await self.read_gate.wait()
+                async for item in context.inputs:
+                    got = item.message.parts[0].text
+                    self.inputs_read.append(got)
+                    self.input_received.set()
+                    if got == self.read_until_text:
+                        break
+            elif self.read_count > 0:
+                await self.read_gate.wait()
+                async for item in context.inputs:
+                    got = item.message.parts[0].text
+                    self.inputs_read.append(got)
+                    self.input_received.set()
+                    if len(self.inputs_read) >= self.read_count:
+                        break
+                if self.fail_after_read:
+                    raise RuntimeError('agent boom after taking input')
+                if self.emit_post_take_interrupt:
+                    await updater.start_work()
+                    await updater.requires_input()
+                    self.post_take_interrupted.set()
+        await self.finish_gate.wait()
+
+        if self.leave_working_on_turn == turn:
+            return
+        if self.complete_on_turn == turn:
+            await updater.complete()
+        else:
+            await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+
+
+def _live_send_request(
+    text: str,
+    task: Task | None = None,
+    *,
+    return_immediately: bool = False,
+    message_id: str | None = None,
+    history_length: int | None = None,
+    if_generation_match: int | None = None,
+) -> SendMessageRequest:
+    config = SendMessageConfiguration(return_immediately=return_immediately)
+    if history_length is not None:
+        config.history_length = history_length
+    if if_generation_match is not None:
+        config.if_generation_match = if_generation_match
+    return SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id=message_id or str(uuid.uuid4()),
+            parts=[Part(text=text)],
+            task_id=task.id if task else '',
+            context_id=task.context_id if task else '',
+        ),
+        configuration=config,
+    )
+
+
+async def _start_running_turn(
+    handler: DefaultRequestHandlerV2,
+    agent: _ScriptedLiveAgent,
+    context: ServerCallContext,
+    initial_text: str = 'init',
+) -> Task:
+    first = await handler.on_message_send(
+        _live_send_request(initial_text, return_immediately=True), context
+    )
+    assert isinstance(first, Task)
+    await asyncio.wait_for(agent.turn_started.wait(), timeout=5)
+    return first
+
+
+@pytest.mark.asyncio
+async def test_joined_send_return_immediately_delivers_to_running_turn() -> (
+    None
+):
+    """Unary returnImmediately delivers to context.inputs of the running turn."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 1
+    agent.complete_on_turn = 1
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+
+        # Answer arrives while turn 1 is still running (read_gate & finish_gate unset).
+        joined = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request(
+                    'live-msg',
+                    task,
+                    return_immediately=True,
+                    history_length=2,
+                ),
+                context,
+            ),
+            timeout=5,
+        )
+        assert isinstance(joined, Task)
+        assert [m.parts[0].text for m in joined.history] == [
+            'init',
+            'live-msg',
+        ]
+        assert not agent.finish_gate.is_set()
+
+        agent.read_gate.set()
+        await asyncio.wait_for(agent.input_received.wait(), timeout=5)
+        agent.finish_gate.set()
+        assert await _wait_for_release(handler, task.id)
+
+        assert agent.executions == ['init']
+        assert agent.inputs_read == ['live-msg']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_blocking_waits_for_post_take_interrupted_or_terminal() -> (
+    None
+):
+    """Blocking joined send answers on post-take INPUT_REQUIRED while the turn still runs."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.emit_pre_take_interrupt = True
+    agent.emit_post_take_interrupt = True
+    agent.read_count = 1
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        blocking = asyncio.create_task(
+            handler.on_message_send(
+                _live_send_request('mid-turn', task, history_length=1), context
+            )
+        )
+        with handler._change_notifier.watch(task.id) as changed:
+            while True:
+                changed.clear()
+                stored = await store.get(task.id, context)
+                if stored is not None and any(
+                    m.parts[0].text == 'mid-turn' for m in stored.history
+                ):
+                    break
+                await asyncio.wait_for(changed.wait(), timeout=5)
+
+        agent.read_gate.set()
+        result = await asyncio.wait_for(blocking, timeout=5)
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert [m.parts[0].text for m in result.history] == ['mid-turn']
+        assert not agent.finish_gate.is_set()
+        assert agent.executions == ['init']
+        assert agent.inputs_read == ['mid-turn']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_blocking_ignores_pre_take_input_required_until_take() -> (
+    None
+):
+    """Blocking joined send stays open across an INPUT_REQUIRED emitted before taking."""
+
+    class _TwoGateLiveAgent(AgentExecutor):
+        @property
+        def supports_live_input(self) -> bool:
+            return True
+
+        def __init__(self) -> None:
+            self.working = asyncio.Event()
+            self.emit_pre = asyncio.Event()
+            self.take_now = asyncio.Event()
+            self.finish = asyncio.Event()
+            self.executions = 0
+            self.read: list[str] = []
+
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            self.executions += 1
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            self.working.set()
+            await self.emit_pre.wait()
+            await updater.requires_input()
+            await updater.add_artifact(
+                [Part(text='after-pre')], artifact_id='pre-marker'
+            )
+            await self.take_now.wait()
+            item = await anext(aiter(context.inputs))
+            self.read.append(item.message.parts[0].text)
+            await updater.start_work()
+            await updater.complete()
+            await self.finish.wait()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            del context, event_queue
+
+    agent = _TwoGateLiveAgent()
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        first = await handler.on_message_send(
+            _live_send_request('start', return_immediately=True), context
+        )
+        assert isinstance(first, Task)
+        await asyncio.wait_for(agent.working.wait(), timeout=5)
+
+        blocking = asyncio.create_task(
+            handler.on_message_send(_live_send_request('after', first), context)
+        )
+        with handler._change_notifier.watch(first.id) as changed:
+            while True:
+                changed.clear()
+                stored = await store.get(first.id, context)
+                if stored is not None and any(
+                    m.parts[0].text == 'after' for m in stored.history
+                ):
+                    break
+                await asyncio.wait_for(changed.wait(), timeout=5)
+
+        agent.emit_pre.set()
+        # Wait until both pre-take INPUT_REQUIRED and the following artifact
+        # are persisted; blocking must still be waiting because the input has
+        # not been taken yet.
+        with handler._change_notifier.watch(first.id) as changed:
+            while True:
+                changed.clear()
+                stored = await store.get(first.id, context)
+                if stored is not None and any(
+                    a.artifact_id == 'pre-marker' for a in stored.artifacts
+                ):
+                    break
+                await asyncio.wait_for(changed.wait(), timeout=5)
+        assert not blocking.done()
+
+        agent.take_now.set()
+        result = await asyncio.wait_for(blocking, timeout=5)
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+        assert agent.executions == 1
+        assert agent.read == ['after']
+    finally:
+        agent.emit_pre.set()
+        agent.take_now.set()
+        agent.finish.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_blocking_returns_failed_task_when_turn_raises() -> (
+    None
+):
+    """A turn failing after taking joined input surfaces as FAILED task, not an exception."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 1
+    agent.fail_after_read = True
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        agent.read_gate.set()
+        result = await asyncio.wait_for(
+            handler.on_message_send(_live_send_request('boom', task), context),
+            timeout=5,
+        )
+        assert isinstance(result, Task)
+        assert result.status.state == TaskState.TASK_STATE_FAILED
+        assert agent.executions == ['init']
+        assert agent.inputs_read == ['boom']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_streaming_framing_and_completion_rules() -> None:
+    """Streaming joined send opens with shaped Task, omits TaskMessageUpdateEvent, and stops after take."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.emit_pre_take_interrupt = True
+    agent.emit_post_take_interrupt = True
+    agent.read_count = 1
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        stream = handler.on_message_send_stream(
+            _live_send_request('stream-in', task, history_length=1), context
+        )
+        async with contextlib.aclosing(stream):
+            first = await asyncio.wait_for(anext(stream), timeout=5)
+            assert isinstance(first, Task)
+            assert [m.parts[0].text for m in first.history] == ['stream-in']
+
+            # A concurrent second input emits TaskMessageUpdateEvent internally,
+            # which must be filtered out from the joined streaming send.
+            second = await asyncio.wait_for(
+                handler.on_message_send(
+                    _live_send_request(
+                        'other-in', task, return_immediately=True
+                    ),
+                    context,
+                ),
+                timeout=5,
+            )
+            assert isinstance(second, Task)
+
+            agent.read_gate.set()
+            rest = [event async for event in stream]
+
+        assert not any(isinstance(e, TaskMessageUpdateEvent) for e in rest)
+        states = [
+            e.status.state for e in rest if isinstance(e, TaskStatusUpdateEvent)
+        ]
+        # Pre-take INPUT_REQUIRED passes through; post-take INPUT_REQUIRED ends stream.
+        assert states == [
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+        ]
+        assert not agent.finish_gate.is_set()
+        assert agent.executions == ['init']
+        assert agent.inputs_read == ['stream-in']
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_non_live_executor_queues_second_turn_guard() -> None:
+    """Guard: without supports_live_input, sends during a running turn queue turn 2."""
+    agent = _ScriptedLiveAgent(live=False)
+    agent.complete_on_turn = 2
+    handler = _interrupting_handler(agent)
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        call = asyncio.create_task(
+            handler.on_message_send(_live_send_request('second', task), context)
+        )
+        await _wait_for_queued_turns(handler, task.id, 2)
+        agent.finish_gate.set()
+        ans = await asyncio.wait_for(call, timeout=5)
+        assert isinstance(ans, Task)
+        assert ans.status.state == TaskState.TASK_STATE_COMPLETED
+        assert agent.executions == ['init', 'second']
+        assert agent.inputs_read == []
+    finally:
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_executor_no_running_turn_starts_new_turn_guard() -> None:
+    """Guard: live executor with no running turn starts a new execute() on send."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.complete_on_turn = 2
+    agent.finish_gate.set()
+    handler = _interrupting_handler(agent)
+    context = create_server_call_context()
+    try:
+        first = await handler.on_message_send(
+            _live_send_request('turn-1'), context
+        )
+        assert isinstance(first, Task)
+        assert first.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        assert await _wait_for_release(handler, first.id)
+
+        # returnImmediately with no running turn waits for turn 2's first event (WORKING).
+        agent.finish_gate.clear()
+        second = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('turn-2', first, return_immediately=True),
+                context,
+            ),
+            timeout=5,
+        )
+        assert isinstance(second, Task)
+        assert second.status.state == TaskState.TASK_STATE_WORKING
+        assert agent.executions == ['turn-1', 'turn-2']
+
+        agent.finish_gate.set()
+        assert await _wait_for_release(handler, first.id)
+    finally:
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_joined_send_declines_map_to_errors_without_saving(
+    streaming: bool,
+) -> None:
+    """Declines map via error_for_stream_error; nothing is saved and the agent sees nothing."""
+    agent = _ScriptedLiveAgent(live=True)
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    async def invoke(request: SendMessageRequest) -> None:
+        async def _run() -> None:
+            if streaming:
+                stream = handler.on_message_send_stream(request, context)
+                async with contextlib.aclosing(stream):
+                    async for _ in stream:
+                        pass
+            else:
+                await handler.on_message_send(request, context)
+
+        await asyncio.wait_for(_run(), timeout=5)
+
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        stored = await store.get(task.id, context)
+        assert stored is not None
+
+        # 1. Stale if_generation_match -> TaskGenerationMismatchError with data.
+        with pytest.raises(TaskGenerationMismatchError) as gen_exc:
+            await invoke(
+                _live_send_request(
+                    'bad-gen',
+                    task,
+                    if_generation_match=stored.generation + 5,
+                )
+            )
+        assert gen_exc.value.data == {
+            'taskId': task.id,
+            'expectedGeneration': str(stored.generation + 5),
+            'currentGeneration': str(stored.generation),
+        }
+
+        # 2. Full inbox -> UnavailableError.
+        with (
+            patch(
+                'a2a.server.agent_execution._live_inbox._MAX_UNREAD_INPUTS', 0
+            ),
+            pytest.raises(UnavailableError),
+        ):
+            await invoke(_live_send_request('overflow', task))
+
+        agent.finish_gate.set()
+        assert await _wait_for_release(handler, task.id)
+        after = await store.get(task.id, context)
+        assert after is not None
+        assert [m.parts[0].text for m in after.history] == ['init']
+        assert agent.executions == ['init']
+    finally:
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_terminal_race_in_consumer_raises_unsupported() -> (
+    None
+):
+    """If the task becomes terminal after admission, joined send raises UnsupportedOperationError."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.complete_on_turn = 1
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+
+        completed_enqueued = asyncio.Event()
+        input_admitted = asyncio.Event()
+        real_enqueue = active._event_queue_agent.enqueue_event
+        real_admit = active.admit_input
+
+        async def _spy_enqueue(event: Any) -> None:
+            await real_enqueue(event)
+            if (
+                isinstance(event, TaskStatusUpdateEvent)
+                and event.status.state == TaskState.TASK_STATE_COMPLETED
+            ):
+                completed_enqueued.set()
+
+        async def _spy_admit(queued: Any) -> Any:
+            result = await real_admit(queued)
+            input_admitted.set()
+            return result
+
+        active._event_queue_agent.enqueue_event = _spy_enqueue  # type: ignore[method-assign]
+        active.admit_input = _spy_admit  # type: ignore[method-assign]
+
+        # Hold _write_lock while turn 1 enqueues COMPLETED, then admit the joined
+        # send so _ClientMessage lands behind COMPLETED in _event_queue_agent.
+        async with active._write_lock:
+            agent.finish_gate.set()
+            await asyncio.wait_for(completed_enqueued.wait(), timeout=5)
+            call = asyncio.create_task(
+                handler.on_message_send(
+                    _live_send_request('raced', task), context
+                )
+            )
+            await asyncio.wait_for(input_admitted.wait(), timeout=5)
+
+        with pytest.raises(UnsupportedOperationError):
+            await asyncio.wait_for(call, timeout=5)
+
+        stored = await store.get(task.id, context)
+        assert stored is not None
+        assert [m.parts[0].text for m in stored.history] == ['init']
+        assert agent.inputs_read == []
+    finally:
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_ordering_in_running_turn() -> None:
+    """Two joined sends to a running turn arrive in submit order."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_count = 2
+    agent.complete_on_turn = 1
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        r1 = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('first', task, return_immediately=True),
+                context,
+            ),
+            timeout=5,
+        )
+        r2 = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('second', task, return_immediately=True),
+                context,
+            ),
+            timeout=5,
+        )
+        assert isinstance(r1, Task)
+        assert isinstance(r2, Task)
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        assert await _wait_for_release(handler, task.id)
+
+        assert agent.executions == ['init']
+        assert agent.inputs_read == ['first', 'second']
+        assert [m.parts[0].text for m in r2.history] == [
+            'init',
+            'first',
+            'second',
+        ]
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_ordering_when_earlier_input_unsaved_at_turn_end() -> (
+    None
+):
+    """An unsaved admitted input keeps delivers_input_live True so a later send cannot overtake it."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.complete_on_turn = 3
+    handler = _interrupting_handler(agent)
+    context = create_server_call_context()
+    completed_enqueued = asyncio.Event()
+    holding_interrupted = asyncio.Event()
+    release_interrupted = asyncio.Event()
+    holding_first = asyncio.Event()
+    release_first = asyncio.Event()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+
+        admitted = {'first': asyncio.Event(), 'second': asyncio.Event()}
+        admitted_texts: list[str] = []
+        real_enqueue = active._event_queue_agent.enqueue_event
+        real_admit = active.admit_input
+        real_process_event = EventConsumer._process_event
+
+        async def _spy_enqueue(event: Any) -> None:
+            await real_enqueue(event)
+            if type(event).__name__ == '_RequestCompleted':
+                completed_enqueued.set()
+
+        async def _spy_process_event(
+            consumer: EventConsumer, event: Any
+        ) -> None:
+            if consumer.active_task is active:
+                if (
+                    isinstance(event, TaskStatusUpdateEvent)
+                    and event.status.state
+                    == TaskState.TASK_STATE_INPUT_REQUIRED
+                    and not holding_interrupted.is_set()
+                ):
+                    holding_interrupted.set()
+                    await release_interrupted.wait()
+                elif (
+                    type(event).__name__ == '_ClientMessage'
+                    and event.update.message.parts[0].text == 'first'
+                ):
+                    holding_first.set()
+                    await release_first.wait()
+            await real_process_event(consumer, event)
+
+        async def _spy_admit(queued: Any) -> Any:
+            res = await real_admit(queued)
+            text = queued.input.message.parts[0].text
+            admitted_texts.append(text)
+            if text in admitted:
+                admitted[text].set()
+            return res
+
+        with (
+            patch.object(
+                active._event_queue_agent, 'enqueue_event', _spy_enqueue
+            ),
+            patch.object(active, 'admit_input', _spy_admit),
+            patch.object(EventConsumer, '_process_event', _spy_process_event),
+        ):
+            # Turn 1 emits INPUT_REQUIRED and queues _RequestCompleted; consumer pauses on INPUT_REQUIRED.
+            agent.finish_gate.set()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    holding_interrupted.wait(), completed_enqueued.wait()
+                ),
+                timeout=5,
+            )
+
+            # Admit 'first' strictly after _RequestCompleted while turn 1 is still active.
+            first_call = asyncio.create_task(
+                handler.on_message_send(
+                    _live_send_request('first', task, return_immediately=True),
+                    context,
+                )
+            )
+            await asyncio.wait_for(admitted['first'].wait(), timeout=5)
+
+            # Let consumer finish INPUT_REQUIRED and _RequestCompleted, then pause before saving 'first'.
+            release_interrupted.set()
+            await asyncio.wait_for(holding_first.wait(), timeout=5)
+
+            # Turn 1 has ended, yet 'first' is still unsaved.
+            assert not active.has_active_turn
+            assert active.delivers_input_live
+
+            # 'second' must still take the live path so it cannot overtake 'first'.
+            second_call = asyncio.create_task(
+                handler.on_message_send(
+                    _live_send_request('second', task), context
+                )
+            )
+            await asyncio.wait_for(admitted['second'].wait(), timeout=5)
+            release_first.set()
+
+            r1, r2 = await asyncio.wait_for(
+                asyncio.gather(first_call, second_call), timeout=5
+            )
+        assert isinstance(r1, Task)
+        assert isinstance(r2, Task)
+        assert admitted_texts == ['first', 'second']
+        assert [m.parts[0].text for m in r2.history] == [
+            'init',
+            'first',
+            'second',
+        ]
+        assert agent.executions == ['init', 'first', 'second']
+    finally:
+        agent.finish_gate.set()
+        release_interrupted.set()
+        release_first.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_duplicate_message_id_is_idempotent() -> None:
+    """Duplicate message_id returns the task, saves nothing, delivers nothing, and ends."""
+    agent = _ScriptedLiveAgent(live=True)
+    agent.read_until_text = 'stop'
+    agent.complete_on_turn = 1
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        task = await _start_running_turn(handler, agent, context)
+        existing_id = task.history[0].message_id
+
+        # Unary returnImmediately and blocking both return immediately while turn 1 runs.
+        for return_immediately in (True, False):
+            dup = await asyncio.wait_for(
+                handler.on_message_send(
+                    _live_send_request(
+                        'dup',
+                        task,
+                        return_immediately=return_immediately,
+                        message_id=existing_id,
+                    ),
+                    context,
+                ),
+                timeout=5,
+            )
+            assert isinstance(dup, Task)
+            assert [m.message_id for m in dup.history] == [existing_id]
+
+        # Streaming yields opening Task and ends immediately while turn 1 runs.
+        stream = handler.on_message_send_stream(
+            _live_send_request('dup-stream', task, message_id=existing_id),
+            context,
+        )
+        async with contextlib.aclosing(stream):
+            stream_events = await asyncio.wait_for(_collect(stream), timeout=5)
+        assert len(stream_events) == 1
+        assert isinstance(stream_events[0], Task)
+        assert [m.message_id for m in stream_events[0].history] == [existing_id]
+
+        # Complete turn 1 and confirm the agent never saw any duplicate.
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.on_message_send(_live_send_request('stop', task), context)
+        assert agent.inputs_read == ['stop']
+        stored = await store.get(task.id, context)
+        assert stored is not None
+        assert [m.message_id for m in stored.history].count(existing_id) == 1
+    finally:
+        agent.read_gate.set()
+        agent.finish_gate.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_joined_send_blocking_returns_task_with_artifacts_when_turn_emits_only_artifacts() -> (
+    None
+):
+    """Blocking joined send returns the latest Task with artifacts when the turn emits only artifacts."""
+
+    class _ArtifactOnlyAfterTakeAgent(AgentExecutor):
+        @property
+        def supports_live_input(self) -> bool:
+            return True
+
+        def __init__(self) -> None:
+            self.working = asyncio.Event()
+            self.executions = 0
+
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            self.executions += 1
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            self.working.set()
+            item = await anext(aiter(context.inputs))
+            assert item.message.parts[0].text == 'make-artifacts'
+            # Emit only artifact updates and end the turn without another status update.
+            await updater.add_artifact(
+                [Part(text='first-chunk')], artifact_id='art-1'
+            )
+            await updater.add_artifact(
+                [Part(text='second-chunk')], artifact_id='art-2'
+            )
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            del context, event_queue
+
+    agent = _ArtifactOnlyAfterTakeAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    try:
+        first = await handler.on_message_send(
+            _live_send_request('init', return_immediately=True), context
+        )
+        assert isinstance(first, Task)
+        await asyncio.wait_for(agent.working.wait(), timeout=5)
+
+        result = await asyncio.wait_for(
+            handler.on_message_send(
+                _live_send_request('make-artifacts', first), context
+            ),
+            timeout=5,
+        )
+        assert isinstance(result, Task)
+        assert [a.artifact_id for a in result.artifacts] == ['art-1', 'art-2']
+        assert [m.parts[0].text for m in result.history] == [
+            'init',
+            'make-artifacts',
+        ]
+        assert agent.executions == 1
     finally:
         await handler.aclose()

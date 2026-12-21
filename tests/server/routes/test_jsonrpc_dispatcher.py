@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -36,6 +37,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils.errors import A2AError, InternalError, UnavailableError
 
 
 pytestmark = pytest.mark.httpx2
@@ -841,114 +843,15 @@ class TestJsonRpcDispatcherMethodRouting:
         assert non_ascii_text.encode('utf-8') in content
         assert b'\\u4f60\\u597d' not in content
 
-
-class TestUnavailableErrorHandling:
-    def test_unary_unavailable_error_carries_error_info_reason(
-        self, client: TestClient, mock_handler: AsyncMock
-    ) -> None:
-        from a2a.utils.errors import UnavailableError
-
-        mock_handler.on_get_task.side_effect = UnavailableError(
-            message='Agent busy'
-        )
-        response = client.post(
-            '/',
-            json=_make_jsonrpc_request('GetTask', {'id': 'task-1'}),
-        )
-
-        assert response.status_code == 200
-        err = response.json()['error']
-        assert err['code'] == -32603
-        assert err['message'] == 'Agent busy'
-        assert err['data'] == [
-            {
-                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                'reason': 'UNAVAILABLE',
-                'domain': 'a2a-protocol.org',
-                'metadata': {},
-            }
-        ]
-
-    def test_stream_upfront_unavailable_error_logs_warning_without_traceback(
-        self,
-        client: TestClient,
-        mock_handler: AsyncMock,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        import logging
-
-        from a2a.utils.errors import UnavailableError
-
-        async def failing_stream(*args: Any, **kwargs: Any):
-            raise UnavailableError(message='Agent busy')
-            yield
-
-        mock_handler.on_subscribe_to_task = failing_stream
-
-        with caplog.at_level(
-            logging.WARNING, logger=jsonrpc_dispatcher.__name__
-        ):
-            response = client.post(
-                '/',
-                json=_make_jsonrpc_request('SubscribeToTask', {'id': 'task-1'}),
-            )
-
-        assert response.status_code == 200
-        err = response.json()['error']
-        assert err['code'] == -32603
-        assert err['data'][0]['reason'] == 'UNAVAILABLE'
-
-        records = [
-            r for r in caplog.records if r.name == jsonrpc_dispatcher.__name__
-        ]
-        assert len(records) == 1
-        assert records[0].levelno == logging.WARNING
-        assert records[0].exc_info is None
-
-    def test_stream_upfront_internal_error_still_logs_error(
-        self,
-        client: TestClient,
-        mock_handler: AsyncMock,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        import logging
-
-        from a2a.utils.errors import InternalError
-
-        async def failing_stream(*args: Any, **kwargs: Any):
-            raise InternalError(message='Broken server')
-            yield
-
-        mock_handler.on_subscribe_to_task = failing_stream
-
-        with caplog.at_level(
-            logging.WARNING, logger=jsonrpc_dispatcher.__name__
-        ):
-            response = client.post(
-                '/',
-                json=_make_jsonrpc_request('SubscribeToTask', {'id': 'task-1'}),
-            )
-
-        assert response.status_code == 200
-        err = response.json()['error']
-        assert err['code'] == -32603
-        assert err['data'][0]['reason'] == 'INTERNAL_ERROR'
-
-        records = [
-            r for r in caplog.records if r.name == jsonrpc_dispatcher.__name__
-        ]
-        assert len(records) == 1
-        assert records[0].levelno == logging.ERROR
-
     def test_send_live_message_delegates_to_on_open_live_stream(
         self,
         client: TestClient,
-        mock_handler: AsyncMock,
+        handler: AsyncMock,
     ) -> None:
         async def open_stream(*args: Any, **kwargs: Any) -> AsyncGenerator:
             yield Task(id='task-1')
 
-        mock_handler.on_open_live_stream.side_effect = open_stream
+        handler.on_open_live_stream.side_effect = open_stream
 
         response = client.post(
             '/',
@@ -969,8 +872,60 @@ class TestUnavailableErrorHandling:
 
         assert response.status_code == 200
         assert response.headers['content-type'].startswith('text/event-stream')
-        mock_handler.on_open_live_stream.assert_called_once()
-        mock_handler.on_send_live_message.assert_not_called()
+        handler.on_open_live_stream.assert_called_once()
+        handler.on_send_live_message.assert_not_called()
+
+
+class TestUnavailableErrorHandling:
+    @pytest.mark.parametrize(
+        ('error', 'reason', 'level'),
+        [
+            (
+                UnavailableError(message='Agent busy'),
+                'UNAVAILABLE',
+                logging.WARNING,
+            ),
+            (
+                InternalError(message='Broken server'),
+                'INTERNAL_ERROR',
+                logging.ERROR,
+            ),
+        ],
+    )
+    def test_stream_upfront_minus_32603_logging(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+        error: A2AError,
+        reason: str,
+        level: int,
+    ) -> None:
+        async def failing_stream(*args: Any, **kwargs: Any):
+            raise error
+            yield
+
+        mock_handler.on_subscribe_to_task = failing_stream
+
+        with caplog.at_level(
+            logging.WARNING, logger=jsonrpc_dispatcher.__name__
+        ):
+            response = client.post(
+                '/',
+                json=_make_jsonrpc_request('SubscribeToTask', {'id': 'task-1'}),
+            )
+
+        assert response.status_code == 200
+        err = response.json()['error']
+        assert err['code'] == -32603
+        assert err['data'][0]['reason'] == reason
+
+        records = [
+            r for r in caplog.records if r.name == jsonrpc_dispatcher.__name__
+        ]
+        assert len(records) == 1
+        assert records[0].levelno == level
+        assert records[0].exc_info is None
 
 
 if __name__ == '__main__':

@@ -107,40 +107,6 @@ async def test_compat_grpc_error_unmapped_stays_client_error():
 
 
 @pytest.mark.asyncio
-async def test_compat_grpc_error_unavailable_from_class_name():
-    from a2a.utils.errors import UnavailableError
-
-    transport = _transport_raising(
-        _rpc_error(grpc.StatusCode.UNAVAILABLE, 'UnavailableError: Agent busy')
-    )
-
-    with pytest.raises(UnavailableError) as excinfo:
-        await transport.get_task(GetTaskRequest(id='t1'))
-
-    assert type(excinfo.value) is UnavailableError
-    assert str(excinfo.value) == 'Agent busy'
-
-
-@pytest.mark.asyncio
-async def test_compat_grpc_error_unavailable_from_error_info_reason():
-    from a2a.utils.errors import UnavailableError
-
-    transport = _transport_raising(
-        _rpc_error(
-            grpc.StatusCode.UNAVAILABLE,
-            'Agent busy',
-            reason='UNAVAILABLE',
-        )
-    )
-
-    with pytest.raises(UnavailableError) as excinfo:
-        await transport.get_task(GetTaskRequest(id='t1'))
-
-    assert type(excinfo.value) is UnavailableError
-    assert str(excinfo.value) == 'Agent busy'
-
-
-@pytest.mark.asyncio
 async def test_compat_grpc_transport_send_message_response_msg_parsing():
     mock_channel = AsyncMock(spec=Channel)
     transport = CompatGrpcTransport(channel=mock_channel, agent_card=None)

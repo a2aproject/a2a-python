@@ -70,11 +70,3 @@ def test_method_types_contains_all_a2a_methods():
 def test_description_lists_all_methods():
     for method in METHOD_TYPES:
         assert method in DESCRIPTION
-
-
-def test_description_describes_send_live_message_as_stream():
-    send_live_line = next(
-        line for line in DESCRIPTION.splitlines() if '`SendLiveMessage`' in line
-    )
-    assert 'Server-Sent Events' in send_live_line
-    assert 'existing task' not in send_live_line

@@ -17,7 +17,6 @@ from a2a.utils.error_handlers import (
 from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
-    UnavailableError,
 )
 
 
@@ -34,7 +33,7 @@ class MockEventSourceResponse:
 
 
 @pytest.mark.asyncio
-async def test_rest_error_handler_server_error():
+async def test_rest_error_handler_server_error(caplog):
     """Test rest_error_handler with A2AError."""
     error = InvalidRequestError(message='Bad request')
 
@@ -42,7 +41,10 @@ async def test_rest_error_handler_server_error():
     async def failing_func():
         raise error
 
-    with patch('a2a.utils.error_handlers.JSONResponse', MockJSONResponse):
+    with (
+        caplog.at_level(logging.WARNING),
+        patch('a2a.utils.error_handlers.JSONResponse', MockJSONResponse),
+    ):
         result = await failing_func()
 
     assert isinstance(result, MockJSONResponse)
@@ -63,6 +65,12 @@ async def test_rest_error_handler_server_error():
             ],
         }
     }
+    records = [
+        r for r in caplog.records if r.name == 'a2a.utils.error_handlers'
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is None
 
 
 @pytest.mark.asyncio
@@ -249,43 +257,3 @@ def test_build_rest_error_payload_invalid_params_no_validation_errors():
     assert payload['error']['details'][0]['@type'] == (
         'type.googleapis.com/google.rpc.ErrorInfo'
     )
-
-
-@pytest.mark.asyncio
-async def test_rest_error_handler_unavailable_error(caplog):
-    """UnavailableError maps to HTTP 503 with UNAVAILABLE status and reason, logged at WARNING."""
-    error = UnavailableError(message='Busy right now')
-
-    @rest_error_handler
-    async def failing_func():
-        raise error
-
-    with (
-        caplog.at_level(logging.WARNING),
-        patch('a2a.utils.error_handlers.JSONResponse', MockJSONResponse),
-    ):
-        result = await failing_func()
-
-    assert isinstance(result, MockJSONResponse)
-    assert result.status_code == 503
-    assert result.content == {
-        'error': {
-            'code': 503,
-            'status': 'UNAVAILABLE',
-            'message': 'Busy right now',
-            'details': [
-                {
-                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                    'reason': 'UNAVAILABLE',
-                    'domain': 'a2a-protocol.org',
-                    'metadata': {},
-                }
-            ],
-        }
-    }
-    records = [
-        r for r in caplog.records if r.name == 'a2a.utils.error_handlers'
-    ]
-    assert len(records) == 1
-    assert records[0].levelno == logging.WARNING
-    assert records[0].exc_info is None

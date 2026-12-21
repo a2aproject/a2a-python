@@ -46,6 +46,9 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     CancelTaskRequest,
+    Message,
+    Part,
+    Role,
     Task,
     TaskState,
     TaskStatus,
@@ -818,16 +821,6 @@ def test_wq_codec_round_trips_unavailable_error() -> None:
 
 def test_wq_codec_round_trips_outcome_opening() -> None:
     from a2a.server.cluster._wq._codec import decode_outcome, encode_outcome
-    from a2a.server.cluster.version import TaskVersion
-    from a2a.server.cluster.work_queue import Outcome
-    from a2a.types.a2a_pb2 import (
-        Message,
-        Part,
-        Role,
-        Task,
-        TaskState,
-        TaskStatus,
-    )
 
     opening = Task(
         id='task-opening',

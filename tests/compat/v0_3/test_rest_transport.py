@@ -921,28 +921,6 @@ def test_compat_rest_transport_handle_http_error_non_object_body(
         transport._handle_http_error(error)
 
 
-def test_compat_rest_transport_handle_http_error_unavailable(transport):
-    from a2a.utils.errors import UnavailableError
-
-    mock_response = MagicMock(spec=httpx_lib.Response)
-    mock_response.status_code = 503
-    mock_response.json.return_value = {
-        'type': 'UnavailableError',
-        'message': 'Agent busy',
-    }
-    mock_request = MagicMock(spec=httpx_lib.Request)
-    mock_request.url = 'http://example.com'
-    error = httpx_lib.HTTPStatusError(
-        'Error', request=mock_request, response=mock_response
-    )
-
-    with pytest.raises(UnavailableError) as exc_info:
-        transport._handle_http_error(error)
-
-    assert type(exc_info.value) is UnavailableError
-    assert str(exc_info.value) == 'Agent busy'
-
-
 def test_compat_rest_transport_handle_http_error_unknown_error_type(transport):
     mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500

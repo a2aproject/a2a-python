@@ -43,10 +43,15 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
 )
-from a2a.utils.errors import UnsupportedOperationError
+from a2a.utils.errors import (
+    TaskGenerationMismatchError,
+    UnavailableError,
+    UnsupportedOperationError,
+)
 from sqlalchemy import event as sa_event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -213,14 +218,15 @@ async def test_forwarded_live_new_task_clears_generation_when_untracked(
 class _HoldingAgent(AgentExecutor):
     """Works until `gate` opens, then completes the task."""
 
-    @property
-    def supports_live_input(self) -> bool:
-        return True
-
-    def __init__(self) -> None:
+    def __init__(self, *, live_input: bool = True) -> None:
+        self._live_input = live_input
         self.seen: list[str] = []
         self.holding = asyncio.Event()
         self.gate = asyncio.Event()
+
+    @property
+    def supports_live_input(self) -> bool:
+        return self._live_input
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -836,7 +842,273 @@ async def test_forwarded_live_new_task_shapes_only_opening_task(
         forwarded_tasks = await asyncio.wait_for(
             _run_two_turn_history_zero_live(handler_b), TIMEOUT
         )
-
     assert len(forwarded_tasks) == 2
     assert list(forwarded_tasks[0].history) == []
     assert len(forwarded_tasks[1].history) == 2
+
+
+async def _collect_rest(
+    stream: AsyncGenerator[object, None],
+) -> list[object]:
+    async with contextlib.aclosing(stream):
+        return [event async for event in stream]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_http_opening_for_existing_task_through_another_replica_opens_stream(
+    tmp_path: Path,
+) -> None:
+    """A forwarded single-request live opening on replica B opens a stream until completion."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        try:
+            events: list[object] = []
+            sent_done = False
+
+            async def consume() -> None:
+                nonlocal sent_done
+                stream = replica_b.on_open_live_stream(
+                    StreamRequest(request=_send('hello', task_id)), context
+                )
+                async with contextlib.aclosing(stream):
+                    async for event in stream:
+                        events.append(event)
+                        if not sent_done and isinstance(event, Task):
+                            sent_done = True
+                            done_req = _send('done', task_id)
+                            done_req.configuration.return_immediately = True
+                            await replica_b.on_message_send(done_req, context)
+
+            await asyncio.wait_for(consume(), TIMEOUT)
+
+            assert isinstance(events[0], Task)
+            assert events[0].id == task_id
+            assert 'm-hello' in [m.message_id for m in events[0].history]
+            assert not any(isinstance(e, StreamError) for e in events)
+            assert isinstance(events[-1], TaskStatusUpdateEvent)
+            assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', 'hello', 'done']
+            assert agent_b.seen == []
+        finally:
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ('live_input', 'stale_gen', 'exc_type'),
+    [
+        pytest.param(True, True, TaskGenerationMismatchError, id='stale_gen'),
+        pytest.param(False, False, UnavailableError, id='busy_non_live'),
+    ],
+)
+async def test_http_declined_opening_through_another_replica_raises_error(
+    tmp_path: Path,
+    live_input: bool,
+    stale_gen: bool,
+    exc_type: type[Exception],
+) -> None:
+    """Declined forwarded live openings through replica B raise the ordinary error without a stream."""
+    agent_a = _HoldingAgent(live_input=live_input)
+    agent_b = _HoldingAgent(live_input=live_input)
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner = _LiveCall(
+            replica_a, StreamRequest(request=_send('start')), context
+        )
+        try:
+            task_id = cast('Task', await owner.until(_is_task)).id
+            await asyncio.wait_for(agent_a.holding.wait(), TIMEOUT)
+            await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
+            req = _send('declined', task_id)
+            expected_data: dict[str, str] | None = None
+            if stale_gen:
+                stored = await replica_a._versioned_store.get(task_id, context)
+                assert stored is not None
+                bad_gen = stored.task.generation + 10
+                req.configuration.if_generation_match = bad_gen
+                expected_data = {
+                    'taskId': task_id,
+                    'expectedGeneration': str(bad_gen),
+                    'currentGeneration': str(stored.task.generation),
+                }
+
+            received: list[object] = []
+            stream = replica_b.on_open_live_stream(
+                StreamRequest(request=req), context
+            )
+            async with contextlib.aclosing(stream):
+                with pytest.raises(exc_type) as exc_info:
+                    async for event in stream:
+                        received.append(event)
+            assert received == []
+            if expected_data is not None:
+                assert (
+                    cast('TaskGenerationMismatchError', exc_info.value).data
+                    == expected_data
+                )
+
+            agent_a.gate.set()
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            after = await replica_a._versioned_store.get(task_id, context)
+            assert after is not None
+            assert 'm-declined' not in [
+                m.message_id for m in after.task.history
+            ]
+            assert agent_a.seen == ['start']
+            assert agent_b.seen == []
+        finally:
+            agent_a.gate.set()
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_joined_send_unary_return_immediately_and_blocking(
+    tmp_path: Path,
+) -> None:
+    """Forwarded unary SendMessage (returnImmediately and blocking) joins the running turn on A."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        try:
+            # 1. Forwarded unary returnImmediately returns while turn on A still runs.
+            imm_req = _send('hello', task_id)
+            imm_req.configuration.return_immediately = True
+            imm_res = await asyncio.wait_for(
+                replica_b.on_message_send(imm_req, context), TIMEOUT
+            )
+            assert isinstance(imm_res, Task)
+            assert imm_res.id == task_id
+            assert imm_res.status.state == TaskState.TASK_STATE_WORKING
+            assert 'm-hello' in [m.message_id for m in imm_res.history]
+
+            # 2. Forwarded unary blocking waits until the turn that took 'done' completes.
+            done_res = await asyncio.wait_for(
+                replica_b.on_message_send(_send('done', task_id), context),
+                TIMEOUT,
+            )
+            assert isinstance(done_res, Task)
+            assert done_res.status.state == TaskState.TASK_STATE_COMPLETED
+            assert [m.parts[0].text for m in done_res.history] == [
+                'read',
+                'hello',
+                'done',
+            ]
+
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', 'hello', 'done']
+            assert agent_b.seen == []
+        finally:
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_joined_send_streaming_and_decline(
+    tmp_path: Path,
+) -> None:
+    """Forwarded streaming joined send yields opening Task then log events; declines raise errors."""
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(tmp_path, agent_a, agent_b, work_queue='database') as (
+        replica_a,
+        replica_b,
+    ):
+        context = ServerCallContext()
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        try:
+            await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
+            stored = await replica_a._versioned_store.get(task_id, context)
+            assert stored is not None
+            stale_gen = stored.task.generation + 10
+
+            # Decline on forwarded unary and streaming calls: nothing saved, agent sees nothing.
+            bad_unary = _send('bad-unary', task_id)
+            bad_unary.configuration.if_generation_match = stale_gen
+            with pytest.raises(TaskGenerationMismatchError) as unary_exc:
+                await asyncio.wait_for(
+                    replica_b.on_message_send(bad_unary, context), TIMEOUT
+                )
+            assert unary_exc.value.data == {
+                'taskId': task_id,
+                'expectedGeneration': str(stale_gen),
+                'currentGeneration': str(stored.task.generation),
+            }
+
+            bad_stream_req = _send('bad-stream', task_id)
+            bad_stream_req.configuration.if_generation_match = stale_gen
+            bad_stream = replica_b.on_message_send_stream(
+                bad_stream_req, context
+            )
+            async with contextlib.aclosing(bad_stream):
+                with pytest.raises(TaskGenerationMismatchError) as stream_exc:
+                    await asyncio.wait_for(anext(bad_stream), TIMEOUT)
+            assert stream_exc.value.data == {
+                'taskId': task_id,
+                'expectedGeneration': str(stale_gen),
+                'currentGeneration': str(stored.task.generation),
+            }
+
+            after_declines = await replica_a._versioned_store.get(
+                task_id, context
+            )
+            assert after_declines is not None
+            assert [m.parts[0].text for m in after_declines.task.history] == [
+                'read'
+            ]
+
+            # Duplicate message_id on forwarded streaming ends right after opening Task.
+            dup_events = await asyncio.wait_for(
+                _collect_rest(
+                    replica_b.on_message_send_stream(
+                        _send('read', task_id), context
+                    )
+                ),
+                TIMEOUT,
+            )
+            assert len(dup_events) == 1
+            assert isinstance(dup_events[0], Task)
+            assert [m.message_id for m in dup_events[0].history] == ['m-read']
+
+            # Forwarded streaming joined send: opening Task (shaped) then shared log events.
+            stream_req = _send('stream-mid', task_id)
+            stream_req.configuration.history_length = 1
+            stream = replica_b.on_message_send_stream(stream_req, context)
+            first = await asyncio.wait_for(anext(stream), TIMEOUT)
+            assert isinstance(first, Task)
+            assert first.id == task_id
+            assert [m.parts[0].text for m in first.history] == ['stream-mid']
+
+            # Complete the running turn with a second forwarded send; its
+            # TaskMessageUpdateEvent must not appear in the joined stream.
+            done_req = _send('done', task_id)
+            done_req.configuration.return_immediately = True
+            await asyncio.wait_for(
+                replica_b.on_message_send(done_req, context), TIMEOUT
+            )
+            tail = await asyncio.wait_for(_collect_rest(stream), TIMEOUT)
+
+            assert tail
+            assert not any(isinstance(e, TaskMessageUpdateEvent) for e in tail)
+            assert isinstance(tail[-1], TaskStatusUpdateEvent)
+            assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', 'stream-mid', 'done']
+            assert agent_b.seen == []
+        finally:
+            await owner.close()

@@ -12,10 +12,22 @@ import pytest_asyncio
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.manager import PluginManager, SequentialPluginManager
 from a2a.plugins.types import TaskEventInfo
-from a2a.server.agent_execution.active_task import ActiveTask, EventConsumer
+from a2a.server._stream_errors import StreamErrorCode
+from a2a.server.agent_execution._live_inbox import (
+    _MAX_UNREAD_INPUTS,
+    InputRejectedError,
+    QueuedInput,
+)
+from a2a.server.agent_execution.active_task import (
+    ActiveTask,
+    EventConsumer,
+    _InputTaken,
+    _TurnEventQueue,
+)
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
+from a2a.server.agent_execution.inputs import ClientInput
 from a2a.server.cluster import (
     ConcurrentTaskModificationError,
     StoredTask,
@@ -38,13 +50,17 @@ from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types.a2a_pb2 import (
+    Artifact,
     CancelTaskRequest,
     ListTasksRequest,
     ListTasksResponse,
     Message,
     Part,
     Role,
+    SendMessageRequest,
     Task,
+    TaskArtifactUpdateEvent,
+    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
@@ -56,6 +72,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from google.protobuf.json_format import MessageToDict
 
 
 logger = logging.getLogger(__name__)
@@ -2815,4 +2832,457 @@ async def test_attach_queue_behind_turn_rechecks_after_tap_for_live_turn() -> (
         assert active._request_queue.qsize() == 2
     finally:
         allow_tap.set()
+        await active.aclose()
+
+
+def _queued_input(
+    task_id: str,
+    context_id: str,
+    text: str,
+    *,
+    message_id: str | None = None,
+    if_generation_match: int | None = None,
+) -> QueuedInput:
+    msg = Message(
+        message_id=message_id or f'msg-{text}',
+        role=Role.ROLE_USER,
+        task_id=task_id,
+        context_id=context_id,
+        parts=[Part(text=text)],
+    )
+    ctx = ServerCallContext()
+    req_ctx = RequestContext(
+        call_context=ctx,
+        request=SendMessageRequest(message=msg),
+        task_id=task_id,
+        context_id=context_id,
+    )
+    return QueuedInput(
+        ClientInput(msg, ctx),
+        req_ctx,
+        if_generation_match=if_generation_match,
+    )
+
+
+def _art_update(
+    task_id: str, context_id: str, artifact_id: str, text: str
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id=task_id,
+        context_id=context_id,
+        artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text)]),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _turns_task(
+    executor: AgentExecutor | None = None,
+    *,
+    task_id: str = 't-turns',
+    context_id: str = 'c-turns',
+    store: TaskStore | VersionedTaskStore | None = None,
+    ready: asyncio.Event | None = None,
+    release: tuple[asyncio.Event, ...] = (),
+    live_input: bool = True,
+) -> AsyncIterator[ActiveTask]:
+    if executor is None:
+        turns_executor = _GatedTurnsExecutor()
+        executor = turns_executor
+        ready = turns_executor.holding
+        release = (turns_executor.release,)
+    active = _make_active_task(
+        executor,
+        task_id=task_id,
+        context_id=context_id,
+        store=store,
+        live_input=live_input,
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    turn = asyncio.create_task(
+        _collect(
+            active.subscribe(request=_request_context(task_id, context_id))
+        )
+    )
+    try:
+        if ready is not None:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        await asyncio.wait_for(active._task_created.wait(), timeout=5)
+        yield active
+    finally:
+        for ev in release:
+            ev.set()
+        await active.aclose()
+        await asyncio.gather(turn, return_exceptions=True)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_attach_input_declines_on_admission_and_stale_generation() -> (
+    None
+):
+    """Admission declines and stale generation fail with InputRejectedError."""
+    store = InMemoryTaskStore()
+    async with _turns_task(store=store) as active:
+        stored_before = await store.get('t-turns', ServerCallContext())
+        assert stored_before is not None
+
+        stale = _queued_input(
+            't-turns',
+            'c-turns',
+            'stale',
+            if_generation_match=stored_before.generation + 99,
+        )
+        stream = await active.attach_input(stale)
+        async with contextlib.aclosing(stream):
+            with pytest.raises(InputRejectedError) as exc_info:
+                await anext(stream)
+        assert exc_info.value.stream_error.code == StreamErrorCode.ABORTED
+        meta = MessageToDict(exc_info.value.stream_error.metadata)
+        assert meta['taskId'] == 't-turns'
+        assert meta['expectedGeneration'] == str(stored_before.generation + 99)
+        assert meta['currentGeneration'] == str(stored_before.generation)
+
+        stored_after = await store.get('t-turns', ServerCallContext())
+        assert stored_after is not None
+        assert len(stored_after.history) == len(stored_before.history)
+
+        fillers = [
+            _queued_input('t-turns', 'c-turns', f'fill-{i}')
+            for i in range(_MAX_UNREAD_INPUTS)
+        ]
+        for filler in fillers:
+            active._live.track(filler)
+        try:
+            with pytest.raises(InputRejectedError) as full_exc:
+                await active.attach_input(
+                    _queued_input('t-turns', 'c-turns', 'overflow')
+                )
+            assert (
+                full_exc.value.stream_error.code
+                == StreamErrorCode.RESOURCE_EXHAUSTED
+            )
+        finally:
+            for filler in fillers:
+                active._live.untrack(filler)
+
+        active._is_finished.set()
+        with pytest.raises(InputRejectedError) as finished_exc:
+            await active.attach_input(
+                _queued_input('t-turns', 'c-turns', 'late')
+            )
+        assert (
+            finished_exc.value.stream_error.code
+            == StreamErrorCode.FAILED_PRECONDITION
+        )
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('failure_mode', 'expected_code'),
+    [
+        ('earlier_event', StreamErrorCode.FAILED_PRECONDITION),
+        ('save_error', StreamErrorCode.INTERNAL),
+    ],
+)
+async def test_attach_input_fails_when_consumer_closes_before_settlement(
+    failure_mode: str,
+    expected_code: StreamErrorCode,
+) -> None:
+    """Subscriber queue closing on consumer failure raises InputRejectedError."""
+    created = asyncio.Event()
+    proceed = asyncio.Event()
+    bad_enqueued = asyncio.Event()
+    done = asyncio.Event()
+
+    async def _execute(_ctx: RequestContext, q: BaseEventQueue) -> None:
+        await q.enqueue_event(
+            Task(
+                id='t-fail',
+                context_id='c-fail',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        created.set()
+        await proceed.wait()
+        if failure_mode == 'earlier_event':
+            await q.enqueue_event(
+                Message(
+                    message_id='bad-msg',
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text='illegal')],
+                )
+            )
+            bad_enqueued.set()
+        else:
+            await done.wait()
+
+    async with _turns_task(
+        _FuncExecutor(_execute),
+        task_id='t-fail',
+        context_id='c-fail',
+        ready=created,
+        release=(proceed, done),
+    ) as active:
+        queued = _queued_input('t-fail', 'c-fail', 'never-saved')
+        with contextlib.ExitStack() as stack:
+            if failure_mode == 'earlier_event':
+                # Hold _write_lock so the bad Message stays queued ahead of input.
+                async with active._write_lock:
+                    proceed.set()
+                    await asyncio.wait_for(bad_enqueued.wait(), timeout=5)
+                    stream = await active.attach_input(queued)
+            else:
+                stack.enter_context(
+                    patch.object(
+                        active._task_manager,
+                        'append_client_message',
+                        AsyncMock(side_effect=RuntimeError('store boom')),
+                    )
+                )
+                stream = await active.attach_input(queued)
+
+            async with contextlib.aclosing(stream):
+                with pytest.raises(InputRejectedError) as exc_info:
+                    await asyncio.wait_for(anext(stream), timeout=5)
+        assert exc_info.value.stream_error.code == expected_code
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_attach_input_in_band_marker_within_turn_and_across_turns() -> (
+    None
+):
+    """In-band taken markers delimit events within a turn and across turns."""
+    turn1_ready = asyncio.Event()
+    turn1_emit_and_read = asyncio.Event()
+    turn1_finish = asyncio.Event()
+    turn2_started = asyncio.Event()
+    executions = 0
+
+    async def _execute(
+        context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        nonlocal executions
+        executions += 1
+        if executions == 1:
+            await event_queue.enqueue_event(
+                Task(
+                    id='t-mark',
+                    context_id='c-mark',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                )
+            )
+            turn1_ready.set()
+            await turn1_emit_and_read.wait()
+            # Pre-take INPUT_REQUIRED must not end the caller's stream.
+            await event_queue.enqueue_event(
+                TaskStatusUpdateEvent(
+                    task_id='t-mark',
+                    context_id='c-mark',
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_INPUT_REQUIRED
+                    ),
+                )
+            )
+            first_item = await anext(aiter(context.inputs))
+            assert first_item.message.parts[0].text == 'in-turn'
+            for state in (
+                TaskState.TASK_STATE_WORKING,
+                TaskState.TASK_STATE_INPUT_REQUIRED,
+            ):
+                await event_queue.enqueue_event(
+                    TaskStatusUpdateEvent(
+                        task_id='t-mark',
+                        context_id='c-mark',
+                        status=TaskStatus(state=state),
+                    )
+                )
+            await turn1_finish.wait()
+        else:
+            turn2_started.set()
+            await event_queue.enqueue_event(
+                _art_update('t-mark', 'c-mark', 'art-2', 'from-t2')
+            )
+
+    async with _turns_task(
+        _FuncExecutor(_execute),
+        task_id='t-mark',
+        context_id='c-mark',
+        ready=turn1_ready,
+        release=(turn1_emit_and_read, turn1_finish),
+    ) as active:
+        stream1 = await active.attach_input(
+            _queued_input('t-mark', 'c-mark', 'in-turn')
+        )
+        first_event = await asyncio.wait_for(anext(stream1), timeout=5)
+        assert isinstance(first_event, Task)
+        assert [m.message_id for m in first_event.history] == ['msg-in-turn']
+
+        stream2 = await active.attach_input(
+            _queued_input('t-mark', 'c-mark', 'next-turn'),
+            replace_status_update_with_task=True,
+        )
+        assert isinstance(
+            await asyncio.wait_for(anext(stream2), timeout=5), Task
+        )
+
+        dup_stream = await active.attach_input(
+            _queued_input(
+                't-mark', 'c-mark', 'dup-copy', message_id='msg-in-turn'
+            )
+        )
+        dup_events = await asyncio.wait_for(_collect(dup_stream), timeout=5)
+        assert len(dup_events) == 1
+        assert isinstance(dup_events[0], Task)
+
+        turn1_emit_and_read.set()
+        rest1 = await asyncio.wait_for(_collect(stream1), timeout=5)
+        assert any(isinstance(e, TaskMessageUpdateEvent) for e in rest1)
+        assert [
+            e.status.state
+            for e in rest1
+            if isinstance(e, TaskStatusUpdateEvent)
+        ] == [
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+        ]
+
+        collect2 = asyncio.create_task(_collect(stream2))
+        turn1_finish.set()
+        await asyncio.wait_for(turn2_started.wait(), timeout=5)
+        rest2 = await asyncio.wait_for(collect2, timeout=5)
+        tasks2 = [e for e in rest2 if isinstance(e, Task)]
+        assert tasks2
+        assert [a.artifact_id for a in tasks2[-1].artifacts] == ['art-2']
+        assert executions == 2
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_delivers_input_live_property() -> None:
+    """`delivers_input_live` requires live_input, created, unfinished, and active turn or inbox."""
+    non_live = _make_active_task(
+        task_id='t-prop', context_id='c-prop', live_input=False
+    )
+    live = _make_active_task(
+        task_id='t-prop', context_id='c-prop', live_input=True
+    )
+    try:
+        non_live._task_created.set()
+        non_live._unfinished_turns = 1
+        assert non_live.delivers_input_live is False
+
+        live._unfinished_turns = 1
+        assert live.delivers_input_live is False
+
+        live._task_created.set()
+        assert live.delivers_input_live is True
+
+        live._ending_turn = True
+        assert live.delivers_input_live is False
+
+        live._ending_turn = False
+        live._unfinished_turns = 0
+        assert live.delivers_input_live is False
+        queued = _queued_input('t-prop', 'c-prop', 'pending')
+        live._live.track(queued)
+        assert live.delivers_input_live is True
+        queued.settle()
+        assert live.delivers_input_live is False
+
+        live._unfinished_turns = 1
+        live._is_finished.set()
+        assert live.delivers_input_live is False
+    finally:
+        await non_live.aclose()
+        await live.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_turn_event_queue_delegates_other_attributes_to_wrapped_queue() -> (
+    None
+):
+    """`_TurnEventQueue` delegates non-`enqueue_event` attributes to the wrapped queue."""
+    inner = EventQueue()
+    flushed = False
+
+    async def _flush() -> None:
+        nonlocal flushed
+        flushed = True
+
+    wrapped = _TurnEventQueue(inner, _flush)
+    assert wrapped.is_closed() is False
+    await wrapped.enqueue_event(
+        Task(
+            id='t-delegate',
+            context_id='c-delegate',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        )
+    )
+    assert flushed is True
+    await wrapped.close(immediate=True)
+    assert wrapped.is_closed() is True
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_concurrent_agent_tasks_emit_one_input_taken_marker_before_post_take_events() -> (
+    None
+):
+    """Concurrent tasks inside execute() emit one `_InputTaken` ahead of every post-take event."""
+    active = _make_active_task(
+        task_id='t-conc', context_id='c-conc', live_input=True
+    )
+    lock = _SignalingLock()
+    active._taken_flush_lock = lock
+    flushing_marker = asyncio.Event()
+    release_marker = asyncio.Event()
+    enqueued: list[object] = []
+
+    async def _gated_enqueue(event: object) -> None:
+        if isinstance(event, _InputTaken):
+            flushing_marker.set()
+            await release_marker.wait()
+        enqueued.append(event)
+
+    try:
+        queued = _queued_input('t-conc', 'c-conc', 'trigger')
+        active._live.deliver(queued, finished=False)
+        queued.take()
+        queue = _TurnEventQueue(active._event_queue_agent, active._flush_taken)
+        art_1 = _art_update('t-conc', 'c-conc', 'art-1', 'one')
+        art_2 = _art_update('t-conc', 'c-conc', 'art-2', 'two')
+
+        with patch.object(
+            active._event_queue_agent,
+            'enqueue_event',
+            side_effect=_gated_enqueue,
+        ):
+            t1 = asyncio.create_task(queue.enqueue_event(art_1))
+            await asyncio.wait_for(flushing_marker.wait(), timeout=5)
+            lock.waiting.clear()
+            t2 = asyncio.create_task(queue.enqueue_event(art_2))
+            await asyncio.wait_for(lock.waiting.wait(), timeout=5)
+            release_marker.set()
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5)
+
+        taken_indices = [
+            i
+            for i, ev in enumerate(enqueued)
+            if isinstance(ev, _InputTaken) and ev.target is queued
+        ]
+        art_indices = [
+            i
+            for i, ev in enumerate(enqueued)
+            if isinstance(ev, TaskArtifactUpdateEvent)
+            and ev.artifact.artifact_id in ('art-1', 'art-2')
+        ]
+        assert len(taken_indices) == 1
+        assert len(art_indices) == 2
+        assert all(taken_indices[0] < i for i in art_indices)
+    finally:
+        release_marker.set()
         await active.aclose()
