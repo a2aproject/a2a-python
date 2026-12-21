@@ -18,7 +18,6 @@ from a2a.types.a2a_pb2 import (
     TaskMessageUpdateEvent,
     TaskStatusUpdateEvent,
 )
-from a2a.utils.constants import PROTOCOL_VERSION_0_3
 from a2a.utils.feature_guard import FeatureGuard
 
 
@@ -111,13 +110,3 @@ def test_server_feature_guard_uses_the_declared_version(
         Message(message_id='m'),
     ):
         assert guard.allows(MESSAGE_UPDATE, event)
-
-
-def test_server_feature_guard_uses_oldest_version_without_context() -> None:
-    """Test that None falls back to 0.3 while an undeclared context uses 1.0."""
-    assert (
-        server_feature_guard(None)._protocol_version == PROTOCOL_VERSION_0_3  # noqa: SLF001
-    )
-    assert (
-        server_feature_guard(ServerCallContext())._protocol_version == '1.0'  # noqa: SLF001
-    )

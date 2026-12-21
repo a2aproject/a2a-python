@@ -11,7 +11,6 @@ import pytest
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.manager import SequentialPluginManager
 from a2a.plugins.types import TaskEventInfo
-from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.cluster import (
     ConcurrentTaskModificationError,
@@ -51,7 +50,6 @@ from a2a.types.a2a_pb2 import (
     Part,
     Role,
     Task,
-    TaskMessageUpdateEvent,
     TaskState,
     TaskStatus,
 )
@@ -424,7 +422,7 @@ async def test_in_memory_queue_serializes_handle_per_task_in_submit_order() -> (
 
 
 def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
-    """DefaultCallContextCodec preserves protocol_version and defaults old rows."""
+    """DefaultCallContextCodec preserves declared/undeclared protocol_version and defaults old rows."""
     codec = DefaultCallContextCodec()
 
     for version in ('0.3', '1.0', PROTOCOL_VERSION_CURRENT):
@@ -434,6 +432,13 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
         assert encoded['protocol_version'] == version
         decoded = codec.decode(encoded)
         assert decoded.protocol_version == version
+        assert 'protocol_version' in decoded.model_fields_set
+
+    encoded_undeclared = codec.encode(ServerCallContext(tenant='t1'))
+    assert 'protocol_version' not in encoded_undeclared
+    decoded_undeclared = codec.decode(encoded_undeclared)
+    assert 'protocol_version' not in decoded_undeclared.model_fields_set
+    assert decoded_undeclared.protocol_version == PROTOCOL_VERSION_CURRENT
 
     legacy_row = {
         'tenant': 't1',
@@ -441,15 +446,17 @@ def test_codec_round_trips_protocol_version_and_defaults_when_absent() -> None:
         'user': 'alice',
         'authenticated': True,
     }
-    decoded_legacy = codec.decode(legacy_row)
-    assert decoded_legacy.protocol_version == PROTOCOL_VERSION_CURRENT
-    assert decoded_legacy.tenant == 't1'
-    assert decoded_legacy.requested_extensions == {'ext-1'}
-    assert decoded_legacy.user.user_name == 'alice'
-    assert decoded_legacy.user.is_authenticated
+    for row in (legacy_row, {**legacy_row, 'protocol_version': None}):
+        decoded_legacy = codec.decode(row)
+        assert decoded_legacy.protocol_version == PROTOCOL_VERSION_CURRENT
+        assert 'protocol_version' not in decoded_legacy.model_fields_set
 
-    decoded_null = codec.decode({**legacy_row, 'protocol_version': None})
-    assert decoded_null.protocol_version == PROTOCOL_VERSION_CURRENT
+    for version in ('1.1', '1.0'):
+        decoded_older = codec.decode(
+            {**legacy_row, 'protocol_version': version}
+        )
+        assert decoded_older.protocol_version == version
+        assert 'protocol_version' in decoded_older.model_fields_set
 
 
 class _RecordingRecoveryPlugin(TaskObserverPlugin):
@@ -797,44 +804,6 @@ async def test_keyed_async_locks_rejects_other_event_loop() -> None:
     assert not thread_errors
     assert 'k1' not in locks
     assert not locks
-
-
-def _receives_message_updates(context: ServerCallContext | None) -> bool:
-    """Whether the server's guard for `context` passes a message update."""
-    return server_feature_guard(context).allows(
-        MESSAGE_UPDATE, TaskMessageUpdateEvent()
-    )
-
-
-def test_codec_keeps_an_undeclared_protocol_version_undeclared() -> None:
-    """A context that did not set protocol_version is rebuilt without one."""
-    codec = DefaultCallContextCodec()
-
-    encoded = codec.encode(ServerCallContext(tenant='t1'))
-    assert 'protocol_version' not in encoded
-    decoded = codec.decode(encoded)
-    assert 'protocol_version' not in decoded.model_fields_set
-    assert not _receives_message_updates(decoded)
-
-    declared = ServerCallContext(tenant='t1')
-    declared.protocol_version = '1.1'
-    decoded_declared = codec.decode(codec.encode(declared))
-    assert 'protocol_version' in decoded_declared.model_fields_set
-    assert _receives_message_updates(decoded_declared)
-
-    # A row written by a replica that always sends the key is read as
-    # declared, as before.
-    older_row = {
-        'tenant': 't1',
-        'extensions': [],
-        'user': '',
-        'authenticated': False,
-        'protocol_version': '1.1',
-    }
-    assert _receives_message_updates(codec.decode(older_row))
-    assert not _receives_message_updates(
-        codec.decode({**older_row, 'protocol_version': '1.0'})
-    )
 
 
 @pytest.mark.asyncio

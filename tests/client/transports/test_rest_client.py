@@ -1334,38 +1334,34 @@ async def test_closing_rest_stream_early_closes_http_response(
     mock_agent_card: MagicMock,
 ) -> None:
     """Closing a REST stream generator early closes the HTTP response before aclose returns."""
-    event = json.dumps({'task': {'id': 't1'}})
-    body = f'data: {event}\n\n'.encode()
+    body = f'data: {json.dumps({"task": {"id": "t1"}})}\n\n'.encode()
     byte_stream = _TrackingSSEStream([body, body])
-
-    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
-        if fallback_post and request.method == 'GET':
-            return httpx_lib.Response(405, request=request)
-        return httpx_lib.Response(
-            200,
-            headers={'content-type': 'text/event-stream'},
-            stream=byte_stream,
-            request=request,
+    mock_transport = httpx_lib.MockTransport(
+        lambda request: (
+            httpx_lib.Response(405, request=request)
+            if fallback_post and request.method == 'GET'
+            else httpx_lib.Response(
+                200,
+                headers={'content-type': 'text/event-stream'},
+                stream=byte_stream,
+                request=request,
+            )
         )
+    )
 
-    async with httpx_lib.AsyncClient(
-        transport=httpx_lib.MockTransport(respond)
-    ) as http:
+    async with httpx_lib.AsyncClient(transport=mock_transport) as http:
         client = RestTransport(
-            httpx_client=http,
-            agent_card=mock_agent_card,
-            url='http://agent.example.com',
+            http, mock_agent_card, 'http://agent.example.com'
         )
-        if method == 'send_message_streaming':
-            stream = client.send_message_streaming(
+        stream = (
+            client.send_message_streaming(
                 SendMessageRequest(message=new_text_message(text='hi'))
             )
-        else:
-            stream = client.subscribe(SubscribeToTaskRequest(id='t1'))
-
+            if method == 'send_message_streaming'
+            else client.subscribe(SubscribeToTaskRequest(id='t1'))
+        )
         first = await anext(stream)
         assert first.task.id == 't1'
         assert not byte_stream.closed
-
         await stream.aclose()
         assert byte_stream.closed

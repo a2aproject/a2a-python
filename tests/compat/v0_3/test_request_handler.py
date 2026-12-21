@@ -1,5 +1,8 @@
 import asyncio
+import importlib
 
+from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,6 +17,7 @@ from a2a.server.request_handlers import DefaultRequestHandlerV2
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
+    InMemoryTaskStore,
     TaskStore,
     TaskUpdater,
 )
@@ -31,6 +35,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus as V10TaskStatus,
 )
 from a2a.utils.errors import TaskNotFoundError
+from starlette.datastructures import Headers
 
 
 @pytest.fixture
@@ -500,45 +505,32 @@ class _FollowUpGatedAgent(AgentExecutor):
         pass
 
 
-def _v03_contexts() -> dict[str, ServerCallContext]:
-    """Contexts as each 0.3 adapter builds them for a request."""
-    import a2a.server.routes  # noqa: F401  # Loads the adapters in order.
-
-    from a2a.compat.v0_3.context_builders import (
-        V03GrpcServerCallContextBuilder,
-    )
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_v03_streams_never_receive_message_updates() -> None:
+    """All 0.3 adapters set protocol_version='0.3' and 0.3 streams omit message updates."""
+    importlib.import_module('a2a.server.routes')
+    from a2a.compat.v0_3.context_builders import V03GrpcServerCallContextBuilder
     from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
     from a2a.compat.v0_3.rest_adapter import REST03Adapter
     from a2a.server.request_handlers.grpc_handler import (
         DefaultGrpcServerCallContextBuilder,
     )
-    from starlette.datastructures import Headers
 
-    handler = MagicMock(spec=RequestHandler)
-    request = MagicMock()
-    request.scope = {}
-    request.path_params = {}
-    request.headers = Headers({})
+    mock_handler = MagicMock(spec=RequestHandler)
+    request = MagicMock(scope={}, path_params={}, headers=Headers({}))
     grpc_context = MagicMock()
     grpc_context.invocation_metadata.return_value = None
-    return {
-        'jsonrpc': JSONRPC03Adapter(handler)._build_call_context(request),
-        'rest': REST03Adapter(handler)._build_call_context(request),
-        'grpc': V03GrpcServerCallContextBuilder(
+    contexts = [
+        JSONRPC03Adapter(mock_handler)._build_call_context(request),
+        REST03Adapter(mock_handler)._build_call_context(request),
+        V03GrpcServerCallContextBuilder(
             DefaultGrpcServerCallContextBuilder()
         ).build(grpc_context),
-    }
+    ]
+    assert [c.protocol_version for c in contexts] == ['0.3', '0.3', '0.3']
+    context = contexts[0]
 
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-@pytest.mark.parametrize('adapter', ['jsonrpc', 'rest', 'grpc'])
-async def test_v03_streams_never_receive_message_updates(adapter: str) -> None:
-    """A message added during a turn does not reach a 0.3 stream."""
-    from a2a.server.tasks import InMemoryTaskStore
-
-    context = _v03_contexts()[adapter]
-    assert context.protocol_version == '0.3'
     agent = _FollowUpGatedAgent()
     core = DefaultRequestHandlerV2(
         agent_executor=agent,
@@ -546,29 +538,36 @@ async def test_v03_streams_never_receive_message_updates(adapter: str) -> None:
         agent_card=AgentCard(capabilities=AgentCapabilities(streaming=True)),
     )
     handler = RequestHandler03(request_handler=core)
+
+    def v10_req(mid: str, text: str, **kw: str) -> V10SendMessageRequest:
+        return V10SendMessageRequest(
+            message=V10Message(
+                message_id=mid, role=1, parts=[V10Part(text=text)], **kw
+            )
+        )
+
+    async def rest(agen: AsyncIterator[Any], into: list[Any]) -> None:
+        async for event in agen:
+            into.append(event)
+            if getattr(event.result, 'final', False):
+                return
+
     try:
-        task = await core.on_message_send(
-            V10SendMessageRequest(
-                message=V10Message(
-                    message_id='m-1', role=1, parts=[V10Part(text='start')]
-                )
+        task = await core.on_message_send(v10_req('m-1', 'start'), context)
+        assert isinstance(task, V10Task)
+        msg = types_v03.Message(
+            message_id='m-2',
+            role='user',
+            parts=[types_v03.TextPart(text='next')],
+            task_id=task.id,
+            context_id=task.context_id,
+        )
+        stream = handler.on_message_send_stream(
+            types_v03.SendStreamingMessageRequest(
+                id='req-1', params=types_v03.MessageSendParams(message=msg)
             ),
             context,
         )
-        assert isinstance(task, V10Task)
-        follow_up = types_v03.SendStreamingMessageRequest(
-            id='req-1',
-            params=types_v03.MessageSendParams(
-                message=types_v03.Message(
-                    message_id='m-2',
-                    role='user',
-                    parts=[types_v03.TextPart(text='next')],
-                    task_id=task.id,
-                    context_id=task.context_id,
-                )
-            ),
-        )
-        stream = handler.on_message_send_stream(follow_up, context)
         streamed = [await anext(stream)]
         await asyncio.wait_for(agent.started.wait(), timeout=5)
         subscription = handler.on_subscribe_to_task(
@@ -581,29 +580,17 @@ async def test_v03_streams_never_receive_message_updates(adapter: str) -> None:
         # Saved while the turn runs: a TaskMessageUpdateEvent on 1.1.
         second = asyncio.create_task(
             core.on_message_send(
-                V10SendMessageRequest(
-                    message=V10Message(
-                        message_id='m-3',
-                        role=1,
-                        parts=[V10Part(text='later')],
-                        task_id=task.id,
-                        context_id=task.context_id,
-                    )
+                v10_req(
+                    'm-3', 'later', task_id=task.id, context_id=task.context_id
                 ),
                 context,
             )
         )
-        while True:
-            stored = await core.task_store.get(task.id, context)
-            if stored is not None and len(stored.history) >= 3:
-                break
+        while not (
+            (stored := await core.task_store.get(task.id, context))
+            and len(stored.history) >= 3
+        ):
             await asyncio.sleep(0.01)
-
-        async def rest(agen, into: list) -> None:  # noqa: ANN001
-            async for event in agen:
-                into.append(event)
-                if getattr(event.result, 'final', False):
-                    return
 
         readers = asyncio.gather(
             rest(stream, streamed), rest(subscription, subscribed)

@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageConfiguration,
     SendMessageRequest,
     SendMessageResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
     TaskState,
@@ -1297,40 +1298,31 @@ async def test_closing_jsonrpc_stream_early_closes_http_response(
     agent_card: AgentCard,
 ) -> None:
     """Closing a JSON-RPC stream generator early closes the HTTP response before aclose returns."""
-    from a2a.types.a2a_pb2 import SubscribeToTaskRequest
-
     payload = json.dumps(
         {'jsonrpc': '2.0', 'id': '1', 'result': {'task': {'id': 't1'}}}
     )
     body = f'data: {payload}\n\n'.encode()
     byte_stream = _TrackingSSEStream([body, body])
-
-    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
-        return httpx_lib.Response(
+    mock_transport = httpx_lib.MockTransport(
+        lambda request: httpx_lib.Response(
             200,
             headers={'content-type': 'text/event-stream'},
             stream=byte_stream,
             request=request,
         )
+    )
 
-    async with httpx_lib.AsyncClient(
-        transport=httpx_lib.MockTransport(respond)
-    ) as http:
+    async with httpx_lib.AsyncClient(transport=mock_transport) as http:
         transport = JsonRpcTransport(
-            httpx_client=http,
-            agent_card=agent_card,
-            url='http://agent.example.com',
+            http, agent_card, 'http://agent.example.com'
         )
-        if method == 'send_message_streaming':
-            stream = transport.send_message_streaming(
-                create_send_message_request()
-            )
-        else:
-            stream = transport.subscribe(SubscribeToTaskRequest(id='t1'))
-
+        stream = (
+            transport.send_message_streaming(create_send_message_request())
+            if method == 'send_message_streaming'
+            else transport.subscribe(SubscribeToTaskRequest(id='t1'))
+        )
         first = await anext(stream)
         assert first.task.id == 't1'
         assert not byte_stream.closed
-
         await stream.aclose()
         assert byte_stream.closed

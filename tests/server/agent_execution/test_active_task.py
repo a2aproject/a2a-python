@@ -111,9 +111,7 @@ class TestActiveTask:
 
     @pytest.fixture
     def request_context(self) -> Mock:
-        request_context = Mock(spec=RequestContext)
-        request_context.call_context = ServerCallContext()
-        return request_context
+        return Mock(spec=RequestContext)
 
     @pytest_asyncio.fixture
     async def active_task(
@@ -503,7 +501,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[0] if events else None
@@ -550,7 +551,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[-1] if events else None
@@ -577,7 +581,9 @@ class TestActiveTask:
         # We need to wait a bit for the producer to fail and set the exception
         for _ in range(10):
             try:
-                async for _ in active_task.subscribe():
+                async for _ in active_task.subscribe(
+                    context=ServerCallContext()
+                ):
                     pass
             except ValueError:
                 return
@@ -615,7 +621,9 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        async for _ in active_task.subscribe(request=request_context):
+        async for _ in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        ):
             pass
 
         push_sender.send_notification.assert_called()
@@ -641,7 +649,9 @@ class TestActiveTask:
         # We need to wait for the consumer to fail
         for _ in range(10):
             try:
-                async for _ in active_task.subscribe():
+                async for _ in active_task.subscribe(
+                    context=ServerCallContext()
+                ):
                     pass
             except RuntimeError as e:
                 if str(e) == 'Consumer crash':
@@ -683,7 +693,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        subscriber = active_task.subscribe()
+        subscriber = active_task.subscribe(context=ServerCallContext())
         task = await anext(subscriber)
         assert task.status.state == TaskState.TASK_STATE_SUBMITTED
 
@@ -729,7 +739,9 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        async for _ in active_task.subscribe(request=request_context):
+        async for _ in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        ):
             pass
 
         await active_task._is_finished.wait()
@@ -759,7 +771,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        it = active_task.subscribe()
+        it = active_task.subscribe(context=ServerCallContext())
         it_obj = it.__aiter__()
 
         # This task will be waiting inside the loop in subscribe()
@@ -805,7 +817,7 @@ class TestActiveTask:
 
             _ = asyncio.create_task(close_later())
 
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         # Should finish normally after QueueShutDown
@@ -832,7 +844,12 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        events = [event async for event in active_task.subscribe()]
+        events = [
+            event
+            async for event in active_task.subscribe(
+                context=ServerCallContext()
+            )
+        ]
         assert len(events) == 1
         assert events[0] == msg
 
@@ -867,7 +884,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[-1] if events else None
@@ -893,7 +913,7 @@ class TestActiveTask:
             call_context=ServerCallContext(), create_task_if_missing=True
         )
 
-        it = active_task.subscribe()
+        it = active_task.subscribe(context=ServerCallContext())
         async for event in it:
             assert event == msg
             # Cancel while we have the event (inside the loop)
@@ -964,7 +984,7 @@ class TestActiveTask:
             ),
             pytest.raises(RuntimeError, match='Tapped queue crash'),
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         mock_tapped_queue.close.assert_called_once()
@@ -1012,7 +1032,10 @@ class TestActiveTask:
         )
 
         events = [
-            e async for e in active_task.subscribe(request=request_context)
+            e
+            async for e in active_task.subscribe(
+                request=request_context, context=ServerCallContext()
+            )
         ]
 
         result = events[0] if events else None
@@ -1043,7 +1066,7 @@ class TestActiveTask:
         with pytest.raises(
             UnsupportedOperationError, match=r'Task .* is already completed'
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1065,7 +1088,7 @@ class TestActiveTask:
 
         # Consumer should also finish
         with pytest.raises(ValueError, match='Quick failure'):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1090,7 +1113,7 @@ class TestActiveTask:
         )
 
         async def consume():
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
         task = asyncio.create_task(consume())
@@ -1155,7 +1178,7 @@ class TestActiveTask:
             ),
             pytest.raises(Exception, match='Inner error'),
         ):
-            async for _ in active_task.subscribe():
+            async for _ in active_task.subscribe(context=ServerCallContext()):
                 pass
 
     @pytest.mark.asyncio
@@ -1191,7 +1214,9 @@ class TestActiveTask:
         assert producer is not None
 
         # Subscribe before cancellation so the lifecycle event requires an ack.
-        subscription = active_task.subscribe(request=request_context)
+        subscription = active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        )
 
         async def drain() -> None:
             async for _event in subscription:
@@ -1231,7 +1256,7 @@ class TestActiveTask:
             ),
             pytest.raises(RuntimeError, match='boom'),
         ):
-            await anext(active_task.subscribe())
+            await anext(active_task.subscribe(context=ServerCallContext()))
 
         tapped_queue.task_done.assert_called_once_with()
 
@@ -1265,7 +1290,12 @@ async def test_active_task_subscribe_include_initial_task():
         call_context=ServerCallContext(), create_task_if_missing=True
     )
 
-    events = [e async for e in active_task.subscribe(include_initial_task=True)]
+    events = [
+        e
+        async for e in active_task.subscribe(
+            include_initial_task=True, context=ServerCallContext()
+        )
+    ]
 
     # Verify that the first yielded event is the initial task
     assert len(events) >= 1
@@ -1278,7 +1308,6 @@ async def test_active_task_subscribe_request_parameter():
     agent_executor = Mock()
     task_manager = Mock()
     request_context = Mock(spec=RequestContext)
-    request_context.call_context = ServerCallContext()
 
     active_task = ActiveTask(
         agent_executor=agent_executor,
@@ -1307,7 +1336,12 @@ async def test_active_task_subscribe_request_parameter():
     )
 
     # Pass request_context directly to subscribe without enqueuing manually
-    events = [e async for e in active_task.subscribe(request=request_context)]
+    events = [
+        e
+        async for e in active_task.subscribe(
+            request=request_context, context=ServerCallContext()
+        )
+    ]
 
     # Should complete without error, and yield no events (just _RequestCompleted which is hidden)
     assert len(events) == 0
@@ -1465,16 +1499,25 @@ async def test_attach_with_and_without_context_for_message_updates(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('method', ['subscribe', 'attach'])
 @pytest.mark.parametrize(
-    ('version', 'sees_update'), [('1.0', False), ('1.1', True)]
+    ('make_call_context', 'sees_update'),
+    [
+        pytest.param(ServerCallContext, False, id='undeclared'),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.0'), False, id='1.0'
+        ),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.1'), True, id='1.1'
+        ),
+    ],
 )
 async def test_subscribe_without_context_uses_the_request_call_context(
-    method: str, version: str, sees_update: bool
+    method: str, make_call_context, sees_update: bool
 ):
-    """Without `context`, the request's call context decides what is sent."""
+    """Without `context`, the version `request`'s call context declared decides."""
     agent_executor = Mock()
     task_manager = Mock()
     request_context = Mock(spec=RequestContext)
-    request_context.call_context = ServerCallContext(protocol_version=version)
+    request_context.call_context = make_call_context()
 
     active_task = ActiveTask(
         agent_executor=agent_executor,
@@ -1568,7 +1611,6 @@ async def test_producer_awaited_on_normal_completion():
     task_manager.process = AsyncMock(side_effect=lambda x: x)
 
     request_context = Mock(spec=RequestContext)
-    request_context.call_context = ServerCallContext()
     request_context.context_id = 'test-context'
     request_context.message = None
 
@@ -1757,7 +1799,9 @@ async def test_subscriber_taps_are_evict_on_full():
         call_context=ServerCallContext(), create_task_if_missing=True
     )
 
-    subscriber = active_task.subscribe(include_initial_task=True)
+    subscriber = active_task.subscribe(
+        include_initial_task=True, context=ServerCallContext()
+    )
     task = await anext(subscriber)
     assert task.id == 'test-task-id'
 
@@ -2226,7 +2270,8 @@ async def test_turn_ended_error_does_not_overwrite_input_required_to_failed(
     await active.start(ServerCallContext(), create_task_if_missing=True)
     with contextlib.suppress(ClaimLostError):
         async for _ in active.subscribe(
-            request=_request_context('t-inp', 'c-inp')
+            request=_request_context('t-inp', 'c-inp'),
+            context=ServerCallContext(),
         ):
             pass
     await active.aclose()
@@ -2272,7 +2317,8 @@ async def test_claim_ensure_active_fences_mid_turn_writes() -> None:
     await active.start(ServerCallContext(), create_task_if_missing=True)
     with pytest.raises(ClaimLostError):
         async for _ in active.subscribe(
-            request=_request_context('t-fence', 'c-fence')
+            request=_request_context('t-fence', 'c-fence'),
+            context=ServerCallContext(),
         ):
             pass
     await active.aclose()
@@ -2970,26 +3016,45 @@ async def test_turn_running_is_kept_for_a_queued_turn() -> None:
     ]
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.asyncio
 async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
     None
 ):
+    """Remote finish delivers a status event to follow and 1.1 open streams,
+    and the terminal Task to an ordinary subscribe stream."""
     executor = _GatedTurnsExecutor()
+    executor.release.set()
     active = _make_active_task(
         executor, task_id='t-turns', context_id='c-turns', live_input=True
     )
     await active.start(ServerCallContext(), create_task_if_missing=True)
-    first_turn = asyncio.create_task(
-        _collect(
-            active.subscribe(request=_request_context('t-turns', 'c-turns'))
-        )
-    )
+    context_1_1 = ServerCallContext(protocol_version='1.1')
+    turn_ended = asyncio.Event()
     try:
-        await asyncio.wait_for(executor.holding.wait(), timeout=10)
+        followed = await active.attach(
+            request=RequestContext(
+                call_context=context_1_1,
+                task_id='t-turns',
+                context_id='c-turns',
+            ),
+            context=context_1_1,
+            follow_task=True,
+            on_turn_end=lambda _v: turn_ended.set(),
+        )
+        assert isinstance(await anext(followed), Task)
+        interrupted = await anext(followed)
+        assert isinstance(interrupted, TaskStatusUpdateEvent)
+        assert interrupted.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        followed_events = asyncio.create_task(_collect(followed))
+        await asyncio.wait_for(turn_ended.wait(), timeout=10)
+
         live = active.follow()
         assert isinstance(await anext(live), Task)
         live_events = asyncio.create_task(_collect(live))
-        ordinary = active.subscribe(include_initial_task=True)
+        ordinary = active.subscribe(
+            include_initial_task=True, context=ServerCallContext()
+        )
         assert isinstance(await anext(ordinary), Task)
         ordinary_events = asyncio.create_task(_collect(ordinary))
 
@@ -3000,18 +3065,85 @@ async def test_finish_from_remote_ends_a_live_stream_with_a_status_event() -> (
         canceled.generation = stored.generation + 1
         await active.finish_from_remote(canceled, canceled)
 
+        followed_result = await asyncio.wait_for(followed_events, timeout=10)
         live_result = await asyncio.wait_for(live_events, timeout=10)
         ordinary_result = await asyncio.wait_for(ordinary_events, timeout=10)
     finally:
-        executor.release.set()
-        await asyncio.gather(first_turn, return_exceptions=True)
         await active.aclose()
 
-    assert len(live_result) == 1
-    assert isinstance(live_result[0], TaskStatusUpdateEvent)
-    assert live_result[0].status.state == TaskState.TASK_STATE_CANCELED
+    for result in (live_result, followed_result):
+        assert len(result) == 1
+        assert isinstance(result[0], TaskStatusUpdateEvent)
+        assert result[0].status.state == TaskState.TASK_STATE_CANCELED
     assert isinstance(ordinary_result[-1], Task)
     assert ordinary_result[-1].status.state == TaskState.TASK_STATE_CANCELED
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('context', 'open_stream'),
+    [
+        pytest.param(ServerCallContext(), False, id='undeclared'),
+        pytest.param(
+            ServerCallContext(protocol_version='1.0'), False, id='1.0'
+        ),
+        pytest.param(ServerCallContext(protocol_version='1.1'), True, id='1.1'),
+    ],
+)
+async def test_follow_task_opens_an_evictable_stream_only_for_1_1(
+    context: ServerCallContext, open_stream: bool
+) -> None:
+    """`follow_task` keeps a declared 1.1 caller's stream open past the turn,
+    on a sink that is evicted rather than blocking dispatch; for any other
+    caller the stream is turn-scoped, as without `follow_task`."""
+    executor = _GatedTurnsExecutor()
+    executor.release.set()
+    active = _make_active_task(
+        executor, task_id='t-turns', context_id='c-turns'
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    turn_ended = asyncio.Event()
+    try:
+        stream = await active.attach(
+            request=RequestContext(
+                call_context=context, task_id='t-turns', context_id='c-turns'
+            ),
+            context=context,
+            follow_task=True,
+            on_turn_end=lambda _v: turn_ended.set(),
+        )
+        [sink] = active._event_queue_subscribers._sinks
+        assert sink._evict_on_full is open_stream
+        events: list[object] = []
+        got_post_turn = asyncio.Event()
+
+        async def _read() -> None:
+            async for event in stream:
+                events.append(event)
+                if len(events) == 3:
+                    got_post_turn.set()
+
+        reader = asyncio.create_task(_read())
+        if not open_stream:
+            await asyncio.wait_for(reader, timeout=5)
+            assert [type(e) for e in events] == [Task, TaskStatusUpdateEvent]
+        else:
+            await asyncio.wait_for(turn_ended.wait(), timeout=5)
+            assert [type(e) for e in events] == [Task, TaskStatusUpdateEvent]
+            assert not reader.done()
+            assert sink in active._event_queue_subscribers._sinks
+            second = await active.attach(
+                request=_request_context('t-turns', 'c-turns'),
+                context=ServerCallContext(),
+            )
+            await asyncio.wait_for(_collect(second), timeout=5)
+            await asyncio.wait_for(got_post_turn.wait(), timeout=5)
+            assert not reader.done()
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+    finally:
+        await active.aclose()
 
 
 def test_terminal_status_event_carries_timestamp() -> None:
@@ -3391,6 +3523,7 @@ async def _turns_task(
     ready: asyncio.Event | None = None,
     release: tuple[asyncio.Event, ...] = (),
     live_input: bool = True,
+    turn_ended: asyncio.Event | None = None,
 ) -> AsyncIterator[ActiveTask]:
     if executor is None:
         turns_executor = _GatedTurnsExecutor()
@@ -3407,7 +3540,12 @@ async def _turns_task(
     await active.start(ServerCallContext(), create_task_if_missing=True)
     turn = asyncio.create_task(
         _collect(
-            active.subscribe(request=_request_context(task_id, context_id))
+            active.subscribe(
+                request=_request_context(task_id, context_id),
+                on_turn_end=(
+                    None if turn_ended is None else lambda _v: turn_ended.set()
+                ),
+            )
         )
     )
     try:
@@ -3620,7 +3758,7 @@ async def test_attach_input_in_band_marker_within_turn_and_across_turns() -> (
         release=(turn1_emit_and_read, turn1_finish),
     ) as active:
         stream1 = await active.attach_input(
-            _queued_input('t-mark', 'c-mark', 'in-turn')
+            _queued_input('t-mark', 'c-mark', 'in-turn', protocol_version='1.1')
         )
         first_event = await asyncio.wait_for(anext(stream1), timeout=5)
         assert isinstance(first_event, Task)
@@ -3883,3 +4021,135 @@ async def test_attach_input_message_updates_follow_context(
             'msg-first',
             'msg-second',
         ]
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('version', 'stays_open'),
+    [
+        pytest.param('1.0', False, id='1.0'),
+        pytest.param(None, False, id='undeclared'),
+        pytest.param('1.1', True, id='1.1'),
+    ],
+)
+async def test_attach_input_follow_task_stays_open_only_for_declared_1_1(
+    version: str | None, stays_open: bool
+) -> None:
+    """With `follow_task=True`, `attach_input` stays open across interrupted states,
+    turn completion, and deduplicated inputs only for declared 1.1+ callers."""
+    ready = asyncio.Event()
+    read_gate = asyncio.Event()
+    turn1_interrupted = asyncio.Event()
+    turn1_finish = asyncio.Event()
+    turn1_ended = asyncio.Event()
+    executions = 0
+
+    async def _execute(
+        context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        nonlocal executions
+        executions += 1
+        if executions == 1:
+            await event_queue.enqueue_event(
+                Task(
+                    id='t-open',
+                    context_id='c-open',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                )
+            )
+            ready.set()
+            await read_gate.wait()
+            await anext(aiter(context.inputs))
+            await event_queue.enqueue_event(
+                TaskStatusUpdateEvent(
+                    task_id='t-open',
+                    context_id='c-open',
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_INPUT_REQUIRED
+                    ),
+                )
+            )
+            turn1_interrupted.set()
+            await turn1_finish.wait()
+            return
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id='t-open',
+                context_id='c-open',
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            )
+        )
+
+    caller_context = (
+        ServerCallContext(protocol_version=version)
+        if version is not None
+        else ServerCallContext()
+    )
+    async with _turns_task(
+        _FuncExecutor(_execute),
+        task_id='t-open',
+        context_id='c-open',
+        ready=ready,
+        release=(read_gate, turn1_finish),
+        turn_ended=turn1_ended,
+    ) as active:
+        stream = await active.attach_input(
+            _queued_input('t-open', 'c-open', 'first'),
+            context=caller_context,
+            follow_task=True,
+        )
+        assert isinstance(
+            await asyncio.wait_for(anext(stream), timeout=5), Task
+        )
+
+        # Duplicate message_id while turn 1 runs.
+        dup_stream = await active.attach_input(
+            _queued_input(
+                't-open', 'c-open', 'dup-copy', message_id='msg-first'
+            ),
+            context=caller_context,
+            follow_task=True,
+        )
+        assert isinstance(
+            await asyncio.wait_for(anext(dup_stream), timeout=5), Task
+        )
+
+        dup_rest_task = asyncio.create_task(_collect(dup_stream))
+        rest_task = asyncio.create_task(_collect(stream))
+
+        if not stays_open:
+            assert await asyncio.wait_for(dup_rest_task, timeout=5) == []
+
+        read_gate.set()
+        await asyncio.wait_for(turn1_interrupted.wait(), timeout=5)
+
+        if not stays_open:
+            rest = await asyncio.wait_for(rest_task, timeout=5)
+            assert isinstance(rest[-1], TaskStatusUpdateEvent)
+            assert rest[-1].status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            assert not any(isinstance(e, TaskMessageUpdateEvent) for e in rest)
+            turn1_finish.set()
+            await asyncio.wait_for(turn1_ended.wait(), timeout=5)
+        else:
+            # Stays open across INPUT_REQUIRED and turn 1 completion.
+            turn1_finish.set()
+            await asyncio.wait_for(turn1_ended.wait(), timeout=5)
+            assert not rest_task.done()
+            assert not dup_rest_task.done()
+
+            # A second live input starts turn 2 and completes both streams.
+            await active.admit_input(
+                _queued_input('t-open', 'c-open', 'finish')
+            )
+            rest = await asyncio.wait_for(rest_task, timeout=5)
+            dup_rest = await asyncio.wait_for(dup_rest_task, timeout=5)
+            for tail in (rest, dup_rest):
+                assert isinstance(tail[-1], TaskStatusUpdateEvent)
+                assert tail[-1].status.state == TaskState.TASK_STATE_COMPLETED
+                assert [
+                    e.message.message_id
+                    for e in tail
+                    if isinstance(e, TaskMessageUpdateEvent)
+                ] == ['msg-finish']
+            assert executions == 2

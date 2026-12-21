@@ -3,7 +3,9 @@
 import asyncio
 import contextlib
 import functools
+import os
 import socket
+import sys
 
 from collections.abc import (
     AsyncGenerator,
@@ -11,17 +13,20 @@ from collections.abc import (
     AsyncIterator,
     Callable,
 )
+from typing import Any
 
 import grpc
 import pytest
 import pytest_asyncio
 
 from a2a import plugins
-from a2a.client import Client, ClientConfig
-from a2a.client.client import ClientCallContext
+from a2a.client import Client, ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
 from a2a.client.transports.grpc import _map_grpc_error
-from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.helpers.proto_helpers import (
+    get_stream_response_text,
+    new_task_from_user_message,
+)
 from a2a.plugins import ServerRequest, ServerResponse
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.types import TaskEventInfo
@@ -34,7 +39,7 @@ from a2a.server.agent_execution import (
 )
 from a2a.server.cluster.work_queue import WorkItem
 from a2a.server.context import ServerCallContext
-from a2a.server.events import EventQueue
+from a2a.server.events import EventQueue, TaskEvent
 from a2a.server.events.event_queue_v2 import EventQueueSource
 from a2a.server.owner_resolver import OwnerResolver
 from a2a.server.request_handlers import (
@@ -72,6 +77,7 @@ from a2a.types import (
 )
 from a2a.utils import TransportProtocol
 from a2a.utils._httpx_compat import AsyncClient, httpx_lib
+from a2a.utils.constants import VERSION_HEADER
 from a2a.utils.errors import (
     ExtensionSupportRequiredError,
     InvalidAgentResponseError,
@@ -344,6 +350,16 @@ class Reader:
         await asyncio.wait_for(self._task, TIMEOUT)
         return self.events
 
+    async def close(self) -> None:
+        """Stops reading, which closes the stream."""
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+    async def still_open(self) -> bool:
+        """Whether the stream is still open after a short wait."""
+        await asyncio.wait({self._task}, timeout=0.2)
+        return not self._task.done()
+
     def kinds(self) -> list[str]:
         return [str(e.WhichOneof('payload')) for e in self.events]
 
@@ -383,6 +399,10 @@ def _event_generations(events: list[StreamResponse]) -> list[int]:
         }:
             gens.append(getattr(event, kind).generation)
     return gens
+
+
+# A 1.0 client: no TaskMessageUpdateEvent on its streams.
+_V1_0 = ClientCallContext(service_parameters={VERSION_HEADER: '1.0'})
 
 
 async def _waiting_task(server: Server, text: str = 'start') -> str:
@@ -596,14 +616,21 @@ async def test_live_errors_reach_only_sender_while_message_updates_reach_plain_s
         plain = Reader(
             live.client.subscribe(SubscribeToTaskRequest(id=task_id))
         )
+        plain_1_0 = Reader(
+            live.client.subscribe(
+                SubscribeToTaskRequest(id=task_id), context=_V1_0
+            )
+        )
         # Attached once it has the task.
         await plain.until(lambda e: True)
+        await plain_1_0.until(lambda e: True)
         await a.send(SendMessageRequest())
         await reader_a.until(_error)
         await b.send(_send('finish'))
         await reader_a.end()
         await reader_b.end()
         plain_events = await plain.end()
+        plain_1_0_events = await plain_1_0.end()
 
     assert len(reader_a.errors()) == 1
     assert not reader_b.errors()
@@ -613,9 +640,14 @@ async def test_live_errors_reach_only_sender_while_message_updates_reach_plain_s
     # stay on the live stream.
     assert not any(e.HasField('error') for e in plain_events)
     assert any(_update_for('finish')(e) for e in plain_events)
-    assert plain_events[-1].status_update.status.state == (
-        TaskState.TASK_STATE_COMPLETED
+    assert not any(
+        e.HasField('error') or e.HasField('message_update')
+        for e in plain_1_0_events
     )
+    for events in (plain_events, plain_1_0_events):
+        assert events[-1].status_update.status.state == (
+            TaskState.TASK_STATE_COMPLETED
+        )
 
 
 @pytest.mark.asyncio
@@ -1767,22 +1799,9 @@ async def test_send_streaming_message_never_delivers_live_error(
     live: Server,
 ) -> None:
     """SendStreamingMessage on the running replica never delivers live error payloads."""
-    streaming_events: list[StreamResponse] = []
-    working = asyncio.Event()
-
-    async def run_plain_stream() -> None:
-        async for resp in live.client.send_message(_send('read')):
-            streaming_events.append(resp)
-            if (
-                resp.HasField('status_update')
-                and resp.status_update.status.state
-                == TaskState.TASK_STATE_WORKING
-            ):
-                working.set()
-
-    stream_task = asyncio.create_task(run_plain_stream())
-    await asyncio.wait_for(working.wait(), TIMEOUT)
-    task_id = streaming_events[0].task.id
+    plain = Reader(live.client.send_message(_send('read')))
+    task_id = (await plain.until(lambda e: True)).task.id
+    await plain.until(_state(TaskState.TASK_STATE_WORKING))
 
     async with await live.client.send_live_message(
         SubscribeToTaskRequest(id=task_id)
@@ -1795,15 +1814,21 @@ async def test_send_streaming_message_never_delivers_live_error(
         await reader.until(_update_for('note'))
         await session.send(_send('done'))
         await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await plain.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await session.send(_send('finish'))
+        await reader.until(_state(TaskState.TASK_STATE_COMPLETED))
 
-    await asyncio.wait_for(stream_task, TIMEOUT)
+    streaming_events = await plain.end()
     assert streaming_events
-    # The client speaks A2A 1.1, so it gets message updates; live errors
-    # stay on the live stream.
     assert not any(e.HasField('error') for e in streaming_events)
+    assert [
+        _text(e.message_update.message)
+        for e in streaming_events
+        if e.HasField('message_update')
+    ] == ['note', 'done', 'finish']
     assert (
         streaming_events[-1].status_update.status.state
-        == TaskState.TASK_STATE_INPUT_REQUIRED
+        == TaskState.TASK_STATE_COMPLETED
     )
 
 
@@ -2012,7 +2037,11 @@ class HttpServer:
         return self.base_url
 
     def client(
-        self, streaming: bool = True, http: AsyncClient | None = None
+        self,
+        streaming: bool = True,
+        http: AsyncClient | None = None,
+        *,
+        stop_on_interrupted: bool = False,
     ) -> Client:
         """A real client on this binding, closed with the server."""
         card = AgentCard()
@@ -2027,6 +2056,7 @@ class HttpServer:
                 httpx_client=http,
                 streaming=streaming,
                 supported_protocol_bindings=[self.binding],
+                stop_on_interrupted=stop_on_interrupted,
             )
         ).create(card)
         self._clients.append((client, http))
@@ -2159,8 +2189,11 @@ async def _collect(
 
 
 async def _http_waiting_task(client: Client, text: str = 'start') -> str:
-    """Creates a task that waits for input, over `client`."""
-    async for response in client.send_message(_send(text)):
+    """Creates a task that waits for input, over `client`.
+
+    Declares 1.0, whose stream ends at INPUT_REQUIRED.
+    """
+    async for response in client.send_message(_send(text), context=_V1_0):
         if response.HasField('task'):
             task_id = response.task.id
     return task_id
@@ -2180,33 +2213,47 @@ class BoundServer:
         self,
         server: Server,
         binding: str,
-        make_client: Callable[[bool], Client],
+        make_client: Callable[..., Client],
     ) -> None:
         self.server = server
         self.agent = server.agent
         self.binding = binding
         self._make_client = make_client
 
-    def client(self, streaming: bool = True) -> Client:
-        return self._make_client(streaming)
+    def client(
+        self,
+        streaming: bool = True,
+        *,
+        stop_on_interrupted: bool = False,
+    ) -> Client:
+        return self._make_client(
+            streaming=streaming,
+            stop_on_interrupted=stop_on_interrupted,
+        )
 
 
-@pytest_asyncio.fixture(params=ALL_BINDINGS)
-async def any_live(
-    request: pytest.FixtureRequest,
-) -> AsyncGenerator[BoundServer, None]:
-    binding: str = request.param
+@contextlib.asynccontextmanager
+async def _bound_server(
+    binding: str,
+    *,
+    live_input: bool = True,
+) -> AsyncIterator[BoundServer]:
     if binding == TransportProtocol.GRPC:
-        async for server in _serve(live_input=True):
+        async for server in _serve(live_input=live_input):
             clients: list[Client] = []
             card = server.agent_handler.agent_card
 
-            def make_grpc(streaming: bool = True) -> Client:
+            def make_grpc(
+                streaming: bool = True,
+                *,
+                stop_on_interrupted: bool = False,
+            ) -> Client:
                 c = ClientFactory(
                     config=ClientConfig(
                         grpc_channel_factory=grpc.aio.insecure_channel,
                         streaming=streaming,
                         supported_protocol_bindings=[TransportProtocol.GRPC],
+                        stop_on_interrupted=stop_on_interrupted,
                     )
                 ).create(card)
                 clients.append(c)
@@ -2218,8 +2265,24 @@ async def any_live(
                 for c in clients:
                     await c.close()
     else:
-        async for http in _serve_http(binding, live_input=True):
+        async for http in _serve_http(binding, live_input=live_input):
             yield BoundServer(http.server, binding, http.client)
+
+
+@pytest_asyncio.fixture(params=ALL_BINDINGS)
+async def any_live(
+    request: pytest.FixtureRequest,
+) -> AsyncGenerator[BoundServer, None]:
+    async with _bound_server(request.param, live_input=True) as bound:
+        yield bound
+
+
+@pytest_asyncio.fixture(params=ALL_BINDINGS)
+async def any_queued(
+    request: pytest.FixtureRequest,
+) -> AsyncGenerator[BoundServer, None]:
+    async with _bound_server(request.param, live_input=False) as bound:
+        yield bound
 
 
 @pytest.mark.asyncio
@@ -2396,28 +2459,36 @@ async def test_live_input_reaches_a_task_started_by_streaming_send(
         else:
             stream_reader = Reader(client.send_message(_send('hold read')))
             task_id = (await stream_reader.until(lambda e: True)).task.id
-        await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+        try:
+            await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
 
-        async with (
-            await client.send_live_message(
-                _send('live', task_id)
-            ) as http_session,
-            await http.server.client.send_live_message(
-                SubscribeToTaskRequest(id=task_id)
-            ) as grpc_session,
-        ):
-            http_reader = Reader(http_session)
-            grpc_reader = Reader(grpc_session)
-            live = await http_reader.until(lambda e: True)
-            await grpc_reader.until(lambda e: True)
-            joined = await _send_immediate(sender, _send('plain', task_id))
-            await grpc_session.send(_send('grpc'))
-            await grpc_reader.until(_update_for('grpc'))
-            agent.gate.set()
-            await http_session.send(_send('done'))
-            await http_reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+            async with (
+                await client.send_live_message(
+                    _send('live', task_id)
+                ) as http_session,
+                await http.server.client.send_live_message(
+                    SubscribeToTaskRequest(id=task_id)
+                ) as grpc_session,
+            ):
+                http_reader = Reader(http_session)
+                grpc_reader = Reader(grpc_session)
+                live = await http_reader.until(lambda e: True)
+                await grpc_reader.until(lambda e: True)
+                joined = await _send_immediate(sender, _send('plain', task_id))
+                await grpc_session.send(_send('grpc'))
+                await grpc_reader.until(_update_for('grpc'))
+                agent.gate.set()
+                await http_session.send(_send('done'))
+                await http_reader.until(
+                    _state(TaskState.TASK_STATE_INPUT_REQUIRED)
+                )
+                if stream_reader is not None:
+                    await stream_reader.until(
+                        _state(TaskState.TASK_STATE_INPUT_REQUIRED)
+                    )
+        finally:
             if stream_reader is not None:
-                await stream_reader.end()
+                await stream_reader.close()
 
     assert live.task.id == task_id
     assert joined.task.id == task_id
@@ -2591,106 +2662,6 @@ async def test_send_message_modes_join_running_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('version', 'is_1_1'), [('1.0', False), ('1.1', True)])
-async def test_send_message_joining_running_turn_ends_at_input_required(
-    any_live: BoundServer,
-    version: str,
-    is_1_1: bool,
-) -> None:
-    """Joined stream ends at INPUT_REQUIRED on 1.0 and stays open until terminal on 1.1; unary blocking returns at INPUT_REQUIRED."""
-    # Uses default ClientConfig(stop_on_interrupted=False) so the client does
-    # not close on INPUT_REQUIRED and server stream-end semantics are observed.
-    streamer = any_live.client(streaming=True)
-    sender = any_live.client(streaming=False)
-
-    opening = Reader(streamer.send_message(_send('read')))
-    try:
-        task_id = (await opening.until(lambda e: True)).task.id
-        await opening.until(_state(TaskState.TASK_STATE_WORKING))
-
-        joined_stream = Reader(
-            streamer.send_message(
-                _send('mid', task_id),
-                context=ClientCallContext(
-                    service_parameters={VERSION_HEADER: version}
-                ),
-            )
-        )
-        try:
-            await joined_stream.until(lambda e: e.HasField('task'))
-            await joined_stream.until(
-                lambda e: (
-                    e.HasField('status_update')
-                    and e.status_update.status.HasField('message')
-                    and _text(e.status_update.status.message) == 'got mid'
-                )
-            )
-
-            # Unary blocking 1.1 send returns at INPUT_REQUIRED, never waits for terminal.
-            blocking = await asyncio.wait_for(
-                _collect(sender.send_message(_send('done', task_id))), TIMEOUT
-            )
-            assert len(blocking) == 1
-            assert (
-                blocking[0].task.status.state
-                == TaskState.TASK_STATE_INPUT_REQUIRED
-            )
-
-            if not is_1_1:
-                stream_events = await joined_stream.end()
-                assert stream_events[-1].status_update.status.state == (
-                    TaskState.TASK_STATE_INPUT_REQUIRED
-                )
-                assert not any(
-                    e.HasField('error') or e.HasField('message_update')
-                    for e in stream_events
-                )
-                # Finish turn 2 so the 1.1 opening stream completes cleanly.
-                await asyncio.wait_for(
-                    _collect(sender.send_message(_send('finish', task_id))),
-                    TIMEOUT,
-                )
-                opening_events = await opening.end()
-                assert opening_events[-1].status_update.status.state == (
-                    TaskState.TASK_STATE_COMPLETED
-                )
-            else:
-                await joined_stream.until(
-                    _state(TaskState.TASK_STATE_INPUT_REQUIRED)
-                )
-                assert await joined_stream.still_open()
-                assert await opening.still_open()
-
-                # Turn 2 completes the task and closes both 1.1 streams.
-                await asyncio.wait_for(
-                    _collect(sender.send_message(_send('finish', task_id))),
-                    TIMEOUT,
-                )
-                stream_events = await joined_stream.end()
-                opening_events = await opening.end()
-                assert stream_events[-1].status_update.status.state == (
-                    TaskState.TASK_STATE_COMPLETED
-                )
-                assert opening_events[-1].status_update.status.state == (
-                    TaskState.TASK_STATE_COMPLETED
-                )
-                assert not any(e.HasField('error') for e in stream_events)
-                updates = [
-                    _text(e.message_update.message)
-                    for e in stream_events
-                    if e.HasField('message_update')
-                ]
-                assert updates == ['done', 'finish']
-        finally:
-            await joined_stream.close()
-    finally:
-        await opening.close()
-
-    assert any_live.agent.executions == ['read', 'finish']
-    assert any_live.agent.seen == ['read', 'mid', 'done', 'finish']
-
-
-@pytest.mark.asyncio
 async def test_http_rejected_opening_raises_without_stream_error(
     http_live: HttpServer,
 ) -> None:
@@ -2787,3 +2758,188 @@ async def test_http_unavailable_error_wire_format_and_client_mapping(
     assert isinstance(details, list)
     assert details[0]['@type'] == 'type.googleapis.com/google.rpc.ErrorInfo'
     assert details[0]['reason'] == 'UNAVAILABLE'
+
+
+class _ClientRecorder(plugins.ClientPlugin):
+    def __init__(self) -> None:
+        self.stream_events: list[StreamResponse] = []
+
+    async def after_client_request(
+        self, response: plugins.ClientResponse
+    ) -> None:
+        if response.is_stream_event:
+            self.stream_events.append(response.payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('context', 'stays_open'),
+    [pytest.param(None, True, id='1.1'), pytest.param(_V1_0, False, id='1.0')],
+)
+async def test_streaming_send_follows_the_task_past_input_required(
+    any_queued: BoundServer,
+    context: ClientCallContext | None,
+    stays_open: bool,
+) -> None:
+    """Over every transport, a 1.1 SendStreamingMessage stays open at
+    INPUT_REQUIRED and ends when another request completes the task, passing
+    messageUpdate through client plugins; a 1.0 stream ends at INPUT_REQUIRED."""
+    recorder = _ClientRecorder()
+    previous = plugins.get_global()
+    plugins.set_global(plugins.sequential(recorder))
+    try:
+        followed = await _follow_task(
+            any_queued.client(),
+            any_queued.client(streaming=False),
+            context,
+            stays_open,
+        )
+    finally:
+        plugins.set_global(previous)
+
+    assert not any(e.HasField('error') for e in followed)
+    if stays_open:
+        assert [
+            _text(e.message_update.message)
+            for e in followed
+            if e.HasField('message_update')
+        ] == ['finish']
+        assert followed[-1].status_update.status.state == (
+            TaskState.TASK_STATE_COMPLETED
+        )
+    else:
+        assert followed[-1].status_update.status.state == (
+            TaskState.TASK_STATE_INPUT_REQUIRED
+        )
+    updates = [
+        e for e in recorder.stream_events if e.HasField('message_update')
+    ]
+    assert len(updates) == (1 if stays_open else 0)
+    # The text helper knows no messageUpdate payload and returns ''.
+    assert all(get_stream_response_text(e) == '' for e in updates)
+
+
+async def _follow_task(
+    client: Client,
+    other: Client,
+    context: ClientCallContext | None,
+    stays_open: bool,
+) -> list[StreamResponse]:
+    reader = Reader(client.send_message(_send('start'), context=context))
+    await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+    if not stays_open:
+        return await reader.end()
+    assert await reader.still_open()
+    task_id = reader.events[0].task.id
+    await _collect(other.send_message(_send('finish', task_id)))
+    return await reader.end()
+
+
+@pytest.mark.asyncio
+async def test_stop_on_interrupted_ends_client_streams(
+    any_queued: BoundServer,
+) -> None:
+    """With `stop_on_interrupted`, a 1.1 client's streams end after the
+    INPUT_REQUIRED event, on every transport, and the task stays usable."""
+    client = any_queued.client(stop_on_interrupted=True)
+    sent, subscribed = await _stop_at_input_required(
+        client, any_queued.server.agent_handler
+    )
+
+    assert sent[-1].status_update.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+    assert len(subscribed) == 1
+    assert subscribed[0].task.status.state == (
+        TaskState.TASK_STATE_INPUT_REQUIRED
+    )
+
+
+async def _stop_at_input_required(
+    client: Client,
+    handler: DefaultRequestHandlerV2,
+) -> tuple[list[StreamResponse], list[StreamResponse]]:
+    sent = await asyncio.wait_for(
+        _collect(client.send_message(_send('start'))), TIMEOUT
+    )
+    task_id = sent[0].task.id
+    await _wait_until_task_released(handler, task_id)
+    subscribed = await asyncio.wait_for(
+        _collect(client.subscribe(SubscribeToTaskRequest(id=task_id))),
+        TIMEOUT,
+    )
+    await _wait_until_task_released(handler, task_id)
+    return sent, subscribed
+
+
+async def _close_send_message_early(
+    client: Client,
+    agent: LiveAgent,
+    stream_ended: asyncio.Event,
+) -> None:
+    orig_hooks = sys.get_asyncgen_hooks()
+    client_dir = os.path.dirname(sys.modules[Client.__module__].__file__ or '')
+    deferred: list[AsyncGenerator[Any, Any]] = []
+
+    def hold_client_finalizer(agen: AsyncGenerator[Any, Any]) -> None:
+        if agen.ag_code.co_filename.startswith(client_dir):
+            deferred.append(agen)
+        elif orig_hooks.finalizer is not None:
+            orig_hooks.finalizer(agen)
+
+    # Hold the finalization of the client's generators, so the test observes
+    # what `aclose()` itself closes rather than garbage collection on a later
+    # loop turn. The server runs in this process: a call cancelled while it
+    # writes a response leaves its generators to the event loop's finalizer,
+    # which therefore stays in place for everything but the client.
+    sys.set_asyncgen_hooks(
+        firstiter=orig_hooks.firstiter, finalizer=hold_client_finalizer
+    )
+    try:
+        stream = client.send_message(_send('hold'))
+        try:
+            first = await asyncio.wait_for(anext(stream), TIMEOUT)
+            assert first.HasField('task')
+            await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+            assert not stream_ended.is_set()
+        finally:
+            await stream.aclose()  # type: ignore[attr-defined]
+        # The client closed every one of its generators itself.
+        assert not deferred
+        await asyncio.wait_for(stream_ended.wait(), timeout=2.0)
+    finally:
+        sys.set_asyncgen_hooks(
+            firstiter=orig_hooks.firstiter, finalizer=orig_hooks.finalizer
+        )
+        for agen in deferred:
+            with contextlib.suppress(Exception):
+                await agen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_closing_send_message_stream_early_ends_server_call(
+    any_queued: BoundServer,
+) -> None:
+    """Closing a `send_message()` stream early ends the server call on every transport."""
+    stream_ended = asyncio.Event()
+    handler = any_queued.server.agent_handler
+    original = handler.on_message_send_stream
+
+    async def observed_stream(
+        params: SendMessageRequest,
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent, None]:
+        try:
+            async with contextlib.aclosing(original(params, context)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            stream_ended.set()
+
+    handler.on_message_send_stream = observed_stream
+    try:
+        await _close_send_message_early(
+            any_queued.client(), any_queued.agent, stream_ended
+        )
+    finally:
+        any_queued.agent.gate.set()

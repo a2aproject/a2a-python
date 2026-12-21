@@ -21,6 +21,7 @@ from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.manager import PluginManager, SequentialPluginManager
 from a2a.plugins.types import TaskEventInfo
+from a2a.server._feature_rules import MESSAGE_UPDATE, server_feature_guard
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.cluster import DatabaseTaskEventStream, DatabaseWorkQueue
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
@@ -289,8 +290,18 @@ async def _claim_holder(c: _Cluster, task_id: str) -> str | None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ('last_seen', 'expected_gens', 'wait_count'),
+    [
+        pytest.param(1, [2, 4, 5, 6], 2, id='1.0_skips_message_update'),
+        pytest.param(3, [4, 5, 6], 1, id='1.0_from_hidden_update_gen'),
+    ],
+)
 async def test_resume_on_other_replica_replays_without_snapshot(
     no_wq_cluster: _Cluster,
+    last_seen: int,
+    expected_gens: list[int],
+    wait_count: int,
 ) -> None:
     cluster = no_wq_cluster
     agent = cast('_GatedAgent', cluster.agent_a)
@@ -303,9 +314,8 @@ async def test_resume_on_other_replica_replays_without_snapshot(
     )
     await asyncio.wait_for(agent.working.wait(), timeout=10)
 
-    # The client saw everything up to the first status of turn 1.
     events = cluster.b.on_subscribe_to_task(
-        SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
+        SubscribeToTaskRequest(id=task.id, last_seen_generation=last_seen),
         ServerCallContext(protocol_version='1.0'),
     )
     received: list[Any] = []
@@ -314,7 +324,7 @@ async def test_resume_on_other_replica_replays_without_snapshot(
     async def consume() -> None:
         async for event in events:
             received.append(event)
-            if len(received) >= 2:
+            if len(received) >= wait_count:
                 replayed.set()
 
     consumer = asyncio.create_task(consume())
@@ -323,10 +333,9 @@ async def test_resume_on_other_replica_replays_without_snapshot(
     await asyncio.wait_for(consumer, timeout=10)
     await follow_up
 
-    # No snapshot first; the client message (generation 3) is not sent to
-    # this 1.0 subscriber, which sees a one-step gap.
+    # No snapshot first; generation 3 (the client message) is hidden from 1.0.
     assert not isinstance(received[0], Task)
-    assert [_generation(e) for e in received] == [2, 4, 5, 6]
+    assert [_generation(e) for e in received] == expected_gens
     assert received[-1].status.state == TaskState.TASK_STATE_COMPLETED
 
 
@@ -371,6 +380,284 @@ async def test_resume_on_other_replica_sends_message_update_to_1_1(
     assert isinstance(update, TaskMessageUpdateEvent)
     assert update.message.message_id == 'm-2'
     assert update.HasField('timestamp')
+
+
+class _TurnGatedAgent(AgentExecutor):
+    """Turn 1 asks for input; each later turn waits for its own release."""
+
+    def __init__(self) -> None:
+        self.started: dict[str, asyncio.Event] = {}
+        self.release: dict[str, asyncio.Event] = {}
+
+    def gate(self, message_id: str) -> tuple[asyncio.Event, asyncio.Event]:
+        return (
+            self.started.setdefault(message_id, asyncio.Event()),
+            self.release.setdefault(message_id, asyncio.Event()),
+        )
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if task is None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            await TaskUpdater(
+                event_queue, task.id, task.context_id
+            ).requires_input()
+            return
+        assert context.message is not None
+        updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await updater.start_work()
+        started, release = self.gate(context.message.message_id)
+        started.set()
+        await release.wait()
+        await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+class _FinishingAgent(_TurnGatedAgent):
+    """Like `_TurnGatedAgent`, but a message whose ID starts with `fin`
+    completes the task at once."""
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        task = context.current_task
+        if (
+            task is not None
+            and context.message is not None
+            and context.message.message_id.startswith('fin')
+        ):
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            await updater.start_work()
+            await updater.complete()
+            return
+        await super().execute(context, event_queue)
+
+
+def _receives_message_updates(context: ServerCallContext | None) -> bool:
+    """Whether the server's guard for `context` passes a message update."""
+    return server_feature_guard(context).allows(
+        MESSAGE_UPDATE, TaskMessageUpdateEvent()
+    )
+
+
+async def _saved(c: _Cluster, task_id: str, message_id: str) -> None:
+    """Waits until `message_id` is in the task's history."""
+    await _wait_until(
+        lambda: c.a.on_get_task(
+            GetTaskRequest(id=task_id), ServerCallContext()
+        ),
+        lambda t: message_id in [m.message_id for m in t.history],
+    )
+
+
+def _states(events: list[Any]) -> list[TaskState.ValueType]:
+    return [
+        e.status.state for e in events if isinstance(e, TaskStatusUpdateEvent)
+    ]
+
+
+def _updates(events: list[Any]) -> list[str]:
+    return [
+        e.message.message_id
+        for e in events
+        if isinstance(e, TaskMessageUpdateEvent)
+    ]
+
+
+async def _open_after_input_required(
+    task: asyncio.Task[Any], events: list[Any], *, count: int = 1
+) -> None:
+    """Waits until `events` has `count` INPUT_REQUIRED statuses, then checks
+    that the stream is still open a short while later."""
+    await _wait_until(
+        lambda: asyncio.sleep(0, events),
+        lambda r: (
+            _states(r).count(TaskState.TASK_STATE_INPUT_REQUIRED) >= count
+        ),
+    )
+    await asyncio.wait({task}, timeout=0.2)
+    assert not task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ('make_context', 'sees_update'),
+    [
+        pytest.param(ServerCallContext, False, id='undeclared'),
+        pytest.param(
+            lambda: ServerCallContext(protocol_version='1.1'), True, id='1.1'
+        ),
+    ],
+)
+async def test_forwarded_streaming_send_sends_message_update_only_to_1_1(
+    db_dsn: str, make_context: Any, sees_update: bool
+) -> None:
+    """A SendStreamingMessage forwarded to the owner follows the rule, and
+    the owner decides from the same declared (or undeclared) version. A 1.1
+    stream stays open past INPUT_REQUIRED and carries later turns to COMPLETED."""
+    cluster = _Cluster(
+        db_dsn, use_work_queue=True, agent_factory=_FinishingAgent
+    )
+    await cluster.start()
+    owner_contexts: list[ServerCallContext] = []
+    original = cluster.a._handle  # noqa: SLF001
+
+    async def spy(item: Any, claim: Any) -> Any:
+        if item.forwarded:
+            owner_contexts.append(item.call_context)
+        return await original(item, claim)
+
+    cluster.a._handle = spy  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        agent = cast('_FinishingAgent', cluster.agent_a)
+        task = await _start(cluster)
+        started_2, release_2 = agent.gate('m-2')
+        turn_2 = asyncio.create_task(
+            cluster.a.on_message_send(
+                SendMessageRequest(message=_message('m-2', task)),
+                ServerCallContext(),
+            )
+        )
+        await asyncio.wait_for(started_2.wait(), timeout=10)
+        assert await _claim_holder(cluster, task.id) is not None
+
+        context = make_context()
+        received: list[Any] = []
+        # A holds the claim, so B forwards m-3; it queues behind m-2.
+        consumer = asyncio.create_task(
+            _read_into(
+                cluster.b.on_message_send_stream(
+                    SendMessageRequest(message=_message('m-3', task)), context
+                ),
+                received,
+            )
+        )
+        await _saved(cluster, task.id, 'm-3')
+        started_3, release_3 = agent.gate('m-3')
+        release_2.set()
+        await asyncio.wait_for(started_3.wait(), timeout=10)
+        # Saved while m-3's turn runs: a TaskMessageUpdateEvent in it.
+        turn_4 = asyncio.create_task(
+            cluster.a.on_message_send(
+                SendMessageRequest(message=_message('m-4', task)),
+                ServerCallContext(),
+            )
+        )
+        await _saved(cluster, task.id, 'm-4')
+        release_3.set()
+        if sees_update:
+            # A 1.1 stream stays open across m-3 and m-4's INPUT_REQUIRED
+            # (including after ActiveTask releases idle) and follows fin-5 to COMPLETED.
+            agent.gate('m-4')[1].set()
+            await asyncio.wait_for(asyncio.gather(turn_2, turn_4), timeout=10)
+            await _open_after_input_required(consumer, received, count=2)
+            finished = await cluster.a.on_message_send(
+                SendMessageRequest(message=_message('fin-5', task)),
+                ServerCallContext(),
+            )
+            assert isinstance(finished, Task)
+            assert finished.status.state == TaskState.TASK_STATE_COMPLETED
+            await asyncio.wait_for(consumer, timeout=10)
+        else:
+            await asyncio.wait_for(consumer, timeout=10)
+            agent.gate('m-4')[1].set()
+            await asyncio.wait_for(asyncio.gather(turn_2, turn_4), timeout=10)
+    finally:
+        await cluster.aclose()
+
+    [owner_context] = owner_contexts
+    assert _receives_message_updates(owner_context) is sees_update
+    assert ('protocol_version' in owner_context.model_fields_set) is (
+        'protocol_version' in context.model_fields_set
+    )
+    assert _updates(received) == (['m-4', 'fin-5'] if sees_update else [])
+    turn = [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_INPUT_REQUIRED]
+    assert _states(received) == (
+        [
+            *turn,
+            *turn,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_COMPLETED,
+        ]
+        if sees_update
+        else turn
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize('resume', [False, True], ids=['snapshot', 'resume'])
+@pytest.mark.parametrize(
+    ('version', 'open_stream'),
+    [
+        pytest.param('1.0', False, id='1.0'),
+        pytest.param('1.1', True, id='1.1'),
+    ],
+)
+async def test_event_log_subscription_ends_at_a_terminal_state_for_1_1(
+    db_dsn: str, version: str, open_stream: bool, resume: bool
+) -> None:
+    """A SubscribeToTask served from the event log stays open past
+    INPUT_REQUIRED for a 1.1 caller and ends at COMPLETED; for a 1.0 caller
+    it ends at the next INPUT_REQUIRED."""
+    cluster = _Cluster(
+        db_dsn, use_work_queue=False, agent_factory=_FinishingAgent
+    )
+    await cluster.start()
+    try:
+        agent = cast('_FinishingAgent', cluster.agent_a)
+        task = await _start(cluster)
+        request = SubscribeToTaskRequest(id=task.id)
+        if resume:
+            request.last_seen_generation = task.generation
+        received: list[Any] = []
+        reader = asyncio.create_task(
+            _read_into(
+                cluster.b.on_subscribe_to_task(
+                    request, ServerCallContext(protocol_version=version)
+                ),
+                received,
+            )
+        )
+        if not resume:
+            await _wait_until(
+                lambda: asyncio.sleep(0, received), lambda r: bool(r)
+            )
+        agent.gate('m-2')[1].set()
+        await cluster.a.on_message_send(
+            SendMessageRequest(message=_message('m-2', task)),
+            ServerCallContext(),
+        )
+        if open_stream:
+            await _open_after_input_required(reader, received)
+            await cluster.a.on_message_send(
+                SendMessageRequest(message=_message('fin-3', task)),
+                ServerCallContext(),
+            )
+        await asyncio.wait_for(reader, timeout=10)
+    finally:
+        await cluster.aclose()
+
+    turn = [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_INPUT_REQUIRED]
+    if open_stream:
+        assert _states(received) == [
+            *turn,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_COMPLETED,
+        ]
+        assert _updates(received) == ['m-2', 'fin-3']
+    else:
+        assert _states(received) == turn
+        assert _updates(received) == []
 
 
 @pytest.mark.asyncio

@@ -82,38 +82,25 @@ def test_guard_allows_unknown_key() -> None:
     assert guard.allows('other', object())
 
 
-def test_guard_unsupported_returns_empty_when_all_supported() -> None:
-    """Test that `unsupported` returns an empty list when nothing breaks."""
-    guard = FeatureGuard('1.0', {'key': [_rule('a', used=False)]})
+@pytest.mark.parametrize(
+    ('version', 'key', 'used_flags', 'expected_indices'),
+    [
+        ('1.0', 'key', [False], []),
+        ('1.1', 'key', [True], []),
+        ('1.0', 'other', [True], []),
+        ('1.0', 'key', [True, False, True, True], [0, 2, 3]),
+    ],
+)
+def test_guard_unsupported(
+    version: str,
+    key: str,
+    used_flags: list[bool],
+    expected_indices: list[int],
+) -> None:
+    """Test that `unsupported` returns broken rules in table order or empty."""
+    rules = [_rule(f'r{i}', used=used) for i, used in enumerate(used_flags)]
+    guard = FeatureGuard(version, {'key': rules})
 
-    assert guard.unsupported('key', object()) == []
-    assert (
-        FeatureGuard('1.1', {'key': [_rule('a')]}).unsupported('key', object())
-        == []
-    )
-
-
-def test_guard_unsupported_returns_single_rule() -> None:
-    """Test that `unsupported` returns the one broken rule."""
-    unused, used = _rule('unused', used=False), _rule('used')
-    guard = FeatureGuard('1.0', {'key': [unused, used]})
-
-    assert guard.unsupported('key', object()) == [used]
-
-
-def test_guard_unsupported_returns_all_broken_rules_in_table_order() -> None:
-    """Test that `unsupported` collects every broken rule in table order."""
-    first = _rule('first')
-    skipped = _rule('skipped', used=False)
-    second = _rule('second')
-    third = _rule('third')
-    guard = FeatureGuard('1.0', {'key': [first, skipped, second, third]})
-
-    assert guard.unsupported('key', object()) == [first, second, third]
-
-
-def test_guard_unsupported_unknown_key_returns_empty() -> None:
-    """Test that an unknown key returns an empty list."""
-    guard = FeatureGuard('1.0', {'key': [_rule()]})
-
-    assert guard.unsupported('other', object()) == []
+    assert guard.unsupported(key, object()) == [
+        rules[i] for i in expected_indices
+    ]
