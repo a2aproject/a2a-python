@@ -1,10 +1,11 @@
 """Unit tests for `run_in_isolated_task`."""
 
 import asyncio
+import contextlib
 import gc
 import logging
 
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from typing import Any, TypeVar
 
 import pytest
@@ -25,6 +26,18 @@ def _spawn_tracked(
         return task
 
     return _spawn
+
+
+@contextlib.contextmanager
+def _capture_loop_errors() -> Iterator[list[dict[str, Any]]]:
+    loop = asyncio.get_running_loop()
+    errors: list[dict[str, Any]] = []
+    orig_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: errors.append(ctx))
+    try:
+        yield errors
+    finally:
+        loop.set_exception_handler(orig_handler)
 
 
 @pytest.mark.asyncio
@@ -63,23 +76,34 @@ async def test_propagates_exception() -> None:
 
 
 @pytest.mark.asyncio
-async def test_caller_cancelled_lets_isolated_task_finish() -> None:
-    """Cancelling the caller leaves the isolated task running to completion."""
+@pytest.mark.parametrize(
+    'with_callback', [False, True], ids=['no_callback', 'with_callback']
+)
+async def test_on_abandoned_called_when_caller_cancelled_before_finish(
+    with_callback: bool,
+) -> None:
+    """Cancelling the caller lets the isolated task finish and invokes `on_abandoned`."""
     in_flight: set[asyncio.Task[Any]] = set()
     started = asyncio.Event()
     release = asyncio.Event()
     finished = asyncio.Event()
+    abandoned: list[str] = []
 
     async def _work() -> str:
         started.set()
         await release.wait()
         finished.set()
-        return 'completed'
+        return 'late-result'
 
     caller = asyncio.create_task(
-        run_in_isolated_task(_work(), spawn=_spawn_tracked(in_flight))
+        run_in_isolated_task(
+            _work(),
+            spawn=_spawn_tracked(in_flight),
+            on_abandoned=abandoned.append if with_callback else None,
+        )
     )
     await started.wait()
+    isolated_task = next(iter(in_flight))
     caller.cancel()
     with pytest.raises(asyncio.CancelledError):
         await caller
@@ -88,46 +112,10 @@ async def test_caller_cancelled_lets_isolated_task_finish() -> None:
     assert not finished.is_set()
 
     release.set()
-    await asyncio.wait_for(finished.wait(), timeout=2.0)
+    await asyncio.wait_for(isolated_task, timeout=2.0)
     await asyncio.sleep(0)
-    assert not in_flight
-
-
-@pytest.mark.asyncio
-async def test_on_abandoned_called_when_caller_cancelled_before_finish() -> (
-    None
-):
-    """Calls `on_abandoned` with the result when the caller was cancelled."""
-    in_flight: set[asyncio.Task[Any]] = set()
-    started = asyncio.Event()
-    release = asyncio.Event()
-    abandoned: list[str] = []
-    abandoned_event = asyncio.Event()
-
-    def _record_abandoned(value: str) -> None:
-        abandoned.append(value)
-        abandoned_event.set()
-
-    async def _work() -> str:
-        started.set()
-        await release.wait()
-        return 'late-result'
-
-    caller = asyncio.create_task(
-        run_in_isolated_task(
-            _work(),
-            spawn=_spawn_tracked(in_flight),
-            on_abandoned=_record_abandoned,
-        )
-    )
-    await started.wait()
-    caller.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await caller
-
-    release.set()
-    await asyncio.wait_for(abandoned_event.wait(), timeout=2.0)
-    assert abandoned == ['late-result']
+    assert finished.is_set()
+    assert abandoned == (['late-result'] if with_callback else [])
     assert not in_flight
 
 
@@ -179,23 +167,12 @@ async def test_abandoned_failure_logged_at_debug(
     abandoned: list[Any] = []
     custom_log = logging.getLogger('tests.server.cluster.test_task_isolation')
 
-    loop = asyncio.get_running_loop()
-    loop_errors: list[dict[str, Any]] = []
-    orig_handler = loop.get_exception_handler()
+    async def _fail() -> str:
+        started.set()
+        await release.wait()
+        raise ValueError('transient failure')
 
-    def _capture(
-        _loop: asyncio.AbstractEventLoop, context: dict[str, Any]
-    ) -> None:
-        loop_errors.append(context)
-
-    loop.set_exception_handler(_capture)
-    try:
-
-        async def _fail() -> str:
-            started.set()
-            await release.wait()
-            raise ValueError('transient failure')
-
+    with _capture_loop_errors() as loop_errors:
         with caplog.at_level(logging.DEBUG, logger=custom_log.name):
             caller = asyncio.create_task(
                 run_in_isolated_task(
@@ -207,14 +184,15 @@ async def test_abandoned_failure_logged_at_debug(
                 )
             )
             await started.wait()
-            done_event = asyncio.Event()
-            next(iter(in_flight)).add_done_callback(lambda _t: done_event.set())
+            isolated_task = next(iter(in_flight))
             caller.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await caller
 
             release.set()
-            await asyncio.wait_for(done_event.wait(), timeout=2.0)
+            done, pending = await asyncio.wait({isolated_task}, timeout=2.0)
+            assert done and not pending
+            del isolated_task, done, pending
             await asyncio.sleep(0)
 
         gc.collect()
@@ -232,8 +210,6 @@ async def test_abandoned_failure_logged_at_debug(
         assert records[0].getMessage() == 'Custom abandoned error'
         assert records[0].exc_info is not None
         assert isinstance(records[0].exc_info[1], ValueError)
-    finally:
-        loop.set_exception_handler(orig_handler)
 
 
 @pytest.mark.asyncio
@@ -246,23 +222,12 @@ async def test_caller_cancelled_after_failure_consumes_waiter_exception() -> (
     release = asyncio.Event()
     abandoned: list[Any] = []
 
-    loop = asyncio.get_running_loop()
-    loop_errors: list[dict[str, Any]] = []
-    orig_handler = loop.get_exception_handler()
+    async def _fail() -> str:
+        started.set()
+        await release.wait()
+        raise RuntimeError('raced failure')
 
-    def _capture(
-        _loop: asyncio.AbstractEventLoop, context: dict[str, Any]
-    ) -> None:
-        loop_errors.append(context)
-
-    loop.set_exception_handler(_capture)
-    try:
-
-        async def _fail() -> str:
-            started.set()
-            await release.wait()
-            raise RuntimeError('raced failure')
-
+    with _capture_loop_errors() as loop_errors:
         caller = asyncio.create_task(
             run_in_isolated_task(
                 _fail(),
@@ -285,8 +250,6 @@ async def test_caller_cancelled_after_failure_consumes_waiter_exception() -> (
         assert not abandoned
         assert not in_flight
         assert not loop_errors
-    finally:
-        loop.set_exception_handler(orig_handler)
 
 
 @pytest.mark.asyncio

@@ -1254,36 +1254,28 @@ class TestRestProtocolVersionHeader:
         assert requests[0].headers.get_list('a2a-version') == ['1.0']
 
 
-def _subscribe_app(*, allow_get: bool, seen: list):
-    from starlette.applications import Starlette
-    from starlette.responses import PlainTextResponse, Response
-    from starlette.routing import Route
-
-    async def subscribe(request):
-        seen.append((request.method, dict(request.query_params)))
-        if request.method == 'GET' and not allow_get:
-            return Response(status_code=405)
-        event = json.dumps({'task': {'id': 't1', 'generation': '3'}})
-        return PlainTextResponse(
-            f'data: {event}\n\n', media_type='text/event-stream'
-        )
-
-    return Starlette(
-        routes=[
-            Route('/tasks/{id}:subscribe', subscribe, methods=['GET', 'POST'])
-        ]
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('allow_get', [True, False])
 async def test_subscribe_uses_get_and_falls_back_to_post(
     allow_get: bool, mock_agent_card: MagicMock
 ) -> None:
-    seen: list = []
-    app = _subscribe_app(allow_get=allow_get, seen=seen)
+    seen: list[tuple[str, dict[str, str]]] = []
+    event = json.dumps({'task': {'id': 't1', 'generation': '3'}})
+
+    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+        assert request.url.path == '/tasks/t1:subscribe'
+        seen.append((request.method, dict(request.url.params)))
+        if request.method == 'GET' and not allow_get:
+            return httpx_lib.Response(405, request=request)
+        return httpx_lib.Response(
+            200,
+            headers={'content-type': 'text/event-stream'},
+            content=f'data: {event}\n\n'.encode(),
+            request=request,
+        )
+
     async with httpx_lib.AsyncClient(
-        transport=httpx_lib.ASGITransport(app=app), base_url='http://test'
+        transport=httpx_lib.MockTransport(respond)
     ) as http:
         client = RestTransport(
             httpx_client=http, agent_card=mock_agent_card, url='http://test'

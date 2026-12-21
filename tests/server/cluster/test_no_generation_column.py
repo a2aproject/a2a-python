@@ -589,9 +589,10 @@ async def test_versioned_store_and_stream_without_generation_column(
         uninit_stream = DatabaseTaskEventStream(
             engine=engine_b, create_table=False
         )
+        assert uninit_stream.tracks_generations is True
         async with contextlib.aclosing(
             uninit_stream.subscribe_after_generation(
-                task.id, after_generation=0, context=ctx
+                task.id, after_generation=1, context=ctx
             )
         ) as gen:
             with pytest.raises(NotImplementedError):
@@ -783,21 +784,24 @@ async def test_mixed_schema_treats_generation_as_untracked(
                 assert store.tracks_generations is False
 
                 if missing_table == 'tasks':
-                    # Pre-existing non-zero event rows must also surface as 0.
-                    sub_events = await asyncio.wait_for(
-                        _collect(
-                            handler.on_subscribe_to_task(
-                                SubscribeToTaskRequest(id=seed_id), ctx
-                            )
+                    # Pre-existing non-zero event rows must also surface as 0,
+                    # whether last_seen_generation is unset or set.
+                    for req in (
+                        SubscribeToTaskRequest(id=seed_id),
+                        SubscribeToTaskRequest(
+                            id=seed_id, last_seen_generation=1
                         ),
-                        timeout=10,
-                    )
-                    assert isinstance(sub_events[0], Task)
-                    assert [_event_generation(ev) for ev in sub_events] == [
-                        0,
-                        0,
-                        0,
-                    ]
+                    ):
+                        sub_events = await asyncio.wait_for(
+                            _collect(handler.on_subscribe_to_task(req, ctx)),
+                            timeout=10,
+                        )
+                        assert isinstance(sub_events[0], Task)
+                        assert [_event_generation(ev) for ev in sub_events] == [
+                            0,
+                            0,
+                            0,
+                        ]
 
                 task = await handler.on_message_send(
                     SendMessageRequest(message=_message('mm1')), ctx
@@ -1928,3 +1932,165 @@ async def test_if_generation_match_without_generation_column() -> None:
         )
         assert isinstance(done, Task) and done.generation == 0
         assert done.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_subscribe_with_last_seen_generation_opens_with_snapshot_without_column() -> (
+    None
+):
+    """SubscribeToTask with last_seen_generation opens with a Task snapshot."""
+    store = _UntrackedStore()
+    stream = InMemoryTaskEventStream()
+    agent = _TwoTurnGatedAgent()
+    ctx = ServerCallContext()
+    async with _open_handler(store, agent, stream=stream) as handler:
+        task = await handler.on_message_send(
+            SendMessageRequest(message=_message('sub-1')), ctx
+        )
+        assert isinstance(task, Task) and task.generation == 0
+
+        follow_up = asyncio.create_task(
+            handler.on_message_send(
+                SendMessageRequest(message=_message('sub-2', task)), ctx
+            )
+        )
+        await asyncio.wait_for(agent.working.wait(), timeout=5)
+        await wait_for_state(
+            LegacyTaskStoreAdapter(store),
+            task.id,
+            TaskState.TASK_STATE_WORKING,
+            ctx,
+        )
+
+        gens = [
+            handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=task.id, last_seen_generation=g), ctx
+            )
+            for g in (1, 0)
+        ]
+        async with contextlib.aclosing(gens[0]), contextlib.aclosing(gens[1]):
+            firsts = [
+                await asyncio.wait_for(gen.__anext__(), timeout=5)
+                for gen in gens
+            ]
+            agent.release.set()
+            await asyncio.wait_for(follow_up, timeout=5)
+            streams = [
+                [first, *await asyncio.wait_for(_collect(gen), timeout=5)]
+                for first, gen in zip(firsts, gens, strict=True)
+            ]
+
+    for events in streams:
+        assert events and isinstance(events[0], Task)
+        assert all(_event_generation(ev) == 0 for ev in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('yield_first', [False, True])
+async def test_subscribe_after_generation_propagates_not_implemented_after_first_event(
+    yield_first: bool,
+) -> None:
+    """NotImplementedError falls back before the first event and propagates after."""
+
+    class _NotImplementedStream(InMemoryTaskEventStream):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        @property
+        def tracks_generations(self) -> bool:
+            return True
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            del context
+            await super().publish(task_id, event)
+
+        def subscribe(
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del context
+            return super().subscribe(task_id, after=after)
+
+        def subscribe_after_generation(
+            self,
+            task_id: str,
+            *,
+            after_generation: int,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del after_generation, context
+
+            async def _gen() -> AsyncGenerator[VersionedEvent, None]:
+                self.calls += 1
+                if yield_first:
+                    yield VersionedEvent(
+                        TaskStatusUpdateEvent(
+                            task_id=task_id,
+                            context_id='ctx-1',
+                            status=TaskStatus(
+                                state=TaskState.TASK_STATE_WORKING
+                            ),
+                            generation=2,
+                        ),
+                        TaskVersion(2),
+                    )
+                raise NotImplementedError('raised after first event')
+
+            return _gen()
+
+    store = InMemoryTaskStore()
+    stream = _NotImplementedStream()
+    ctx = ServerCallContext()
+    if not yield_first:
+        async with (
+            _open_handler(store, _TwoTurnGatedAgent(), stream=stream) as local,
+            _open_handler(store, _TwoTurnGatedAgent(), stream=stream) as remote,
+        ):
+            created = await local.on_message_send(
+                SendMessageRequest(message=_message('ni-1')), ctx
+            )
+            assert isinstance(created, Task) and created.generation == 2
+            for handler in (local, remote):
+                sub = handler.on_subscribe_to_task(
+                    SubscribeToTaskRequest(
+                        id=created.id, last_seen_generation=1
+                    ),
+                    ctx,
+                )
+                async with contextlib.aclosing(sub):
+                    first = await asyncio.wait_for(sub.__anext__(), timeout=5)
+                assert isinstance(first, Task)
+                assert first.id == created.id
+                assert first.generation == created.generation
+        assert stream.calls == 2
+        return
+
+    await store.save(_task('t-after-first', generation=2), ctx)
+    async with _open_handler(
+        store, _TwoTurnGatedAgent(), stream=stream
+    ) as handler:
+        received: list[object] = []
+        with pytest.raises(
+            NotImplementedError, match='raised after first event'
+        ):
+            async for event in handler.on_subscribe_to_task(
+                SubscribeToTaskRequest(
+                    id='t-after-first', last_seen_generation=1
+                ),
+                ctx,
+            ):
+                received.append(event)
+        assert stream.calls == 1
+        assert len(received) == 1
+        assert isinstance(received[0], TaskStatusUpdateEvent)

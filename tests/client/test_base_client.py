@@ -451,15 +451,27 @@ class TestFeatureGuard:
         mock_transport.get_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_1_0_client_subscribe_reaches_transport(
-        self, v1_0_client: BaseClient, mock_transport: AsyncMock
+    @pytest.mark.parametrize(
+        ('client_fixture', 'subscribe_kwargs'),
+        [
+            ('v1_0_client', {}),
+            ('base_client', {'last_seen_generation': 3}),
+        ],
+    )
+    async def test_subscribe_allowed_reaches_transport(
+        self,
+        request: pytest.FixtureRequest,
+        mock_transport: AsyncMock,
+        client_fixture: str,
+        subscribe_kwargs: dict[str, int],
     ) -> None:
+        client: BaseClient = request.getfixturevalue(client_fixture)
         mock_transport.subscribe.return_value = _stream_of_task()
 
         events = [
             event
-            async for event in v1_0_client.subscribe(
-                SubscribeToTaskRequest(id='task-1')
+            async for event in client.subscribe(
+                SubscribeToTaskRequest(id='task-1', **subscribe_kwargs)
             )
         ]
 
@@ -478,22 +490,6 @@ class TestFeatureGuard:
                 pass
 
         mock_transport.subscribe.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_default_client_sends_last_seen_generation(
-        self, base_client: BaseClient, mock_transport: AsyncMock
-    ) -> None:
-        mock_transport.subscribe.return_value = _stream_of_task()
-
-        events = [
-            event
-            async for event in base_client.subscribe(
-                SubscribeToTaskRequest(id='task-1', last_seen_generation=3)
-            )
-        ]
-
-        assert len(events) == 1
-        mock_transport.subscribe.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_1_0_client_rejects_push_protocol_version(
