@@ -3896,6 +3896,96 @@ async def test_queued_follow_up_returns_the_result_of_its_own_turn() -> None:
     await handler.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_return_immediately_follow_up_behind_a_running_turn_returns_at_once() -> (
+    None
+):
+    """A follow-up with returnImmediately queued behind a silent running turn
+    returns the task as saved with its message; its turn runs afterwards."""
+    agent = _GatedAgent()
+    handler = _interrupting_handler(agent)
+    ctx = create_server_call_context()
+    first = await _send(handler, 'm1')
+    agent.gate.clear()
+    agent.waiting.clear()
+    running = asyncio.create_task(_send(handler, 'm2', first))
+    await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    agent.waiting.clear()
+    await _wait_for_task_state(
+        handler, first.id, ctx, TaskState.TASK_STATE_WORKING
+    )
+    before = await handler.on_get_task(GetTaskRequest(id=first.id), ctx)
+    request = _follow_up(first, 'm3')
+    request.configuration.CopyFrom(
+        SendMessageConfiguration(return_immediately=True, history_length=1)
+    )
+
+    result = await asyncio.wait_for(
+        handler.on_message_send(request, ctx), timeout=1
+    )
+
+    assert not running.done()
+    assert result.id == first.id
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+    assert result.generation == before.generation + 1
+    assert [message.message_id for message in result.history] == ['m3']
+    agent.gate.set()
+    await asyncio.wait_for(running, 5)
+    await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+    for _ in range(500):
+        stored = await handler.on_get_task(GetTaskRequest(id=first.id), ctx)
+        if stored.status.message.parts[:1] and (
+            stored.status.message.parts[0].text == 'reply:m3'
+        ):
+            break
+        await asyncio.sleep(0.01)
+    assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    assert stored.status.message.parts[0].text == 'reply:m3'
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_return_immediately_follow_up_during_failure_shutdown_raises_unsupported() -> (
+    None
+):
+    """A returnImmediately follow-up entering _attach after the producer shut
+    down the request queue (before the consumer marks the task finished) gets
+    UnsupportedOperationError, not raw QueueShutDown."""
+    agent = _GatedAgent()
+    handler = _interrupting_handler(agent)
+    ctx = create_server_call_context()
+    running: asyncio.Task[Task] | None = None
+    try:
+        first = await _send(handler, 'm1')
+        agent.gate.clear()
+        agent.waiting.clear()
+        running = asyncio.create_task(_send(handler, 'm2', first))
+        await asyncio.wait_for(agent.waiting.wait(), timeout=5)
+        active = await handler._active_task_registry.get(first.id)
+        assert active is not None
+        active._request_queue.shutdown(immediate=True)
+        assert not active.is_finished
+        assert active.has_active_turn
+
+        request = _follow_up(first, 'm3')
+        request.configuration.CopyFrom(
+            SendMessageConfiguration(return_immediately=True)
+        )
+        with pytest.raises(
+            UnsupportedOperationError, match='already completed'
+        ):
+            await asyncio.wait_for(
+                handler.on_message_send(request, ctx), timeout=5
+            )
+    finally:
+        agent.gate.set()
+        if running is not None:
+            await asyncio.wait_for(running, timeout=5)
+        await handler.aclose()
+
+
 class _HeldThenCompletingAgent(AgentExecutor):
     """Its first turn works until `gate` opens, then completes the task.
 
