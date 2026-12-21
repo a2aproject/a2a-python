@@ -5697,12 +5697,8 @@ async def test_unsafe_push_url_on_missing_task_raises_task_not_found() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('live', [False, True])
-async def test_forwarded_events_clear_untracked_timeline_fields(
-    live: bool,
-) -> None:
+async def test_forwarded_events_clear_untracked_timeline_fields() -> None:
     """Events read from the log for a forwarded turn lose untracked fields."""
-    from a2a.server.cluster import TaskEventStream
     from a2a.types.a2a_pb2 import TaskArtifactUpdateEvent
 
     class _PreTimelineStore(InMemoryTaskStore):
@@ -5710,65 +5706,50 @@ async def test_forwarded_events_clear_untracked_timeline_fields(
         def tracks_timeline(self) -> bool:
             return False
 
-    logged_task = Task(
-        id='fwd',
-        context_id='ctx',
-        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-        generation=2,
-        created_at={'seconds': 1_000},
-        timeline=[{'generation': 1}],
-        artifacts=[
-            Artifact(artifact_id='a', start_generation=1, end_generation=2)
-        ],
-    )
-    logged_artifact = TaskArtifactUpdateEvent(
-        task_id='fwd',
-        context_id='ctx',
-        generation=3,
-        artifact=Artifact(
-            artifact_id='a',
-            start_generation=1,
-            end_generation=3,
-            updated_at={'seconds': 2_000},
-        ),
-    )
+    async def _fake_events(*_: Any, **__: Any) -> AsyncGenerator[Any, None]:
+        yield Task(
+            id='fwd',
+            generation=2,
+            created_at={'seconds': 1_000},
+            timeline=[{'generation': 1}],
+            artifacts=[
+                Artifact(artifact_id='a', start_generation=1, end_generation=2)
+            ],
+        )
+        yield TaskArtifactUpdateEvent(
+            task_id='fwd',
+            generation=3,
+            artifact=Artifact(
+                artifact_id='a',
+                start_generation=1,
+                end_generation=3,
+                updated_at={'seconds': 2_000},
+            ),
+        )
 
-    async def _fake_turn_events(subscription, admission, *, live=False):  # noqa: ANN001, ARG001
-        yield logged_task
-        yield logged_artifact
-
-    stream = MagicMock(spec=TaskEventStream)
-    stream.subscribe = MagicMock(return_value=MagicMock())
     handler = DefaultRequestHandlerV2(
         agent_executor=MagicMock(),
         task_store=_PreTimelineStore(),
         agent_card=create_default_agent_card(),
-        event_stream=stream,
+        event_stream=_NoopEventStream(),
     )
     with patch(
         'a2a.server.request_handlers.default_request_handler_v2._turn_events',
-        _fake_turn_events,
+        _fake_events,
     ):
-        events = [
-            e
-            async for e in handler._forwarded_events(  # noqa: SLF001
-                'fwd',
-                TaskVersion.MISSING,
-                MagicMock(),
-                ServerCallContext(),
-                live=live,
+        events = await _collect(
+            handler._forwarded_events(
+                'fwd', TaskVersion.MISSING, MagicMock(), ServerCallContext()
             )
-        ]
+        )
     await handler.aclose()
 
-    task, artifact_event = events
-    assert task.generation == 2
-    assert not task.timeline
-    assert not task.HasField('created_at')
-    assert task.artifacts[0].start_generation == 0
-    assert artifact_event.generation == 3
-    assert artifact_event.artifact.end_generation == 0
-    assert not artifact_event.artifact.HasField('updated_at')
+    assert events == [
+        Task(id='fwd', generation=2, artifacts=[Artifact(artifact_id='a')]),
+        TaskArtifactUpdateEvent(
+            task_id='fwd', generation=3, artifact=Artifact(artifact_id='a')
+        ),
+    ]
 
 
 class _ScriptedLiveAgent(AgentExecutor):

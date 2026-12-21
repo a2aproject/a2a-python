@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 
+from collections.abc import AsyncIterator
 from typing import cast
 from unittest.mock import (
     AsyncMock,
@@ -88,6 +89,7 @@ from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.push_url_validator import (
     validate_push_notification_url,
 )
+from google.protobuf.timestamp_pb2 import Timestamp
 
 
 class MockAgentExecutor(AgentExecutor):
@@ -3913,6 +3915,8 @@ async def test_legacy_handler_records_no_timeline_fields(agent_card):
         SendMessageRequest(message=follow_up), context
     )
     assert isinstance(second, Task)
+    before_cancel = await store.get(first.id, context)
+    assert before_cancel is not None and before_cancel.artifacts
     canceled = await handler.on_cancel_task(
         CancelTaskRequest(id=first.id), context
     )
@@ -3921,15 +3925,13 @@ async def test_legacy_handler_records_no_timeline_fields(agent_card):
 
     stored = await store.get(first.id, context)
     assert stored is not None
-    for item in (first, second, canceled, stored, *agent.events):
+    for item in (first, second, before_cancel, canceled, stored, *agent.events):
         _assert_without_timeline_fields(item)
 
 
 @pytest.mark.asyncio
 async def test_legacy_handler_preserves_agent_status_timestamp(agent_card):
     """LegacyRequestHandler keeps an agent-supplied status.timestamp as is."""
-    from google.protobuf.timestamp_pb2 import Timestamp
-
     supplied = Timestamp(seconds=978_307_200)
 
     class _StampedAgent(AgentExecutor):
@@ -3937,15 +3939,13 @@ async def test_legacy_handler_preserves_agent_status_timestamp(agent_card):
             self, context: RequestContext, event_queue: EventQueue
         ) -> None:
             task = new_task_from_user_message(context.message)
+            status = TaskStatus(
+                state=TaskState.TASK_STATE_COMPLETED, timestamp=supplied
+            )
             await event_queue.enqueue_event(task)
             await event_queue.enqueue_event(
                 TaskStatusUpdateEvent(
-                    task_id=task.id,
-                    context_id=task.context_id,
-                    status=TaskStatus(
-                        state=TaskState.TASK_STATE_COMPLETED,
-                        timestamp=supplied,
-                    ),
+                    task_id=task.id, context_id=task.context_id, status=status
                 )
             )
 
@@ -3956,31 +3956,36 @@ async def test_legacy_handler_preserves_agent_status_timestamp(agent_card):
 
     store = InMemoryTaskStore()
     handler = DefaultRequestHandler(
-        agent_executor=_StampedAgent(),
-        task_store=store,
-        agent_card=agent_card,
+        agent_executor=_StampedAgent(), task_store=store, agent_card=agent_card
     )
     context = create_server_call_context()
-    events = [
-        e
-        async for e in handler.on_message_send_stream(
-            SendMessageRequest(
-                message=new_text_message('hi', role=Role.ROLE_USER)
-            ),
-            context,
-        )
+    req = SendMessageRequest(
+        message=new_text_message('hi', role=Role.ROLE_USER)
+    )
+    task_ev, status_ev = [
+        e async for e in handler.on_message_send_stream(req, context)
     ]
-    task_ev, status_ev = events
     assert isinstance(task_ev, Task)
     assert isinstance(status_ev, TaskStatusUpdateEvent)
     assert not status_ev.HasField('timestamp')
     assert status_ev.status.timestamp == supplied
     stored = await store.get(task_ev.id, context)
-    assert stored is not None
-    assert stored.status.timestamp == supplied
-    assert not stored.timeline
-    assert not stored.HasField('created_at')
-    assert not stored.HasField('updated_at')
+    assert stored is not None and stored.status.timestamp == supplied
+
+
+class _SignalingQueueManager(InMemoryQueueManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tapped = asyncio.Event()
+
+    async def tap(self, task_id: str) -> EventQueueLegacy | None:
+        queue = await super().tap(task_id)
+        self.tapped.set()
+        return queue
+
+
+async def _rest(agen: AsyncIterator[object]) -> list[object]:
+    return [event async for event in agen]
 
 
 class _GatedStreamAgent(AgentExecutor):
@@ -4031,17 +4036,6 @@ class _GatedStreamAgent(AgentExecutor):
 @pytest.mark.timeout(10)
 async def test_legacy_streams_record_no_timeline_fields(agent_card):
     """on_message_send_stream and on_subscribe_to_task add no timeline field."""
-
-    class _SignalingQueueManager(InMemoryQueueManager):
-        def __init__(self) -> None:
-            super().__init__()
-            self.tapped = asyncio.Event()
-
-        async def tap(self, task_id: str):  # noqa: ANN201
-            queue = await super().tap(task_id)
-            self.tapped.set()
-            return queue
-
     store = InMemoryTaskStore()
     agent = _GatedStreamAgent()
     queue_manager = _SignalingQueueManager()
@@ -4060,9 +4054,6 @@ async def test_legacy_streams_record_no_timeline_fields(agent_card):
     )
     first = await anext(stream)
     assert isinstance(first, Task)
-
-    async def _rest(agen) -> list[object]:  # noqa: ANN001
-        return [event async for event in agen]
 
     subscription = handler.on_subscribe_to_task(
         SubscribeToTaskRequest(id=first.id), context

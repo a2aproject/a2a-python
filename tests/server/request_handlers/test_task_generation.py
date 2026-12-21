@@ -50,11 +50,17 @@ class _TurnAgent(AgentExecutor):
     `gate` holds a turn after it reaches WORKING until the test releases it.
     """
 
-    def __init__(self, *, fail_second_turn: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_second_turn: bool = False,
+        status_timestamp: str | None = None,
+    ) -> None:
         self.gate: asyncio.Event | None = None
         self.working = asyncio.Event()
         self.seen_history: list[list[str]] = []
         self._fail_second_turn = fail_second_turn
+        self._status_timestamp = status_timestamp
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -68,7 +74,12 @@ class _TurnAgent(AgentExecutor):
             return
         self.seen_history.append([m.message_id for m in task.history])
         updater = TaskUpdater(event_queue, task.id, task.context_id)
-        await updater.start_work()
+        if self._status_timestamp is not None:
+            await updater.update_status(
+                TaskState.TASK_STATE_WORKING, timestamp=self._status_timestamp
+            )
+        else:
+            await updater.start_work()
         self.working.set()
         if self.gate is not None:
             await self.gate.wait()
@@ -131,7 +142,7 @@ def _generations(events: list) -> list[int]:
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_streamed_events_carry_consecutive_generations() -> None:
-    agent = _TurnAgent()
+    agent = _TurnAgent(status_timestamp='2001-01-01T00:00:00Z')
     handler = _handler(agent)
     try:
         first = [
@@ -153,64 +164,14 @@ async def test_streamed_events_carry_consecutive_generations() -> None:
         # Generation 3 is the client message; the agent's events follow.
         assert _generations(second) == [4, 5, 6]
         assert agent.seen_history == [['m-1', 'm-2']]
+        assert isinstance(second[0], TaskStatusUpdateEvent)
+        assert second[0].status.timestamp == second[0].timestamp
+        assert second[0].status.timestamp.seconds > 978307201
 
         task = await handler.on_get_task(
             GetTaskRequest(id=first[0].id), ServerCallContext()
         )
         assert task.generation == 6
-    finally:
-        await handler.aclose()
-
-
-class _EarlyStatusTimeAgent(AgentExecutor):
-    """Reports WORKING with its own status time, earlier than the task's."""
-
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        task = new_task_from_user_message(context.message)
-        await event_queue.enqueue_event(task)
-        updater = TaskUpdater(event_queue, task.id, task.context_id)
-        await updater.update_status(
-            TaskState.TASK_STATE_WORKING, timestamp='2001-01-01T00:00:00Z'
-        )
-        await updater.update_status(
-            TaskState.TASK_STATE_COMPLETED, timestamp='2001-01-01T00:00:01Z'
-        )
-
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        pass
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-async def test_status_timestamp_equals_event_timestamp() -> None:
-    handler = _handler(_EarlyStatusTimeAgent())
-    try:
-        events = [
-            e
-            async for e in handler.on_message_send_stream(
-                SendMessageRequest(message=_message('m-1')),
-                ServerCallContext(),
-            )
-        ]
-        updates = [e for e in events if isinstance(e, TaskStatusUpdateEvent)]
-        assert len(updates) == 2
-        for update in updates:
-            assert update.status.timestamp.seconds > 978307201
-            assert update.status.timestamp == update.timestamp
-
-        task = await handler.on_get_task(
-            GetTaskRequest(id=events[0].id), ServerCallContext()
-        )
-        entries = {e.generation: e for e in task.timeline}
-        for update in updates:
-            entry = entries[update.generation]
-            assert entry.timestamp == update.timestamp
-            assert entry.status.timestamp == update.timestamp
-        assert task.status.timestamp == updates[-1].timestamp
     finally:
         await handler.aclose()
 

@@ -216,6 +216,18 @@ def test_migration_4e8b1f6a2c9d_backfills_from_custom_versions_table(
         conn.close()
 
 
+def test_migration_4e8b1f6a2c9d_tasks_table_matches_the_models(
+    temp_db: str,
+) -> None:
+    """The migrated tasks table has the same columns as the ORM model."""
+    from a2a.server.models import TaskModel
+
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_previous_head(temp_db, db_url)
+    _run(db_url, 'upgrade', REVISION)
+    assert _columns(temp_db, 'tasks') == set(TaskModel.__table__.columns.keys())
+
+
 def test_migration_4e8b1f6a2c9d_second_upgrade_is_a_no_op(
     temp_db: str,
 ) -> None:

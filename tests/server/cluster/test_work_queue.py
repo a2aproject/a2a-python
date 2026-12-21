@@ -800,21 +800,11 @@ async def test_keyed_async_locks_rejects_other_event_loop() -> None:
 @pytest.mark.asyncio
 async def test_cancel_remote_records_timeline_and_timestamp() -> None:
     """The remote cancel write records what TaskManager writes record."""
-    from a2a.server.cluster import TaskVersion, VersionedEvent
-    from a2a.types.a2a_pb2 import TaskStatus
     from google.protobuf.timestamp_pb2 import Timestamp
-
-    from .conftest import InMemoryTaskEventStream, VersionedInMemoryTaskStore
 
     future = Timestamp(seconds=2_000_000_000)
     store = VersionedInMemoryTaskStore()
-    published: list[VersionedEvent] = []
-
-    class _RecordingStream(InMemoryTaskEventStream):
-        async def publish(self, task_id: str, event: VersionedEvent) -> None:
-            published.append(event)
-            await super().publish(task_id, event)
-
+    stream = _HookedStream(AsyncMock())
     ctx = ServerCallContext()
     await store.save(
         Task(
@@ -831,10 +821,10 @@ async def test_cancel_remote_records_timeline_and_timestamp() -> None:
     )
     with pytest.warns(UserWarning, match='without a shared work_queue'):
         handler = DefaultRequestHandlerV2(
-            agent_executor=None,  # ty: ignore[invalid-argument-type]
+            agent_executor=MagicMock(spec=AgentExecutor),
             task_store=store,
             agent_card=AgentCard(),
-            event_stream=_RecordingStream(),
+            event_stream=stream,
         )
     try:
         res = await handler.on_cancel_task(
@@ -845,8 +835,8 @@ async def test_cancel_remote_records_timeline_and_timestamp() -> None:
 
     assert res is not None
     assert res.status.state == TaskState.TASK_STATE_CANCELED
-    [versioned] = published
-    event = versioned.event
+    stream.on_publish.assert_awaited_once()
+    event = stream.on_publish.await_args.args[1].event
     assert event.generation == res.generation == 3
     assert event.timestamp == future
     assert event.status.timestamp == event.timestamp
