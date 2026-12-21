@@ -556,7 +556,7 @@ class RestTransport(ClientTransport):
         """
         try:
             payload = json.loads(sse_data)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, RecursionError) as e:
             raise A2AClientError(f'Invalid stream event: {e}') from e
         if isinstance(payload, dict) and 'error' in payload:
             error = payload['error']

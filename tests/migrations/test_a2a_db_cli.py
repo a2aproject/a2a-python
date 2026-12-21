@@ -217,3 +217,24 @@ def test_cli_upgrade_with_percent_in_table_and_owner(mock_alembic_command):
         cfg.get_main_option('add_columns_owner_last_updated_default_owner')
         == 'a%b'
     )
+
+
+def test_cli_upgrade_with_percent_in_cluster_tables(mock_alembic_command):
+    mock_upgrade, _ = mock_alembic_command
+    expected = {
+        option: f'{value}%v2'
+        for option, (_, value) in _NEW_TABLE_OPTIONS.items()
+    }
+    flags = [
+        part
+        for option, (flag, _) in _NEW_TABLE_OPTIONS.items()
+        for part in (flag, expected[option])
+    ]
+    test_args = ['a2a-db', 'upgrade', 'head', *flags]
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    cfg = mock_upgrade.call_args.args[0]
+    for option, value in expected.items():
+        assert cfg.get_main_option(option) == value

@@ -189,7 +189,7 @@ def run_migrations() -> None:
         )
     for option, table_name in extra_tables.items():
         if table_name:
-            cfg.set_main_option(option, table_name)
+            cfg.set_main_option(option, table_name.replace('%', '%%'))
     if verbose:
         cfg.set_main_option('verbose', 'true')
 
