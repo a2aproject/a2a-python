@@ -73,52 +73,55 @@ class SampleAgentExecutor(AgentExecutor):
 
         self.running_tasks.add(task_id)
 
-        logger.info(
-            '[SampleAgentExecutor] Processing message %s for task %s (context: %s)',
-            user_message.message_id,
-            task_id,
-            context_id,
-        )
-
-        await event_queue.enqueue_event(
-            Task(
-                id=task_id,
-                context_id=context_id,
-                status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
-                history=[user_message],
+        try:
+            logger.info(
+                '[SampleAgentExecutor] Processing message %s for task %s (context: %s)',
+                user_message.message_id,
+                task_id,
+                context_id,
             )
-        )
 
-        updater = TaskUpdater(
-            event_queue=event_queue,
-            task_id=task_id,
-            context_id=context_id,
-        )
+            await event_queue.enqueue_event(
+                Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED),
+                    history=[user_message],
+                )
+            )
 
-        working_message = updater.new_agent_message(
-            parts=[Part(text='Processing your question...')]
-        )
-        await updater.start_work(message=working_message)
+            updater = TaskUpdater(
+                event_queue=event_queue,
+                task_id=task_id,
+                context_id=context_id,
+            )
 
-        query = context.get_user_input()
+            working_message = updater.new_agent_message(
+                parts=[Part(text='Processing your question...')]
+            )
+            await updater.start_work(message=working_message)
 
-        agent_reply_text = self._parse_input(query)
-        await asyncio.sleep(1)
+            query = context.get_user_input()
 
-        if task_id not in self.running_tasks:
-            return
+            agent_reply_text = self._parse_input(query)
+            await asyncio.sleep(1)
 
-        await updater.add_artifact(
-            parts=[Part(text=agent_reply_text)],
-            name='response',
-            last_chunk=True,
-        )
-        await updater.complete()
+            if task_id not in self.running_tasks:
+                return
 
-        logger.info(
-            '[SampleAgentExecutor] Task %s finished with state: completed',
-            task_id,
-        )
+            await updater.add_artifact(
+                parts=[Part(text=agent_reply_text)],
+                name='response',
+                last_chunk=True,
+            )
+            await updater.complete()
+
+            logger.info(
+                '[SampleAgentExecutor] Task %s finished with state: completed',
+                task_id,
+            )
+        finally:
+            self.running_tasks.discard(task_id)
 
     def _parse_input(self, query: str) -> str:
         if not query:
