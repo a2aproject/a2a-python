@@ -23,7 +23,10 @@ import pytest_asyncio
 
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
-from a2a.compat.v0_3.model_conversions import core_to_compat_task_model
+from a2a.compat.v0_3.model_conversions import (
+    compat_task_model_to_core,
+    core_to_compat_task_model,
+)
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.manager import SequentialPluginManager
@@ -1757,6 +1760,57 @@ async def test_conversion_hooks_disable_timeline_tracking(
             ).tracks_timeline
             is False
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_compat_conversion_custom_table_without_generation_column(
+    db_dsn: str,
+) -> None:
+    """v0.3 conversion writes and updates a custom table without 1.1 columns."""
+    table_name = f'custom_v03_tasks_{uuid.uuid4().hex[:8]}'
+    task_id, ctx = 'v03-custom-no-gen', ServerCallContext()
+    async with _engine_for(db_dsn) as engine:
+        store = DatabaseTaskStore(
+            engine=engine,
+            create_table=False,
+            table_name=table_name,
+            core_to_model_conversion=core_to_compat_task_model,
+            model_to_core_conversion=compat_task_model_to_core,
+        )
+        table = Base.metadata.tables[table_name]
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(table.create)
+            await _drop_a2a_1_1_columns(engine, tasks_table=table_name)
+            legacy = _get_legacy_task_model(table_name)
+
+            await store.save(_task(task_id, generation=3), ctx)
+            async with store.async_session_maker() as session:
+                row = await session.get(legacy, task_id)
+                assert row is not None and row.status['state'] == 'working'
+                assert await session.get(TaskModel, task_id) is None
+
+            done = TaskState.TASK_STATE_COMPLETED
+            await store.save(_task(task_id, state=done, generation=5), ctx)
+            got = await store.get(task_id, ctx)
+            assert got is not None and got.status.state == done
+            assert got.generation == 0 and not store.tracks_generations
+            _assert_no_timeline_fields(got)
+
+            assert await _column_names(engine, table_name) == {
+                c.name for c in class_mapper(legacy).local_table.columns
+            }
+            async with store.async_session_maker() as session:
+                row = await session.get(legacy, task_id)
+                assert row is not None and row.protocol_version == '0.3'
+                assert row.kind == 'task' and row.status['state'] == 'completed'
+                assert await session.get(TaskModel, task_id) is None
+        finally:
+            with contextlib.suppress(Exception):
+                async with engine.begin() as conn:
+                    await conn.run_sync(table.drop, checkfirst=True)
+            Base.metadata.remove(table)
 
 
 @pytest.mark.asyncio

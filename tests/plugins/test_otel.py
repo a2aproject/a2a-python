@@ -14,7 +14,7 @@ from a2a import plugins
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.errors import A2AClientError
-from a2a.client.transports.base import ClientTransport
+from a2a.client.transports.base import ClientTransport, LiveStream
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins import ClientRequest, ClientResponse
 from a2a.plugins.otel import (
@@ -383,6 +383,38 @@ async def test_streaming_methods_use_their_own_names(exporter, make_client):
 
 
 @pytest.mark.asyncio
+async def test_live_message_produces_one_ended_span(exporter, make_client):
+    """A live call produces one CLIENT span named SendLiveMessage."""
+    events = [
+        status_event(TaskState.TASK_STATE_WORKING),
+        status_event(TaskState.TASK_STATE_COMPLETED),
+    ]
+
+    async def responses():
+        for event in events:
+            yield event
+
+    stream = AsyncMock(spec=LiveStream)
+    stream.responses = responses
+    transport = AsyncMock(spec=ClientTransport)
+    transport.send_live_message.return_value = stream
+
+    async with await make_client(transport).send_live_message(
+        send_request()
+    ) as session:
+        received = [response async for response in session]
+
+    assert len(received) == 2
+    span = only_span(exporter)
+    assert span.name == 'SendLiveMessage'
+    assert span.attributes[_semconv.A2A_METHOD_NAME] == 'SendLiveMessage'
+    assert span.kind is SpanKind.CLIENT
+    assert span.attributes[_semconv.A2A_TASK_ID] == 't-1'
+    assert span.attributes[_semconv.GEN_AI_CONVERSATION_ID] == 'c-1'
+    assert_absent(span, _semconv.A2A_TASK_STATE)
+
+
+@pytest.mark.asyncio
 async def test_unknown_method_name_is_used_as_is(exporter):
     """A method with no semconv name keeps its SDK name."""
     provider = TracerProvider()
@@ -406,9 +438,14 @@ async def test_unknown_method_name_is_used_as_is(exporter):
 def test_method_names_cover_the_a2a_service():
     """Every A2AService RPC and every SDK client method has a span name."""
     service = a2a_pb2.DESCRIPTOR.services_by_name['A2AService']
-    sdk_methods = set(
-        re.findall(r"method='([a-z_]+)'", inspect.getsource(BaseClient))
-    )
+    base_client = inspect.getmodule(BaseClient)
+    sdk_methods = {
+        literal or getattr(base_client, constant)
+        for literal, constant in re.findall(
+            r"method=(?:'([a-z_]+)'|(_?[A-Z][A-Z0-9_]*))",
+            inspect.getsource(BaseClient),
+        )
+    }
 
     assert {_semconv.get_method_name(m) for m in sdk_methods} == {
         method.name for method in service.methods
