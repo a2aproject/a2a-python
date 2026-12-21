@@ -546,41 +546,6 @@ async def test_client_message_with_a_seen_id_is_saved_by_default() -> None:
     ]
 
 
-@pytest.mark.asyncio
-async def test_deduplicate_skips_only_a_seen_id_of_the_same_role() -> None:
-    tm = _manager()
-    await tm.save_task_event(
-        Task(
-            id='t-1',
-            context_id='c-1',
-            status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-            history=[
-                _user_message('m-1'),
-                Message(
-                    message_id='agent-1',
-                    role=Role.ROLE_AGENT,
-                    parts=[Part(text='ask')],
-                ),
-                Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
-            ],
-        )
-    )
-
-    skipped = await tm.append_client_message(
-        _user_message('m-1'), deduplicate=True
-    )
-    assert skipped.generation == 1
-    assert len(skipped.history) == 3
-
-    agent_id = _user_message('agent-1')
-    no_id = Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])
-    await tm.append_client_message(agent_id, deduplicate=True)
-    task = await tm.append_client_message(no_id, deduplicate=True)
-
-    assert list(task.history[-2:]) == [agent_id, no_id]
-    assert task.generation == 3
-
-
 def _ts(seconds: int) -> Timestamp:
     return Timestamp(seconds=seconds)
 
@@ -641,20 +606,6 @@ async def test_agent_task_timeline_and_artifact_bounds_are_reset() -> None:
     ]
     assert task.artifacts[0].start_generation == 1
     assert task.artifacts[0].end_generation == 1
-
-
-@pytest.mark.asyncio
-async def test_duplicate_client_message_adds_no_entry() -> None:
-    # A repeated message_id is skipped only with deduplicate=True.
-    tm = _manager()
-    await tm.save_task_event(_status(TaskState.TASK_STATE_INPUT_REQUIRED))
-    await tm.append_client_message(_user_message('m-2'), deduplicate=True)
-    task = await tm.append_client_message(
-        _user_message('m-2'), deduplicate=True
-    )
-
-    assert task.generation == 2
-    assert len(task.timeline) == 2
 
 
 @pytest.mark.asyncio
@@ -1697,20 +1648,19 @@ async def test_new_task_with_initial_client_artifacts_saved_in_one_write() -> (
 ):
     store = _RecordingVersionedStore()
     spoofed_ts = Timestamp(seconds=4_000_000_000)
-    updates = [
-        _client_update(
-            'a-1',
-            'p1',
-            role=Role.ROLE_AGENT,
-            generation=999,
-            updated_at=spoofed_ts,
-        ),
-        _client_update('a-1', 'p2', append=True, generation=888),
-        _client_update('a-2', 'q1', role=Role.ROLE_AGENT),
-    ]
     tm = _manager_with_request(
         store,
-        initial_artifact_updates=updates,
+        initial_artifact_updates=[
+            _client_update(
+                'a-1',
+                'p1',
+                role=Role.ROLE_AGENT,
+                generation=999,
+                updated_at=spoofed_ts,
+            ),
+            _client_update('a-1', 'p2', append=True, generation=888),
+            _client_update('a-2', 'q1', role=Role.ROLE_AGENT),
+        ],
     )
     initial = Task(
         id='t-1',
@@ -1726,27 +1676,33 @@ async def test_new_task_with_initial_client_artifacts_saved_in_one_write() -> (
     assert len(store.events) == 1
     assert isinstance(store.events[0], Task)
     assert store.task is not None
-    assert saved.generation == 4
-    assert store.task.generation == 4
-    assert store.events[0].generation == 4
+    assert (
+        saved.generation,
+        store.task.generation,
+        store.events[0].generation,
+    ) == (4, 4, 4)
     assert [e.generation for e in store.task.timeline] == [1]
-    assert [a.artifact_id for a in store.task.artifacts] == ['a-1', 'a-2']
-    a1, a2 = store.task.artifacts
-    assert a1.role == Role.ROLE_USER
-    assert [p.text for p in a1.parts] == ['p1', 'p2']
-    assert (a1.start_generation, a1.end_generation) == (2, 3)
-    assert a1.HasField('updated_at')
-    assert a1.updated_at != spoofed_ts
-    assert a2.role == Role.ROLE_USER
-    assert [p.text for p in a2.parts] == ['q1']
-    assert (a2.start_generation, a2.end_generation) == (4, 4)
-    assert a2.HasField('updated_at')
+    assert [
+        (
+            a.artifact_id,
+            a.role,
+            [p.text for p in a.parts],
+            a.start_generation,
+            a.end_generation,
+            a.HasField('updated_at'),
+        )
+        for a in store.task.artifacts
+    ] == [
+        ('a-1', Role.ROLE_USER, ['p1', 'p2'], 2, 3, True),
+        ('a-2', Role.ROLE_USER, ['q1'], 4, 4, True),
+    ]
+    assert store.task.artifacts[0].updated_at != spoofed_ts
+
     # Subsequent event advances from K+1 to K+2.
     next_ev = _status(TaskState.TASK_STATE_COMPLETED)
     after = await tm.save_task_event(next_ev)
     assert after is not None
-    assert next_ev.generation == 5
-    assert after.generation == 5
+    assert (next_ev.generation, after.generation) == (5, 5)
 
 
 @pytest.mark.asyncio
@@ -1791,22 +1747,20 @@ async def test_new_task_initial_task_colliding_artifact_id(
     assert len(store.events) == 1
     assert store.task is not None
     assert store.task.generation == 3
-    by_id = {a.artifact_id: a for a in store.task.artifacts}
-    assert set(by_id) == {'shared', 'other', 'agent-only'}
-    shared = by_id['shared']
-    assert shared.role == Role.ROLE_USER
-    assert [p.text for p in shared.parts] == ['agent-part']
-    assert (shared.start_generation, shared.end_generation) == (2, 3)
-    assert by_id['other'].role == Role.ROLE_USER
-    assert (
-        by_id['other'].start_generation,
-        by_id['other'].end_generation,
-    ) == (3, 3)
-    assert by_id['agent-only'].role == Role.ROLE_AGENT
-    assert (
-        by_id['agent-only'].start_generation,
-        by_id['agent-only'].end_generation,
-    ) == (3, 3)
+    by_id = {
+        a.artifact_id: (
+            a.role,
+            [p.text for p in a.parts],
+            a.start_generation,
+            a.end_generation,
+        )
+        for a in store.task.artifacts
+    }
+    assert by_id == {
+        'shared': (Role.ROLE_USER, ['agent-part'], 2, 3),
+        'other': (Role.ROLE_USER, ['client-other'], 3, 3),
+        'agent-only': (Role.ROLE_AGENT, ['from-agent'], 3, 3),
+    }
 
 
 @pytest.mark.asyncio
@@ -1846,32 +1800,17 @@ async def test_new_task_implicit_artifact_event_applies_client_updates_first(
     )
     saved = await tm.save_task_event(agent_event)
     assert saved is not None
-    assert len(store.events) == 1
-    assert store.events[0] is agent_event
-    assert agent_event.generation == 4
-    assert saved.generation == 4
+    assert store.events == [agent_event]
+    assert (agent_event.generation, saved.generation) == (4, 4)
     assert store.task is not None
-    assert [a.artifact_id for a in store.task.artifacts] == [
-        'client-1',
-        'client-2',
-        'agent-1',
+    assert [
+        (a.artifact_id, a.role, a.start_generation, a.end_generation)
+        for a in store.task.artifacts
+    ] == [
+        ('client-1', Role.ROLE_USER, 2, 2),
+        ('client-2', Role.ROLE_USER, 3, 3),
+        ('agent-1', Role.ROLE_AGENT, 4, 4),
     ]
-    c1, c2, a1 = store.task.artifacts
-    assert (c1.role, c1.start_generation, c1.end_generation) == (
-        Role.ROLE_USER,
-        2,
-        2,
-    )
-    assert (c2.role, c2.start_generation, c2.end_generation) == (
-        Role.ROLE_USER,
-        3,
-        3,
-    )
-    assert (a1.role, a1.start_generation, a1.end_generation) == (
-        Role.ROLE_AGENT,
-        4,
-        4,
-    )
 
 
 @pytest.mark.asyncio
@@ -1911,33 +1850,37 @@ async def test_new_task_initial_artifacts_conflict_retries_in_one_write() -> (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('kind', 'tracks_gen'),
+    ('store_factory', 'record_timeline', 'allow_collab', 'expected_gen'),
     [
-        ('untracked_store', False),
-        ('untracked_timeline_only', True),
-        ('lazy_untracked', True),
-        ('record_timeline_false', True),
+        (
+            lambda: _UntrackedTimelineStore(tracks_generations=False),
+            True,
+            False,
+            0,
+        ),
+        (
+            lambda: _UntrackedTimelineStore(tracks_generations=True),
+            True,
+            False,
+            3,
+        ),
+        (_LearnsFlagsInSaveStore, True, True, 3),
+        (_RecordingVersionedStore, False, False, 3),
+    ],
+    ids=[
+        'untracked_store',
+        'untracked_timeline_only',
+        'lazy_untracked',
+        'record_timeline_false',
     ],
 )
 async def test_untracked_new_task_with_initial_client_artifacts_stores_no_timeline_or_role(
-    kind: str,
-    tracks_gen: bool,
+    store_factory,
+    record_timeline: bool,
+    allow_collab: bool,
+    expected_gen: int,
 ) -> None:
-    if kind == 'untracked_store':
-        store: VersionedTaskStore = _UntrackedTimelineStore(
-            tracks_generations=False
-        )
-        record_timeline = True
-    elif kind == 'untracked_timeline_only':
-        store = _UntrackedTimelineStore(tracks_generations=True)
-        record_timeline = True
-    elif kind == 'lazy_untracked':
-        store = _LearnsFlagsInSaveStore()
-        record_timeline = True
-    else:
-        store = _RecordingVersionedStore()
-        record_timeline = False
-
+    store = store_factory()
     spoofed_ts = Timestamp(seconds=4_000_000_000)
     tm = _manager_with_request(
         store,
@@ -1950,7 +1893,7 @@ async def test_untracked_new_task_with_initial_client_artifacts_stores_no_timeli
             ),
             _client_update('c-2', 'second', role=Role.ROLE_AGENT),
         ],
-        allow_artifact_collaboration=(kind == 'lazy_untracked'),
+        allow_artifact_collaboration=allow_collab,
         record_timeline=record_timeline,
     )
     initial = Task(
@@ -1964,21 +1907,17 @@ async def test_untracked_new_task_with_initial_client_artifacts_stores_no_timeli
     )
     saved = await tm.save_task_event(initial)
     assert saved is not None
-    assert isinstance(store, _RecordingVersionedStore)
     assert len(store.events) == 1
     assert store.task is not None
-    expected_gen = 3 if tracks_gen else 0
-    assert saved.generation == expected_gen
-    assert store.task.generation == expected_gen
+    assert (saved.generation, store.task.generation) == (
+        expected_gen,
+        expected_gen,
+    )
     for target in (saved, store.task):
-        assert list(target.timeline) == []
-        assert not target.HasField('created_at')
-        assert not target.HasField('updated_at')
-        by_id = {a.artifact_id: a for a in target.artifacts}
-        assert [p.text for p in by_id['shared'].parts] == ['from-agent']
-        assert [p.text for p in by_id['c-2'].parts] == ['second']
-        for art in target.artifacts:
-            assert art.role == Role.ROLE_UNSPECIFIED
-            assert art.start_generation == 0
-            assert art.end_generation == 0
-            assert not art.HasField('updated_at')
+        _assert_no_timeline_fields(target)
+        assert {
+            a.artifact_id: [p.text for p in a.parts] for a in target.artifacts
+        } == {
+            'shared': ['from-agent'],
+            'c-2': ['second'],
+        }

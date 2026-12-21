@@ -143,12 +143,14 @@ class _NoLiveHandler(DefaultRequestHandlerV2):
     on_open_live_stream = RequestHandler.on_open_live_stream
 
 
-def _card() -> AgentCard:
+def _card(*, user_artifacts: bool = False) -> AgentCard:
     return AgentCard(
         name='Live Agent',
         description='SendLiveMessage over HTTP.',
         version='1.0.0',
-        capabilities=AgentCapabilities(streaming=True),
+        capabilities=AgentCapabilities(
+            streaming=True, user_artifacts=user_artifacts
+        ),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
     )
@@ -192,6 +194,7 @@ def _stub_host(admission: Admission) -> LiveStreamHost:
         task_streams=cast('Any', SimpleNamespace()),
         validate_send=AsyncMock(return_value=('t-1', None)),
         submit_work=AsyncMock(return_value=admission),
+        check_user_artifacts=lambda _: None,
         forwarded_new_task_events=_forwarded,
     )
 
@@ -273,12 +276,14 @@ def _events(binding: str, body: list[Any]) -> list[StreamResponse]:
     return [ParseDict(item, StreamResponse()) for item in body]
 
 
-async def _serve(live_input: bool = True) -> AsyncGenerator[Server, None]:
+async def _serve(
+    live_input: bool = True, *, user_artifacts: bool = False
+) -> AsyncGenerator[Server, None]:
     agent: _Agent = _LiveAgent() if live_input else _Agent()
     handler = _Handler(
         agent_executor=agent,
         task_store=InMemoryTaskStore(),
-        agent_card=_card(),
+        agent_card=_card(user_artifacts=user_artifacts),
     )
     app = Starlette(
         routes=[
@@ -734,164 +739,103 @@ async def test_open_live_stream_shapes_opening_task_and_validates_request(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('binding', BINDINGS)
 async def test_opening_with_artifact_updates_matches_grpc_rules(
-    binding: str,
+    live: Server, binding: str
 ) -> None:
     """HTTP live openings with artifact updates (new, existing, artifacts-only, rejected) match gRPC."""
-    update_new = TaskArtifactUpdateEvent(
-        artifact=Artifact(artifact_id='init-art', parts=[Part(text='v0')])
-    )
+
+    def _update(
+        artifact_id: str, text: str, task_id: str = '', *, append: bool = False
+    ) -> TaskArtifactUpdateEvent:
+        return TaskArtifactUpdateEvent(
+            task_id=task_id,
+            append=append,
+            artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text)]),
+        )
 
     # 1. Rejected with ordinary error and no stream when user_artifacts=False.
-    agent_no = _LiveAgent()
-    handler_no = _Handler(
-        agent_executor=agent_no,
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
-    app_no = Starlette(
-        routes=[
-            *create_rest_routes(handler_no),
-            *create_jsonrpc_routes(handler_no, rpc_url='/jsonrpc'),
+    bad_open = _send('finish')
+    bad_open.artifact_updates.append(_update('init-art', 'v0'))
+    code, error = await live.fails(binding, StreamRequest(request=bad_open))
+    if binding == 'rest':
+        assert code == 400
+        assert _rest_reason(error) == 'UNSUPPORTED_OPERATION'
+    else:
+        assert code == -32004
+
+    # 2. Accepted when user_artifacts=True: new, existing, artifacts-only, bad append.
+    async for srv in _serve(user_artifacts=True):
+        # 2a. New task with message + artifact_updates opens SSE stream with artifact.
+        new_req = _send('finish')
+        new_req.artifact_updates.append(_update('init-art', 'v0'))
+        status, ctype, events = await srv.call(
+            binding, StreamRequest(request=new_req)
+        )
+        assert status == 200
+        assert ctype.startswith('text/event-stream')
+        first_new = _events(binding, events)[0]
+        assert first_new.HasField('task')
+        assert [(a.artifact_id, a.role) for a in first_new.task.artifacts] == [
+            ('init-art', Role.ROLE_USER)
         ]
-    )
-    async with httpx_lib.AsyncClient(
-        transport=httpx_lib.ASGITransport(app=app_no),
-        base_url='http://test',
-        headers={constants.VERSION_HEADER: '1.1'},
-    ) as http_no:
-        srv_no = Server(agent_no, handler_no, http_no)
-        bad_open = _send('finish')
-        bad_open.artifact_updates.append(update_new)
-        code, error = await srv_no.fails(
-            binding, StreamRequest(request=bad_open)
+
+        # 2b. Existing waiting task opened with message + artifact_updates.
+        t_wait = await srv.handler.on_message_send(
+            _send('start'), ServerCallContext()
+        )
+        assert isinstance(t_wait, Task)
+        existing_req = _send('finish', t_wait.id)
+        existing_req.artifact_updates.append(_update('ex-art', 'v1', t_wait.id))
+        status, ctype, events = await srv.call(
+            binding, StreamRequest(request=existing_req)
+        )
+        assert status == 200
+        assert ctype.startswith('text/event-stream')
+        parsed = _events(binding, events)
+        assert parsed[0].task.id == t_wait.id
+        assert [(a.artifact_id, a.role) for a in parsed[0].task.artifacts] == [
+            ('ex-art', Role.ROLE_USER)
+        ]
+
+        # 2c. Existing waiting task opened with ONLY artifact_updates (no message).
+        t_wait2 = await srv.handler.on_message_send(
+            _send('start'), ServerCallContext()
+        )
+        assert isinstance(t_wait2, Task)
+        art_only_req = SendMessageRequest(
+            artifact_updates=[_update('only-art', 'v2', t_wait2.id)]
+        )
+        srv.handler.streaming.clear()
+        open_call = asyncio.create_task(
+            srv.call(binding, StreamRequest(request=art_only_req))
+        )
+        await asyncio.wait_for(srv.handler.streaming.wait(), timeout=TIMEOUT)
+        await srv.handler.on_message_send(
+            _send('finish', t_wait2.id), ServerCallContext()
+        )
+        status, ctype, events = await asyncio.wait_for(
+            open_call, timeout=TIMEOUT
+        )
+        assert status == 200
+        assert ctype.startswith('text/event-stream')
+        parsed_only = _events(binding, events)
+        assert parsed_only[0].task.id == t_wait2.id
+        assert [
+            (a.artifact_id, a.role) for a in parsed_only[0].task.artifacts
+        ] == [('only-art', Role.ROLE_USER)]
+
+        # 2d. Invalid artifact update (append=True on nonexistent artifact) fails with no stream.
+        t_wait3 = await srv.handler.on_message_send(
+            _send('start'), ServerCallContext()
+        )
+        assert isinstance(t_wait3, Task)
+        bad_append = SendMessageRequest(
+            artifact_updates=[_update('missing', 'x', t_wait3.id, append=True)]
+        )
+        code, error = await srv.fails(
+            binding, StreamRequest(request=bad_append)
         )
         if binding == 'rest':
             assert code == 400
-            assert _rest_reason(error) == 'UNSUPPORTED_OPERATION'
+            assert _rest_reason(error) == 'INVALID_PARAMS'
         else:
-            assert code == -32004
-    await handler_no.aclose()
-
-    # 2. Accepted when user_artifacts=True: new task, existing task, artifacts-only existing task.
-    card_yes = _card()
-    card_yes.capabilities.user_artifacts = True
-    agent = _LiveAgent()
-    handler = _Handler(
-        agent_executor=agent,
-        task_store=InMemoryTaskStore(),
-        agent_card=card_yes,
-    )
-    app = Starlette(
-        routes=[
-            *create_rest_routes(handler),
-            *create_jsonrpc_routes(handler, rpc_url='/jsonrpc'),
-        ]
-    )
-    try:
-        async with httpx_lib.AsyncClient(
-            transport=httpx_lib.ASGITransport(app=app),
-            base_url='http://test',
-            headers={constants.VERSION_HEADER: '1.1'},
-        ) as http:
-            srv = Server(agent, handler, http)
-
-            # 2a. New task with message + artifact_updates opens SSE stream with artifact in snapshot.
-            new_req = _send('finish')
-            new_req.artifact_updates.append(update_new)
-            status, ctype, events = await srv.call(
-                binding, StreamRequest(request=new_req)
-            )
-            assert status == 200
-            assert ctype.startswith('text/event-stream')
-            first_new = _events(binding, events)[0]
-            assert first_new.HasField('task')
-            assert [
-                (a.artifact_id, a.role) for a in first_new.task.artifacts
-            ] == [('init-art', Role.ROLE_USER)]
-
-            # 2b. Existing waiting task opened with message + artifact_updates.
-            t_wait = await handler.on_message_send(
-                _send('start'), ServerCallContext()
-            )
-            assert isinstance(t_wait, Task)
-            existing_req = _send('finish', t_wait.id)
-            existing_req.artifact_updates.append(
-                TaskArtifactUpdateEvent(
-                    task_id=t_wait.id,
-                    artifact=Artifact(
-                        artifact_id='ex-art', parts=[Part(text='v1')]
-                    ),
-                )
-            )
-            status, ctype, events = await srv.call(
-                binding, StreamRequest(request=existing_req)
-            )
-            assert status == 200
-            assert ctype.startswith('text/event-stream')
-            parsed = _events(binding, events)
-            assert parsed[0].task.id == t_wait.id
-            assert [
-                (a.artifact_id, a.role) for a in parsed[0].task.artifacts
-            ] == [('ex-art', Role.ROLE_USER)]
-
-            # 2c. Existing waiting task opened with ONLY artifact_updates (no message).
-            t_wait2 = await handler.on_message_send(
-                _send('start'), ServerCallContext()
-            )
-            assert isinstance(t_wait2, Task)
-            art_only_req = SendMessageRequest(
-                artifact_updates=[
-                    TaskArtifactUpdateEvent(
-                        task_id=t_wait2.id,
-                        artifact=Artifact(
-                            artifact_id='only-art', parts=[Part(text='v2')]
-                        ),
-                    )
-                ]
-            )
-            # Open in background and finish the task once the opening snapshot is sent.
-            handler.streaming.clear()
-            open_call = asyncio.create_task(
-                srv.call(binding, StreamRequest(request=art_only_req))
-            )
-            await asyncio.wait_for(handler.streaming.wait(), timeout=TIMEOUT)
-            await handler.on_message_send(
-                _send('finish', t_wait2.id), ServerCallContext()
-            )
-            status, ctype, events = await asyncio.wait_for(
-                open_call, timeout=TIMEOUT
-            )
-            assert status == 200
-            assert ctype.startswith('text/event-stream')
-            parsed_only = _events(binding, events)
-            assert parsed_only[0].task.id == t_wait2.id
-            assert [
-                (a.artifact_id, a.role) for a in parsed_only[0].task.artifacts
-            ] == [('only-art', Role.ROLE_USER)]
-
-            # 2d. Invalid artifact update (append=True on nonexistent artifact) fails with no stream.
-            t_wait3 = await handler.on_message_send(
-                _send('start'), ServerCallContext()
-            )
-            assert isinstance(t_wait3, Task)
-            bad_append = SendMessageRequest(
-                artifact_updates=[
-                    TaskArtifactUpdateEvent(
-                        task_id=t_wait3.id,
-                        append=True,
-                        artifact=Artifact(
-                            artifact_id='missing', parts=[Part(text='x')]
-                        ),
-                    )
-                ]
-            )
-            code, error = await srv.fails(
-                binding, StreamRequest(request=bad_append)
-            )
-            if binding == 'rest':
-                assert code == 400
-                assert _rest_reason(error) == 'INVALID_PARAMS'
-            else:
-                assert code == -32602
-    finally:
-        await handler.aclose()
+            assert code == -32602

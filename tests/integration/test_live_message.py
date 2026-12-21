@@ -22,6 +22,7 @@ import pytest_asyncio
 from a2a import plugins
 from a2a.client import Client, ClientCallContext, ClientConfig
 from a2a.client.client_factory import ClientFactory
+from a2a.client.errors import A2AClientError
 from a2a.client.transports.grpc import _map_grpc_error
 from a2a.helpers.proto_helpers import (
     get_stream_response_text,
@@ -56,6 +57,7 @@ from a2a.types import (
     AgentCard,
     AgentExtension,
     AgentInterface,
+    Artifact,
     CancelTaskRequest,
     GetTaskRequest,
     ListTasksRequest,
@@ -68,6 +70,7 @@ from a2a.types import (
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
@@ -158,7 +161,13 @@ class LiveAgent(AgentExecutor):
         if 'read' in words:
             self.holding.set()
             async for item in context.inputs:
-                got = _text(item.message)
+                got = (
+                    _text(item.message)
+                    if item.message is not None
+                    else ','.join(
+                        u.artifact.artifact_id for u in item.artifact_updates
+                    )
+                )
                 self.seen.append(got)
                 self.input_metadata.append(item.metadata)
                 self.input_tenants.append(item.call_context.tenant)
@@ -216,12 +225,14 @@ class _LiveInputExecutor(AgentExecutor):
         await self._inner.cancel(context, event_queue)
 
 
-def _card(streaming: bool = True) -> AgentCard:
+def _card(streaming: bool = True, user_artifacts: bool = False) -> AgentCard:
     return AgentCard(
         name='Live Agent',
         description='SendLiveMessage tests.',
         version='1.0.0',
-        capabilities=AgentCapabilities(streaming=streaming),
+        capabilities=AgentCapabilities(
+            streaming=streaming, user_artifacts=user_artifacts
+        ),
         default_input_modes=['text/plain'],
         default_output_modes=['text/plain'],
         supported_interfaces=[
@@ -253,6 +264,7 @@ async def _serve(
     streaming: bool = True,
     plugin_manager: plugins.PluginManager | None = None,
     owner_resolver: OwnerResolver | None = None,
+    user_artifacts: bool = False,
 ) -> AsyncGenerator[Server, None]:
     agent = LiveAgent()
     store = (
@@ -260,7 +272,7 @@ async def _serve(
         if owner_resolver is not None
         else InMemoryTaskStore()
     )
-    card = _card(streaming)
+    card = _card(streaming, user_artifacts)
     server = grpc.aio.server()
     port = server.add_insecure_port('[::]:0')
     url = f'localhost:{port}'
@@ -568,6 +580,82 @@ async def test_input_saved_but_unread_when_the_task_ends_is_not_an_error(
     )
     assert live.agent.seen == ['hold finish']
     assert await _history(live, task_id) == ['hold finish', 'late']
+
+
+@pytest.mark.asyncio
+async def test_client_artifact_updates_on_a_live_stream() -> None:
+    """Artifacts are saved on opening and on later uplinks; a bad one is declined."""
+
+    def update(
+        task_id: str, artifact_id: str, **kwargs: bool
+    ) -> SendMessageRequest:
+        return SendMessageRequest(
+            artifact_updates=[
+                TaskArtifactUpdateEvent(
+                    task_id=task_id,
+                    context_id=context_id,
+                    artifact=Artifact(
+                        artifact_id=artifact_id, parts=[Part(text='x')]
+                    ),
+                    **kwargs,
+                )
+            ]
+        )
+
+    async for server in _serve(live_input=True, user_artifacts=True):
+        opening = _send('start')
+        opening.artifact_updates.add().artifact.CopyFrom(
+            Artifact(artifact_id='a0', parts=[Part(text='x')])
+        )
+        async with await server.client.send_live_message(opening) as session:
+            reader = Reader(session)
+            await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+            first = reader.events[0].task
+            task_id, context_id = first.id, first.context_id
+            # The opening snapshot already has the opening artifact.
+            assert [a.artifact_id for a in first.artifacts] == ['a0']
+            # An update without IDs applies to the bound task.
+            no_ids = update('', 'a1')
+            no_ids.artifact_updates[0].context_id = ''
+            await session.send(no_ids)
+            await reader.until(
+                lambda e: (
+                    e.HasField('artifact_update')
+                    and e.artifact_update.artifact.artifact_id == 'a1'
+                )
+            )
+            before = await server.client.get_task(GetTaskRequest(id=task_id))
+            # A declined request changes nothing, even its valid message.
+            rejected = update(task_id, 'nope', append=True)
+            rejected.message.CopyFrom(_message('ignored', task_id))
+            await session.send(rejected)
+            await reader.until(lambda e: e.HasField('error'))
+            after = await server.client.get_task(GetTaskRequest(id=task_id))
+            assert after.generation == before.generation
+            await session.send(_send('finish'))
+            await reader.end()
+
+        [error] = reader.errors()
+        assert error.error.code == 'INVALID_ARGUMENT'
+        assert error.error.reference_id == 'msg-ignored'
+        task = await server.client.get_task(GetTaskRequest(id=task_id))
+        assert [(a.artifact_id, a.role) for a in task.artifacts] == [
+            ('a0', Role.ROLE_USER),
+            ('a1', Role.ROLE_USER),
+        ]
+        assert 'ignored' not in await _history(server, task_id)
+
+        # An artifacts-only opening on an existing task: the first snapshot
+        # already has the artifact.
+        waiting = await _waiting_task(server)
+        task_id, context_id = waiting, ''
+        async with await server.client.send_live_message(
+            update(waiting, 'a2')
+        ) as session:
+            first = await Reader(session).until(lambda e: True)
+            await session.close()
+        assert first.task.id == waiting
+        assert [a.artifact_id for a in first.task.artifacts] == ['a2']
 
 
 @pytest.mark.asyncio
@@ -2142,11 +2230,13 @@ async def _serve_http(
     live_input: bool,
     plugin_manager: plugins.PluginManager | None = None,
     owner_resolver: OwnerResolver | None = None,
+    user_artifacts: bool = False,
 ) -> AsyncGenerator[HttpServer, None]:
     async for server in _serve(
         live_input=live_input,
         plugin_manager=plugin_manager,
         owner_resolver=owner_resolver,
+        user_artifacts=user_artifacts,
     ):
         async with _http(server, binding) as http:
             yield http
@@ -2237,9 +2327,12 @@ async def _bound_server(
     binding: str,
     *,
     live_input: bool = True,
+    user_artifacts: bool = False,
 ) -> AsyncIterator[BoundServer]:
     if binding == TransportProtocol.GRPC:
-        async for server in _serve(live_input=live_input):
+        async for server in _serve(
+            live_input=live_input, user_artifacts=user_artifacts
+        ):
             clients: list[Client] = []
             card = server.agent_handler.agent_card
 
@@ -2265,7 +2358,9 @@ async def _bound_server(
                 for c in clients:
                     await c.close()
     else:
-        async for http in _serve_http(binding, live_input=live_input):
+        async for http in _serve_http(
+            binding, live_input=live_input, user_artifacts=user_artifacts
+        ):
             yield BoundServer(http.server, binding, http.client)
 
 
@@ -2273,7 +2368,9 @@ async def _bound_server(
 async def any_live(
     request: pytest.FixtureRequest,
 ) -> AsyncGenerator[BoundServer, None]:
-    async with _bound_server(request.param, live_input=True) as bound:
+    async with _bound_server(
+        request.param, live_input=True, user_artifacts=True
+    ) as bound:
         yield bound
 
 
@@ -2943,3 +3040,104 @@ async def test_closing_send_message_stream_early_ends_server_call(
         )
     finally:
         any_queued.agent.gate.set()
+
+
+@pytest.mark.asyncio
+async def test_live_session_with_artifact_updates_across_bindings(
+    any_live: BoundServer,
+) -> None:
+    """Opening and follow-up live requests with artifact updates work across REST, JSON-RPC, and gRPC."""
+
+    def _art_req(
+        artifact_id: str,
+        text: str,
+        *,
+        task_id: str = '',
+        msg: str | None = None,
+    ) -> SendMessageRequest:
+        req = _send(msg) if msg is not None else SendMessageRequest()
+        req.artifact_updates.append(
+            TaskArtifactUpdateEvent(
+                task_id=task_id,
+                artifact=Artifact(
+                    artifact_id=artifact_id, parts=[Part(text=text)]
+                ),
+            )
+        )
+        return req
+
+    def _art_seen(artifact_id: str) -> Callable[[StreamResponse], bool]:
+        return lambda e: (
+            e.HasField('artifact_update')
+            and e.artifact_update.artifact.artifact_id == artifact_id
+        )
+
+    client = any_live.client()
+    # 1. Opening a new task with message + artifact_updates learns the task ID
+    # and includes the client artifact in the opening Task.
+    async with await client.send_live_message(
+        _art_req('init-art', 'v0', msg='read finish')
+    ) as session:
+        reader = Reader(session)
+        first = await reader.until(lambda e: e.HasField('task'))
+        task_id = first.task.id
+        assert [(a.artifact_id, a.role) for a in first.task.artifacts] == [
+            ('init-art', Role.ROLE_USER)
+        ]
+        await reader.until(_state(TaskState.TASK_STATE_WORKING))
+
+        # 2. Later send() with message + artifact_updates (no task_id).
+        await session.send(_art_req('mid-art', 'v1', msg='with-art'))
+        await reader.until(_art_seen('mid-art'))
+
+        # 3. Later send() with ONLY artifact_updates (no task_id, no message).
+        await session.send(_art_req('only-art', 'v2'))
+        await reader.until(_art_seen('only-art'))
+
+        # 4. Later send() naming another task via artifact_updates is rejected.
+        wrong_task = _art_req('bad-art', 'nope', task_id='other-task')
+        if any_live.binding == TransportProtocol.GRPC:
+            await session.send(wrong_task)
+            err = await reader.until(lambda e: e.HasField('error'))
+            assert err.error.code == 'INVALID_ARGUMENT'
+        else:
+            with pytest.raises(A2AClientError, match='bound to task'):
+                await session.send(wrong_task)
+
+        await session.send(_send('done'))
+        events = await reader.end()
+
+    assert events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    final = await client.get_task(GetTaskRequest(id=task_id))
+    assert [(a.artifact_id, a.role) for a in final.artifacts] == [
+        ('init-art', Role.ROLE_USER),
+        ('mid-art', Role.ROLE_USER),
+        ('only-art', Role.ROLE_USER),
+    ]
+    assert any_live.agent.executions == ['read finish']
+    assert any_live.agent.seen == [
+        'read finish',
+        'with-art',
+        'only-art',
+        'done',
+    ]
+
+    # 5. Artifacts-only live opening on an existing waiting task.
+    waiting_id = await _http_waiting_task(client)
+    async with await client.send_live_message(
+        _art_req('open-art', 'hello', task_id=waiting_id)
+    ) as existing_session:
+        existing_reader = Reader(existing_session)
+        snap = await existing_reader.until(lambda e: e.HasField('task'))
+        assert snap.task.id == waiting_id
+        assert [(a.artifact_id, a.role) for a in snap.task.artifacts] == [
+            ('open-art', Role.ROLE_USER)
+        ]
+        await existing_reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+        await existing_session.send(_send('finish'))
+        existing_events = await existing_reader.end()
+    assert existing_events[-1].status_update.status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )

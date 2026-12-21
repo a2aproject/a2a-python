@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 import pytest_asyncio
 
+from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins.base import TaskObserverPlugin
 from a2a.plugins.manager import PluginManager, SequentialPluginManager
 from a2a.plugins.types import TaskEventInfo
@@ -21,9 +22,11 @@ from a2a.server.agent_execution._live_inbox import (
 from a2a.server.agent_execution.active_task import (
     ActiveTask,
     EventConsumer,
+    _ClientMessage,
     _InputTaken,
     _TurnEventQueue,
     _canceled_event,
+    _is_duplicate_live_message,
     _server_status,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
@@ -46,6 +49,7 @@ from a2a.server.cluster.work_queue import (
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import EventQueue as BaseEventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource as EventQueue
+from a2a.server.tasks import TaskUpdater
 from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.push_notification_sender import PushNotificationSender
 from a2a.server.tasks.task_change_notifier import TaskChangeNotifier
@@ -60,6 +64,7 @@ from a2a.types.a2a_pb2 import (
     Part,
     Role,
     SendMessageRequest,
+    StreamError,
     Task,
     TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
@@ -76,6 +81,7 @@ from a2a.utils.errors import (
 )
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.timestamp_pb2 import Timestamp
+from tests.server._faulty_store import FaultInjectingVersionedStore
 
 
 logger = logging.getLogger(__name__)
@@ -3469,6 +3475,1074 @@ async def test_attach_queue_behind_turn_rechecks_after_tap_for_live_turn() -> (
         await active.aclose()
 
 
+def _art_update(
+    task_id: str,
+    context_id: str,
+    artifact_id: str,
+    text: str,
+    *,
+    append: bool = False,
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id=task_id,
+        context_id=context_id,
+        append=append,
+        artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text)]),
+    )
+
+
+class _SpyClaim(TaskClaim):
+    def __init__(self) -> None:
+        self.turn_running = False
+        self.events: list[str] = []
+        self.turn_started_calls = 0
+        self.gate_turn_started_call: int | None = None
+        self.turn_started_entered = asyncio.Event()
+        self.turn_started_release = asyncio.Event()
+        self.turn_ended_calls = 0
+        self.gate_turn_ended_call: int | None = None
+        self.turn_ended_entered = asyncio.Event()
+        self.turn_ended_release = asyncio.Event()
+        self.turn_ended_event = asyncio.Event()
+        self.turn_ended_cancelled = False
+        self.turn_ended_completed = False
+
+    def hold(self, on_lost: Callable[[], None]) -> None:
+        del on_lost
+
+    async def release(self, on_lost: Callable[[], None]) -> None:
+        del on_lost
+        self.events.append('release')
+
+    async def turn_started(self) -> None:
+        self.turn_started_calls += 1
+        self.turn_running = True
+        self.events.append('turn_started')
+        if self.gate_turn_started_call == self.turn_started_calls:
+            self.gate_turn_started_call = None
+            self.turn_started_entered.set()
+            await self.turn_started_release.wait()
+
+    async def turn_ended(self) -> None:
+        self.turn_ended_calls += 1
+        if self.gate_turn_ended_call == self.turn_ended_calls:
+            self.gate_turn_ended_call = None
+            self.turn_ended_entered.set()
+            try:
+                await self.turn_ended_release.wait()
+            except asyncio.CancelledError:
+                self.turn_ended_cancelled = True
+                raise
+            self.turn_ended_completed = True
+        self.turn_running = False
+        self.events.append('turn_ended')
+        self.turn_ended_event.set()
+
+
+class _LiveFollowupExecutor(AgentExecutor):
+    @property
+    def supports_live_input(self) -> bool:
+        return True
+
+    def __init__(self) -> None:
+        self.turns: list[tuple[str | None, list[str]]] = []
+        self.cancel_called = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        from a2a.helpers.proto_helpers import new_task_from_user_message
+        from a2a.server.tasks import TaskUpdater
+
+        task = context.current_task
+        if task is None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)  # type: ignore[arg-type]
+            updater = TaskUpdater(event_queue, task.id, task.context_id)  # type: ignore[arg-type]
+            await updater.add_artifact([Part(text='init')], artifact_id='a1')
+            await updater.requires_input()
+            return
+        msg_id = context.message.message_id if context.message else None
+        art_ids = [u.artifact.artifact_id for u in context.artifact_updates]
+        self.turns.append((msg_id, art_ids))
+        updater = TaskUpdater(
+            event_queue,  # type: ignore[arg-type]
+            str(context.task_id),
+            str(context.context_id),
+        )
+        if context.message and context.get_user_input() == 'finish':
+            await updater.complete()
+        else:
+            await updater.requires_input()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        del context, event_queue
+        self.cancel_called.set()
+
+
+def _live_queued_input(
+    task_id: str,
+    context_id: str,
+    message_id: str | None,
+    text: str | None,
+    artifact_updates: tuple[TaskArtifactUpdateEvent, ...] = (),
+    *,
+    if_generation_match: int | None = None,
+    on_saved: Callable[[], Awaitable[None]] | None = None,
+) -> QueuedInput:
+    ctx = ServerCallContext(protocol_version='1.1')
+    message = (
+        Message(
+            message_id=message_id,
+            role=Role.ROLE_USER,
+            task_id=task_id,
+            context_id=context_id,
+            parts=[Part(text=text or '')],
+        )
+        if message_id is not None
+        else None
+    )
+    req = SendMessageRequest(
+        message=message,
+        artifact_updates=list(artifact_updates),
+    )
+    req_ctx = RequestContext(
+        call_context=ctx,
+        request=req,
+        task_id=task_id,
+        context_id=context_id,
+    )
+    return QueuedInput(
+        ClientInput(message, ctx, artifact_updates=artifact_updates),
+        req_ctx,
+        if_generation_match=if_generation_match,
+        on_saved=on_saved,
+    )
+
+
+async def _mutate_stored_task(
+    store: FaultInjectingVersionedStore,
+    ctx: ServerCallContext,
+    mutate: Callable[[Task], None] | None = None,
+    task_id: str = 't-live',
+) -> None:
+    stored = await store.get(task_id, ctx)
+    assert stored is not None
+    copy = Task()
+    copy.CopyFrom(stored.task)
+    if mutate is not None:
+        mutate(copy)
+    copy.generation += 1
+    await store.save(
+        copy,
+        event=None,
+        prev=stored.task,
+        prev_version=stored.version,
+        context=ctx,
+    )
+
+
+async def _cancel_in_store(
+    store: FaultInjectingVersionedStore,
+    ctx: ServerCallContext,
+    task_id: str = 't-live',
+) -> None:
+    def _mark_canceled(task: Task) -> None:
+        task.status.state = TaskState.TASK_STATE_CANCELED
+
+    await _mutate_stored_task(store, ctx, _mark_canceled, task_id=task_id)
+
+
+async def _start_live_waiting_task(
+    *,
+    store: FaultInjectingVersionedStore | TaskStore | None = None,
+    claim: _SpyClaim | None = None,
+    executor: AgentExecutor | None = None,
+    plugins: PluginManager | None = None,
+) -> tuple[
+    ActiveTask,
+    Any,
+    _SpyClaim,
+    Any,
+    ServerCallContext,
+    AsyncGenerator[Any, None],
+    asyncio.Task[Any],
+]:
+    store_obj: Any = FaultInjectingVersionedStore() if store is None else store
+    claim_obj = _SpyClaim() if claim is None else claim
+    executor_obj: Any = (
+        _LiveFollowupExecutor() if executor is None else executor
+    )
+    ctx = ServerCallContext(protocol_version='1.1')
+    init_msg = Message(
+        message_id='m1',
+        role=Role.ROLE_USER,
+        task_id='t-live',
+        context_id='c-live',
+        parts=[Part(text='start')],
+    )
+    tm = TaskManager(
+        task_store=store_obj,
+        context=ctx,
+        task_id='t-live',
+        context_id='c-live',
+        initial_message=init_msg,
+        plugins=plugins,
+    )
+    active = ActiveTask(
+        agent_executor=executor_obj,
+        task_id='t-live',
+        task_manager=tm,
+        claim=claim_obj,
+        live_input=True,
+    )
+    await active.start(ctx, create_task_if_missing=True)
+    req0 = RequestContext(
+        call_context=ctx,
+        request=SendMessageRequest(message=init_msg),
+        task_id='t-live',
+        context_id='c-live',
+    )
+    turn0_done = asyncio.Event()
+    keeper = await active.attach(
+        request=req0,
+        follow_task=True,
+        on_turn_end=lambda _: turn0_done.set(),
+        context=ServerCallContext(protocol_version='1.1'),
+    )
+    keeper_task: asyncio.Task[Any] = asyncio.create_task(_collect(keeper))
+    await asyncio.wait_for(turn0_done.wait(), timeout=5)
+    assert claim_obj.turn_running is False
+    return active, store_obj, claim_obj, executor_obj, ctx, keeper, keeper_task
+
+
+async def _close_live_task(
+    active: ActiveTask,
+    keeper: AsyncGenerator[Any, None],
+    keeper_task: asyncio.Task[Any],
+) -> None:
+    keeper_task.cancel()
+    await asyncio.gather(keeper_task, return_exceptions=True)
+    await keeper.aclose()
+    await active.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_conflict_resumes_without_replay_or_duplicate() -> (
+    None
+):
+    """Conflicts on live input resume from the failed step without re-checking ifGenerationMatch or doubling."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    sub = None
+    drain_task = None
+    try:
+        # Calls so far: 1=Task, 2=a1(agent), 3=INPUT_REQUIRED (gen=3).
+        assert store.calls == 3
+
+        sub_events: list[object] = []
+        sub = await active.attach(
+            include_initial_task=True,
+            context=ServerCallContext(protocol_version='1.1'),
+        )
+        initial_snap = await anext(sub)
+        assert isinstance(initial_snap, Task)
+        assert initial_snap.generation == 3
+
+        async def _drain_sub() -> None:
+            async for ev in sub:
+                sub_events.append(ev)
+                if (
+                    isinstance(ev, TaskStatusUpdateEvent)
+                    and ev.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+                ):
+                    break
+
+        drain_task = asyncio.create_task(_drain_sub())
+        on_saved_calls = 0
+
+        async def _on_saved() -> None:
+            nonlocal on_saved_calls
+            on_saved_calls += 1
+
+        # m2 succeeds (call 4), a1 append conflicts once (call 5 -> 6), a2 conflicts once (call 7 -> 8).
+        store.fail_on_calls = {5, 7}
+        claim.turn_ended_event.clear()
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'go',
+            artifact_updates=(
+                _art_update('t-live', 'c-live', 'a1', 'chunk', append=True),
+                _art_update('t-live', 'c-live', 'a2', 'second'),
+            ),
+            if_generation_match=initial_snap.generation,
+            on_saved=_on_saved,
+        )
+        await active.admit_input(q1)
+        assert await asyncio.wait_for(q1.saved, timeout=5) is not None
+        assert await asyncio.wait_for(q1.outcome, timeout=5) is None
+        assert on_saved_calls == 1
+        await asyncio.wait_for(drain_task, timeout=5)
+        await asyncio.wait_for(claim.turn_ended_event.wait(), timeout=5)
+
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1', 'm2']
+        by_id = {a.artifact_id: a for a in stored.task.artifacts}
+        assert [p.text for p in by_id['a1'].parts] == ['init', 'chunk']
+        assert [p.text for p in by_id['a2'].parts] == ['second']
+        assert executor.turns == [('m2', ['a1', 'a2'])]
+        assert claim.turn_running is False
+        assert (
+            [
+                (type(e).__name__, e.generation)  # type: ignore[attr-defined]
+                for e in sub_events[:4]
+            ]
+            == [
+                ('TaskMessageUpdateEvent', 4),
+                ('TaskArtifactUpdateEvent', 5),
+                ('TaskArtifactUpdateEvent', 6),
+                ('TaskStatusUpdateEvent', 7),
+            ]
+        )
+    finally:
+        if drain_task is not None and not drain_task.done():
+            drain_task.cancel()
+            await asyncio.gather(drain_task, return_exceptions=True)
+        if sub is not None:
+            await sub.aclose()
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_duplicate_with_artifacts_is_idempotent_noop() -> None:
+    """A pre-existing duplicate message_id skips artifacts, on_saved, and turn delivery."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    try:
+        on_saved_calls = 0
+
+        async def _on_saved() -> None:
+            nonlocal on_saved_calls
+            on_saved_calls += 1
+
+        dup = _live_queued_input(
+            't-live',
+            'c-live',
+            'm1',
+            'start',
+            artifact_updates=(
+                TaskArtifactUpdateEvent(
+                    task_id='t-live',
+                    context_id='c-live',
+                    artifact=Artifact(
+                        artifact_id='a-dup', parts=[Part(text='ignored')]
+                    ),
+                ),
+            ),
+            on_saved=_on_saved,
+        )
+        await active.admit_input(dup)
+        assert await asyncio.wait_for(dup.saved, timeout=5) is not None
+        assert await asyncio.wait_for(dup.outcome, timeout=5) is None
+        assert on_saved_calls == 0
+        assert executor.turns == []
+        assert claim.turn_running is False
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [a.artifact_id for a in stored.task.artifacts] == ['a1']
+    finally:
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.parametrize(
+    ('msg_id', 'expected'),
+    [('m-1', True), ('agent-1', False), ('', False), (None, False)],
+)
+def test_is_duplicate_live_message_matches_only_seen_id_of_same_role(
+    msg_id: str | None,
+    expected: bool,
+) -> None:
+    task = Task(
+        id='t-1',
+        context_id='c-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+        history=[
+            Message(message_id='m-1', role=Role.ROLE_USER),
+            Message(message_id='agent-1', role=Role.ROLE_AGENT),
+            Message(role=Role.ROLE_USER),
+        ],
+    )
+    msg = (
+        None
+        if msg_id is None
+        else Message(message_id=msg_id, role=Role.ROLE_USER)
+    )
+    event = _ClientMessage(
+        Mock(),
+        TaskMessageUpdateEvent(task_id='t-1', context_id='c-1', message=msg),
+    )
+    assert _is_duplicate_live_message(task, event) is expected
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_conflict_first_write_terminal_rejects_without_mutation() -> (
+    None
+):
+    """A conflict before anything saved when the task turned terminal emits FAILED_PRECONDITION."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    try:
+        first_call = store.calls + 1
+        store.fail_on_calls = {first_call}
+        store.on_fail = {first_call: lambda: _cancel_in_store(store, ctx)}
+
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'late',
+            artifact_updates=(_art_update('t-live', 'c-live', 'a2', 'nope'),),
+        )
+        await active.admit_input(q1)
+        assert await asyncio.wait_for(q1.saved, timeout=5) is None
+        err = await asyncio.wait_for(q1.outcome, timeout=5)
+        assert err is not None
+        assert err.code == 'FAILED_PRECONDITION'
+        assert executor.turns == []
+        assert claim.turn_running is False
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1']
+    finally:
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['terminal', 'exhausted'])
+async def test_live_input_partial_save_settles_without_stream_error(
+    kind: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Partial live save reaching terminal or exhausting retries settles without StreamError."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    try:
+        on_saved_calls = 0
+
+        async def _on_saved() -> None:
+            nonlocal on_saved_calls
+            on_saved_calls += 1
+
+        if kind == 'terminal':
+            a2_call = store.calls + 2
+            store.fail_on_calls = {a2_call}
+            store.on_fail = {a2_call: lambda: _cancel_in_store(store, ctx)}
+        else:
+            store.always_fail_artifacts = {'a2'}
+
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'partial',
+            artifact_updates=(
+                _art_update('t-live', 'c-live', 'a2', 'dropped'),
+            ),
+            on_saved=_on_saved,
+        )
+        with caplog.at_level(
+            logging.INFO, logger='a2a.server.agent_execution.active_task'
+        ):
+            await active.admit_input(q1)
+            assert await asyncio.wait_for(q1.saved, timeout=5) is not None
+            assert await asyncio.wait_for(q1.outcome, timeout=5) is None
+
+        assert on_saved_calls == 0
+        assert executor.turns == []
+        assert claim.turn_running is False
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1', 'm2']
+        assert [a.artifact_id for a in stored.task.artifacts] == ['a1']
+
+        expected_level = logging.INFO if kind == 'terminal' else logging.WARNING
+        lines = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.levelno == expected_level
+            and 'mid-live-input' in rec.getMessage()
+        ]
+        assert len(lines) == 1
+        assert 'saved message=True' in lines[0]
+        assert 'saved_artifacts=0/1' in lines[0]
+        assert 'dropped_artifacts=1' in lines[0]
+    finally:
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('exit_path', 'expected_code', 'expected_history'),
+    [
+        ('validation_after_conflict', 'ABORTED', ['m1']),
+        ('duplicate_after_conflict', None, ['m1', 'm2']),
+        ('cancel_during_save', None, ['m1', 'm2']),
+        ('aclose_during_save', 'UNAVAILABLE', ['m1']),
+        ('aclose_during_turn_started', 'UNAVAILABLE', ['m1']),
+        ('exhausted_conflicts', 'INTERNAL', ['m1']),
+        ('internal_error', 'INTERNAL', ['m1']),
+    ],
+)
+async def test_live_input_turn_running_cleared_on_every_non_turn_exit(
+    exit_path: str,
+    expected_code: str | None,
+    expected_history: list[str],
+) -> None:
+    """`claim.turn_running` set before the first write is cleared on every non-turn exit."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    try:
+        next_call = store.calls + 1
+        if_gen_match: int | None = None
+
+        if exit_path == 'validation_after_conflict':
+            stored = await store.get('t-live', ctx)
+            assert stored is not None
+            if_gen_match = stored.task.generation
+            store.fail_on_calls = {next_call}
+            store.on_fail = {next_call: lambda: _mutate_stored_task(store, ctx)}
+        elif exit_path == 'duplicate_after_conflict':
+
+            def _add_dup(task: Task) -> None:
+                task.history.append(
+                    Message(
+                        message_id='m2',
+                        role=Role.ROLE_USER,
+                        parts=[Part(text='from-elsewhere')],
+                    )
+                )
+
+            store.fail_on_calls = {next_call}
+            store.on_fail = {
+                next_call: lambda: _mutate_stored_task(store, ctx, _add_dup)
+            }
+        elif exit_path in ('cancel_during_save', 'aclose_during_save'):
+            store.gate_on_call = next_call
+        elif exit_path == 'aclose_during_turn_started':
+            claim.gate_turn_started_call = claim.turn_started_calls + 1
+        elif exit_path == 'exhausted_conflicts':
+            store.fail_on_calls = {next_call, next_call + 1, next_call + 2}
+        else:
+            store.raise_on_calls = {next_call: RuntimeError('db down')}
+
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'go',
+            if_generation_match=if_gen_match,
+        )
+        await active.admit_input(q1)
+
+        if exit_path == 'cancel_during_save':
+            await asyncio.wait_for(store.gate_entered.wait(), timeout=5)
+            assert claim.turn_running is True
+            cancel_task = asyncio.create_task(active.cancel(ctx))
+            await asyncio.wait_for(executor.cancel_called.wait(), timeout=5)
+            store.gate_release.set()
+            canceled = await asyncio.wait_for(cancel_task, timeout=5)
+            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+        elif exit_path == 'aclose_during_save':
+            await asyncio.wait_for(store.gate_entered.wait(), timeout=5)
+            assert claim.turn_running is True
+            await asyncio.wait_for(active.aclose(), timeout=5)
+        elif exit_path == 'aclose_during_turn_started':
+            await asyncio.wait_for(claim.turn_started_entered.wait(), timeout=5)
+            assert claim.turn_running is True
+            await asyncio.wait_for(active.aclose(), timeout=5)
+        elif exit_path == 'internal_error':
+            assert active._consumer_task is not None
+            await asyncio.wait_for(
+                asyncio.shield(active._consumer_task), timeout=5
+            )
+
+        outcome = await asyncio.wait_for(q1.outcome, timeout=5)
+        if expected_code is None:
+            assert outcome is None
+        else:
+            assert outcome is not None
+            assert outcome.code == expected_code
+            assert await asyncio.wait_for(q1.saved, timeout=5) is None
+        assert executor.turns == []
+        assert claim.turn_running is False
+        stored_after = await store.get('t-live', ctx)
+        assert stored_after is not None
+        assert [m.message_id for m in stored_after.task.history] == (
+            expected_history
+        )
+        assert [a.artifact_id for a in stored_after.task.artifacts] == ['a1']
+    finally:
+        claim.turn_started_release.set()
+        store.gate_release.set()
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_turn_running_kept_while_turn_running_or_queued() -> (
+    None
+):
+    """Duplicate or invalid live inputs never clear `turn_running` while a turn is queued/running."""
+    (
+        active,
+        _,
+        claim,
+        executor,
+        _,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    orig_acquire = active._request_lock.acquire
+    acq_entered = asyncio.Event()
+    acq_release = asyncio.Event()
+    gate_next = True
+
+    async def _gated_acquire() -> bool:
+        nonlocal gate_next
+        if gate_next:
+            gate_next = False
+            acq_entered.set()
+            await acq_release.wait()
+        return await orig_acquire()
+
+    active._request_lock.acquire = _gated_acquire  # type: ignore[method-assign]
+    try:
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'step2',
+            artifact_updates=(_art_update('t-live', 'c-live', 'a2', 'ok'),),
+        )
+        await active.admit_input(q1)
+        await asyncio.wait_for(q1.saved, timeout=5)
+        await asyncio.wait_for(acq_entered.wait(), timeout=5)
+        # Producer has popped _LIVE_TURN but has not acquired _request_lock yet.
+        assert not active._request_lock.locked()
+        assert claim.turn_running is True
+        events_at_gate = len(claim.events)
+
+        # While q1's turn is queued before _request_lock, send a duplicate
+        # AND an invalid input: neither may clear claim.turn_running.
+        q_dup = _live_queued_input('t-live', 'c-live', 'm2', 'step2')
+        q_bad = _live_queued_input(
+            't-live',
+            'c-live',
+            None,
+            None,
+            artifact_updates=(
+                _art_update('t-live', 'c-live', 'missing', 'bad', append=True),
+            ),
+        )
+        await active.admit_input(q_dup)
+        await active.admit_input(q_bad)
+        assert await asyncio.wait_for(q_dup.outcome, timeout=5) is None
+        bad_err = await asyncio.wait_for(q_bad.outcome, timeout=5)
+        assert bad_err is not None and bad_err.code == 'INVALID_ARGUMENT'
+
+        assert claim.turn_running is True
+        assert 'turn_ended' not in claim.events[events_at_gate:]
+
+        claim.turn_ended_event.clear()
+        acq_release.set()
+        await asyncio.wait_for(claim.turn_ended_event.wait(), timeout=5)
+        assert claim.turn_running is False
+        assert executor.turns == [('m2', ['a2'])]
+    finally:
+        acq_release.set()
+        active._request_lock.acquire = orig_acquire  # type: ignore[method-assign]
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_cancel_during_turn_ended_cleanup_completes_clear() -> (
+    None
+):
+    """A second cancellation during `turn_ended()` cleanup must not abort clearing `turn_running`."""
+    (
+        active,
+        store,
+        claim,
+        _,
+        _,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    try:
+        claim.gate_turn_ended_call = 2
+        store.gate_on_call = store.calls + 1
+
+        q1 = _live_queued_input('t-live', 'c-live', 'm2', 'go')
+        await active.admit_input(q1)
+        await asyncio.wait_for(store.gate_entered.wait(), timeout=5)
+
+        assert active._consumer_task is not None
+        active._consumer_task.cancel()
+        await asyncio.wait_for(claim.turn_ended_entered.wait(), timeout=2)
+
+        # Cancel the consumer a second time while turn_ended() is suspended.
+        active._consumer_task.cancel()
+        await asyncio.sleep(0)
+        claim.turn_ended_release.set()
+        await asyncio.wait_for(active.aclose(), timeout=5)
+
+        assert claim.turn_ended_cancelled is False
+        assert claim.turn_ended_completed is True
+        assert claim.turn_running is False
+    finally:
+        claim.turn_ended_release.set()
+        store.gate_release.set()
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'cancel_point',
+    [
+        'on_saved',
+        'second_step_save',
+        'conflict_reload',
+    ],
+)
+async def test_live_input_aclose_after_save_keeps_turn_running_and_settles_without_error(
+    cancel_point: str,
+) -> None:
+    """Cancelling consumer after any write persists keeps `turn_running` set and emits no StreamError."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+    gate_entered = asyncio.Event()
+    gate_release = asyncio.Event()
+    orig_get = store.get
+
+    async def _gated_on_saved() -> None:
+        gate_entered.set()
+        await gate_release.wait()
+
+    try:
+        artifact_updates: tuple[TaskArtifactUpdateEvent, ...] = ()
+        on_saved = None
+
+        if cancel_point == 'on_saved':
+            on_saved = _gated_on_saved
+        elif cancel_point == 'second_step_save':
+            store.gate_on_call = store.calls + 2
+            artifact_updates = (_art_update('t-live', 'c-live', 'a2', 'data'),)
+        else:
+            store.fail_on_calls = {store.calls + 2}
+            gate_next_get = False
+
+            async def _on_second_step_conflict() -> None:
+                nonlocal gate_next_get
+                gate_next_get = True
+
+            store.on_fail = {store.calls + 2: _on_second_step_conflict}
+
+            async def _gated_get(
+                task_id: str, context: ServerCallContext
+            ) -> StoredTask | None:
+                nonlocal gate_next_get
+                if gate_next_get:
+                    gate_next_get = False
+                    gate_entered.set()
+                    await gate_release.wait()
+                return await orig_get(task_id, context)
+
+            store.get = _gated_get  # type: ignore[method-assign]
+            artifact_updates = (_art_update('t-live', 'c-live', 'a2', 'data'),)
+
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'must-be-answered',
+            artifact_updates=artifact_updates,
+            on_saved=on_saved,
+        )
+        await active.admit_input(q1)
+        if cancel_point == 'second_step_save':
+            await asyncio.wait_for(store.gate_entered.wait(), timeout=5)
+        else:
+            await asyncio.wait_for(gate_entered.wait(), timeout=5)
+
+        stored_before_close = await orig_get('t-live', ctx)
+        assert stored_before_close is not None
+        assert [m.message_id for m in stored_before_close.task.history] == [
+            'm1',
+            'm2',
+        ]
+        assert claim.turn_running is True
+
+        await asyncio.wait_for(active.aclose(), timeout=5)
+
+        assert executor.turns == []
+        saved_ver = await asyncio.wait_for(q1.saved, timeout=5)
+        assert saved_ver is not None and not saved_ver.is_missing
+        assert await asyncio.wait_for(q1.outcome, timeout=5) is None
+        assert claim.turn_running is True
+    finally:
+        gate_release.set()
+        store.gate_release.set()
+        store.get = orig_get  # type: ignore[method-assign]
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_internal_error_after_save_keeps_turn_running_for_recovery() -> (
+    None
+):
+    """When an internal error follows a saved step and FAILED cannot persist, `turn_running` stays set."""
+
+    class _WorkingLiveExecutor(AgentExecutor):
+        @property
+        def supports_live_input(self) -> bool:
+            return True
+
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            task = context.current_task
+            if task is None:
+                assert context.message is not None
+                task = new_task_from_user_message(context.message)
+                await event_queue.enqueue_event(task)  # type: ignore[arg-type]
+            updater = TaskUpdater(
+                event_queue,  # type: ignore[arg-type]
+                task.id,
+                task.context_id,
+            )
+            await updater.start_work()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            del context, event_queue
+
+    (
+        active,
+        store,
+        claim,
+        _,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task(executor=_WorkingLiveExecutor())
+    try:
+        a2_call = store.calls + 2
+        store.raise_on_calls[a2_call] = RuntimeError('db write error')
+        store.fail_on_calls = {a2_call + 1, a2_call + 2, a2_call + 3}
+
+        q1 = _live_queued_input(
+            't-live',
+            'c-live',
+            'm2',
+            'persist-then-fail',
+            artifact_updates=(_art_update('t-live', 'c-live', 'a2', 'data'),),
+        )
+        await active.admit_input(q1)
+        assert active._consumer_task is not None
+        await asyncio.wait_for(asyncio.shield(active._consumer_task), timeout=5)
+
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1', 'm2']
+        assert stored.task.status.state == TaskState.TASK_STATE_WORKING
+        assert active._failed_status_unwritten is True
+        assert await asyncio.wait_for(q1.outcome, timeout=5) is None
+        assert claim.turn_running is True
+    finally:
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('artifacts_only', [False, True])
+async def test_live_input_aclose_during_on_task_event_after_commit_emits_no_stream_error(
+    artifacts_only: bool,
+) -> None:
+    """Cancellation in `on_task_event` after store commit must not emit StreamError or clear `turn_running`."""
+
+    class _GateOnEventPlugin(TaskObserverPlugin):
+        def __init__(self, target_type: type[object]) -> None:
+            self.target_type = target_type
+            self.armed = False
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def on_task_event(self, info: TaskEventInfo) -> None:
+            if self.armed and isinstance(info.event, self.target_type):
+                self.armed = False
+                self.entered.set()
+                await self.release.wait()
+
+    plugin = _GateOnEventPlugin(
+        TaskArtifactUpdateEvent if artifacts_only else TaskMessageUpdateEvent
+    )
+    (
+        active,
+        store,
+        claim,
+        _,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task(
+        store=InMemoryTaskStore(),
+        plugins=SequentialPluginManager(plugin),
+    )
+    try:
+        plugin.armed = True
+        before = await store.get('t-live', ctx)
+        assert before is not None
+        gen_before = before.generation
+
+        if artifacts_only:
+            q1 = _live_queued_input(
+                't-live',
+                'c-live',
+                None,
+                None,
+                artifact_updates=(_art_update('t-live', 'c-live', 'a2', 'v1'),),
+            )
+        else:
+            q1 = _live_queued_input('t-live', 'c-live', 'm2', 'hello')
+
+        await active.admit_input(q1)
+        await asyncio.wait_for(plugin.entered.wait(), timeout=5)
+
+        after_commit = await store.get('t-live', ctx)
+        assert after_commit is not None
+        assert after_commit.generation == gen_before + 1
+
+        await asyncio.wait_for(active.aclose(), timeout=5)
+
+        outcome = await asyncio.wait_for(q1.outcome, timeout=5)
+        assert not isinstance(outcome, StreamError)
+        assert outcome is None
+        assert claim.turn_running is True
+    finally:
+        plugin.release.set()
+        await _close_live_task(active, keeper, keeper_task)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_live_input_non_terminal_shutdown_before_deliver_keeps_turn_running() -> (
+    None
+):
+    """If delivery fails after a message saves without a terminal state, `turn_running` stays set."""
+    (
+        active,
+        store,
+        claim,
+        executor,
+        ctx,
+        keeper,
+        keeper_task,
+    ) = await _start_live_waiting_task()
+
+    from a2a.server.agent_execution.active_task import _LiveInputDone
+
+    marker_sent = asyncio.Event()
+    orig_enqueue = active._event_queue_subscribers.enqueue_event
+
+    async def _spy_enqueue(item) -> None:  # noqa: ANN001
+        await orig_enqueue(item)
+        if isinstance(item, tuple) and isinstance(item[0], _LiveInputDone):
+            marker_sent.set()
+
+    active._event_queue_subscribers.enqueue_event = _spy_enqueue  # type: ignore[method-assign]
+
+    async def _shutdown_request_queue() -> None:
+        # Simulate non-terminal shutdown arriving before deliver() queues a turn.
+        active._request_queue.shutdown(immediate=True)
+
+    try:
+        q1 = _live_queued_input(
+            't-live', 'c-live', 'm2', 'saved', on_saved=_shutdown_request_queue
+        )
+        await active.admit_input(q1)
+        await asyncio.wait_for(marker_sent.wait(), timeout=5)
+        await asyncio.wait_for(active.aclose(), timeout=5)
+
+        stored = await store.get('t-live', ctx)
+        assert stored is not None
+        assert [m.message_id for m in stored.task.history] == ['m1', 'm2']
+        assert not active._live._live_turn_queued
+        assert active._unfinished_turns == 0
+        assert executor.turns == []
+        assert await asyncio.wait_for(q1.outcome, timeout=5) is None
+        assert claim.turn_running is True
+    finally:
+        active._event_queue_subscribers.enqueue_event = orig_enqueue  # type: ignore[method-assign]
+        await _close_live_task(active, keeper, keeper_task)
+
+
 def _queued_input(
     task_id: str,
     context_id: str,
@@ -3500,16 +4574,6 @@ def _queued_input(
         ClientInput(msg, ctx),
         req_ctx,
         if_generation_match=if_generation_match,
-    )
-
-
-def _art_update(
-    task_id: str, context_id: str, artifact_id: str, text: str
-) -> TaskArtifactUpdateEvent:
-    return TaskArtifactUpdateEvent(
-        task_id=task_id,
-        context_id=context_id,
-        artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text)]),
     )
 
 
@@ -3558,66 +4622,6 @@ async def _turns_task(
             ev.set()
         await active.aclose()
         await asyncio.gather(turn, return_exceptions=True)
-
-
-def test_is_duplicate_live_message_matches_only_seen_id_of_same_role() -> None:
-    from a2a.server.agent_execution.active_task import (
-        _ClientMessage,
-        _is_duplicate_live_message,
-    )
-
-    task = Task(
-        id='t-1',
-        context_id='c-1',
-        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
-        history=[
-            Message(
-                message_id='m-1',
-                role=Role.ROLE_USER,
-                parts=[Part(text='hi')],
-            ),
-            Message(
-                message_id='agent-1',
-                role=Role.ROLE_AGENT,
-                parts=[Part(text='ask')],
-            ),
-            Message(role=Role.ROLE_USER, parts=[Part(text='no id')]),
-        ],
-    )
-
-    def _event(message: Message | None) -> _ClientMessage:
-        return _ClientMessage(
-            Mock(),
-            TaskMessageUpdateEvent(
-                task_id='t-1', context_id='c-1', message=message
-            ),
-        )
-
-    assert _is_duplicate_live_message(
-        task,
-        _event(
-            Message(
-                message_id='m-1',
-                role=Role.ROLE_USER,
-                parts=[Part(text='hi')],
-            )
-        ),
-    )
-    assert not _is_duplicate_live_message(
-        task,
-        _event(
-            Message(
-                message_id='agent-1',
-                role=Role.ROLE_USER,
-                parts=[Part(text='same id as agent')],
-            )
-        ),
-    )
-    assert not _is_duplicate_live_message(
-        task,
-        _event(Message(role=Role.ROLE_USER, parts=[Part(text='no id again')])),
-    )
-    assert not _is_duplicate_live_message(task, _event(None))
 
 
 @pytest.mark.timeout(10)

@@ -6,7 +6,7 @@ import warnings
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -17,6 +17,7 @@ from a2a.server.agent_execution import (
     SimpleRequestContextBuilder,
 )
 from a2a.server.cluster import (
+    ConcurrentTaskModificationError,
     DatabaseTaskEventStream,
     DatabaseWorkQueue,
     TaskEventStream,
@@ -34,6 +35,7 @@ from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    Artifact,
     Message,
     Part,
     Role,
@@ -43,6 +45,7 @@ from a2a.types.a2a_pb2 import (
     StreamRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskMessageUpdateEvent,
     TaskState,
     TaskStatusUpdateEvent,
@@ -59,10 +62,26 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 TIMEOUT = 15
 
 
-def _agent_card() -> AgentCard:
+def _agent_card(*, user_artifacts: bool = False) -> AgentCard:
     return AgentCard(
         name='live-multireplica',
-        capabilities=AgentCapabilities(streaming=True),
+        capabilities=AgentCapabilities(
+            streaming=True, user_artifacts=user_artifacts
+        ),
+    )
+
+
+def _artifact_update(
+    artifact_id: str,
+    text_: str,
+    *,
+    task_id: str = '',
+    append: bool = False,
+) -> TaskArtifactUpdateEvent:
+    return TaskArtifactUpdateEvent(
+        task_id=task_id,
+        append=append,
+        artifact=Artifact(artifact_id=artifact_id, parts=[Part(text=text_)]),
     )
 
 
@@ -265,10 +284,12 @@ async def _replicas(
     *,
     work_queue: Literal['database', 'memory'] | None = 'database',
     event_stream: bool | TaskEventStream = True,
+    user_artifacts: bool = False,
     task_id_b: str | None = None,
     drop_generation: bool = False,
     event_stream_b: Callable[[AsyncEngine], TaskEventStream] | None = None,
     claim_on_a: str | None = None,
+    fail_artifacts_a: set[str] | None = None,
 ) -> AsyncIterator[tuple[DefaultRequestHandlerV2, DefaultRequestHandlerV2]]:
     """Two live replicas sharing a SQLite database.
 
@@ -307,6 +328,33 @@ async def _replicas(
             )
             if drop_generation and name == 'b':
                 await store.initialize()
+            if name == 'a' and fail_artifacts_a is not None:
+                orig_save = store.save
+
+                async def _flaky_save(
+                    task: Task,
+                    *,
+                    event: Any,
+                    prev: Task | None,
+                    prev_version: Any,
+                    context: ServerCallContext,
+                    _orig: Any = orig_save,
+                    _fail: set[str] = fail_artifacts_a,
+                ) -> Any:
+                    if (
+                        isinstance(event, TaskArtifactUpdateEvent)
+                        and event.artifact.artifact_id in _fail
+                    ):
+                        raise ConcurrentTaskModificationError('injected')
+                    return await _orig(
+                        task,
+                        event=event,
+                        prev=prev,
+                        prev_version=prev_version,
+                        context=context,
+                    )
+
+                store.save = _flaky_save
             stream: TaskEventStream | None = None
             if name == 'b' and event_stream_b is not None:
                 stream = event_stream_b(engine)
@@ -331,7 +379,7 @@ async def _replicas(
                 replica = DefaultRequestHandlerV2(
                     agent_executor=agent,
                     task_store=store,
-                    agent_card=_agent_card(),
+                    agent_card=_agent_card(user_artifacts=user_artifacts),
                     event_stream=stream,
                     work_queue=queue,
                     request_context_builder=builder,
@@ -480,18 +528,19 @@ class _ReadingAgent(AgentExecutor):
 
     def __init__(self) -> None:
         self.seen: list[str] = []
+        self.seen_artifacts: list[list[str]] = []
         self.reading = asyncio.Event()
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
-        assert context.message is not None
-        text_ = context.get_user_input()
-        self.seen.append(text_)
         task = context.current_task
         if task is None:
+            assert context.message is not None
             task = new_task_from_user_message(context.message)
             await event_queue.enqueue_event(task)
+        text_ = context.get_user_input()
+        self.seen.append(text_)
         updater = TaskUpdater(event_queue, task.id, task.context_id)
         if text_ == 'ask':
             await updater.requires_input()
@@ -500,8 +549,11 @@ class _ReadingAgent(AgentExecutor):
         if text_ == 'read':
             self.reading.set()
             async for item in context.inputs:
-                got = item.message.parts[0].text
+                got = item.message.parts[0].text if item.message else ''
                 self.seen.append(got)
+                self.seen_artifacts.append(
+                    [u.artifact.artifact_id for u in item.artifact_updates]
+                )
                 if got == 'pause':
                     await updater.requires_input()
                     return
@@ -1195,4 +1247,185 @@ async def test_forwarded_joined_send_streaming_and_decline(
                 if not t.done():
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
+            await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_forwarded_new_task_opening_snapshot_includes_client_artifacts(
+    tmp_path: Path,
+) -> None:
+    """A forwarded streaming new task opens with a Task containing client artifacts."""
+    task_id = 'forwarded-new-art'
+    agent_a, agent_b = _AskThenFinishAgent(), _AskThenFinishAgent()
+    async with _replicas(
+        tmp_path,
+        agent_a,
+        agent_b,
+        work_queue='database',
+        user_artifacts=True,
+        task_id_b=task_id,
+        claim_on_a=task_id,
+    ) as (_, replica_b):
+        context = ServerCallContext(protocol_version='1.1')
+        opening_req = _send('finish')
+        opening_req.artifact_updates.extend(
+            [
+                _artifact_update('init-1', 'one'),
+                _artifact_update('init-1', 'two', append=True),
+            ]
+        )
+        events = await asyncio.wait_for(
+            _collect_rest(
+                replica_b.on_message_send_stream(opening_req, context)
+            ),
+            TIMEOUT,
+        )
+
+    assert agent_b.seen == []
+    assert events
+    assert isinstance(events[0], Task)
+    opening = events[0]
+    assert opening.generation == 3
+    assert [a.artifact_id for a in opening.artifacts] == ['init-1']
+    assert opening.artifacts[0].role == Role.ROLE_USER
+    assert [p.text for p in opening.artifacts[0].parts] == ['one', 'two']
+    assert (
+        opening.artifacts[0].start_generation,
+        opening.artifacts[0].end_generation,
+    ) == (2, 3)
+    assert not any(isinstance(ev, TaskArtifactUpdateEvent) for ev in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ('version', 'is_1_1'),
+    [
+        pytest.param('1.0', False, id='1.0'),
+        pytest.param('1.1', True, id='1.1'),
+    ],
+)
+async def test_forwarded_joined_send_artifacts_only_and_partial_save(
+    tmp_path: Path, version: str, is_1_1: bool
+) -> None:
+    """Forwarded artifacts-only joined stream and forwarded partial-save joined stream match local rules for 1.0 and 1.1."""
+    fail_art_id: set[str] = set()
+    agent_a, agent_b = _ReadingAgent(), _ReadingAgent()
+    async with _replicas(
+        tmp_path,
+        agent_a,
+        agent_b,
+        work_queue='database',
+        user_artifacts=True,
+        fail_artifacts_a=fail_art_id,
+    ) as (replica_a, replica_b):
+        context = ServerCallContext(protocol_version='1.1')
+        caller_context = ServerCallContext(protocol_version=version)
+        owner, task_id = await _working_on_a(replica_a, agent_a, context)
+        tail_task: asyncio.Task[list[object]] | None = None
+        try:
+            await owner.until(_has_state(TaskState.TASK_STATE_WORKING))
+
+            # 1. Forwarded partial save ends right after the partially saved Task on both 1.0 and 1.1.
+            fail_art_id.add('fail-art')
+            partial_req = _send('partial-msg', task_id)
+            partial_req.configuration.history_length = 1
+            partial_req.artifact_updates.append(
+                _artifact_update('fail-art', 'lost', task_id=task_id)
+            )
+            p_events = await asyncio.wait_for(
+                _collect_rest(
+                    replica_b.on_message_send_stream(
+                        partial_req, caller_context
+                    )
+                ),
+                TIMEOUT,
+            )
+            assert len(p_events) == 1
+            assert isinstance(p_events[0], Task)
+            assert [m.parts[0].text for m in p_events[0].history] == [
+                'partial-msg'
+            ]
+            assert p_events[0].artifacts == []
+            fail_art_id.clear()
+
+            # 2. Forwarded artifacts-only joined streaming send (no message).
+            art_req = SendMessageRequest(
+                artifact_updates=[
+                    _artifact_update('fwd-art', 'v1', task_id=task_id)
+                ]
+            )
+            stream = replica_b.on_message_send_stream(art_req, caller_context)
+            first = await asyncio.wait_for(anext(stream), TIMEOUT)
+            assert isinstance(first, Task)
+            assert first.id == task_id
+            assert [(a.artifact_id, a.role) for a in first.artifacts] == [
+                ('fwd-art', Role.ROLE_USER)
+            ]
+
+            tail_task = asyncio.create_task(_collect_rest(stream))
+
+            # Peer artifacts-only input reaches both 1.0 and 1.1.
+            peer_art = SendMessageRequest(
+                artifact_updates=[
+                    _artifact_update('peer-art', 'v2', task_id=task_id)
+                ],
+                configuration=SendMessageConfiguration(return_immediately=True),
+            )
+            await asyncio.wait_for(
+                replica_b.on_message_send(peer_art, context), TIMEOUT
+            )
+            pause_req = _send('pause', task_id)
+            pause_req.configuration.return_immediately = True
+            await asyncio.wait_for(
+                replica_b.on_message_send(pause_req, context), TIMEOUT
+            )
+            await owner.until(_has_state(TaskState.TASK_STATE_INPUT_REQUIRED))
+
+            if not is_1_1:
+                tail = await asyncio.wait_for(tail_task, TIMEOUT)
+                assert not any(
+                    isinstance(e, TaskMessageUpdateEvent) for e in tail
+                )
+                expected_end = TaskState.TASK_STATE_INPUT_REQUIRED
+                await asyncio.wait_for(
+                    replica_b.on_message_send(
+                        _send('finish', task_id), context
+                    ),
+                    TIMEOUT,
+                )
+            else:
+                await asyncio.wait({tail_task}, timeout=0.2)
+                assert not tail_task.done()
+                await asyncio.wait_for(
+                    replica_b.on_message_send(
+                        _send('finish', task_id), context
+                    ),
+                    TIMEOUT,
+                )
+                tail = await asyncio.wait_for(tail_task, TIMEOUT)
+                assert [
+                    e.message.parts[0].text
+                    for e in tail
+                    if isinstance(e, TaskMessageUpdateEvent)
+                ] == ['pause', 'finish']
+                expected_end = TaskState.TASK_STATE_COMPLETED
+
+            assert [
+                e.artifact.artifact_id
+                for e in tail
+                if isinstance(e, TaskArtifactUpdateEvent)
+            ] == ['peer-art']
+            assert isinstance(tail[-1], TaskStatusUpdateEvent)
+            assert tail[-1].status.state == expected_end
+
+            await owner.until(_has_state(TaskState.TASK_STATE_COMPLETED))
+            assert agent_a.seen == ['read', '', '', 'pause', 'finish']
+            assert agent_a.seen_artifacts == [['fwd-art'], ['peer-art'], []]
+            assert agent_b.seen == []
+        finally:
+            if tail_task is not None and not tail_task.done():
+                tail_task.cancel()
+                await asyncio.gather(tail_task, return_exceptions=True)
             await owner.close()
