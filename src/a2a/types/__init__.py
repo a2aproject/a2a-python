@@ -51,6 +51,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
     TaskStatusUpdateEvent,
+    TaskView,
     TimelineEntry,
 )
 
@@ -151,6 +152,7 @@ __all__ = [
     'TaskState',
     'TaskStatus',
     'TaskStatusUpdateEvent',
+    'TaskView',
     'TimelineEntry',
     'UnavailableError',
     'UnsupportedOperationError',
