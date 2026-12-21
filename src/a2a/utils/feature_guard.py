@@ -1,6 +1,6 @@
 """Checks objects against features that need a minimum A2A protocol version."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,12 +37,18 @@ class FeatureGuard:
         self._protocol_version = protocol_version
         self._rules = rules
 
-    def first_unsupported(self, key: str, obj: Any) -> FeatureRule | None:
-        """Returns the first rule `obj` breaks under `key`, or None."""
+    def _iter_unsupported(self, key: str, obj: Any) -> Iterator[FeatureRule]:
         for rule in self._rules.get(key, ()):
             if not rule.is_supported(obj, self._protocol_version):
-                return rule
-        return None
+                yield rule
+
+    def unsupported(self, key: str, obj: Any) -> list[FeatureRule]:
+        """Returns every rule `obj` breaks under `key`, in table order."""
+        return list(self._iter_unsupported(key, obj))
+
+    def first_unsupported(self, key: str, obj: Any) -> FeatureRule | None:
+        """Returns the first rule `obj` breaks under `key`, or None."""
+        return next(self._iter_unsupported(key, obj), None)
 
     def allows(self, key: str, obj: Any) -> bool:
         """Returns whether `obj` is allowed under `key`."""

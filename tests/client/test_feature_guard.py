@@ -2,16 +2,7 @@
 
 import pytest
 
-from a2a.client._feature_guard import (
-    ARTIFACT_UPDATES,
-    CURRENT_GENERATION,
-    IF_GENERATION_MATCH,
-    LAST_SEEN_GENERATION,
-    PUSH_PROTOCOL_VERSION,
-    SEND_LIVE_MESSAGE,
-    SEND_PUSH_PROTOCOL_VERSION,
-    ClientFeatureGuard,
-)
+from a2a.client._feature_guard import ClientFeatureGuard
 from a2a.client.errors import A2AClientError
 from a2a.types.a2a_pb2 import (
     GetTaskRequest,
@@ -21,6 +12,15 @@ from a2a.types.a2a_pb2 import (
     SubscribeToTaskRequest,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
+)
+from a2a.utils._request_features import (
+    ARTIFACT_UPDATES,
+    CURRENT_GENERATION,
+    IF_GENERATION_MATCH,
+    LAST_SEEN_GENERATION,
+    PUSH_PROTOCOL_VERSION,
+    SEND_LIVE_MESSAGE,
+    SEND_PUSH_PROTOCOL_VERSION,
 )
 from a2a.utils.feature_guard import FeatureRule
 
