@@ -34,6 +34,7 @@ from a2a.types.a2a_pb2 import (
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
+    TaskStatus,
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import (
@@ -561,6 +562,142 @@ async def test_long_poll_does_not_hold_terminal_tasks() -> None:
 def test_long_poll_timeout_must_be_positive() -> None:
     with pytest.raises(ValueError, match='long_poll_timeout'):
         _handler(_TurnAgent(), long_poll_timeout=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_resume_without_event_log_opens_with_snapshot() -> None:
+    handler = _handler(_TurnAgent())
+    try:
+        task = await _start_task(handler)
+        events = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=task.id, last_seen_generation=1),
+            ServerCallContext(),
+        )
+        first = await asyncio.wait_for(anext(events), timeout=1)
+        await events.aclose()
+        assert isinstance(first, Task)
+        assert first.generation == task.generation
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ('task_gen', 'last_seen', 'ev_gen', 'state', 'expect_snapshot'),
+    [
+        (2, None, 0, TaskState.TASK_STATE_INPUT_REQUIRED, True),
+        (2, 1, 0, TaskState.TASK_STATE_INPUT_REQUIRED, False),
+        (4, None, 1, TaskState.TASK_STATE_AUTH_REQUIRED, True),
+    ],
+)
+async def test_tail_events_ends_on_interrupted_status(
+    task_gen: int,
+    last_seen: int | None,
+    ev_gen: int,
+    state: TaskState,
+    expect_snapshot: bool,
+) -> None:
+    """Interrupted statuses end remote and resumed streams cleanly."""
+    from collections.abc import AsyncGenerator
+
+    from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
+    from a2a.server.cluster.version import TaskVersion
+
+    class _SingleEventStream(TaskEventStream):
+        def __init__(
+            self, event: TaskStatusUpdateEvent, *, tracks_generations: bool
+        ) -> None:
+            self._event = event
+            self._tracks_generations = tracks_generations
+
+        @property
+        def tracks_generations(self) -> bool:
+            return self._tracks_generations
+
+        async def publish(
+            self,
+            task_id: str,
+            event: VersionedEvent,
+            context: ServerCallContext | None = None,
+        ) -> None:
+            del task_id, event, context
+
+        async def subscribe(  # type: ignore[override]
+            self,
+            task_id: str,
+            *,
+            after: TaskVersion,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del task_id, after, context
+            yield VersionedEvent(self._event, TaskVersion(3))
+            await asyncio.Event().wait()
+
+        async def subscribe_after_generation(  # type: ignore[override]
+            self,
+            task_id: str,
+            *,
+            after_generation: int,
+            context: ServerCallContext | None = None,
+        ) -> AsyncGenerator[VersionedEvent, None]:
+            del task_id, after_generation, context
+            yield VersionedEvent(self._event, TaskVersion(3))
+            await asyncio.Event().wait()
+
+        async def destroy(
+            self, task_id: str, context: ServerCallContext | None = None
+        ) -> None:
+            del task_id, context
+
+    task_id = 't-int'
+    store = InMemoryTaskStore()
+    ctx = ServerCallContext()
+    await store.save(
+        Task(
+            id=task_id,
+            context_id='ctx-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            generation=task_gen,
+        ),
+        ctx,
+    )
+    event = TaskStatusUpdateEvent(
+        task_id=task_id,
+        context_id='ctx-1',
+        status=TaskStatus(state=state),
+        generation=ev_gen,
+    )
+    handler = _handler(
+        _TurnAgent(),
+        task_store=store,
+        event_stream=_SingleEventStream(
+            event, tracks_generations=last_seen is not None
+        ),
+    )
+    try:
+        req = (
+            SubscribeToTaskRequest(id=task_id, last_seen_generation=last_seen)
+            if last_seen is not None
+            else SubscribeToTaskRequest(id=task_id)
+        )
+
+        async def _collect() -> list:
+            return [ev async for ev in handler.on_subscribe_to_task(req, ctx)]
+
+        received = await asyncio.wait_for(_collect(), timeout=2.0)
+        if expect_snapshot:
+            assert len(received) == 2
+            assert isinstance(received[0], Task)
+            status_ev = received[1]
+        else:
+            assert len(received) == 1
+            status_ev = received[0]
+        assert isinstance(status_ev, TaskStatusUpdateEvent)
+        assert status_ev.status.state == state
+    finally:
+        await handler.aclose()
 
 
 @pytest.mark.asyncio

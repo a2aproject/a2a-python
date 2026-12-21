@@ -19,6 +19,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SendMessageResponse,
     StreamResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
@@ -448,6 +449,47 @@ class TestFeatureGuard:
             )
 
         mock_transport.get_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('client_fixture', 'subscribe_kwargs'),
+        [
+            ('v1_0_client', {}),
+            ('base_client', {'last_seen_generation': 3}),
+        ],
+    )
+    async def test_subscribe_allowed_reaches_transport(
+        self,
+        request: pytest.FixtureRequest,
+        mock_transport: AsyncMock,
+        client_fixture: str,
+        subscribe_kwargs: dict[str, int],
+    ) -> None:
+        client: BaseClient = request.getfixturevalue(client_fixture)
+        mock_transport.subscribe.return_value = _stream_of_task()
+
+        events = [
+            event
+            async for event in client.subscribe(
+                SubscribeToTaskRequest(id='task-1', **subscribe_kwargs)
+            )
+        ]
+
+        assert len(events) == 1
+        assert events[0].task.id == 'task-1'
+        mock_transport.subscribe.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_1_0_client_rejects_last_seen_generation(
+        self, v1_0_client: BaseClient, mock_transport: AsyncMock
+    ) -> None:
+        with pytest.raises(A2AClientError, match='requires A2A 1.1'):
+            async for _ in v1_0_client.subscribe(
+                SubscribeToTaskRequest(id='task-1', last_seen_generation=3)
+            ):
+                pass
+
+        mock_transport.subscribe.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_1_0_client_rejects_push_protocol_version(
