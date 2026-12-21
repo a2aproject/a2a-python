@@ -3,30 +3,33 @@ import logging
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import TYPE_CHECKING, Any, get_args
 
-from sse_starlette.sse import EventSourceResponse
-from starlette.responses import JSONResponse
-
 
 if TYPE_CHECKING:
+    from sse_starlette.sse import EventSourceResponse
     from starlette.requests import Request
+    from starlette.responses import JSONResponse
 
     from a2a.server.request_handlers.request_handler import RequestHandler
 
     _package_starlette_installed = True
 else:
     try:
+        from sse_starlette.sse import EventSourceResponse
         from starlette.requests import Request
+        from starlette.responses import JSONResponse
 
         _package_starlette_installed = True
     except ImportError:
+        EventSourceResponse = Any
         Request = Any
+        JSONResponse = Any
 
         _package_starlette_installed = False
 
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.context_builders import V03ServerCallContextBuilder
 from a2a.compat.v0_3.request_handler import RequestHandler03
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.jsonrpc_models import (
     InternalError as CoreInternalError,
 )
@@ -149,10 +152,11 @@ class JSONRPC03Adapter:
                 )
 
             call_context = self._build_call_context(request)
-            call_context.tenant = (
+            apply_request_tenant(
+                call_context,
                 getattr(specific_request.params, 'tenant', '')
                 if hasattr(specific_request, 'params')
-                else getattr(specific_request, 'tenant', '')
+                else getattr(specific_request, 'tenant', ''),
             )
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id

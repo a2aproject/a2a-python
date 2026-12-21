@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from google.protobuf.json_format import MessageToDict
 
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
@@ -108,8 +108,9 @@ class RestDispatcher:
 
     def _build_call_context(self, request: Request) -> ServerCallContext:
         call_context = self._context_builder.build(request)
-        if 'tenant' in request.path_params:
-            call_context.tenant = request.path_params['tenant']
+        apply_request_tenant(
+            call_context, request.path_params.get('tenant', '')
+        )
         requested_versions = request.headers.getlist(constants.VERSION_HEADER)
         if len(requested_versions) > 1:
             raise InvalidRequestError(

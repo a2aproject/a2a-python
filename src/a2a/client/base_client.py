@@ -108,14 +108,16 @@ class BaseClient(Client):
         Yields:
             An async iterator of `StreamResponse`
         """
-        self._apply_client_config(request)
+        configured_request = SendMessageRequest()
+        configured_request.CopyFrom(request)
+        self._apply_client_config(configured_request)
         # Check protocol version before `user_artifacts` so a 1.0 interface
         # fails with the version error instead of the capability error.
-        self._feature_guard.check('send_message', request)
-        self._check_user_artifacts(request)
+        self._feature_guard.check('send_message', configured_request)
+        self._check_user_artifacts(configured_request)
         if not self._config.streaming or not self._card.capabilities.streaming:
             response = await self._execute_with_interceptors(
-                input_data=request,
+                input_data=configured_request,
                 method='send_message',
                 context=context,
                 transport_call=lambda req, ctx: self._transport.send_message(
@@ -140,7 +142,7 @@ class BaseClient(Client):
         # soon as the caller stops iterating.
         async with aclosing(
             self._execute_stream_with_interceptors(
-                input_data=request,
+                input_data=configured_request,
                 method='send_message_streaming',
                 context=context,
                 transport_call=lambda req, ctx: (
@@ -605,6 +607,8 @@ class BaseClient(Client):
 
         request = self._client_request(input_data, method, context)
         await plugins.before_client_request(request)
+        result: Any = None
+        error: BaseException | None = None
         try:
             result = await plugins.wrap_client_call(
                 request,
@@ -612,14 +616,15 @@ class BaseClient(Client):
                     request.payload, method, request.context, transport_call
                 ),
             )
-        except Exception as e:
-            await plugins.after_client_request(
-                ClientResponse(request.method, None, request.context, error=e)
-            )
+        except (Exception, asyncio.CancelledError) as e:
+            error = e
             raise
-        await plugins.after_client_request(
-            ClientResponse(request.method, result, request.context)
-        )
+        finally:
+            await plugins.after_client_request(
+                ClientResponse(
+                    request.method, result, request.context, error=error
+                )
+            )
         return result
 
     async def _call_through_interceptors(
@@ -714,7 +719,7 @@ class BaseClient(Client):
                         )
                     )
                     yield event
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             error = e
             raise
         finally:

@@ -33,7 +33,7 @@ from a2a.extensions.common import (
     HTTP_EXTENSION_HEADER,
     get_requested_extensions,
 )
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types import a2a_pb2
 from a2a.utils import proto_utils
@@ -480,6 +480,6 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
         request: message.Message,
     ) -> ServerCallContext:
         server_context = self._context_builder.build(context)
-        server_context.tenant = getattr(request, 'tenant', '')
+        apply_request_tenant(server_context, getattr(request, 'tenant', ''))
         self._apply_version_metadata(context, server_context)
         return server_context

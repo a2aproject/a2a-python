@@ -58,6 +58,19 @@ _JSON_RPC_ERROR_CODE_TO_A2A_ERROR[JSON_RPC_ERROR_CODE_MAP[InternalError]] = (
 )
 
 
+def _infer_stream_event_kind(result: dict[str, Any]) -> str | None:
+    """Guesses the `kind` of a stream event from a server that omits it."""
+    if 'taskId' in result and 'final' in result:
+        return 'status-update'
+    if 'taskId' in result and 'artifact' in result:
+        return 'artifact-update'
+    if 'messageId' in result:
+        return 'message'
+    if 'id' in result:
+        return 'task'
+    return None
+
+
 @trace_class(kind=SpanKind.CLIENT)
 class CompatJsonRpcTransport(ClientTransport):
     """A backward compatible JSON-RPC transport for A2A v0.3."""
@@ -428,7 +441,26 @@ class CompatJsonRpcTransport(ClientTransport):
         return response_data
 
     def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
-        """Handles HTTP errors for standard requests."""
+        """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
+        try:
+            body = e.response.json()
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
+            body = None
+        error = (
+            body.get('error')
+            if isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+            else None
+        )
+        if isinstance(error, dict):
+            code = error.get('code')
+            if (
+                isinstance(code, int)
+                and code in _JSON_RPC_ERROR_CODE_TO_A2A_ERROR
+            ):
+                raise self._create_jsonrpc_error(error) from e
         raise A2AClientError(f'HTTP Error: {e.response.status_code}') from e
 
     async def _send_stream_request(
@@ -458,15 +490,9 @@ class CompatJsonRpcTransport(ClientTransport):
             if not isinstance(result_dict, dict):
                 continue
 
-            kind = result_dict.get('kind')
-
-            if not kind:
-                if 'taskId' in result_dict and 'final' in result_dict:
-                    kind = 'status-update'
-                elif 'messageId' in result_dict:
-                    kind = 'message'
-                elif 'id' in result_dict:
-                    kind = 'task'
+            kind = result_dict.get('kind') or _infer_stream_event_kind(
+                result_dict
+            )
 
             result: (
                 types_v03.Task

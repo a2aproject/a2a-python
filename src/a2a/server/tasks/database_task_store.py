@@ -37,6 +37,7 @@ from a2a.server.models import (
     _get_legacy_task_model,
     _log_missing_generation_warning,
     _table_has_column,
+    as_model,
     create_task_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
@@ -235,17 +236,9 @@ class DatabaseTaskStore(TaskStore):
                 task_for_conversion.CopyFrom(task)
                 self._drop_untracked_fields(task_for_conversion)
             db_task = self.core_to_model_conversion(task_for_conversion, owner)
-            if not self._has_generation_column and not isinstance(
-                db_task, self._query_model
-            ):
-                legacy_kwargs: dict[str, Any] = {}
-                for attr in class_mapper(self._query_model).column_attrs:
-                    value = getattr(db_task, attr.key)
-                    if value is None and attr.columns[0].default is not None:
-                        continue
-                    legacy_kwargs[attr.key] = value
-                return self._query_model(**legacy_kwargs)
-            return db_task
+            # The conversion may return the default `TaskModel`; re-map it to
+            # the store's active model (custom table or pre-migration schema).
+            return as_model(db_task, self._query_model)
 
         kwargs: dict[str, Any] = {
             'id': task.id,
