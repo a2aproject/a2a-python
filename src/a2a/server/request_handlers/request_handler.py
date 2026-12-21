@@ -3,11 +3,11 @@ import inspect
 import logging
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Any
 
 from a2a.server.context import ServerCallContext
-from a2a.server.events.event_queue import Event
+from a2a.server.events.event_queue import Event, TaskEvent
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -21,6 +21,8 @@ from a2a.types.a2a_pb2 import (
     ListTasksResponse,
     Message,
     SendMessageRequest,
+    StreamError,
+    StreamRequest,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
@@ -128,6 +130,26 @@ class RequestHandler(ABC):
             `Event` objects from the agent's execution.
         """
         # This is needed for typechecker to recognise this method as an async generator.
+        raise UnsupportedOperationError
+        yield
+
+    async def on_send_live_message(
+        self,
+        requests: AsyncIterator[StreamRequest],
+        context: ServerCallContext,
+    ) -> AsyncGenerator[TaskEvent | StreamError]:
+        """Handles the 'SendLiveMessage' method (bidirectional streaming).
+
+        The first request binds the stream to a task; later requests send
+        messages to it. Not supported unless a handler overrides it.
+
+        Args:
+            requests: The client's requests, in the order they arrive.
+            context: Context provided by the server.
+
+        Yields:
+            Task events, and a `StreamError` for each declined request.
+        """
         raise UnsupportedOperationError
         yield
 

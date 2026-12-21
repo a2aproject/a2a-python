@@ -52,6 +52,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils._async_queue_compat import QueueShutDown, create_async_queue
 from a2a.utils.errors import (
     InternalError,
+    InvalidAgentResponseError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -2581,6 +2582,65 @@ async def test_claim_lost_immediately_after_start_unblocks_consumer() -> None:
         assert cleaned_up.is_set()
     finally:
         await active.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('live_input', [False, True])
+async def test_consumer_failure_cancels_the_executor_only_with_live_input(
+    live_input: bool,
+) -> None:
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _run(
+        context: RequestContext, event_queue: BaseEventQueue
+    ) -> None:
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=context.task_id or 't-cf',
+                context_id=context.context_id or 'c-cf',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finished.set()
+
+    claim = _TrackingClaim('t-cf')
+    active = _make_active_task(
+        _FuncExecutor(_run),
+        task_id='t-cf',
+        context_id='c-cf',
+        claim=claim,
+        live_input=live_input,
+    )
+    await active.start(ServerCallContext(), create_task_if_missing=True)
+    try:
+        with pytest.raises(InvalidAgentResponseError):
+            await asyncio.wait_for(
+                _collect(
+                    active.subscribe(request=_request_context('t-cf', 'c-cf'))
+                ),
+                timeout=10,
+            )
+        # Consumer ends the turn right before deciding whether to cancel the
+        # still-running producer and awaiting it.
+        await asyncio.wait_for(claim.turn_ended_event.wait(), timeout=10)
+        if live_input:
+            await asyncio.wait_for(cancelled.wait(), timeout=10)
+        else:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=10)
+    finally:
+        release.set()
+        await active.aclose()
+
+    assert cancelled.is_set() is live_input
+    assert finished.is_set() is not live_input
 
 
 class _GatedTurnsExecutor(AgentExecutor):
