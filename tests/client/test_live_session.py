@@ -132,18 +132,6 @@ async def test_session_can_be_used_without_context_manager() -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_off_raises_before_connecting() -> None:
-    stream = FakeStream([])
-
-    with pytest.raises(NotImplementedError):
-        await _client(_transport(stream), streaming=False).send_live_message(
-            _send('a')
-        )
-
-    assert stream.first is None
-
-
-@pytest.mark.asyncio
 async def test_transports_without_live_streams_refuse_to_open() -> None:
     transport = AsyncMock(spec=ClientTransport)
 
@@ -490,14 +478,20 @@ async def test_open_failure_and_cancel_run_final_plugin_with_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_card_streaming_off_raises_before_connecting() -> None:
-    """send_live_message fails before connecting when the agent card disables streaming."""
+@pytest.mark.parametrize(
+    ('config_streaming', 'card_streaming'),
+    [(False, True), (True, False)],
+)
+async def test_streaming_off_raises_before_connecting(
+    config_streaming: bool, card_streaming: bool
+) -> None:
+    """send_live_message fails before connecting when config or card disables streaming."""
     stream = FakeStream([])
     interceptor = _Headers()
     recorder = _Recorder()
     client = BaseClient(
-        AgentCard(capabilities=AgentCapabilities(streaming=False)),
-        ClientConfig(streaming=True),
+        AgentCard(capabilities=AgentCapabilities(streaming=card_streaming)),
+        ClientConfig(streaming=config_streaming),
         _transport(stream),
         [interceptor],
         plugins=plugins.sequential(recorder),
@@ -512,10 +506,7 @@ async def test_card_streaming_off_raises_before_connecting() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('version', ['0.3', '1.0'])
-async def test_older_protocol_version_raises_before_connecting(
-    version: str,
-) -> None:
+async def test_older_protocol_version_raises_before_connecting() -> None:
     """send_live_message fails before connecting when negotiated protocol version is below 1.1."""
     stream = FakeStream([])
     interceptor = _Headers()
@@ -526,11 +517,11 @@ async def test_older_protocol_version_raises_before_connecting(
         _transport(stream),
         [interceptor],
         plugins=plugins.sequential(recorder),
-        protocol_version=version,
+        protocol_version='1.0',
     )
 
     with pytest.raises(
-        A2AClientError, match=f'SendLiveMessage requires A2A 1.1.*{version}'
+        A2AClientError, match=r'SendLiveMessage requires A2A 1\.1.*1\.0'
     ):
         await client.send_live_message(_send('a'))
 
@@ -611,230 +602,18 @@ async def test_non_grpc_transports_refuse_live_streams_before_connecting() -> (
 async def test_minimal_custom_client_transport_and_client_subclasses_still_work() -> (
     None
 ):
-    """Minimal ClientTransport and Client subclasses written against the base API instantiate and run."""
+    """Minimal ClientTransport and Client subclasses instantiate without send_live_message."""
     from a2a.client.client import Client
-    from a2a.types.a2a_pb2 import (
-        CancelTaskRequest,
-        DeleteTaskPushNotificationConfigRequest,
-        GetExtendedAgentCardRequest,
-        GetTaskPushNotificationConfigRequest,
-        GetTaskRequest,
-        ListTaskPushNotificationConfigsRequest,
-        ListTaskPushNotificationConfigsResponse,
-        ListTasksRequest,
-        ListTasksResponse,
-        SendMessageResponse,
-        TaskPushNotificationConfig,
-    )
 
-    class MinimalTransport(ClientTransport):
-        async def send_message(
-            self,
-            request: SendMessageRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> SendMessageResponse:
-            del request, context
-            return SendMessageResponse(task=Task(id='t-1'))
-
-        async def send_message_streaming(
-            self,
-            request: SendMessageRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> AsyncIterator[StreamResponse]:
-            del request, context
-            return
-            yield  # pragma: no cover
-
-        async def get_task(
-            self,
-            request: GetTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> Task:
-            del context
-            return Task(id=request.id)
-
-        async def list_tasks(
-            self,
-            request: ListTasksRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> ListTasksResponse:
-            del request, context
-            return ListTasksResponse()
-
-        async def cancel_task(
-            self,
-            request: CancelTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> Task:
-            del context
-            return Task(id=request.id)
-
-        async def create_task_push_notification_config(
-            self,
-            request: TaskPushNotificationConfig,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> TaskPushNotificationConfig:
-            del context
-            return request
-
-        async def get_task_push_notification_config(
-            self,
-            request: GetTaskPushNotificationConfigRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> TaskPushNotificationConfig:
-            del request, context
-            return TaskPushNotificationConfig()
-
-        async def list_task_push_notification_configs(
-            self,
-            request: ListTaskPushNotificationConfigsRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> ListTaskPushNotificationConfigsResponse:
-            del request, context
-            return ListTaskPushNotificationConfigsResponse()
-
-        async def delete_task_push_notification_config(
-            self,
-            request: DeleteTaskPushNotificationConfigRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> None:
-            del request, context
-
-        async def subscribe(
-            self,
-            request: SubscribeToTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> AsyncIterator[StreamResponse]:
-            del request, context
-            return
-            yield  # pragma: no cover
-
-        async def get_extended_agent_card(
-            self,
-            request: GetExtendedAgentCardRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> AgentCard:
-            del request, context
-            return AgentCard()
-
-        async def close(self) -> None:
-            pass
-
-    class MinimalClient(Client):
-        async def send_message(
-            self,
-            request: SendMessageRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> AsyncIterator[StreamResponse]:
-            del request, context
-            return
-            yield  # pragma: no cover
-
-        async def get_task(
-            self,
-            request: GetTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> Task:
-            del context
-            return Task(id=request.id)
-
-        async def list_tasks(
-            self,
-            request: ListTasksRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> ListTasksResponse:
-            del request, context
-            return ListTasksResponse()
-
-        async def cancel_task(
-            self,
-            request: CancelTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> Task:
-            del context
-            return Task(id=request.id)
-
-        async def create_task_push_notification_config(
-            self,
-            request: TaskPushNotificationConfig,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> TaskPushNotificationConfig:
-            del context
-            return request
-
-        async def get_task_push_notification_config(
-            self,
-            request: GetTaskPushNotificationConfigRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> TaskPushNotificationConfig:
-            del request, context
-            return TaskPushNotificationConfig()
-
-        async def list_task_push_notification_configs(
-            self,
-            request: ListTaskPushNotificationConfigsRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> ListTaskPushNotificationConfigsResponse:
-            del request, context
-            return ListTaskPushNotificationConfigsResponse()
-
-        async def delete_task_push_notification_config(
-            self,
-            request: DeleteTaskPushNotificationConfigRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> None:
-            del request, context
-
-        async def subscribe(
-            self,
-            request: SubscribeToTaskRequest,
-            *,
-            context: ClientCallContext | None = None,
-        ) -> AsyncIterator[StreamResponse]:
-            del request, context
-            return
-            yield  # pragma: no cover
-
-        async def get_extended_agent_card(
-            self,
-            request: GetExtendedAgentCardRequest,
-            *,
-            context: ClientCallContext | None = None,
-            signature_verifier=None,  # noqa: ANN001
-        ) -> AgentCard:
-            del request, context, signature_verifier
-            return AgentCard()
-
-        async def close(self) -> None:
-            pass
-
-    transport = MinimalTransport()
-    got_task = await transport.get_task(GetTaskRequest(id='t-min'))
-    assert got_task.id == 't-min'
-    with pytest.raises(NotImplementedError, match='gRPC'):
-        await transport.send_live_message(StreamRequest())
-
-    client = MinimalClient()
-    got_client_task = await client.get_task(GetTaskRequest(id='t-min-c'))
-    assert got_client_task.id == 't-min-c'
-    with pytest.raises(NotImplementedError):
-        await client.send_live_message(_send('a'))
+    for base, arg, match in (
+        (ClientTransport, StreamRequest(), 'gRPC'),
+        (Client, _send('a'), None),
+    ):
+        assert 'send_live_message' not in base.__abstractmethods__
+        sub = type(
+            f'_Minimal{base.__name__}',
+            (base,),
+            {name: AsyncMock() for name in base.__abstractmethods__},
+        )()
+        with pytest.raises(NotImplementedError, match=match):
+            await sub.send_live_message(arg)

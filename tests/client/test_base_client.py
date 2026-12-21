@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
+    TaskStatusUpdateEvent,
 )
 
 
@@ -103,6 +104,32 @@ def _request_with_artifact_updates(message: Message) -> SendMessageRequest:
 
 async def _stream_of_task(*args, **kwargs):
     yield StreamResponse(task=Task(id='task-1'))
+
+
+async def _stream_with_unknown_payload(*args, **kwargs):
+    yield StreamResponse(task=Task(id='task-1'))
+    # A payload kind this client does not know arrives with no field set.
+    yield StreamResponse()
+    yield StreamResponse(
+        status_update=TaskStatusUpdateEvent(
+            task_id='task-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        )
+    )
+
+
+def _open_stream(
+    client: BaseClient,
+    mock_transport: AsyncMock,
+    method: str,
+    sample_message: Message,
+    source_stream,
+):
+    if method == 'send_message':
+        mock_transport.send_message_streaming.return_value = source_stream
+        return client.send_message(SendMessageRequest(message=sample_message))
+    mock_transport.subscribe.return_value = source_stream
+    return client.subscribe(SubscribeToTaskRequest(id='task-1'))
 
 
 class TestClientTransport:
@@ -505,3 +532,34 @@ class TestFeatureGuard:
             )
 
         mock_transport.create_task_push_notification_config.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['send_message', 'subscribe'])
+async def test_stream_skips_unknown_payload(
+    base_client: BaseClient,
+    mock_transport: AsyncMock,
+    sample_message: Message,
+    method: str,
+) -> None:
+    interceptor = AsyncMock(spec=ClientCallInterceptor)
+    base_client._interceptors.append(interceptor)
+    stream = _open_stream(
+        base_client,
+        mock_transport,
+        method,
+        sample_message,
+        _stream_with_unknown_payload(),
+    )
+
+    events = [event async for event in stream]
+
+    assert [e.WhichOneof('payload') for e in events] == [
+        'task',
+        'status_update',
+    ]
+    seen = [
+        call.args[0].result.WhichOneof('payload')
+        for call in interceptor.after.call_args_list
+    ]
+    assert seen == ['task', 'status_update']

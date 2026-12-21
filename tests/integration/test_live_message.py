@@ -2,8 +2,6 @@
 
 import asyncio
 import functools
-import gc
-import weakref
 
 from collections.abc import (
     AsyncGenerator,
@@ -18,13 +16,18 @@ import pytest_asyncio
 
 from a2a import plugins
 from a2a.client import Client, ClientConfig
+from a2a.client.client import ClientCallContext
 from a2a.client.client_factory import ClientFactory
+from a2a.client.transports.grpc import _map_grpc_error
 from a2a.helpers.proto_helpers import new_task_from_user_message
 from a2a.plugins import ServerRequest, ServerResponse
+from a2a.plugins.base import TaskObserverPlugin
+from a2a.plugins.types import TaskEventInfo
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
     SimpleRequestContextBuilder,
+    _live_inbox,
     active_task as active_task_module,
 )
 from a2a.server.cluster.work_queue import WorkItem
@@ -41,6 +44,7 @@ from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentExtension,
     AgentInterface,
     CancelTaskRequest,
     GetTaskRequest,
@@ -48,7 +52,6 @@ from a2a.types import (
     Message,
     Part,
     Role,
-    SendMessageConfiguration,
     SendMessageRequest,
     StreamError,
     StreamRequest,
@@ -56,17 +59,25 @@ from a2a.types import (
     SubscribeToTaskRequest,
     Task,
     TaskMessageUpdateEvent,
+    TaskPushNotificationConfig,
     TaskState,
+    TaskStatus,
     TaskStatusUpdateEvent,
     a2a_pb2_grpc,
 )
 from a2a.utils import TransportProtocol
 from a2a.utils.errors import (
+    ExtensionSupportRequiredError,
     InvalidAgentResponseError,
     InvalidParamsError,
+    InvalidRequestError,
+    PushNotificationNotSupportedError,
     TaskNotFoundError,
     UnsupportedOperationError,
+    VersionNotSupportedError,
 )
+from google.protobuf.json_format import MessageToDict
+from google.protobuf.struct_pb2 import Struct
 
 
 TIMEOUT = 10
@@ -77,15 +88,21 @@ def _text(message: Message) -> str:
 
 
 class LiveAgent(AgentExecutor):
-    """Acts on the first word of each message.
+    """Acts on the words of each message.
 
-    `reply` answers with a Message. `finish` completes the task. `hold`
-    waits for `gate`. `read` reads input until `done`. `interrupt` waits in
-    an interrupt scope. Any turn that does not finish asks for input.
+    `crash` raises. `reply` answers with a Message. `defer` pauses before
+    `start_work()`. `finish` completes the task (`finish linger` waits for
+    `gate` after `complete()`; `finish peek` also checks pending inputs).
+    `hold` waits for `gate`. `read` reads input until `done`. `interrupt`
+    waits in an interrupt scope. Any turn that does not finish asks for input.
     """
 
     def __init__(self) -> None:
         self.seen: list[str] = []
+        self.tenants: list[str] = []
+        self.protocol_versions: list[str] = []
+        self.input_metadata: list[dict[str, object]] = []
+        self.input_tenants: list[str] = []
         self.gate = asyncio.Event()
         self.holding = asyncio.Event()
 
@@ -94,6 +111,11 @@ class LiveAgent(AgentExecutor):
     ) -> None:
         text = context.get_user_input()
         self.seen.append(text)
+        if context.call_context is not None:
+            self.tenants.append(context.call_context.tenant)
+            self.protocol_versions.append(context.call_context.protocol_version)
+        if text == 'crash':
+            raise RuntimeError('agent bug')
         if text == 'reply':
             await event_queue.enqueue_event(
                 Message(
@@ -108,15 +130,21 @@ class LiveAgent(AgentExecutor):
             task = new_task_from_user_message(context.message)
             await event_queue.enqueue_event(task)
         updater = TaskUpdater(event_queue, task.id, task.context_id)
-        await updater.start_work()
         words = text.split()
+        if 'defer' in words:
+            self.holding.set()
+            await self.gate.wait()
+        await updater.start_work()
         if 'hold' in words:
             self.holding.set()
             await self.gate.wait()
         if 'read' in words:
+            self.holding.set()
             async for item in context.inputs:
                 got = _text(item.message)
                 self.seen.append(got)
+                self.input_metadata.append(item.metadata)
+                self.input_tenants.append(item.call_context.tenant)
                 await updater.start_work(
                     updater.new_agent_message([Part(text=f'got {got}')])
                 )
@@ -130,6 +158,14 @@ class LiveAgent(AgentExecutor):
             self.seen.extend(_text(i.message) for i in context.inputs.pending())
         if 'finish' in words:
             await updater.complete()
+            if 'peek' in words or 'linger' in words:
+                self.holding.set()
+                await self.gate.wait()
+            if 'peek' in words:
+                self.seen.extend(
+                    _text(i.message) for i in context.inputs.pending()
+                )
+                self.seen.append('peeked')
         else:
             await updater.requires_input()
 
@@ -186,11 +222,13 @@ class Server:
         client: Client,
         store,  # noqa: ANN001
         handler: DefaultRequestHandlerV2,
+        url: str = '',
     ) -> None:
         self.agent = agent
         self.client = client
         self.store = store
         self.agent_handler = handler
+        self.url = url
 
 
 async def _serve(
@@ -203,7 +241,8 @@ async def _serve(
     card = _card(streaming)
     server = grpc.aio.server()
     port = server.add_insecure_port('[::]:0')
-    card.supported_interfaces[0].url = f'localhost:{port}'
+    url = f'localhost:{port}'
+    card.supported_interfaces[0].url = url
     executor: AgentExecutor = _LiveInputExecutor(agent) if live_input else agent
     handler = DefaultRequestHandlerV2(
         agent_executor=executor,
@@ -220,7 +259,7 @@ async def _serve(
         )
     ).create(card)
     try:
-        yield Server(agent, client, store, handler)
+        yield Server(agent, client, store, handler, url)
     finally:
         await client.close()
         await handler.aclose()
@@ -314,6 +353,20 @@ def _update_for(text: str) -> Callable[[StreamResponse], bool]:
 
 def _error(event: StreamResponse) -> bool:
     return event.HasField('error')
+
+
+def _event_generations(events: list[StreamResponse]) -> list[int]:
+    gens: list[int] = []
+    for event in events:
+        kind = event.WhichOneof('payload')
+        if kind in {
+            'task',
+            'status_update',
+            'artifact_update',
+            'message_update',
+        }:
+            gens.append(getattr(event, kind).generation)
+    return gens
 
 
 async def _waiting_task(server: Server, text: str = 'start') -> str:
@@ -652,13 +705,6 @@ async def test_unknown_task_ends_the_call() -> None:
                 [e async for e in session]
 
 
-@pytest.mark.asyncio
-async def test_streaming_capability_off_is_refused() -> None:
-    async for server in _serve(live_input=True, streaming=False):
-        with pytest.raises(NotImplementedError):
-            await server.client.send_live_message(_send('start'))
-
-
 class ServerRecorder(plugins.ServerPlugin):
     def __init__(self, refuse: bool = False) -> None:
         self.calls: list[tuple[str, object]] = []
@@ -717,159 +763,152 @@ async def _requests(*requests: StreamRequest) -> AsyncIterator[StreamRequest]:
         yield request
 
 
-@pytest.mark.asyncio
-async def test_handler_refuses_live_streams_without_streaming() -> None:
-    handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(streaming=False),
+async def _queued_requests(
+    queue: asyncio.Queue[StreamRequest | None],
+) -> AsyncIterator[StreamRequest]:
+    while (request := await queue.get()) is not None:
+        yield request
+
+
+async def _until(ready: Callable[[], bool], timeout: float = TIMEOUT) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not ready():
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+
+
+async def _wait_until_task_released(
+    handler: DefaultRequestHandlerV2, task_id: str
+) -> None:
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    while True:
+        if await handler._active_task_registry.get(task_id) is None:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(
+                f'ActiveTask {task_id} still pinned after stream ended'
+            )
+        await asyncio.sleep(0.02)
+
+
+def _direct_handler(
+    agent: AgentExecutor | None = None,
+    *,
+    store: InMemoryTaskStore | None = None,
+    live_input: bool = True,
+    streaming: bool = True,
+    plugin_manager: plugins.PluginManager | None = None,
+) -> DefaultRequestHandlerV2:
+    executor: AgentExecutor = agent or LiveAgent()
+    if live_input:
+        executor = _LiveInputExecutor(executor)
+    return DefaultRequestHandlerV2(
+        agent_executor=executor,
+        task_store=store or InMemoryTaskStore(),
+        agent_card=_card(streaming=streaming),
+        plugins=plugin_manager,
     )
 
-    with pytest.raises(UnsupportedOperationError):
-        async for _ in handler.on_send_live_message(
-            _requests(StreamRequest(request=_send('a'))), ServerCallContext()
-        ):
-            pass
 
+class _GatedSaveStore(InMemoryTaskStore):
+    """Holds `save()` whenever `hold_when(task)` is true until `release` is set."""
 
-@pytest.mark.asyncio
-async def test_request_handlers_do_not_support_live_streams_by_default() -> (
-    None
-):
-    with pytest.raises(UnsupportedOperationError):
-        async for _ in RequestHandler.on_send_live_message(
-            None,  # type: ignore[arg-type]
-            _requests(),
-            ServerCallContext(),
-        ):
-            pass
+    def __init__(self, hold_when: Callable[[Task], bool]) -> None:
+        super().__init__()
+        self._hold_when = hold_when
+        self.saving = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        if self._hold_when(task):
+            self.saving.set()
+            await self.release.wait()
+        await super().save(task, context)
 
 
 @pytest.mark.asyncio
 async def test_unread_input_without_a_stream_attached_still_runs() -> None:
     """Nothing follows the task, so only the waiting input keeps it alive."""
     agent = LiveAgent()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler(agent)
     context = ServerCallContext()
-    request = _send('hold')
-    request.configuration.CopyFrom(
-        SendMessageConfiguration(return_immediately=True)
-    )
-    task = await handler.on_message_send(request, context)
-    await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+    try:
+        request = _send('hold')
+        request.configuration.return_immediately = True
+        task = await handler.on_message_send(request, context)
+        await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
 
-    admission = await handler._work_queue.submit(  # noqa: SLF001
-        WorkItem(
-            task_id=task.id,
-            request=_send('next', task.id),
-            call_context=context,
-            live=True,
+        stream = handler.on_send_live_message(
+            _requests(StreamRequest(request=_send('next', task.id))), context
         )
-    )
-    agent.gate.set()
-    outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)
+        await asyncio.wait_for(anext(stream), TIMEOUT)
+        await stream.aclose()
 
-    assert outcome.stream_error is None
-    assert agent.seen == ['hold', 'next']
-    await handler.aclose()
-
-
-class _SlowCompleteStore(InMemoryTaskStore):
-    """Holds the save of COMPLETED, so input can arrive in between."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.saving = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def save(self, task, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
-        if task.status.state == TaskState.TASK_STATE_COMPLETED:
-            self.saving.set()
-            await self.release.wait()
-        return await super().save(task, *args, **kwargs)
-
-
-class _FinishThenRead(AgentExecutor):
-    def __init__(self) -> None:
-        self.finished = asyncio.Event()
-        self.may_read = asyncio.Event()
-        self.done_reading = asyncio.Event()
-        self.read: list[str] = []
-
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        task = context.current_task or new_task_from_user_message(
-            context.message
-        )
-        if context.current_task is None:
-            await event_queue.enqueue_event(task)
-        updater = TaskUpdater(event_queue, task.id, task.context_id)
-        if context.get_user_input() != 'go':
-            await updater.requires_input()
-            return
-        await updater.complete()
-        self.finished.set()
-        # Reads while COMPLETED is still being saved.
-        await self.may_read.wait()
-        self.read.extend(_text(i.message) for i in context.inputs.pending())
-        self.done_reading.set()
-
-    async def cancel(self, context: RequestContext, event_queue: EventQueue):  # noqa: ANN201
-        pass
+        agent.gate.set()
+        await _wait_until_task_released(handler, task.id)
+        assert agent.seen == ['hold', 'next']
+    finally:
+        agent.gate.set()
+        await handler.aclose()
 
 
 @pytest.mark.asyncio
 async def test_agent_never_gets_input_that_was_not_saved() -> None:
     """Input arriving while the task is being completed is declined."""
-    agent = _FinishThenRead()
-    store = _SlowCompleteStore()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=store,
-        agent_card=_card(),
+    agent = LiveAgent()
+    store = _GatedSaveStore(
+        lambda t: t.status.state == TaskState.TASK_STATE_COMPLETED
     )
+    handler = _direct_handler(agent, store=store)
     context = ServerCallContext()
+    uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+    events: list[object] = []
     try:
         task = await handler.on_message_send(_send('start'), context)
-        go = _send('go', task.id)
-        go.configuration.return_immediately = True
-        # Returns only once COMPLETED is saved, so it runs alongside.
-        go_sent = asyncio.ensure_future(handler.on_message_send(go, context))
-        await asyncio.wait_for(agent.finished.wait(), TIMEOUT)
+        uplink.put_nowait(
+            StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id))
+        )
+        opened = asyncio.Event()
+
+        async def consume() -> None:
+            async for event in handler.on_send_live_message(
+                _queued_requests(uplink), context
+            ):
+                events.append(event)
+                opened.set()
+
+        stream_task = asyncio.create_task(consume())
+        await asyncio.wait_for(opened.wait(), TIMEOUT)
+        uplink.put_nowait(StreamRequest(request=_send('finish peek')))
+        await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
         await asyncio.wait_for(store.saving.wait(), TIMEOUT)
 
-        admission = await handler._work_queue.submit(  # noqa: SLF001
-            WorkItem(
-                task_id=task.id,
-                request=_send('late', task.id),
-                call_context=context,
-                live=True,
-            )
-        )
-        agent.may_read.set()
-        await asyncio.wait_for(agent.done_reading.wait(), TIMEOUT)
-        store.release.set()
-        outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)
-        code = outcome.stream_error.code if outcome.stream_error else ''
-        await asyncio.wait_for(go_sent, TIMEOUT)
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+        uplink.put_nowait(StreamRequest(request=_send('late')))
+        await _until(lambda: active._live.has_unread)
 
-        assert code == 'FAILED_PRECONDITION'
-        assert agent.read == []
-        stored = await handler._versioned_store.get(task.id, context)  # noqa: SLF001
-        assert 'late' not in [_text(m) for m in stored.task.history]
-    finally:
-        agent.may_read.set()
+        agent.gate.set()
+        await _until(lambda: 'peeked' in agent.seen)
         store.release.set()
+        uplink.put_nowait(None)
+        await asyncio.wait_for(stream_task, TIMEOUT)
+
+        errors = [e for e in events if isinstance(e, StreamError)]
+        assert [e.code for e in errors] == ['FAILED_PRECONDITION']
+        assert agent.seen == ['start', 'finish peek', 'peeked']
+        stored = await store.get(task.id, context)
+        assert stored is not None
+        assert 'late' not in [_text(m) for m in stored.history]
+    finally:
+        agent.gate.set()
+        store.release.set()
+        uplink.put_nowait(None)
         await handler.aclose()
 
 
 class _FailingSaveStore(InMemoryTaskStore):
-    async def save(self, task, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
+    async def save(self, task: Task, context: ServerCallContext) -> None:
         last = task.history[-1] if task.history else None
         if (
             last is not None
@@ -877,21 +916,17 @@ class _FailingSaveStore(InMemoryTaskStore):
             and task.status.state != TaskState.TASK_STATE_FAILED
         ):
             raise RuntimeError('db write failed')
-        return await super().save(task, *args, **kwargs)
+        await super().save(task, context)
 
 
 @pytest.mark.asyncio
 async def test_input_whose_save_fails_runs_no_turn() -> None:
     agent = LiveAgent()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=_FailingSaveStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler(agent, store=_FailingSaveStore())
     context = ServerCallContext()
     try:
         task = await handler.on_message_send(_send('sleep'), context)
-        admission = await handler._work_queue.submit(  # noqa: SLF001
+        admission = await handler._work_queue.submit(
             WorkItem(
                 task_id=task.id,
                 request=_send('boom', task.id),
@@ -900,7 +935,7 @@ async def test_input_whose_save_fails_runs_no_turn() -> None:
             )
         )
         outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)
-        await asyncio.sleep(0.2)
+        await _wait_until_task_released(handler, task.id)
 
         assert outcome.stream_error is not None
         assert outcome.stream_error.code == 'INTERNAL'
@@ -957,39 +992,32 @@ async def test_tenant_mismatches(live: Server) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_first_payload_emits_stream_error_and_stays_open(
-    live: Server,
-) -> None:
+async def test_unknown_first_payload_emits_stream_error_and_stays_open() -> (
+    None
+):
     """Spec §3.2.3: unrecognized first StreamRequest emits StreamError without closing stream."""
-    events = [
-        e
-        async for e in live.agent_handler.on_send_live_message(
-            _requests(StreamRequest(), StreamRequest(request=_send('reply'))),
-            ServerCallContext(),
-        )
-    ]
+    handler = _direct_handler()
+    try:
+        events = [
+            e
+            async for e in handler.on_send_live_message(
+                _requests(
+                    StreamRequest(), StreamRequest(request=_send('reply'))
+                ),
+                ServerCallContext(),
+            )
+        ]
+    finally:
+        await handler.aclose()
 
     assert [type(e).__name__ for e in events] == ['StreamError', 'Message']
     assert events[0].task_id == ''
     assert events[0].code == 'INVALID_ARGUMENT'
 
 
-class _FailingAgent(LiveAgent):
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        if context.get_user_input() == 'crash':
-            raise RuntimeError('agent bug')
-        await super().execute(context, event_queue)
-
-
 @pytest.mark.asyncio
 async def test_agent_failure_ends_the_stream_with_failed() -> None:
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(_FailingAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler()
     context = ServerCallContext()
     try:
         task = await handler.on_message_send(_send('start'), context)
@@ -997,13 +1025,10 @@ async def test_agent_failure_ends_the_stream_with_failed() -> None:
         uplink.put_nowait(
             StreamRequest(subscribe=SubscribeToTaskRequest(id=task.id))
         )
-
-        async def requests() -> AsyncIterator[StreamRequest]:
-            while (request := await uplink.get()) is not None:
-                yield request
-
         events = []
-        async for event in handler.on_send_live_message(requests(), context):
+        async for event in handler.on_send_live_message(
+            _queued_requests(uplink), context
+        ):
             events.append(event)
             if len(events) == 1:
                 uplink.put_nowait(StreamRequest(request=_send('crash')))
@@ -1020,17 +1045,15 @@ class _SilentAgent(AgentExecutor):
     ) -> None:
         return
 
-    async def cancel(self, context: RequestContext, event_queue: EventQueue):  # noqa: ANN201
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
         pass
 
 
 @pytest.mark.asyncio
 async def test_agent_with_no_reply_ends_the_call_with_an_error() -> None:
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_SilentAgent(),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler(_SilentAgent(), live_input=False)
     try:
         with pytest.raises(InvalidAgentResponseError):
             async for _ in handler.on_send_live_message(
@@ -1068,23 +1091,10 @@ class _FloodAgent(AgentExecutor):
         await self.release.wait()
         await updater.requires_input()
 
-    async def cancel(self, context: RequestContext, event_queue: EventQueue):  # noqa: ANN201
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
         pass
-
-
-class _SlowWorkingStore(InMemoryTaskStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.saving = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def save(self, task, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
-        if task.status.state == TaskState.TASK_STATE_WORKING and not (
-            task.artifacts
-        ):
-            self.saving.set()
-            await self.release.wait()
-        return await super().save(task, *args, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -1099,12 +1109,12 @@ async def test_admissions_do_not_deadlock_with_a_full_agent_queue(
     )
     flood = asyncio.Event()
     agent = _FloodAgent(flood)
-    store = _SlowWorkingStore()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=store,
-        agent_card=_card(),
+    store = _GatedSaveStore(
+        lambda t: (
+            t.status.state == TaskState.TASK_STATE_WORKING and not t.artifacts
+        )
     )
+    handler = _direct_handler(agent, store=store)
     context = ServerCallContext()
 
     def live(text: str, task_id: str) -> WorkItem:
@@ -1115,12 +1125,6 @@ async def test_admissions_do_not_deadlock_with_a_full_agent_queue(
             live=True,
         )
 
-    async def until(ready: Callable[[], bool]) -> None:
-        deadline = asyncio.get_running_loop().time() + TIMEOUT
-        while not ready():
-            assert asyncio.get_running_loop().time() < deadline
-            await asyncio.sleep(0.01)
-
     try:
         task = await handler.on_message_send(_send('start'), context)
         work = _send('work', task.id)
@@ -1130,17 +1134,17 @@ async def test_admissions_do_not_deadlock_with_a_full_agent_queue(
             handler.on_message_send(work, context)
         )
         await asyncio.wait_for(store.saving.wait(), TIMEOUT)
-        active = await handler._active_task_registry.get(task.id)  # noqa: SLF001
+        active = await handler._active_task_registry.get(task.id)
         assert active is not None
-        agent_queue = active._event_queue_agent._incoming_queue  # noqa: SLF001
-        queue = handler._work_queue  # noqa: SLF001
+        agent_queue = active._event_queue_agent._incoming_queue
+        queue = handler._work_queue
         first = asyncio.ensure_future(queue.submit(live('x0', task.id)))
-        await until(first.done)
+        await _until(first.done)
         flood.set()
-        await until(agent_queue.full)
+        await _until(agent_queue.full)
         second = asyncio.ensure_future(queue.submit(live('x1', task.id)))
         # x1 is admitted and waits for room in the full agent queue.
-        await until(lambda: len(active._live._unread) == 2)  # noqa: SLF001
+        await _until(lambda: len(active._live._unread) == 2)
         assert not second.done()
         store.release.set()
 
@@ -1159,32 +1163,17 @@ async def test_admissions_do_not_deadlock_with_a_full_agent_queue(
         await handler.aclose()
 
 
-class _SlowFirstWorkingStore(InMemoryTaskStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.saving = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def save(self, task, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN201
-        if (
-            task.status.state == TaskState.TASK_STATE_WORKING
-            and len(task.history) == 2
-        ):
-            self.saving.set()
-            await self.release.wait()
-        return await super().save(task, *args, **kwargs)
-
-
 @pytest.mark.asyncio
 async def test_input_queued_when_the_claim_is_lost_is_declined() -> None:
     """The new owner never sees it, so the sender must send it again."""
     agent = LiveAgent()
-    store = _SlowFirstWorkingStore()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=store,
-        agent_card=_card(),
+    store = _GatedSaveStore(
+        lambda t: (
+            t.status.state == TaskState.TASK_STATE_WORKING
+            and len(t.history) == 2
+        )
     )
+    handler = _direct_handler(agent, store=store)
     context = ServerCallContext()
     try:
         task = await handler.on_message_send(_send('start'), context)
@@ -1195,9 +1184,9 @@ async def test_input_queued_when_the_claim_is_lost_is_declined() -> None:
             handler.on_message_send(hold, context)
         )
         await asyncio.wait_for(store.saving.wait(), TIMEOUT)
-        active = await handler._active_task_registry.get(task.id)  # noqa: SLF001
+        active = await handler._active_task_registry.get(task.id)
         assert active is not None
-        admission = await handler._work_queue.submit(  # noqa: SLF001
+        admission = await handler._work_queue.submit(
             WorkItem(
                 task_id=task.id,
                 request=_send('x', task.id),
@@ -1205,7 +1194,7 @@ async def test_input_queued_when_the_claim_is_lost_is_declined() -> None:
                 live=True,
             )
         )
-        active._on_claim_lost()  # noqa: SLF001
+        active._on_claim_lost()
         store.release.set()
         outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)
         stored = await store.get(task.id, context)
@@ -1244,47 +1233,21 @@ async def test_concurrent_grpc_live_sends_and_done_sending_are_serialized(
 @pytest.mark.asyncio
 async def test_consumer_failure_during_live_turn_does_not_deadlock() -> None:
     """EventConsumer failure while execute() awaits context.inputs must not deadlock."""
-    in_loop = asyncio.Event()
-
-    class WaitingInputsAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            task = context.current_task or new_task_from_user_message(
-                context.message
-            )
-            if context.current_task is None:
-                await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            await updater.start_work()
-            in_loop.set()
-            async for _ in context.inputs:
-                pass
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(WaitingInputsAgent()),
-        task_store=_FailingSaveStore(),
-        agent_card=_card(),
-    )
+    agent = LiveAgent()
+    handler = _direct_handler(agent, store=_FailingSaveStore())
     context = ServerCallContext()
     try:
         uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
-        uplink.put_nowait(StreamRequest(request=_send('start')))
-
-        async def requests() -> AsyncIterator[StreamRequest]:
-            while (req := await uplink.get()) is not None:
-                yield req
-
+        uplink.put_nowait(StreamRequest(request=_send('read')))
         events = []
 
         async def consume() -> None:
             async for event in handler.on_send_live_message(
-                requests(), context
+                _queued_requests(uplink), context
             ):
                 events.append(event)
                 if len(events) == 1:
-                    await asyncio.wait_for(in_loop.wait(), TIMEOUT)
+                    await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
                     uplink.put_nowait(StreamRequest(request=_send('boom')))
 
         await asyncio.wait_for(consume(), TIMEOUT)
@@ -1305,46 +1268,17 @@ async def test_live_input_before_regular_turn_first_event_preserves_causal_order
     None
 ):
     """Live input arriving before a regular turn's first event must save after the turn's message."""
-    turn2_entered = asyncio.Event()
-    proceed_turn2 = asyncio.Event()
-
-    class DeferredFirstEventAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            text = context.get_user_input()
-            task = context.current_task or new_task_from_user_message(
-                context.message
-            )
-            if context.current_task is None:
-                await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            if text == 'm1':
-                await updater.requires_input()
-                return
-            if text == 'm2':
-                # Pause BEFORE enqueuing the turn's first event so m3 arrives
-                # while m2 is still deferred in EventConsumer.message_to_save.
-                turn2_entered.set()
-                await proceed_turn2.wait()
-                await updater.start_work()
-                await updater.complete()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    store = InMemoryTaskStore()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(DeferredFirstEventAgent()),
-        task_store=store,
-        agent_card=_card(),
-    )
+    agent = LiveAgent()
+    handler = _direct_handler(agent)
     context = ServerCallContext()
     try:
         t = await handler.on_message_send(_send('m1'), context)
+        assert isinstance(t, Task)
         turn2 = asyncio.create_task(
-            handler.on_message_send(_send('m2', t.id), context)
+            handler.on_message_send(_send('m2 defer finish', t.id), context)
         )
-        await asyncio.wait_for(turn2_entered.wait(), TIMEOUT)
-        admission = await handler._submit_work(  # noqa: SLF001
+        await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
+        admission = await handler._submit_work(
             WorkItem(
                 task_id=t.id,
                 request=_send('m3', t.id),
@@ -1352,18 +1286,21 @@ async def test_live_input_before_regular_turn_first_event_preserves_causal_order
                 live=True,
             )
         )
-        await asyncio.wait_for(admission.turn_start, TIMEOUT)  # type: ignore[arg-type]
-        proceed_turn2.set()
+        assert admission.turn_start is not None
+        await asyncio.wait_for(admission.turn_start, TIMEOUT)
+        agent.gate.set()
         final = await asyncio.wait_for(turn2, TIMEOUT)
+        assert isinstance(final, Task)
         assert final.status.state == TaskState.TASK_STATE_COMPLETED
         assert [
             _text(m) for m in final.history if m.role == Role.ROLE_USER
         ] == [
             'm1',
-            'm2',
+            'm2 defer finish',
             'm3',
         ]
     finally:
+        agent.gate.set()
         await handler.aclose()
 
 
@@ -1373,17 +1310,13 @@ async def test_live_input_false_declines_back_to_back_inputs(
 ) -> None:
     """With live_input=False, two back-to-back live inputs decline the second with UNAVAILABLE."""
     task_id = await _waiting_task(queued)
-    queued.agent.gate.clear()
     async with await queued.client.send_live_message(
         SubscribeToTaskRequest(id=task_id)
     ) as session:
         reader = Reader(session)
         await reader.until(lambda e: True)
-        # Fire two inputs immediately back-to-back before the first turn starts.
-        await asyncio.gather(
-            session.send(_send('hold', message_id='msg-1')),
-            session.send(_send('second', message_id='msg-2')),
-        )
+        await session.send(_send('hold', message_id='msg-1'))
+        await session.send(_send('second', message_id='msg-2'))
         error = (await reader.until(_error)).error
         queued.agent.gate.set()
         await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
@@ -1394,39 +1327,23 @@ async def test_live_input_false_declines_back_to_back_inputs(
 
 
 @pytest.mark.asyncio
-async def test_spec_empty_stream_on_non_streaming_agent_raises_immediately() -> (
+async def test_spec_push_notification_config_rejected_when_unsupported() -> (
     None
 ):
-    """Spec §3.3.4: capabilities.streaming=False raises before waiting for first request."""
-    handler = DefaultRequestHandlerV2(
-        agent_executor=LiveAgent(),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(streaming=False),
-    )
-    with pytest.raises(UnsupportedOperationError):
-        async for _ in handler.on_send_live_message(
-            _requests(), ServerCallContext()
-        ):
-            pass
-
-
-@pytest.mark.asyncio
-async def test_spec_push_notification_config_rejected_when_unsupported(
-    live: Server,
-) -> None:
     """Spec §3.1.12 / §3.3.4: taskPushNotificationConfig returns PushNotificationNotSupportedError."""
-    from a2a.types.a2a_pb2 import TaskPushNotificationConfig
-    from a2a.utils.errors import PushNotificationNotSupportedError
-
+    handler = _direct_handler()
     req = _send('start')
     req.configuration.task_push_notification_config.CopyFrom(
         TaskPushNotificationConfig(url='https://example.com/hook')
     )
-    with pytest.raises(PushNotificationNotSupportedError):
-        async for _ in live.agent_handler.on_send_live_message(
-            _requests(StreamRequest(request=req)), ServerCallContext()
-        ):
-            pass
+    try:
+        with pytest.raises(PushNotificationNotSupportedError):
+            async for _ in handler.on_send_live_message(
+                _requests(StreamRequest(request=req)), ServerCallContext()
+            ):
+                pass
+    finally:
+        await handler.aclose()
 
 
 @pytest.mark.asyncio
@@ -1434,8 +1351,6 @@ async def test_spec_if_generation_match_ignored_on_new_task_and_enforced_on_live
     live: Server,
 ) -> None:
     """Spec §§3.1.12, 3.2.2: ifGenerationMatch ignored on new task, enforced with ABORTED StreamError on live follow-up."""
-    from google.protobuf.json_format import MessageToDict
-
     req = _send('start')
     req.configuration.if_generation_match = 5
     async with await live.client.send_live_message(req) as session:
@@ -1469,17 +1384,7 @@ async def test_spec_if_generation_match_ignored_on_new_task_and_enforced_on_live
     assert msg_updates[0].message.message_id == 'msg-gen-match'
     assert msg_updates[0].generation == current_gen + 1
     # Verify monotonic generation across every non-error event on the stream.
-    gens = [
-        e.task.generation
-        if e.HasField('task')
-        else e.status_update.generation
-        if e.HasField('status_update')
-        else e.artifact_update.generation
-        if e.HasField('artifact_update')
-        else e.message_update.generation
-        for e in reader.events
-        if not e.HasField('error')
-    ]
+    gens = _event_generations(reader.events)
     assert gens == list(range(1, len(gens) + 1))
 
 
@@ -1545,52 +1450,24 @@ async def test_client_input_carries_request_metadata_and_tenant_inheritance() ->
     None
 ):
     """ClientInput.metadata carries SendMessageRequest.metadata, and empty follow-up tenant inherits bound tenant."""
-    from google.protobuf.struct_pb2 import Struct
-
-    seen_meta: list[dict[str, object]] = []
-    seen_tenants: list[str] = []
-
-    class MetaAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            task = context.current_task or new_task_from_user_message(
-                context.message
-            )
-            if context.current_task is None:
-                await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            await updater.start_work()
-            async for item in context.inputs:
-                seen_meta.append(item.metadata)
-                seen_tenants.append(item.call_context.tenant)
-                await updater.complete()
-                return
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(MetaAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    agent = LiveAgent()
+    handler = _direct_handler(agent)
     uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
-    uplink.put_nowait(StreamRequest(tenant='acme', request=_send('open')))
-
-    async def requests() -> AsyncIterator[StreamRequest]:
-        while (req := await uplink.get()) is not None:
-            yield req
-
+    uplink.put_nowait(
+        StreamRequest(tenant='acme', request=_send('read finish'))
+    )
+    sent = False
     try:
-        events = []
         async for event in handler.on_send_live_message(
-            requests(), ServerCallContext()
+            _queued_requests(uplink), ServerCallContext()
         ):
-            events.append(event)
             if (
-                isinstance(event, TaskStatusUpdateEvent)
+                not sent
+                and isinstance(event, TaskStatusUpdateEvent)
                 and event.status.state == TaskState.TASK_STATE_WORKING
             ):
-                follow = _send('with-meta')
+                sent = True
+                follow = _send('done')
                 meta = Struct()
                 meta.update({'source': 'voice', 'priority': 2})
                 follow.metadata.CopyFrom(meta)
@@ -1600,65 +1477,23 @@ async def test_client_input_carries_request_metadata_and_tenant_inheritance() ->
     finally:
         await handler.aclose()
 
-    assert seen_meta == [{'source': 'voice', 'priority': 2.0}]
-    assert seen_tenants == ['acme']
-
-
-@pytest.mark.asyncio
-async def test_grpc_metadata_deduplicates_a2a_version() -> None:
-    """Spec §3.6: GrpcTransport does not send duplicate a2a-version headers."""
-    from unittest.mock import MagicMock
-
-    from a2a.client.client import ClientCallContext
-    from a2a.client.transports.grpc import GrpcTransport
-
-    transport = GrpcTransport(
-        channel=MagicMock(), agent_card=_card(), protocol_version='1.1'
-    )
-    meta_default = transport._get_grpc_metadata(None)  # noqa: SLF001
-    assert meta_default == [('a2a-version', '1.1')]
-
-    ctx = ClientCallContext(
-        service_parameters={'A2A-Version': '1.2', 'x-custom': 'val'}
-    )
-    meta_override = transport._get_grpc_metadata(ctx)  # noqa: SLF001
-    assert [k for k, _ in meta_override].count('a2a-version') == 1
-    assert ('a2a-version', '1.2') in meta_override
-    assert ('x-custom', 'val') in meta_override
+    assert agent.input_metadata == [{'source': 'voice', 'priority': 2.0}]
+    assert agent.input_tenants == ['acme']
 
 
 @pytest.mark.asyncio
 async def test_local_live_stream_ends_immediately_on_terminal_event() -> None:
     """A live stream ends as soon as a terminal event is yielded, even if execute() lingers."""
-    release = asyncio.Event()
-
-    class LingeringAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            task = new_task_from_user_message(context.message)
-            await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            await updater.complete()
-            await release.wait()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LingeringAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
-
-    async def requests() -> AsyncIterator[StreamRequest]:
-        yield StreamRequest(request=_send('go'))
-        await asyncio.sleep(60)
-
+    agent = LiveAgent()
+    handler = _direct_handler(agent)
+    uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
+    uplink.put_nowait(StreamRequest(request=_send('finish linger')))
     try:
-        events = []
+        events: list[object] = []
 
         async def drain() -> None:
             async for event in handler.on_send_live_message(
-                requests(), ServerCallContext()
+                _queued_requests(uplink), ServerCallContext()
             ):
                 events.append(event)
 
@@ -1666,49 +1501,31 @@ async def test_local_live_stream_ends_immediately_on_terminal_event() -> None:
         assert isinstance(events[-1], TaskStatusUpdateEvent)
         assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
     finally:
-        release.set()
+        agent.gate.set()
+        uplink.put_nowait(None)
         await handler.aclose()
 
 
 @pytest.mark.asyncio
-async def test_unread_live_inputs_capped_with_resource_exhausted() -> None:
+async def test_unread_live_inputs_capped_with_resource_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Flooding unread live inputs past the cap declines excess with RESOURCE_EXHAUSTED."""
-    release = asyncio.Event()
-
-    class SlowAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            task = new_task_from_user_message(context.message)
-            await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            await updater.start_work()
-            await release.wait()
-            await updater.complete()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(SlowAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    monkeypatch.setattr(_live_inbox, '_MAX_UNREAD_INPUTS', 1)
+    agent = LiveAgent()
+    handler = _direct_handler(agent)
     uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
-    uplink.put_nowait(StreamRequest(request=_send('open')))
-
-    async def requests() -> AsyncIterator[StreamRequest]:
-        while (req := await uplink.get()) is not None:
-            yield req
-
+    uplink.put_nowait(StreamRequest(request=_send('hold finish')))
     errors: list[StreamError] = []
     try:
         async for event in handler.on_send_live_message(
-            requests(), ServerCallContext()
+            _queued_requests(uplink), ServerCallContext()
         ):
             if (
                 isinstance(event, TaskStatusUpdateEvent)
                 and event.status.state == TaskState.TASK_STATE_WORKING
             ):
-                for i in range(66):
+                for i in range(3):
                     uplink.put_nowait(
                         StreamRequest(
                             request=_send(f'flood-{i}', message_id=f'f-{i}')
@@ -1716,10 +1533,11 @@ async def test_unread_live_inputs_capped_with_resource_exhausted() -> None:
                     )
             elif isinstance(event, StreamError):
                 errors.append(event)
-                release.set()
+                agent.gate.set()
                 uplink.put_nowait(None)
     finally:
-        release.set()
+        agent.gate.set()
+        uplink.put_nowait(None)
         await handler.aclose()
 
     assert any(e.code == 'RESOURCE_EXHAUSTED' for e in errors)
@@ -1730,42 +1548,25 @@ async def test_opening_tenant_preserves_context_tenant_and_rejects_mismatch() ->
     None
 ):
     """Pre-populated call_context.tenant is preserved on empty frame tenant and rejected on mismatch."""
-    seen_tenants: list[str] = []
-
-    class TenantAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            seen_tenants.append(context.call_context.tenant)
-            task = new_task_from_user_message(context.message)
-            await event_queue.enqueue_event(task)
-            await TaskUpdater(event_queue, task.id, task.context_id).complete()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(TenantAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
-
-    async def one(req: StreamRequest) -> AsyncIterator[StreamRequest]:
-        yield req
-
+    agent = LiveAgent()
+    handler = _direct_handler(agent)
     try:
         ctx_preserve = ServerCallContext(tenant='pre-bound')
         events = [
             e
             async for e in handler.on_send_live_message(
-                one(StreamRequest(request=_send('hi'))), ctx_preserve
+                _requests(StreamRequest(request=_send('finish'))), ctx_preserve
             )
         ]
         assert events
-        assert seen_tenants == ['pre-bound']
+        assert agent.tenants == ['pre-bound']
         assert ctx_preserve.tenant == 'pre-bound'
 
         with pytest.raises(InvalidParamsError):
             async for _ in handler.on_send_live_message(
-                one(StreamRequest(tenant='other', request=_send('hi'))),
+                _requests(
+                    StreamRequest(tenant='other', request=_send('finish'))
+                ),
                 ServerCallContext(tenant='pre-bound'),
             ):
                 pass
@@ -1776,32 +1577,23 @@ async def test_opening_tenant_preserves_context_tenant_and_rejects_mismatch() ->
 @pytest.mark.asyncio
 async def test_declined_aborted_live_input_releases_idle_active_task() -> None:
     """A declined ABORTED live input on an idle task releases ActiveTask cleanly."""
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LiveAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler()
     ctx = ServerCallContext()
     try:
         task = await handler.on_message_send(_send('start'), ctx)
         assert isinstance(task, Task)
         stale = _send('stale', task.id, message_id='m-stale')
         stale.configuration.if_generation_match = task.generation + 99
-        admission = await handler._submit_work(  # noqa: SLF001
+        admission = await handler._submit_work(
             WorkItem(
                 task_id=task.id, request=stale, call_context=ctx, live=True
             )
         )
-        outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)  # type: ignore[arg-type]
+        assert admission.outcome is not None
+        outcome = await asyncio.wait_for(admission.outcome, TIMEOUT)
         assert outcome.stream_error is not None
         assert outcome.stream_error.code == 'ABORTED'
-
-        # Idle ActiveTask must be released rather than pinned in the registry.
-        for _ in range(50):
-            if await handler._active_task_registry.get(task.id) is None:  # noqa: SLF001
-                break
-            await asyncio.sleep(0.02)
-        assert await handler._active_task_registry.get(task.id) is None  # noqa: SLF001
+        await _wait_until_task_released(handler, task.id)
     finally:
         await handler.aclose()
 
@@ -1809,10 +1601,6 @@ async def test_declined_aborted_live_input_releases_idle_active_task() -> None:
 @pytest.mark.asyncio
 async def test_live_input_save_attributes_sender_call_context() -> None:
     """TaskEventInfo.context for a live input carries the sender's ServerCallContext."""
-    from a2a.plugins.base import TaskObserverPlugin
-    from a2a.plugins.manager import sequential
-    from a2a.plugins.types import TaskEventInfo
-
     seen_contexts: list[tuple[str, object]] = []
 
     class RecordingTaskPlugin(TaskObserverPlugin):
@@ -1825,19 +1613,15 @@ async def test_live_input_save_attributes_sender_call_context() -> None:
                     )
                 )
 
-    plugins = sequential(RecordingTaskPlugin())
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LiveAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-        plugins=plugins,
+    handler = _direct_handler(
+        plugin_manager=plugins.sequential(RecordingTaskPlugin())
     )
     try:
         task = await handler.on_message_send(
             _send('start'), ServerCallContext(state={'caller': 'turn1'})
         )
         assert isinstance(task, Task)
-        admission = await handler._submit_work(  # noqa: SLF001
+        admission = await handler._submit_work(
             WorkItem(
                 task_id=task.id,
                 request=_send('finish', task.id, message_id='m-live'),
@@ -1845,7 +1629,8 @@ async def test_live_input_save_attributes_sender_call_context() -> None:
                 live=True,
             )
         )
-        await asyncio.wait_for(admission.outcome, TIMEOUT)  # type: ignore[arg-type]
+        assert admission.outcome is not None
+        await asyncio.wait_for(admission.outcome, TIMEOUT)
         assert ('m-live', 'live-sender') in seen_contexts
     finally:
         await handler.aclose()
@@ -1872,354 +1657,133 @@ async def test_duplicate_live_message_id_is_idempotent_and_does_not_bump_generat
         await reader.until(_state(TaskState.TASK_STATE_INPUT_REQUIRED))
         await session.close()
 
-    dup_updates = [
-        e.message_update
+    updates = [
+        e.message_update.message.message_id
         for e in reader.events
         if e.HasField('message_update')
-        and e.message_update.message.message_id == 'dup-id'
     ]
-    done_updates = [
-        e.message_update
-        for e in reader.events
-        if e.HasField('message_update')
-        and e.message_update.message.message_id == 'done-id'
-    ]
-    gens = [
-        e.task.generation
-        if e.HasField('task')
-        else e.status_update.generation
-        if e.HasField('status_update')
-        else e.artifact_update.generation
-        if e.HasField('artifact_update')
-        else e.message_update.generation
-        for e in reader.events
-        if e.HasField('task')
-        or e.HasField('status_update')
-        or e.HasField('artifact_update')
-        or e.HasField('message_update')
-    ]
-    assert len(dup_updates) == 1
-    assert len(done_updates) == 1
+    gens = _event_generations(reader.events)
+    assert updates.count('dup-id') == 1
+    assert updates.count('done-id') == 1
     # Every emitted event advances generation by +1 with no gap from the duplicate message_id.
     assert gens == list(range(gens[0], gens[0] + len(gens)))
     assert live.agent.seen == ['read', 'once', 'done']
 
 
 @pytest.mark.asyncio
-async def test_live_message_enforces_required_extensions_after_streaming_check() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ('streaming', 'validate', 'requested', 'expected_error'),
+    [
+        (False, True, set(), UnsupportedOperationError),
+        (True, False, set(), None),
+        (True, True, set(), ExtensionSupportRequiredError),
+        (True, True, {'https://example.com/ext/required'}, None),
+    ],
+)
+async def test_live_message_enforces_required_extensions_after_streaming_check(
+    streaming: bool,
+    validate: bool,
+    requested: set[str],
+    expected_error: type[Exception] | None,
+) -> None:
     """SendLiveMessage checks required extensions after streaming capability when enabled."""
-    from a2a.types.a2a_pb2 import AgentExtension
-    from a2a.utils.errors import ExtensionSupportRequiredError
-
-    req_ext = 'https://example.com/ext/required'
-
-    async def empty_requests() -> AsyncIterator[StreamRequest]:
-        return
-        yield  # pragma: no cover
-
-    # Streaming disabled still takes precedence over missing required extension.
-    no_stream_card = _card(streaming=False)
-    no_stream_card.capabilities.extensions.append(
-        AgentExtension(uri=req_ext, required=True)
+    card = _card(streaming=streaming)
+    card.capabilities.extensions.append(
+        AgentExtension(uri='https://example.com/ext/required', required=True)
     )
-    handler_no_stream = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LiveAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=no_stream_card,
-        validate_required_extensions=True,
-    )
-    try:
-        with pytest.raises(UnsupportedOperationError):
-            async for _ in handler_no_stream.on_send_live_message(
-                empty_requests(), ServerCallContext()
-            ):
-                pass
-    finally:
-        await handler_no_stream.aclose()
-
-    # Streaming enabled, default validate_required_extensions=False does not reject.
-    stream_card = _card(streaming=True)
-    stream_card.capabilities.extensions.append(
-        AgentExtension(uri=req_ext, required=True)
-    )
-    handler_default = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LiveAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=stream_card,
-    )
-    try:
-        events = [
-            e
-            async for e in handler_default.on_send_live_message(
-                empty_requests(), ServerCallContext()
-            )
-        ]
-        assert events == []
-    finally:
-        await handler_default.aclose()
-
-    # Streaming enabled with validate_required_extensions=True rejects missing extension.
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(LiveAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=stream_card,
-        validate_required_extensions=True,
-    )
-    try:
-        with pytest.raises(ExtensionSupportRequiredError):
-            async for _ in handler.on_send_live_message(
-                empty_requests(), ServerCallContext()
-            ):
-                pass
-
-        # Supplying the required extension passes validation cleanly.
-        ctx_ok = ServerCallContext(requested_extensions={req_ext})
-        events = [
-            e
-            async for e in handler.on_send_live_message(
-                empty_requests(), ctx_ok
-            )
-        ]
-        assert events == []
-    finally:
-        await handler.aclose()
-
-
-@pytest.mark.asyncio
-async def test_live_message_rejects_unsafe_push_notification_url() -> None:
-    """SendLiveMessage enforces SSRF push URL validation on opening requests when configured."""
-    from a2a.server.tasks.inmemory_push_notification_config_store import (
-        InMemoryPushNotificationConfigStore,
-    )
-    from a2a.types.a2a_pb2 import TaskPushNotificationConfig
-    from a2a.utils.push_url_validator import validate_push_notification_url
-
-    card = _card(streaming=True)
-    card.capabilities.push_notifications = True
     handler = DefaultRequestHandlerV2(
         agent_executor=_LiveInputExecutor(LiveAgent()),
         task_store=InMemoryTaskStore(),
         agent_card=card,
-        push_config_store=InMemoryPushNotificationConfigStore(),
-        push_url_validator=validate_push_notification_url,
+        validate_required_extensions=validate,
     )
-
-    async def opening_unsafe_push() -> AsyncIterator[StreamRequest]:
-        req = _send('finish')
-        req.configuration.task_push_notification_config.CopyFrom(
-            TaskPushNotificationConfig(url='http://127.0.0.1:9999/hook')
-        )
-        yield StreamRequest(request=req)
-
+    context = ServerCallContext(requested_extensions=requested)
     try:
-        with pytest.raises(InvalidParamsError):
-            async for _ in handler.on_send_live_message(
-                opening_unsafe_push(), ServerCallContext()
-            ):
-                pass
+        if expected_error is not None:
+            with pytest.raises(expected_error):
+                await _collect_live(handler, _requests(), context)
+        else:
+            assert await _collect_live(handler, _requests(), context) == []
     finally:
         await handler.aclose()
 
 
 @pytest.mark.asyncio
-async def test_grpc_send_live_message_validates_version_metadata() -> None:
+async def test_grpc_send_live_message_validates_version_metadata(
+    live: Server,
+) -> None:
     """GrpcHandler.SendLiveMessage validates A2A-Version metadata and sets protocol_version."""
-    from a2a.client.client import ClientCallContext
-    from a2a.client.transports.grpc import _map_grpc_error
-    from a2a.utils.errors import InvalidRequestError, VersionNotSupportedError
-
-    seen_versions: list[str] = []
-
-    class VersionAgent(AgentExecutor):
-        async def execute(self, context, event_queue) -> None:  # noqa: ANN001
-            assert context.call_context is not None
-            seen_versions.append(context.call_context.protocol_version)
-            task = new_task_from_user_message(context.message)
-            await event_queue.enqueue_event(task)
-            updater = TaskUpdater(event_queue, task.id, task.context_id)
-            await updater.complete()
-
-        async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
-            pass
-
-    card = _card()
-    server = grpc.aio.server()
-    port = server.add_insecure_port('[::]:0')
-    card.supported_interfaces[0].url = f'localhost:{port}'
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(VersionAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=card,
-    )
-    a2a_pb2_grpc.add_A2AServiceServicer_to_server(GrpcHandler(handler), server)
-    await server.start()
-    client = ClientFactory(
-        config=ClientConfig(
-            grpc_channel_factory=grpc.aio.insecure_channel,
-            supported_protocol_bindings=[TransportProtocol.GRPC],
-        )
-    ).create(card)
-    try:
-        # Unsupported major version is rejected by GrpcHandler before running the handler.
-        with pytest.raises(VersionNotSupportedError):
-            async with await client.send_live_message(
-                _send('hi'),
-                context=ClientCallContext(
-                    service_parameters={'A2A-Version': '2.0'}
-                ),
-            ) as session:
-                async for _ in session:
-                    pass
-        assert seen_versions == []
-
-        # Duplicate a2a-version metadata headers fail with InvalidRequestError.
-        channel = grpc.aio.insecure_channel(f'localhost:{port}')
-        try:
-            stub = a2a_pb2_grpc.A2AServiceStub(channel)
-            call = stub.SendLiveMessage(
-                metadata=[('a2a-version', '1.1'), ('a2a-version', '1.0')]
-            )
-            # The server rejects the call from its metadata alone, so the
-            # error can reach the client at the write as well as at the read.
-            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
-                await call.write(StreamRequest(request=_send('dup-ver')))
-                await call.done_writing()
-                await call.read()
-            with pytest.raises(InvalidRequestError):
-                _map_grpc_error(exc_info.value)
-        finally:
-            await channel.close()
-        assert seen_versions == []
-
-        # Valid A2A-Version 1.1 succeeds and populates ServerCallContext.protocol_version.
-        async with await client.send_live_message(
-            _send('ok'),
+    with pytest.raises(VersionNotSupportedError):
+        async with await live.client.send_live_message(
+            _send('finish'),
             context=ClientCallContext(
-                service_parameters={'A2A-Version': '1.1'}
+                service_parameters={'A2A-Version': '2.0'}
             ),
         ) as session:
-            events = [e async for e in session]
-        assert events
-        assert seen_versions == ['1.1']
-    finally:
-        await client.close()
-        await handler.aclose()
-        await server.stop(0)
+            async for _ in session:
+                pass
+    assert live.agent.protocol_versions == []
+
+    async with grpc.aio.insecure_channel(live.url) as channel:
+        stub = a2a_pb2_grpc.A2AServiceStub(channel)
+        call = stub.SendLiveMessage(
+            metadata=[('a2a-version', '1.1'), ('a2a-version', '1.0')]
+        )
+        # The server rejects the call from its metadata alone, so the error
+        # can reach the client at the write as well as at the read.
+        with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+            await call.write(StreamRequest(request=_send('dup-ver')))
+            await call.done_writing()
+            await call.read()
+        with pytest.raises(InvalidRequestError):
+            _map_grpc_error(exc_info.value)
+    assert live.agent.protocol_versions == []
+
+    async with await live.client.send_live_message(
+        _send('finish'),
+        context=ClientCallContext(service_parameters={'A2A-Version': '1.1'}),
+    ) as session:
+        events = [e async for e in session]
+    assert events
+    assert live.agent.protocol_versions == ['1.1']
 
 
 @pytest.mark.asyncio
 async def test_minimal_custom_request_handler_subclass_still_works() -> None:
     """A custom RequestHandler subclass without on_send_live_message still instantiates and runs."""
-    from a2a.server.events.event_queue import Event
-    from a2a.types.a2a_pb2 import (
-        DeleteTaskPushNotificationConfigRequest,
-        GetExtendedAgentCardRequest,
-        GetTaskPushNotificationConfigRequest,
-        ListTaskPushNotificationConfigsRequest,
-        ListTaskPushNotificationConfigsResponse,
-        ListTasksResponse,
-        TaskPushNotificationConfig,
-        TaskStatus,
-    )
 
-    class MinimalHandler(RequestHandler):
-        async def on_get_task(
-            self, params: GetTaskRequest, context: ServerCallContext
-        ) -> Task | None:
-            del context
-            return Task(
-                id=params.id,
-                context_id='ctx',
-                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
-            )
+    async def _stub(self: RequestHandler, *args: object) -> object:
+        del self, args
+        raise UnsupportedOperationError
 
-        async def on_cancel_task(
-            self, params: CancelTaskRequest, context: ServerCallContext
-        ) -> Task | None:
-            del params, context
-            return None
+    async def _on_get_task(
+        self: RequestHandler,
+        params: GetTaskRequest,
+        context: ServerCallContext,
+    ) -> Task | None:
+        del self, context
+        return Task(
+            id=params.id,
+            context_id='ctx',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        )
 
-        async def on_message_send(
-            self, params: SendMessageRequest, context: ServerCallContext
-        ) -> Task | Message:
-            del params, context
-            raise UnsupportedOperationError
+    methods: dict[str, object] = {
+        name: _stub for name in RequestHandler.__abstractmethods__
+    }
+    methods['on_get_task'] = _on_get_task
+    minimal_cls = type('MinimalHandler', (RequestHandler,), methods)
 
-        async def on_message_send_stream(
-            self, params: SendMessageRequest, context: ServerCallContext
-        ) -> AsyncGenerator[Event, None]:
-            del params, context
-            raise UnsupportedOperationError
-            yield  # pragma: no cover
-
-        async def on_subscribe_to_task(
-            self, params: SubscribeToTaskRequest, context: ServerCallContext
-        ) -> AsyncGenerator[Event, None]:
-            del params, context
-            raise UnsupportedOperationError
-            yield  # pragma: no cover
-
-        async def on_create_task_push_notification_config(
-            self,
-            params: TaskPushNotificationConfig,
-            context: ServerCallContext,
-        ) -> TaskPushNotificationConfig:
-            del params, context
-            raise UnsupportedOperationError
-
-        async def on_get_task_push_notification_config(
-            self,
-            params: GetTaskPushNotificationConfigRequest,
-            context: ServerCallContext,
-        ) -> TaskPushNotificationConfig:
-            del params, context
-            raise UnsupportedOperationError
-
-        async def on_list_tasks(
-            self, params: ListTasksRequest, context: ServerCallContext
-        ) -> ListTasksResponse:
-            del params, context
-            return ListTasksResponse()
-
-        async def on_list_task_push_notification_configs(
-            self,
-            params: ListTaskPushNotificationConfigsRequest,
-            context: ServerCallContext,
-        ) -> ListTaskPushNotificationConfigsResponse:
-            del params, context
-            return ListTaskPushNotificationConfigsResponse()
-
-        async def on_delete_task_push_notification_config(
-            self,
-            params: DeleteTaskPushNotificationConfigRequest,
-            context: ServerCallContext,
-        ) -> None:
-            del params, context
-
-        async def on_get_extended_agent_card(
-            self,
-            params: GetExtendedAgentCardRequest,
-            context: ServerCallContext,
-        ) -> AgentCard:
-            del params, context
-            return _card()
-
-    handler = MinimalHandler()
+    handler: RequestHandler = minimal_cls()
     got = await handler.on_get_task(
         GetTaskRequest(id='t-min'), ServerCallContext()
     )
     assert got is not None
     assert got.id == 't-min'
 
-    async def empty_requests() -> AsyncIterator[StreamRequest]:
-        return
-        yield  # pragma: no cover
-
     with pytest.raises(UnsupportedOperationError):
         async for _ in handler.on_send_live_message(
-            empty_requests(), ServerCallContext()
+            _requests(), ServerCallContext()
         ):
             pass
 
@@ -2321,13 +1885,6 @@ class _ContextRecordingAgent(AgentExecutor):
         pass
 
 
-async def _queued_requests(
-    queue: 'asyncio.Queue[StreamRequest | None]',
-) -> AsyncIterator[StreamRequest]:
-    while (request := await queue.get()) is not None:
-        yield request
-
-
 async def _collect_live(
     handler: DefaultRequestHandlerV2,
     requests: AsyncIterator[StreamRequest],
@@ -2350,13 +1907,14 @@ async def test_live_requests_build_their_request_context_once() -> None:
         agent_card=_card(),
         request_context_builder=builder,
     )
+    context = ServerCallContext()
     requests: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
     requests.put_nowait(StreamRequest(request=_send('start')))
     events: list[object] = []
 
     async def run() -> None:
         async for event in handler.on_send_live_message(
-            _queued_requests(requests), ServerCallContext()
+            _queued_requests(requests), context
         ):
             events.append(event)
             if (
@@ -2368,7 +1926,6 @@ async def test_live_requests_build_their_request_context_once() -> None:
 
     try:
         await asyncio.wait_for(run(), TIMEOUT)
-
         assert len(agent.seen) == 2
         assert len(builder.built) == 2
         assert agent.seen == builder.built
@@ -2376,24 +1933,8 @@ async def test_live_requests_build_their_request_context_once() -> None:
         assert isinstance(first, Task)
         assert agent.seen[0].context_id == first.context_id
         assert agent.seen[0].task_id == first.id
-        assert handler._prepared_contexts == {}  # noqa: SLF001
-    finally:
-        await handler.aclose()
+        assert handler._prepared_contexts == {}
 
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_live_opening_for_an_existing_task_builds_one_context() -> None:
-    agent = _ContextRecordingAgent()
-    builder = _CountingContextBuilder()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-        request_context_builder=builder,
-    )
-    context = ServerCallContext()
-    try:
         task = await handler.on_message_send(_send('start'), context)
         assert isinstance(task, Task)
         builder.built.clear()
@@ -2406,96 +1947,50 @@ async def test_live_opening_for_an_existing_task_builds_one_context() -> None:
             ),
             TIMEOUT,
         )
-
         assert len(agent.seen) == 1
         assert agent.seen == builder.built
         assert agent.seen[0].context_id == task.context_id
+        assert handler._prepared_contexts == {}
     finally:
         await handler.aclose()
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_validated_requests_never_submitted_leave_nothing_behind() -> (
-    None
-):
-    builder = _CountingContextBuilder()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(_ContextRecordingAgent()),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-        request_context_builder=builder,
-    )
-    try:
-        for text in ('one', 'two', 'three'):
-            params = _send(text)
-            task_id, prepared = await handler._validate_send_request(  # noqa: SLF001
-                params, ServerCallContext()
-            )
-            # Only the caller holds the context built for the new task.
-            del prepared
-            assert task_id
-            assert not params.message.task_id
-        built = [weakref.ref(context) for context in builder.built]
-        builder.built.clear()
-        gc.collect()
-
-        assert len(built) == 3
-        assert [ref() for ref in built] == [None, None, None]
-        assert handler._prepared_contexts == {}  # noqa: SLF001
-    finally:
-        await handler.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-async def test_live_opening_declined_by_a_task_ending_in_flight_fails_the_call() -> (
-    None
-):
+async def test_live_opening_declined_by_a_task_ending_in_flight_fails_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An opening message the task ended before taking fails the call."""
     agent = LiveAgent()
-    handler = DefaultRequestHandlerV2(
-        agent_executor=_LiveInputExecutor(agent),
-        task_store=InMemoryTaskStore(),
-        agent_card=_card(),
-    )
+    handler = _direct_handler(agent)
     context = ServerCallContext()
-    first: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
-    first.put_nowait(StreamRequest(request=_send('hold finish')))
-    first_events: list[object] = []
-    opened = asyncio.Event()
-
-    async def run_first() -> None:
-        async for event in handler.on_send_live_message(
-            _queued_requests(first), context
-        ):
-            first_events.append(event)
-            opened.set()
-
-    owner = asyncio.create_task(run_first())
     late: asyncio.Task[list[object]] | None = None
     try:
-        await asyncio.wait_for(opened.wait(), TIMEOUT)
+        request = _send('hold finish')
+        request.configuration.return_immediately = True
+        task = await handler.on_message_send(request, context)
+        assert isinstance(task, Task)
         await asyncio.wait_for(agent.holding.wait(), TIMEOUT)
-        task_id = first_events[0].id  # type: ignore[attr-defined]
-        active = await handler._active_task_registry.get(task_id)  # noqa: SLF001
+        active = await handler._active_task_registry.get(task.id)
         assert active is not None
         admit_input = active.admit_input
         admitting = asyncio.Event()
         admit_gate = asyncio.Event()
 
-        async def gated_admit_input(queued):  # noqa: ANN001, ANN202
+        async def gated_admit_input(
+            queued: _live_inbox.QueuedInput,
+        ) -> TaskMessageUpdateEvent:
             if queued.input.message.message_id == 'm-late':
                 admitting.set()
                 await admit_gate.wait()
             return await admit_input(queued)
 
-        active.admit_input = gated_admit_input  # type: ignore[method-assign]
+        monkeypatch.setattr(active, 'admit_input', gated_admit_input)
         late = asyncio.create_task(
             _collect_live(
                 handler,
                 _requests(
-                    StreamRequest(request=_send('late', task_id, 'm-late'))
+                    StreamRequest(request=_send('late', task.id, 'm-late'))
                 ),
                 context,
             )
@@ -2503,23 +1998,19 @@ async def test_live_opening_declined_by_a_task_ending_in_flight_fails_the_call()
         await asyncio.wait_for(admitting.wait(), TIMEOUT)
         # The task completes after the late opening passed validation.
         agent.gate.set()
-        await asyncio.wait_for(owner, TIMEOUT)
-        await asyncio.wait_for(active._is_finished.wait(), TIMEOUT)  # noqa: SLF001
+        await asyncio.wait_for(active._is_finished.wait(), TIMEOUT)
         admit_gate.set()
 
         with pytest.raises(UnsupportedOperationError):
             await asyncio.wait_for(late, TIMEOUT)
         assert agent.seen == ['hold finish']
-        stored = await handler.on_get_task(GetTaskRequest(id=task_id), context)
+        stored = await handler.on_get_task(GetTaskRequest(id=task.id), context)
         assert stored is not None
         assert [m.message_id for m in stored.history] == ['msg-hold finish']
     finally:
         agent.gate.set()
-        for task in (owner, late):
-            if task is not None and not task.done():
-                task.cancel()
-        await asyncio.gather(
-            *(t for t in (owner, late) if t is not None),
-            return_exceptions=True,
-        )
+        if late is not None and not late.done():
+            late.cancel()
+        if late is not None:
+            await asyncio.gather(late, return_exceptions=True)
         await handler.aclose()

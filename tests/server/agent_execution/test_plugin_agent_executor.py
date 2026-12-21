@@ -116,10 +116,21 @@ async def test_cancel_delegates_without_hooks():
     assert collect.log == []
 
 
+def _stream_req(message_id: str, text: str) -> StreamRequest:
+    return StreamRequest(
+        request=SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id=message_id,
+                parts=[Part(text=text)],
+            )
+        )
+    )
+
+
 class _LiveAgent(AgentExecutor):
     def __init__(self) -> None:
         self.working = asyncio.Event()
-        self.release = asyncio.Event()
         self.live_received: list[str] = []
 
     @property
@@ -145,8 +156,6 @@ class _LiveAgent(AgentExecutor):
             if item.message is not None:
                 self.live_received.append(item.message.message_id)
                 break
-        if not self.live_received:
-            await self.release.wait()
         await updater.complete()
 
     async def cancel(
@@ -197,28 +206,16 @@ async def test_handler_with_prewrapped_plugin_executor_accepts_live_input() -> (
     None
 ):
     inner = _LiveAgent()
-    wrapped = PluginAgentExecutor(inner, plugins.PluginManager())
     handler = DefaultRequestHandlerV2(
-        agent_executor=wrapped,
+        agent_executor=PluginAgentExecutor(inner, plugins.PluginManager()),
         task_store=InMemoryTaskStore(),
         agent_card=AgentCard(
             name='plugin-live-agent',
             capabilities=AgentCapabilities(streaming=True),
         ),
     )
-    context = ServerCallContext()
     uplink: asyncio.Queue[StreamRequest | None] = asyncio.Queue()
-    uplink.put_nowait(
-        StreamRequest(
-            request=SendMessageRequest(
-                message=Message(
-                    role=Role.ROLE_USER,
-                    message_id='m1',
-                    parts=[Part(text='start')],
-                )
-            )
-        )
-    )
+    uplink.put_nowait(_stream_req('m1', 'start'))
 
     async def requests() -> AsyncIterator[StreamRequest]:
         while (request := await uplink.get()) is not None:
@@ -226,37 +223,21 @@ async def test_handler_with_prewrapped_plugin_executor_accepts_live_input() -> (
 
     async def send_followup() -> None:
         await inner.working.wait()
-        uplink.put_nowait(
-            StreamRequest(
-                request=SendMessageRequest(
-                    message=Message(
-                        role=Role.ROLE_USER,
-                        message_id='m2',
-                        parts=[Part(text='live')],
-                    )
-                )
-            )
-        )
+        uplink.put_nowait(_stream_req('m2', 'live'))
         uplink.put_nowait(None)
 
     sender = asyncio.create_task(send_followup())
-    errors: list[StreamError] = []
     try:
-
-        async def consume() -> None:
+        events = [
+            event
             async for event in handler.on_send_live_message(
-                requests(), context
-            ):
-                if isinstance(event, StreamError):
-                    errors.append(event)
-                    inner.release.set()
-
-        await asyncio.wait_for(consume(), timeout=10)
-        await asyncio.wait_for(sender, timeout=10)
+                requests(), ServerCallContext()
+            )
+        ]
+        await sender
     finally:
         sender.cancel()
-        inner.release.set()
         await handler.aclose()
 
-    assert errors == []
+    assert not any(isinstance(event, StreamError) for event in events)
     assert inner.live_received == ['m2']
