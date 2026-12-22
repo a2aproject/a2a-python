@@ -1,9 +1,14 @@
 {
   "release-type": "python",
   "include-component-in-tag": false,
+  "prerelease": true,
+  "prerelease-type": "rc",
+  "draft": true,
+  "last-release-sha": "eaa71bcaffaae8b6cb3606b797ece4f7ae0dd554",
   "packages": {
     ".": {
-      "versioning": "always-bump-patch",
+      "versioning": "prerelease",
+      "release-as": "1.5.0-rc.0",
       "exclude-paths": [
         "integrations",
         ".github"
