@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.5.0-rc.0](https://github.com/a2aproject/a2a-python/compare/v1.5.0-rc.0...v1.5.0-rc.0) (2026-12-22)
+
+
+### Features
+
+* add agent card media type ([#1563](https://github.com/a2aproject/a2a-python/issues/1563)) ([dd13c27](https://github.com/a2aproject/a2a-python/commit/dd13c27fc202bdf42b48948b95b1175d5e8fe751))
+* add client update + collaboration (validation only) ([#1700](https://github.com/a2aproject/a2a-python/issues/1700)) ([ab1999f](https://github.com/a2aproject/a2a-python/commit/ab1999f87b91c9c6c3741e63d115fe39ff77465d))
+* add protocol version helpers ([#1575](https://github.com/a2aproject/a2a-python/issues/1575)) ([f6752ec](https://github.com/a2aproject/a2a-python/commit/f6752ecbfed0e623669433a415fcf016df0d190c))
+* add protocol version to pushNotificationConfig ([#1633](https://github.com/a2aproject/a2a-python/issues/1633)) ([8e6e4f4](https://github.com/a2aproject/a2a-python/commit/8e6e4f4ba39510692798840836a18df3c67fba8e))
+* add shared feature guard ([#1699](https://github.com/a2aproject/a2a-python/issues/1699)) ([0e32ebc](https://github.com/a2aproject/a2a-python/commit/0e32ebc180a9ad46625fe6311688fa50df01ca5e))
+* Add TimeLine Entry logic ([#1654](https://github.com/a2aproject/a2a-python/issues/1654)) ([3411f76](https://github.com/a2aproject/a2a-python/commit/3411f762b03379d1e2a469df2ea8062609dcee75))
+* Allow message update event ([#1657](https://github.com/a2aproject/a2a-python/issues/1657)) ([e829993](https://github.com/a2aproject/a2a-python/commit/e8299930f37302f6a57d1c7101a7ea7a00f22df4))
+* client artifacts - wire to SendLiveMessage ([#1707](https://github.com/a2aproject/a2a-python/issues/1707)) ([68145b7](https://github.com/a2aproject/a2a-python/commit/68145b715ea68f83530ea256831d01dbf43de7f9))
+* **client:** add LiveSession and SendLiveMessage over gRPC ([#1628](https://github.com/a2aproject/a2a-python/issues/1628)) ([99ee0b5](https://github.com/a2aproject/a2a-python/commit/99ee0b58f80edef80883405910143cae5e60af74))
+* **client:** refuse 1.1-only fields on an older interface ([#1579](https://github.com/a2aproject/a2a-python/issues/1579)) ([6161848](https://github.com/a2aproject/a2a-python/commit/6161848c7fc60c4143bf5ce241f281efbca0e1d9))
+* **client:** send the protocol version per request from transports ([#1577](https://github.com/a2aproject/a2a-python/issues/1577)) ([849d9f0](https://github.com/a2aproject/a2a-python/commit/849d9f0a000a4f360926134687e0987051e5536c))
+* clientUpdateArtifacts - initial tasks and update saving ([#1705](https://github.com/a2aproject/a2a-python/issues/1705)) ([4684a24](https://github.com/a2aproject/a2a-python/commit/4684a2441967c77de5934315a03106fbf49450a3))
+* generate types from the A2A 1.1 ([#1520](https://github.com/a2aproject/a2a-python/issues/1520)) ([e58f261](https://github.com/a2aproject/a2a-python/commit/e58f26171a105b151ba5248949cb7e49c0e8113f))
+* negotiate the protocol version and move to A2A 1.1 ([#1578](https://github.com/a2aproject/a2a-python/issues/1578)) ([c495130](https://github.com/a2aproject/a2a-python/commit/c495130439279c0a2dcbc1d44ca1e4c2967683b0))
+* resume SubscribeToTask from lastSeenGeneration (A2A 1.1) ([#1561](https://github.com/a2aproject/a2a-python/issues/1561)) ([d63fab5](https://github.com/a2aproject/a2a-python/commit/d63fab5b0918086f533cfcb6ae59ef84747a2b4a))
+* serve SendLiveMessage over REST and JSON-RPC (A2A 1.1) ([#1665](https://github.com/a2aproject/a2a-python/issues/1665)) ([14864ca](https://github.com/a2aproject/a2a-python/commit/14864ca999c159407c70313ad779db7c5dc8810a))
+* **server:** add TaskEvent plumbing and A2A 1.1 send validation ([#1662](https://github.com/a2aproject/a2a-python/issues/1662)) ([eea062e](https://github.com/a2aproject/a2a-python/commit/eea062e25e7328ea59bbbad2a0adfe7eea04b413))
+* **server:** add WorkQueue and DatabaseWorkQueue for multi-replica task ownership ([#1627](https://github.com/a2aproject/a2a-python/issues/1627)) ([6d958bf](https://github.com/a2aproject/a2a-python/commit/6d958bf991fba70e395b7feff59d1172d77bf8ba))
+* **server:** ifGenerationMatch on SendMessage (A2A 1.1) ([#1560](https://github.com/a2aproject/a2a-python/issues/1560)) ([b2b0f82](https://github.com/a2aproject/a2a-python/commit/b2b0f82bbd4fd49d041690ffe549e455913b7ab5))
+* **server:** let agents read live input through context.inputs ([#1663](https://github.com/a2aproject/a2a-python/issues/1663)) ([bf8ada1](https://github.com/a2aproject/a2a-python/commit/bf8ada1ca9cdd64c830fc4a6bc5a903ec067e611))
+* **server:** long-poll GetTask with currentGeneration (A2A 1.1) ([#1558](https://github.com/a2aproject/a2a-python/issues/1558)) ([3f6538f](https://github.com/a2aproject/a2a-python/commit/3f6538fe4b6850c036de23234f6cb989d6bc8844))
+* **server:** serve SendLiveMessage over gRPC ([#1664](https://github.com/a2aproject/a2a-python/issues/1664)) ([ab75b33](https://github.com/a2aproject/a2a-python/commit/ab75b3330932e7a9db713a02c3db5ce05f159d5a))
+* **server:** track task generation (A2A 1.1) ([#1557](https://github.com/a2aproject/a2a-python/issues/1557)) ([2de1d9c](https://github.com/a2aproject/a2a-python/commit/2de1d9c527d0534c15e911f52f652c70fa2a1a6e))
+* **server:** validate A2A-Version minor and record it on ServerCallContext ([#1576](https://github.com/a2aproject/a2a-python/issues/1576)) ([1461115](https://github.com/a2aproject/a2a-python/commit/1461115b68fd59b30eef2f811fd05965ce588a38))
+* support TaskView on GetTask, ListTasks and SendMessage (A2A 1.1) ([#1716](https://github.com/a2aproject/a2a-python/issues/1716)) ([0722b43](https://github.com/a2aproject/a2a-python/commit/0722b43c29ebd38698e89810e6cdeb1dbb882a97))
+
+
+### Bug Fixes
+
+* **types:** export TaskView from a2a.types ([#1730](https://github.com/a2aproject/a2a-python/issues/1730)) ([2fb1361](https://github.com/a2aproject/a2a-python/commit/2fb1361a76f326d3f60a62bbca61b2eb63145c41))
+
 ## [1.5.0-rc.0](https://github.com/a2aproject/a2a-python/compare/v1.4.1...v1.5.0-rc.0) (2026-12-22)
 
 
