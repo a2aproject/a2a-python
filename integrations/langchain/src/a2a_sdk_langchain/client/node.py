@@ -28,7 +28,6 @@ from typing import (
     Literal,
     NotRequired,
     TypedDict,
-    cast,
 )
 
 import httpx
@@ -57,7 +56,7 @@ from a2a.client import (
     ClientFactory,
 )
 from a2a.client.errors import A2AClientTimeoutError, AgentCardResolutionError
-from a2a.helpers import get_message_text, new_data_part
+from a2a.helpers import get_data_parts, get_message_text, new_data_part
 from a2a.server.tasks.task_manager import append_artifact_to_task
 from a2a.types import (
     AgentCard,
@@ -74,6 +73,7 @@ from a2a.utils.errors import A2AError
 from a2a_sdk_langchain._converters import (
     INTERRUPT_ARTIFACT_NAME,
     RESUME_KEY,
+    blocks_to_content,
     part_to_content_block,
     to_parts,
 )
@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from langgraph.func import _TaskFunction
 
     from a2a.types import StreamResponse
+    from a2a_sdk_langchain._converters import ContentBlocks
 
 
 logger = logging.getLogger(__name__)
@@ -133,17 +134,20 @@ class RemoteAgentState(MessagesState):
     """Why the last call to each agent failed. Cleared when a call succeeds."""
 
 
+_Status = Literal['completed', 'input_required', 'error']
+
+
 class _Outcome(TypedDict):
     """One remote request's result, saved in the checkpoint by `@task`."""
 
-    status: Literal['completed', 'input_required', 'error']
+    status: _Status
     task_id: str
     context_id: str
     text: str
     """The question when input is required, the reason on error."""
     interrupts: list[Any]
     """The remote agent's pending interrupts (`{id, value}`), if it sent any."""
-    content: list[str | dict[str, Any]]
+    content: ContentBlocks
     """The reply as LangChain content blocks, when completed."""
     reply_id: str
 
@@ -354,44 +358,46 @@ class _RemoteRun:
                 await asyncio.shield(self._cancel_remote(client))
             await self._end_tokens(e)
             raise
-        if self._reply is None and self._task.status.state not in (
-            TaskState.TASK_STATE_COMPLETED,
-            TaskState.TASK_STATE_INPUT_REQUIRED,
-        ):
+        if self._is_error():
             await self._end_tokens(RuntimeError(self.result()['text']))
         else:
             await self._end_tokens()
 
+    def _is_error(self) -> bool:
+        return self._reply is None and self._task.status.state not in (
+            TaskState.TASK_STATE_COMPLETED,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+        )
+
+    def _record_ids(self, task_id: str, context_id: str) -> None:
+        self._task.id = self._task.id or task_id
+        self._task.context_id = self._task.context_id or context_id
+
     def result(self) -> _Outcome:
-        if self._reply is not None:
-            return self.outcome('completed')
         state = self._task.status.state
         status_text = (
             get_message_text(self._task.status.message)
             if self._task.status.HasField('message')
             else ''
         )
-        if state == TaskState.TASK_STATE_COMPLETED:
-            return self.outcome('completed')
-        if state == TaskState.TASK_STATE_INPUT_REQUIRED:
+        if self._is_error():
+            if state in _FAILED_STATES:
+                reason = f'The remote agent {_FAILED_STATES[state]}'
+                return self.outcome(
+                    'error',
+                    f'{reason}: {status_text}' if status_text else reason,
+                )
+            return self.outcome(
+                'error',
+                f'The remote agent stopped in state {TaskState.Name(state)}',
+            )
+        if self._reply is None and state == TaskState.TASK_STATE_INPUT_REQUIRED:
             return self.outcome(
                 'input_required', status_text or 'Input required.'
             )
-        if state in _FAILED_STATES:
-            reason = f'The remote agent {_FAILED_STATES[state]}'
-            return self.outcome(
-                'error', f'{reason}: {status_text}' if status_text else reason
-            )
-        return self.outcome(
-            'error',
-            f'The remote agent stopped in state {TaskState.Name(state)}',
-        )
+        return self.outcome('completed')
 
-    def outcome(
-        self,
-        status: Literal['completed', 'input_required', 'error'],
-        text: str = '',
-    ) -> _Outcome:
+    def outcome(self, status: _Status, text: str = '') -> _Outcome:
         return _Outcome(
             status=status,
             task_id=self._task.id,
@@ -412,8 +418,7 @@ class _RemoteRun:
             )
         elif event.HasField('status_update'):
             update = event.status_update
-            self._task.id = self._task.id or update.task_id
-            self._task.context_id = self._task.context_id or update.context_id
+            self._record_ids(update.task_id, update.context_id)
             self._task.status.CopyFrom(update.status)
             if update.status.state == TaskState.TASK_STATE_WORKING and (
                 text := get_message_text(update.status.message)
@@ -421,8 +426,7 @@ class _RemoteRun:
                 get_stream_writer()({'agent': self._agent, 'progress': text})
         elif event.HasField('artifact_update'):
             update = event.artifact_update
-            self._task.id = self._task.id or update.task_id
-            self._task.context_id = self._task.context_id or update.context_id
+            self._record_ids(update.task_id, update.context_id)
             append_artifact_to_task(self._task, update)
             artifact = update.artifact
             # A chunk that continues a streamed artifact, or starts one; the
@@ -492,10 +496,10 @@ class _RemoteRun:
                 exc_info=True,
             )
 
-    def _content(self) -> list[str | dict[str, Any]]:
+    def _content(self) -> ContentBlocks:
         if self._reply is not None:
             return _parts_to_blocks(self._reply.parts)
-        blocks: list[str | dict[str, Any]] = []
+        blocks: ContentBlocks = []
         for artifact in self._task.artifacts:
             if artifact.name != INTERRUPT_ARTIFACT_NAME:
                 blocks.extend(_parts_to_blocks(artifact.parts))
@@ -506,11 +510,7 @@ class _RemoteRun:
     def _interrupts(self) -> list[Any]:
         for artifact in reversed(self._task.artifacts):
             if artifact.name == INTERRUPT_ARTIFACT_NAME:
-                return [
-                    json_format.MessageToDict(p.data)
-                    for p in artifact.parts
-                    if p.HasField('data')
-                ]
+                return get_data_parts(artifact.parts)
         return []
 
 
@@ -523,9 +523,9 @@ def _default_name(card_url: str) -> str:
     return f'{authority}{url.path.rstrip("/")}'
 
 
-def _parts_to_blocks(parts: Iterable[Part]) -> list[str | dict[str, Any]]:
+def _parts_to_blocks(parts: Iterable[Part]) -> ContentBlocks:
     """Converts parts to content blocks, merging adjacent text parts."""
-    blocks: list[str | dict[str, Any]] = []
+    blocks: ContentBlocks = []
     text_run: list[str] = []
     for part in parts:
         if part.HasField('text'):
@@ -578,16 +578,8 @@ def _answer_part(answer: Any) -> Part:
 
 
 def _reply_message(outcome: _Outcome, agent: str) -> AIMessage:
-    content = outcome['content']
-    first = content[0]
-    if (
-        len(content) == 1
-        and isinstance(first, dict)
-        and first['type'] == 'text'
-    ):
-        return AIMessage(
-            content=cast('str', first['text']),
-            id=outcome['reply_id'],
-            name=agent,
-        )
-    return AIMessage(content=content, id=outcome['reply_id'], name=agent)
+    return AIMessage(
+        content=blocks_to_content(outcome['content']),
+        id=outcome['reply_id'],
+        name=agent,
+    )
