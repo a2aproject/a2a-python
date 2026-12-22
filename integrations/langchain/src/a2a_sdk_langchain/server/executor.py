@@ -40,6 +40,9 @@ from a2a_sdk_langchain._converters import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from langchain_core.messages import BaseMessage
     from langgraph.pregel import Pregel
 
     from a2a.server.events import EventQueue
@@ -146,6 +149,8 @@ class LangGraphAgentExecutor(AgentExecutor):
             try:
                 await run
             except asyncio.CancelledError:
+                # Swallow cancellation triggered by cancel(); propagate
+                # cancellation of execute() itself.
                 if not run.cancelled():
                     raise
             finally:
@@ -176,19 +181,79 @@ class LangGraphAgentExecutor(AgentExecutor):
             )
         await TaskUpdater(event_queue, task_id, context_id).cancel()
 
-    async def _drop_pending_interrupts(
-        self, run_config: RunnableConfig
+    async def _run(
+        self,
+        context: RequestContext,
+        run_config: RunnableConfig,
+        updater: TaskUpdater,
     ) -> None:
-        """Clears the thread's pending interrupts.
-
-        The paused nodes end without running, as if they returned no update.
-        """
-        snapshot = await self._graph.aget_state(run_config)
-        paused = [t.name for t in snapshot.tasks if t.interrupts]
-        if paused:
-            await self._graph.abulk_update_state(
-                run_config, [[StateUpdate(None, name) for name in paused]]
+        try:
+            await self._execute_turn(context, run_config, updater)
+        except Exception:
+            error_id = uuid.uuid4().hex[:8]
+            logger.exception('Graph run failed (error id %s)', error_id)
+            await updater.failed(
+                _agent_message(
+                    updater, f'Agent execution failed (error id {error_id}).'
+                )
             )
+
+    async def _execute_turn(
+        self,
+        context: RequestContext,
+        run_config: RunnableConfig,
+        updater: TaskUpdater,
+    ) -> None:
+        state_before = await self._graph.aget_state(run_config)
+        if state_before.interrupts and not _is_waiting(context):
+            await updater.reject(
+                _agent_message(
+                    updater,
+                    'Another task in this conversation is waiting for an '
+                    'answer. Reply to it, or cancel it, first.',
+                )
+            )
+            return
+        graph_input = await self._build_input(context, run_config)
+        if graph_input is None:
+            await updater.requires_input(
+                _agent_message(
+                    updater,
+                    'This task is waiting for input. Reply with an answer '
+                    'to the pending question, or with a {"resume": '
+                    '{"<interrupt id>": <answer>, ...}} data part when '
+                    'several questions are pending.',
+                )
+            )
+            return
+
+        await updater.start_work()
+        seen_message_ids = {
+            m.id for m in state_before.values.get('messages', [])
+        }
+        token_artifact_id: str | None = None
+        async for part in self._graph.astream(
+            graph_input,
+            run_config,
+            stream_mode=['custom', 'messages'],
+            version='v2',
+        ):
+            token_artifact_id = await self._handle_stream_part(
+                part, updater, token_artifact_id
+            )
+
+        state_after = await self._graph.aget_state(run_config)
+        if state_after.interrupts:
+            await self._publish_interrupts(updater, state_after.interrupts)
+            return
+
+        await self._publish_reply(
+            updater,
+            state_after.values.get('messages', []),
+            seen_message_ids,
+            token_artifact_id,
+        )
+        await updater.complete()
 
     async def _build_input(
         self, context: RequestContext, run_config: RunnableConfig
@@ -205,91 +270,13 @@ class LangGraphAgentExecutor(AgentExecutor):
             snapshot = await self._graph.aget_state(run_config)
             if snapshot.interrupts:
                 value = resume_value(message)
-                payload = (
-                    None
-                    if value is None
-                    else _resume_payload(value, snapshot.interrupts)
-                )
+                if value is None:
+                    return None
+                payload = _resume_payload(value, snapshot.interrupts)
                 if payload is None:
                     return None
                 return Command(resume=payload)
         return {'messages': [to_human_message(message)]}
-
-    async def _run(
-        self,
-        context: RequestContext,
-        run_config: RunnableConfig,
-        updater: TaskUpdater,
-    ) -> None:
-        token_artifact_id: str | None = None
-        try:
-            before = await self._graph.aget_state(run_config)
-            if before.interrupts and not _is_waiting(context):
-                await updater.reject(
-                    _agent_message(
-                        updater,
-                        'Another task in this conversation is waiting for an '
-                        'answer. Reply to it, or cancel it, first.',
-                    )
-                )
-                return
-            graph_input = await self._build_input(context, run_config)
-            if graph_input is None:
-                await updater.requires_input(
-                    _agent_message(
-                        updater,
-                        'This task is waiting for input. Reply with an answer '
-                        'to the pending question, or with a {"resume": '
-                        '{"<interrupt id>": <answer>, ...}} data part when '
-                        'several questions are pending.',
-                    )
-                )
-                return
-
-            await updater.start_work()
-            seen = {m.id for m in before.values.get('messages', [])}
-            async for part in self._graph.astream(
-                graph_input,
-                run_config,
-                stream_mode=['custom', 'messages'],
-                version='v2',
-            ):
-                token_artifact_id = await self._handle_stream_part(
-                    part, updater, token_artifact_id
-                )
-
-            snapshot = await self._graph.aget_state(run_config)
-            if snapshot.interrupts:
-                await self._publish_interrupts(updater, snapshot.interrupts)
-                return
-
-            # Only messages this turn added: a turn that writes no reply
-            # completes without one, rather than resending an earlier answer.
-            added = [
-                m
-                for m in snapshot.values.get('messages', [])
-                if m.id not in seen
-            ]
-            reply = last_ai_message(added)
-            parts = to_parts(reply) if reply is not None else []
-            if parts:
-                # Replaces any streamed token chunks with the final reply.
-                await updater.add_artifact(
-                    parts,
-                    artifact_id=token_artifact_id,
-                    name=RESPONSE_ARTIFACT_NAME,
-                    append=False,
-                    last_chunk=True,
-                )
-            await updater.complete()
-        except Exception:
-            error_id = uuid.uuid4().hex[:8]
-            logger.exception('Graph run failed (error id %s)', error_id)
-            await updater.failed(
-                _agent_message(
-                    updater, f'Agent execution failed (error id {error_id}).'
-                )
-            )
 
     async def _handle_stream_part(
         self,
@@ -298,31 +285,52 @@ class LangGraphAgentExecutor(AgentExecutor):
         token_artifact_id: str | None,
     ) -> str | None:
         if part['type'] == 'custom':
-            text = _progress_text(part['data'])
-            if text:
+            if text := _display_text(part['data']):
                 await updater.start_work(_agent_message(updater, text))
-        elif part['type'] == 'messages' and self._config.stream_tokens:
-            chunk, metadata = part['data']
-            nodes = self._config.token_nodes
-            if (
-                nodes is not None
-                and metadata.get('langgraph_node') not in nodes
-            ):
-                return token_artifact_id
-            # `.text` covers both string content and a list of content
-            # blocks (e.g. Anthropic), and skips reasoning/tool-call blocks.
-            text = chunk.text if isinstance(chunk, AIMessageChunk) else ''
-            if text:
-                first = token_artifact_id is None
-                token_artifact_id = token_artifact_id or uuid.uuid4().hex
-                await updater.add_artifact(
-                    [Part(text=text)],
-                    artifact_id=token_artifact_id,
-                    name=RESPONSE_ARTIFACT_NAME,
-                    append=not first,
-                    last_chunk=False,
-                )
+            return token_artifact_id
+        if part['type'] != 'messages' or not self._config.stream_tokens:
+            return token_artifact_id
+        chunk, metadata = part['data']
+        nodes = self._config.token_nodes
+        if nodes is not None and metadata.get('langgraph_node') not in nodes:
+            return token_artifact_id
+        # `.text` covers both string content and a list of content
+        # blocks (e.g. Anthropic), and skips reasoning/tool-call blocks.
+        text = chunk.text if isinstance(chunk, AIMessageChunk) else ''
+        if not text:
+            return token_artifact_id
+        first = token_artifact_id is None
+        token_artifact_id = token_artifact_id or uuid.uuid4().hex
+        await updater.add_artifact(
+            [Part(text=text)],
+            artifact_id=token_artifact_id,
+            name=RESPONSE_ARTIFACT_NAME,
+            append=not first,
+            last_chunk=False,
+        )
         return token_artifact_id
+
+    @staticmethod
+    async def _publish_reply(
+        updater: TaskUpdater,
+        messages: Sequence[BaseMessage],
+        seen: set[str | None],
+        token_artifact_id: str | None,
+    ) -> None:
+        # Only messages this turn added: a turn that writes no reply
+        # completes without one, rather than resending an earlier answer.
+        added = [m for m in messages if m.id not in seen]
+        reply = last_ai_message(added)
+        parts = to_parts(reply) if reply is not None else []
+        if parts:
+            # Replaces any streamed token chunks with the final reply.
+            await updater.add_artifact(
+                parts,
+                artifact_id=token_artifact_id,
+                name=RESPONSE_ARTIFACT_NAME,
+                append=False,
+                last_chunk=True,
+            )
 
     async def _publish_interrupts(
         self, updater: TaskUpdater, interrupts: tuple[Interrupt, ...]
@@ -336,6 +344,20 @@ class LangGraphAgentExecutor(AgentExecutor):
         )
         question = _questions_text(interrupts)
         await updater.requires_input(_agent_message(updater, question))
+
+    async def _drop_pending_interrupts(
+        self, run_config: RunnableConfig
+    ) -> None:
+        """Clears the thread's pending interrupts.
+
+        The paused nodes end without running, as if they returned no update.
+        """
+        snapshot = await self._graph.aget_state(run_config)
+        paused = [t.name for t in snapshot.tasks if t.interrupts]
+        if paused:
+            await self._graph.abulk_update_state(
+                run_config, [[StateUpdate(None, name) for name in paused]]
+            )
 
 
 def _agent_message(updater: TaskUpdater, text: str) -> Message:
@@ -374,7 +396,7 @@ def _questions_text(interrupts: tuple[Interrupt, ...]) -> str:
     an answer would cover.
     """
     questions = [
-        _progress_text(i.value) or 'Input required.' for i in interrupts
+        _display_text(i.value) or 'Input required.' for i in interrupts
     ]
     if len(questions) == 1:
         return questions[0]
@@ -386,7 +408,7 @@ def _questions_text(interrupts: tuple[Interrupt, ...]) -> str:
     )
 
 
-def _progress_text(value: Any) -> str:
+def _display_text(value: Any) -> str:
     """Best-effort human-readable text for a progress or interrupt value."""
     if isinstance(value, str):
         return value

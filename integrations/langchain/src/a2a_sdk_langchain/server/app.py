@@ -71,7 +71,8 @@ def to_a2a(  # noqa: PLR0913
         description: What the agent does, populates the generated card. Required
             unless `agent_card` is given: callers' LLMs read it to decide
             when to call the agent.
-        agent_card: A complete card to serve.
+        agent_card: A complete card to serve, or a path to a JSON card file
+            (A2A v1.0 or v0.3 format).
         task_store: Where A2A tasks are stored; in-memory by default.
         checkpointer: Where LangGraph conversations are stored, used when the
             graph has no checkpointer of its own; in-memory by default, with
@@ -88,44 +89,23 @@ def to_a2a(  # noqa: PLR0913
         RunnableNotSupportedError: The Runnable can't be served as is, e.g.
             a graph without a `messages` key.
     """
-    if agent_card is not None:
-        if name is not None or description is not None:
-            raise ValueError(
-                'Pass either agent_card or name/description, not both: '
-                'agent_card is served as is.'
-            )
-        if not isinstance(agent_card, AgentCard):
-            agent_card = load_agent_card(agent_card)
-    else:
-        name = name or _own_name(runnable)
-        if not name:
-            raise ValueError(
-                'to_a2a needs a name for the agent, e.g. '
-                "to_a2a(agent, url=..., name='trip_booker', description=...), "
-                'or set one on the agent (create_agent(name=...), '
-                'compile(name=...) or .with_config(run_name=...)). Or pass a '
-                'complete agent_card.'
-            )
-        if not description:
-            raise ValueError(
-                'to_a2a needs a description of what the agent does, e.g. '
-                "to_a2a(agent, url=..., description='Books trips'). "
-                "Callers' LLMs read it to decide when to call the agent. "
-                'Or pass a complete agent_card.'
-            )
-        agent_card = build_agent_card(
-            url=url, name=name, description=description
-        )
+    resolved_card = _resolve_agent_card(
+        runnable,
+        url=url,
+        name=name,
+        description=description,
+        agent_card=agent_card,
+    )
     handler = DefaultRequestHandler(
         agent_executor=LangGraphAgentExecutor(
             as_graph(runnable, checkpointer), config
         ),
         task_store=task_store or InMemoryTaskStore(),
-        agent_card=agent_card,
+        agent_card=resolved_card,
     )
     return Starlette(
         routes=[
-            *create_agent_card_routes(agent_card=agent_card),
+            *create_agent_card_routes(agent_card=resolved_card),
             *create_jsonrpc_routes(
                 request_handler=handler, rpc_url=JSONRPC_PATH
             ),
@@ -174,6 +154,42 @@ def build_agent_card(*, url: str, name: str, description: str) -> AgentCard:
             ),
         ],
     )
+
+
+def _resolve_agent_card(
+    runnable: Runnable[Any, Any],
+    *,
+    url: str,
+    name: str | None,
+    description: str | None,
+    agent_card: AgentCard | str | os.PathLike[str] | None,
+) -> AgentCard:
+    if agent_card is not None:
+        if name is not None or description is not None:
+            raise ValueError(
+                'Pass either agent_card or name/description, not both: '
+                'agent_card is served as is.'
+            )
+        if isinstance(agent_card, AgentCard):
+            return agent_card
+        return load_agent_card(agent_card)
+    name = name or _own_name(runnable)
+    if not name:
+        raise ValueError(
+            'to_a2a needs a name for the agent, e.g. '
+            "to_a2a(agent, url=..., name='trip_booker', description=...), "
+            'or set one on the agent (create_agent(name=...), '
+            'compile(name=...) or .with_config(run_name=...)). Or pass a '
+            'complete agent_card.'
+        )
+    if not description:
+        raise ValueError(
+            'to_a2a needs a description of what the agent does, e.g. '
+            "to_a2a(agent, url=..., description='Books trips'). "
+            "Callers' LLMs read it to decide when to call the agent. "
+            'Or pass a complete agent_card.'
+        )
+    return build_agent_card(url=url, name=name, description=description)
 
 
 def _own_name(runnable: Runnable[Any, Any]) -> str | None:

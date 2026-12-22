@@ -157,7 +157,6 @@ def interrupts_to_artifact(interrupts: Sequence[Interrupt]) -> Artifact:
     return Artifact(
         artifact_id=f'interrupt-{interrupts[0].id}',
         name=INTERRUPT_ARTIFACT_NAME,
-        description='Agent requires input to continue',
         parts=parts,
     )
 
@@ -176,7 +175,7 @@ def resume_value(message: Message) -> Any:
 
 
 def last_ai_message(messages: Sequence[BaseMessage]) -> AIMessage | None:
-    """Returns the last `AIMessage` with user-visible content, if any."""
+    """Returns the last `AIMessage` with non-empty content, if any."""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and message.content:
             return message

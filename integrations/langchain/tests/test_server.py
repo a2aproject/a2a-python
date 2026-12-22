@@ -18,13 +18,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
-from a2a.client import ClientConfig, create_client
 from a2a.helpers import get_artifact_text, get_message_text, new_data_part
-from a2a.types import CancelTaskRequest, Task, TaskState
+from a2a.types import Task, TaskState
 from a2a_sdk_langchain import A2AServerConfig
 from a2a_sdk_langchain.server.executor import LangGraphAgentExecutor
 from tests.conftest import (
-    AGENT_URL,
     STREAMED_REPLY,
     WordByWordModel,
     build_booking_graph,
@@ -32,9 +30,13 @@ from tests.conftest import (
     build_failing_graph,
     build_model_graph,
     build_slow_graph,
+    cancel_task,
     get_task,
+    interrupt_data,
     reply_text,
+    resume,
     send,
+    single_node_graph,
     stream_artifact_updates,
     text,
 )
@@ -70,12 +72,7 @@ def build_two_question_graph() -> Any:
 
 def interrupt_ids(task: Task) -> dict[str, str]:
     """Maps each pending question to its interrupt id."""
-    artifact = next(a for a in task.artifacts if a.name == 'Interrupt')
-    ids = {}
-    for part in artifact.parts:
-        fields = part.data.struct_value.fields
-        ids[fields['value'].string_value] = fields['id'].string_value
-    return ids
+    return {item['value']: item['id'] for item in interrupt_data(task)}
 
 
 class FailingSaver(InMemorySaver):
@@ -120,17 +117,11 @@ async def test_interrupt_round_trip_with_text_answer(make_client: Any) -> None:
     task, _ = await send(http, text('Paris'))
     assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     assert get_message_text(task.status.message) == 'Which dates?'
-    interrupt_artifact = next(
-        a for a in task.artifacts if a.name == 'Interrupt'
-    )
-    data = interrupt_artifact.parts[0].data.struct_value
-    question = data.fields['value'].struct_value.fields['question']
-    assert question.string_value == 'Which dates?'
-    assert data.fields['id'].string_value
+    [item] = interrupt_data(task)
+    assert item['value'] == {'question': 'Which dates?'}
+    assert item['id']
 
-    resumed, _ = await send(
-        http, text('Dec 3-7'), context_id=task.context_id, task_id=task.id
-    )
+    resumed, _ = await resume(http, task, text('Dec 3-7'))
 
     assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
     assert reply_text(resumed) == 'Booked Paris for Dec 3-7'
@@ -140,60 +131,11 @@ async def test_interrupt_resume_with_data_part(make_client: Any) -> None:
     http = make_client(build_booking_graph())
     task, _ = await send(http, text('Rome'))
 
-    resumed, _ = await send(
-        http,
-        [new_data_part({'resume': 'May 1-2'})],
-        context_id=task.context_id,
-        task_id=task.id,
+    resumed, _ = await resume(
+        http, task, [new_data_part({'resume': 'May 1-2'})]
     )
 
     assert reply_text(resumed) == 'Booked Rome for May 1-2'
-
-
-async def test_two_pending_interrupts_resume_by_id(make_client: Any) -> None:
-    # Two nodes run in parallel and each calls interrupt(); the answer maps
-    # each interrupt id to its value, as with LangGraph Server.
-    def ask_dates(state: MessagesState) -> dict[str, Any]:
-        return {'messages': [AIMessage(f'dates={interrupt("Which dates?")}')]}
-
-    def ask_seat(state: MessagesState) -> dict[str, Any]:
-        return {'messages': [AIMessage(f'seat={interrupt("Which seat?")}')]}
-
-    def summary(state: MessagesState) -> dict[str, Any]:
-        answers = sorted(m.text for m in state['messages'] if m.type == 'ai')
-        return {'messages': [AIMessage(', '.join(answers))]}
-
-    graph = (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('dates', ask_dates)
-        .add_node('seat', ask_seat)
-        .add_node('summary', summary)
-        .add_edge(START, 'dates')
-        .add_edge(START, 'seat')
-        .add_edge(['dates', 'seat'], 'summary')
-        .add_edge('summary', END)
-        .compile(name='parallel')
-    )
-    http = make_client(graph)
-    task, _ = await send(http, text('Book'))
-    interrupt_artifact = next(
-        a for a in task.artifacts if a.name == 'Interrupt'
-    )
-    ids = {}
-    for part in interrupt_artifact.parts:
-        fields = part.data.struct_value.fields
-        ids[fields['value'].string_value] = fields['id'].string_value
-    answer = {ids['Which dates?']: 'May 1-2', ids['Which seat?']: '12A'}
-
-    resumed, _ = await send(
-        http,
-        [new_data_part({'resume': answer})],
-        context_id=task.context_id,
-        task_id=task.id,
-    )
-
-    assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
-    assert reply_text(resumed) == 'dates=May 1-2, seat=12A'
 
 
 async def test_two_pending_interrupts_are_both_shown(make_client: Any) -> None:
@@ -213,13 +155,11 @@ async def test_plain_answer_to_two_pending_interrupts_is_refused(
     http = make_client(build_two_question_graph())
     task, _ = await send(http, text('Clean up my billing'))
 
-    resumed, _ = await send(
-        http, text('yes'), context_id=task.context_id, task_id=task.id
-    )
+    resumed, _ = await resume(http, task, text('yes'))
 
     assert resumed.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-    # The agent's message tells the user how to answer properly, by question id.
-    # That text is only sent when an answer is refused.
+    # The refusal message tells the user how to answer by question id
+    # (the initial multi-interrupt prompt includes `<interrupt id>` as well).
     assert '<interrupt id>' in get_message_text(resumed.status.message)
 
     # The "yes" was not used for either question: answering both with "no"
@@ -229,12 +169,7 @@ async def test_plain_answer_to_two_pending_interrupts_is_refused(
         ids['Approve the $500 payment?']: 'no',
         ids['Delete the old account?']: 'no',
     }
-    final, _ = await send(
-        http,
-        [new_data_part({'resume': answer})],
-        context_id=task.context_id,
-        task_id=task.id,
-    )
+    final, _ = await resume(http, task, [new_data_part({'resume': answer})])
     assert reply_text(final) == 'delete=no, payment=no'
 
 
@@ -247,21 +182,19 @@ async def test_partial_answer_leaves_the_other_interrupt_pending(
     task, _ = await send(http, text('Clean up my billing'))
     ids = interrupt_ids(task)
 
-    partial, _ = await send(
+    partial, _ = await resume(
         http,
+        task,
         [new_data_part({'resume': {ids['Approve the $500 payment?']: 'yes'}})],
-        context_id=task.context_id,
-        task_id=task.id,
     )
 
     assert partial.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     assert get_message_text(partial.status.message) == 'Delete the old account?'
 
-    resumed, _ = await send(
+    resumed, _ = await resume(
         http,
+        task,
         [new_data_part({'resume': {ids['Delete the old account?']: 'no'}})],
-        context_id=task.context_id,
-        task_id=task.id,
     )
 
     assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
@@ -279,12 +212,7 @@ async def test_answering_each_pending_interrupt_by_id_completes(
         ids['Delete the old account?']: 'no',
     }
 
-    resumed, _ = await send(
-        http,
-        [new_data_part({'resume': answer})],
-        context_id=task.context_id,
-        task_id=task.id,
-    )
+    resumed, _ = await resume(http, task, [new_data_part({'resume': answer})])
 
     assert resumed.status.state == TaskState.TASK_STATE_COMPLETED
     assert reply_text(resumed) == 'delete=no, payment=yes'
@@ -296,12 +224,7 @@ async def test_waiting_task_without_answer_stays_input_required(
     http = make_client(build_booking_graph())
     task, _ = await send(http, text('Oslo'))
 
-    again, _ = await send(
-        http,
-        [new_data_part({'unrelated': True})],
-        context_id=task.context_id,
-        task_id=task.id,
-    )
+    again, _ = await resume(http, task, [new_data_part({'unrelated': True})])
 
     assert again.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
 
@@ -335,9 +258,6 @@ async def test_concurrent_request_on_same_context_is_rejected(
 
 async def test_cancel_stops_the_run(make_client: Any) -> None:
     http = make_client(build_slow_graph(5.0))
-    client = await create_client(
-        AGENT_URL, client_config=ClientConfig(httpx_client=http)
-    )
 
     # Non-streaming: httpx's ASGITransport buffers a streamed response until
     # the run ends, so a streaming send would not return before completion.
@@ -348,7 +268,7 @@ async def test_cancel_stops_the_run(make_client: Any) -> None:
         TaskState.TASK_STATE_SUBMITTED,
         TaskState.TASK_STATE_WORKING,
     )
-    canceled = await client.cancel_task(CancelTaskRequest(id=task.id))
+    canceled = await cancel_task(http, task.id)
 
     assert canceled.status.state == TaskState.TASK_STATE_CANCELED
 
@@ -384,14 +304,11 @@ async def test_next_message_after_cancel_sees_finished_steps(
         .compile(name='two_steps')
     )
     http = make_client(graph)
-    client = await create_client(
-        AGENT_URL, client_config=ClientConfig(httpx_client=http)
-    )
     task, _ = await send(
         http, text('go'), streaming=False, return_immediately=True
     )
     await asyncio.sleep(0.3)
-    await client.cancel_task(CancelTaskRequest(id=task.id))
+    await cancel_task(http, task.id)
 
     after, _ = await send(http, text('again'), context_id=task.context_id)
 
@@ -465,13 +382,7 @@ async def test_turn_without_a_reply_does_not_resend_an_earlier_one(
             return {'messages': [AIMessage('turn one answer')]}
         return {}
 
-    graph = (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('n', answer_first_turn_only)
-        .add_edge(START, 'n')
-        .add_edge('n', END)
-        .compile(name='quiet')
-    )
+    graph = single_node_graph('n', answer_first_turn_only, name='quiet')
     http = make_client(graph)
     first, _ = await send(http, text('one'))
 
@@ -486,23 +397,14 @@ async def test_interrupt_value_is_sent_as_json(make_client: Any) -> None:
         interrupt({'question': 'Which date?', 'default': date(2026, 12, 9)})
         return {}
 
-    graph = (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('ask', ask)
-        .add_edge(START, 'ask')
-        .add_edge('ask', END)
-        .compile(name='ask_date')
-    )
+    graph = single_node_graph('ask', ask, name='ask_date')
     http = make_client(graph)
 
     task, _ = await send(http, text('book'))
 
     assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-    interrupt_artifact = next(
-        a for a in task.artifacts if a.name == 'Interrupt'
-    )
-    value = interrupt_artifact.parts[0].data.struct_value.fields['value']
-    assert value.struct_value.fields['default'].string_value == '2026-12-09'
+    [item] = interrupt_data(task)
+    assert item['value']['default'] == '2026-12-09'
 
 
 async def test_interrupt_value_that_cannot_be_json_fails_the_task(
@@ -512,13 +414,7 @@ async def test_interrupt_value_that_cannot_be_json_fails_the_task(
         interrupt({'question': 'Which?', 'default': object()})
         return {}
 
-    graph = (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('ask', ask)
-        .add_edge(START, 'ask')
-        .add_edge('ask', END)
-        .compile(name='ask_object')
-    )
+    graph = single_node_graph('ask', ask, name='ask_object')
     http = make_client(graph)
 
     task, _ = await send(http, text('go'))
@@ -569,9 +465,7 @@ async def test_checkpointer_failure_on_resume_fails_the_task_safely(
     assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     saver.unreachable = True
 
-    resumed, _ = await send(
-        http, text('Dec 3-7'), context_id=task.context_id, task_id=task.id
-    )
+    resumed, _ = await resume(http, task, text('Dec 3-7'))
 
     assert resumed.status.state == TaskState.TASK_STATE_FAILED
     message = get_message_text(resumed.status.message)
@@ -592,12 +486,7 @@ async def test_new_task_is_rejected_while_another_waits_for_an_answer(
 
     assert task_b.status.state == TaskState.TASK_STATE_REJECTED
     assert 'waiting for an answer' in get_message_text(task_b.status.message)
-    resumed_a, _ = await send(
-        http,
-        text('Dec 3-7'),
-        context_id=task_a.context_id,
-        task_id=task_a.id,
-    )
+    resumed_a, _ = await resume(http, task_a, text('Dec 3-7'))
     assert reply_text(resumed_a) == 'Booked Paris for Dec 3-7'
 
 
@@ -605,20 +494,12 @@ async def test_canceling_a_waiting_task_lets_a_new_task_start(
     make_client: Any,
 ) -> None:
     http = make_client(build_booking_graph())
-    client = await create_client(
-        AGENT_URL, client_config=ClientConfig(httpx_client=http)
-    )
     task_a, _ = await send(http, text('Paris'))
-    canceled = await client.cancel_task(CancelTaskRequest(id=task_a.id))
+    canceled = await cancel_task(http, task_a.id)
     assert canceled.status.state == TaskState.TASK_STATE_CANCELED
 
     task_b, _ = await send(http, text('Rome'), context_id=task_a.context_id)
 
     assert task_b.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
-    resumed_b, _ = await send(
-        http,
-        text('May 1-2'),
-        context_id=task_b.context_id,
-        task_id=task_b.id,
-    )
+    resumed_b, _ = await resume(http, task_b, text('May 1-2'))
     assert reply_text(resumed_b) == 'Booked Rome for May 1-2'
