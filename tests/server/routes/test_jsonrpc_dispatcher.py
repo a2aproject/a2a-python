@@ -19,6 +19,7 @@ from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes import jsonrpc_dispatcher
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.types.a2a_pb2 import (
@@ -95,6 +96,15 @@ def _make_send_message_request(
         'method': 'SendMessage',
         'params': params,
     }
+
+
+class _TenantContextBuilder(DefaultServerCallContextBuilder):
+    """Sets the tenant the way a builder that authenticates the caller would."""
+
+    def build(self, request):
+        context = super().build(request)
+        context.tenant = 'caller-tenant'
+        return context
 
 
 class TestJsonRpcRequestIds:
@@ -355,6 +365,43 @@ class TestJsonRpcDispatcherTenant:
         call_context = mock_handler.on_message_send.call_args[0][1]
         assert isinstance(call_context, ServerCallContext)
         assert call_context.tenant == ''
+
+    @pytest.fixture
+    def builder_tenant_client(self, mock_handler):
+        from starlette.applications import Starlette
+
+        routes = create_jsonrpc_routes(
+            request_handler=mock_handler,
+            rpc_url='/',
+            context_builder=_TenantContextBuilder(),
+        )
+        return TestClient(
+            Starlette(routes=routes), headers={'A2A-Version': '1.0'}
+        )
+
+    @pytest.mark.parametrize('request_tenant', [None, 'caller-tenant'])
+    def test_builder_tenant_is_kept(
+        self, builder_tenant_client, mock_handler, request_tenant
+    ):
+        response = builder_tenant_client.post(
+            '/',
+            json=_make_send_message_request(tenant=request_tenant),
+        )
+        response.raise_for_status()
+
+        call_context = mock_handler.on_message_send.call_args[0][1]
+        assert call_context.tenant == 'caller-tenant'
+
+    def test_mismatched_tenant_is_rejected(
+        self, builder_tenant_client, mock_handler
+    ):
+        response = builder_tenant_client.post(
+            '/',
+            json=_make_send_message_request(tenant='other-tenant'),
+        )
+
+        assert response.json()['error']['code'] == -32602
+        mock_handler.on_message_send.assert_not_called()
 
 
 class TestJsonRpcDispatcherV03Compat:

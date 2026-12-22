@@ -10,7 +10,7 @@ from google.protobuf.json_format import MessageToDict, ParseDict
 from jsonrpc.jsonrpc2 import JSONRPC20Request, JSONRPC20Response
 
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.events import Event
 from a2a.server.jsonrpc_models import (
     InternalError,
@@ -323,7 +323,9 @@ class JsonRpcDispatcher:
 
             # 3) Build call context and wrap the request for downstream handling
             call_context = self._context_builder.build(request)
-            call_context.tenant = getattr(specific_request, 'tenant', '')
+            apply_request_tenant(
+                call_context, getattr(specific_request, 'tenant', '')
+            )
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id
 
