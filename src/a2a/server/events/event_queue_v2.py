@@ -107,6 +107,8 @@ class EventQueueSource(EventQueue):
                 'continues.',
                 sink,
             )
+            # Set before closing, so a consumer woken by the shutdown sees it.
+            sink._evicted = True  # noqa: SLF001
             await sink.close(immediate=True)
             return
         await sink._put_internal(event)  # noqa: SLF001
@@ -383,6 +385,7 @@ class EventQueueSink(EventQueue):
             maxsize=max_queue_size
         )
         self._is_closed = False
+        self._evicted = False
         self._lock = asyncio.Lock()
 
         logger.debug('EventQueueSink initialized.')
@@ -391,6 +394,15 @@ class EventQueueSink(EventQueue):
     def queue(self) -> AsyncQueue[Event]:
         """Returns the underlying asyncio.Queue of this sink."""
         return self._queue
+
+    @property
+    def is_evicted(self) -> bool:
+        """Whether the dispatcher closed this sink because its queue was full.
+
+        Events were discarded, so the `QueueShutDown` its consumer sees is not
+        the normal end of the stream.
+        """
+        return self._evicted
 
     async def _put_internal(self, event: Event) -> None:
         with contextlib.suppress(QueueShutDown):
