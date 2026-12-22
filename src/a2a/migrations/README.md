@@ -25,7 +25,7 @@ Migrations require the `DATABASE_URL` environment variable to be set with an `as
 You can set it globally with `export DATABASE_URL`. Examples for SQLite, PostgreSQL and MySQL, respectively:
 
 ```bash
-export DATABASE_URL="sqlite+aiosqlite://user:pass@host:port/your_database_name"
+export DATABASE_URL="sqlite+aiosqlite:///your_database_name.db"
 
 export DATABASE_URL="postgresql+asyncpg://user:pass@localhost/your_database_name"
 

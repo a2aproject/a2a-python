@@ -153,6 +153,13 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
         }
         for scheme in security_schemes.values():
             scheme_type = scheme.pop('type', None)
+            # A card that also lists a 0.3 interface carries both forms;
+            # the legacy one is lossy.
+            if any(
+                isinstance(scheme.get(name), dict)
+                for name in type_mapping.values()
+            ):
+                continue
             if scheme_type in type_mapping:
                 # Map legacy 'in' to modern 'location'
                 if scheme_type == 'apiKey' and 'in' in scheme:
