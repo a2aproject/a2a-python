@@ -85,12 +85,6 @@ def thread_id(
     return str(uuid.uuid5(_THREAD_NAMESPACE, key))
 
 
-@dataclass
-class _ActiveRun:
-    task: asyncio.Task[None]
-    thread_id: str
-
-
 class LangGraphAgentExecutor(AgentExecutor):
     """An `AgentExecutor` that runs a compiled LangGraph graph per request."""
 
@@ -106,7 +100,7 @@ class LangGraphAgentExecutor(AgentExecutor):
         """
         self._graph = graph
         self._config = config or A2AServerConfig()
-        self._runs_by_task: dict[str, _ActiveRun] = {}
+        self._runs_by_task: dict[str, asyncio.Task[None]] = {}
         self._busy_threads: set[str] = set()
 
     async def execute(
@@ -148,7 +142,7 @@ class LangGraphAgentExecutor(AgentExecutor):
                 self._run(context, run_config, updater),
                 name=f'langgraph:{task_id}',
             )
-            self._runs_by_task[task_id] = _ActiveRun(run, thread)
+            self._runs_by_task[task_id] = run
             try:
                 await run
             except asyncio.CancelledError:
@@ -173,8 +167,8 @@ class LangGraphAgentExecutor(AgentExecutor):
             raise ValueError('Cancel request must have a task and context')
         active = self._runs_by_task.get(task_id)
         if active is not None:
-            active.task.cancel()
-            await asyncio.gather(active.task, return_exceptions=True)
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
         if _is_waiting(context):
             thread = thread_id(context, self._config.owner_resolver)
             await self._drop_pending_interrupts(
@@ -288,8 +282,6 @@ class LangGraphAgentExecutor(AgentExecutor):
                     last_chunk=True,
                 )
             await updater.complete()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             error_id = uuid.uuid4().hex[:8]
             logger.exception('Graph run failed (error id %s)', error_id)
