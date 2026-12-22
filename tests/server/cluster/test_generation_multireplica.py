@@ -689,7 +689,7 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
     poll = asyncio.create_task(
         cluster.b.on_get_task(
             GetTaskRequest(id=task.id, current_generation=task.generation),
-            ServerCallContext(protocol_version='1.1'),
+            ServerCallContext(),
         )
     )
     deadline = asyncio.get_running_loop().time() + 5
@@ -722,7 +722,7 @@ async def test_long_poll_ahead_current_generation_wakes_on_remote_terminal(
     poll = asyncio.create_task(
         cluster.b.on_get_task(
             GetTaskRequest(id=task.id, current_generation=ahead_generation),
-            ServerCallContext(protocol_version='1.1'),
+            ServerCallContext(),
         )
     )
     deadline = asyncio.get_running_loop().time() + 5
@@ -923,7 +923,7 @@ async def test_remote_cancel_notifies_all_channels(
                 GetTaskRequest(
                     id=first.id, current_generation=snap_b.generation
                 ),
-                ServerCallContext(protocol_version='1.1'),
+                ServerCallContext(),
             )
         )
 
@@ -1137,7 +1137,7 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
     long_poll = asyncio.create_task(
         cluster.b.on_get_task(
             GetTaskRequest(id=task.id, current_generation=working_gen),
-            ServerCallContext(protocol_version='1.1'),
+            ServerCallContext(),
         )
     )
     resumed_events: list[Any] = []

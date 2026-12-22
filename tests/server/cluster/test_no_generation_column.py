@@ -1907,7 +1907,7 @@ async def test_long_poll_get_task_returns_immediately_without_generation_column(
 ):
     """GetTask with current_generation returns immediately when untracked."""
     store = _UntrackedStore()
-    ctx = ServerCallContext(protocol_version='1.1')
+    ctx = ServerCallContext()
     await store.save(
         _task('lp-1', state=TaskState.TASK_STATE_INPUT_REQUIRED), ctx
     )
@@ -1979,7 +1979,7 @@ async def test_long_poll_tolerates_stream_watch_errors_and_logs_unexpected(
 
     store = InMemoryTaskStore()
     stream = _FailingWatchStream()
-    ctx = ServerCallContext(protocol_version='1.1')
+    ctx = ServerCallContext()
     await store.save(
         _task('we-1', state=TaskState.TASK_STATE_INPUT_REQUIRED, generation=1),
         ctx,

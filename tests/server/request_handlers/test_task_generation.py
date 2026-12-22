@@ -490,40 +490,10 @@ async def test_long_poll_returns_immediately_when_task_is_ahead() -> None:
                 GetTaskRequest(
                     id=task.id, current_generation=task.generation - 1
                 ),
-                ServerCallContext(protocol_version='1.1'),
+                ServerCallContext(),
             ),
             timeout=1,
         )
-        assert result.generation == task.generation
-    finally:
-        await handler.aclose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(10)
-@pytest.mark.parametrize(
-    'make_context',
-    [
-        pytest.param(ServerCallContext, id='undeclared'),
-        pytest.param(
-            lambda: ServerCallContext(protocol_version='1.0'), id='1.0'
-        ),
-    ],
-)
-async def test_long_poll_returns_immediately_below_1_1(
-    make_context: Any,
-) -> None:
-    handler = _handler(_TurnAgent(), long_poll_timeout=5)
-    try:
-        task = await _start_task(handler)
-        result = await asyncio.wait_for(
-            handler.on_get_task(
-                GetTaskRequest(id=task.id, current_generation=task.generation),
-                make_context(),
-            ),
-            timeout=1,
-        )
-        assert result is not None
         assert result.generation == task.generation
     finally:
         await handler.aclose()
@@ -540,7 +510,7 @@ async def test_long_poll_waits_for_the_next_change() -> None:
         poll = asyncio.create_task(
             handler.on_get_task(
                 GetTaskRequest(id=task.id, current_generation=task.generation),
-                ServerCallContext(protocol_version='1.1'),
+                ServerCallContext(),
             )
         )
         deadline = asyncio.get_running_loop().time() + 5
@@ -572,7 +542,7 @@ async def test_long_poll_returns_current_state_on_timeout() -> None:
         task = await _start_task(handler)
         result = await handler.on_get_task(
             GetTaskRequest(id=task.id, current_generation=task.generation),
-            ServerCallContext(protocol_version='1.1'),
+            ServerCallContext(),
         )
         assert result.generation == task.generation
     finally:
@@ -594,7 +564,7 @@ async def test_long_poll_does_not_hold_terminal_tasks() -> None:
                 GetTaskRequest(
                     id=task.id, current_generation=done.generation + 10
                 ),
-                ServerCallContext(protocol_version='1.1'),
+                ServerCallContext(),
             ),
             timeout=1,
         )

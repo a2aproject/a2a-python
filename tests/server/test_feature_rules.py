@@ -5,7 +5,6 @@ from collections.abc import Callable
 import pytest
 
 from a2a.server._feature_rules import (
-    LONG_POLL,
     MESSAGE_UPDATE,
     OPEN_STREAM,
     SERVER_RULES,
@@ -102,7 +101,6 @@ def test_server_feature_guard_uses_the_declared_version(
         task_id='t', message=Message(message_id='m')
     )
 
-    assert guard.allows(LONG_POLL, None) is allowed
     assert guard.allows(MESSAGE_UPDATE, update) is allowed
     assert guard.allows(OPEN_STREAM, None) is allowed
     for event in (

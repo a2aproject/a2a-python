@@ -16,14 +16,6 @@ if TYPE_CHECKING:
     from a2a.server.context import ServerCallContext
 
 
-LONG_POLL = 'long_poll'
-
-LONG_POLL_RULE = FeatureRule(
-    name='GetTask long-polling',
-    is_used=lambda _: True,
-    min_version=PROTOCOL_VERSION_1_1,
-)
-
 MESSAGE_UPDATE = 'message_update'
 
 MESSAGE_UPDATE_RULE = FeatureRule(
@@ -44,7 +36,6 @@ OPEN_STREAM_RULE = FeatureRule(
 )
 
 SERVER_RULES: Mapping[str, Sequence[FeatureRule]] = {
-    LONG_POLL: (LONG_POLL_RULE,),
     MESSAGE_UPDATE: (MESSAGE_UPDATE_RULE,),
     OPEN_STREAM: (OPEN_STREAM_RULE,),
 }

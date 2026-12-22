@@ -14,7 +14,6 @@ from google.protobuf.json_format import MessageToDict
 from a2a.plugins.manager import get_global
 from a2a.plugins.types import TaskEventInfo
 from a2a.server._feature_rules import (
-    LONG_POLL,
     MESSAGE_UPDATE,
     OPEN_STREAM,
     server_feature_guard,
@@ -426,10 +425,7 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> Task | None:
         validate_history_length(params)
 
-        if not (
-            params.HasField('current_generation')
-            and server_feature_guard(context).allows(LONG_POLL, None)
-        ):
+        if not params.HasField('current_generation'):
             task = await self._task_streams.get(params.id, context)
             return apply_get_task_view(task, params)
 
