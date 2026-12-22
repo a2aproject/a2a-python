@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import uuid
 
@@ -332,18 +333,26 @@ class _RemoteRun:
                     request, context=call_context
                 ):
                     await self._handle(event)
-        except (TimeoutError, A2AClientTimeoutError):
+        except (TimeoutError, A2AClientTimeoutError) as e:
             await self._cancel_remote(client)
             if timeout is not None:
-                raise TimeoutError(
-                    f'No answer within {timeout} seconds'
-                ) from None
+                err = TimeoutError(f'No answer within {timeout} seconds')
+                await self._end_tokens(err)
+                raise err from None
+            await self._end_tokens(e)
             raise
-        except asyncio.CancelledError:
-            # The graph run was aborted: stop the remote task as well.
-            await asyncio.shield(self._cancel_remote(client))
+        except BaseException as e:
+            if isinstance(e, asyncio.CancelledError):
+                # The graph run was aborted: stop the remote task as well.
+                await asyncio.shield(self._cancel_remote(client))
+            await self._end_tokens(e)
             raise
-        finally:
+        if self._reply is None and self._task.status.state not in (
+            TaskState.TASK_STATE_COMPLETED,
+            TaskState.TASK_STATE_INPUT_REQUIRED,
+        ):
+            await self._end_tokens(RuntimeError(self.result()['text']))
+        else:
             await self._end_tokens()
 
     def result(self) -> _Outcome:
@@ -443,14 +452,19 @@ class _RemoteRun:
             text, chunk=ChatGenerationChunk(message=chunk)
         )
 
-    async def _end_tokens(self) -> None:
-        if self._tokens is None:
+    async def _end_tokens(self, error: BaseException | None = None) -> None:
+        tokens, self._tokens = self._tokens, None
+        if tokens is None:
+            return
+        if error is not None:
+            with contextlib.suppress(Exception):
+                await tokens.on_llm_error(error)
             return
         # The final reply has the chunks' id, so it isn't streamed twice.
         final = AIMessage(
             content=self._content(), id=self._reply_id, name=self._agent
         )
-        await self._tokens.on_llm_end(
+        await tokens.on_llm_end(
             LLMResult(generations=[[ChatGeneration(message=final)]])
         )
 

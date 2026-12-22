@@ -125,6 +125,11 @@ class ScriptedExecutor(AgentExecutor):
                 last_chunk=True,
             )
             await updater.complete()
+        elif text == 'stream_fail':
+            await updater.add_artifact(
+                [Part(text='Partial')], artifact_id='reply', name='Response'
+            )
+            await updater.failed(self._say(updater, 'Out of seats'))
         elif text == 'fail':
             await updater.failed(self._say(updater, 'Out of seats'))
         elif text == 'reject':

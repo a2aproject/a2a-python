@@ -524,6 +524,58 @@ async def test_unexpected_callback_error_is_not_swallowed(
         await remote.graph().ainvoke(user('stream'), config)
 
 
+async def test_failed_stream_calls_on_llm_error(remote: RemoteAgent) -> None:
+    events: list[str] = []
+
+    class Recorder(AsyncCallbackHandler):
+        async def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+            events.append('end')
+
+        async def on_llm_error(
+            self, error: BaseException, **kwargs: Any
+        ) -> None:
+            events.append(type(error).__name__)
+
+    config: Any = {
+        'configurable': {'thread_id': '1'},
+        'callbacks': [Recorder()],
+    }
+    result = await remote.graph().ainvoke(user('stream_fail'), config)
+
+    assert 'Out of seats' in result['a2a_error']['travel']
+    assert events == ['RuntimeError']
+
+
+async def test_callback_error_calls_on_llm_error_without_masking(
+    remote: RemoteAgent,
+) -> None:
+    events: list[str] = []
+
+    class Boom(AsyncCallbackHandler):
+        raise_error = True
+
+        async def on_llm_new_token(
+            self, token: str | list[str | dict[str, Any]], **kwargs: Any
+        ) -> None:
+            raise KeyError('boom')
+
+        async def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+            events.append('end')
+            raise RuntimeError('masked1')
+
+        async def on_llm_error(
+            self, error: BaseException, **kwargs: Any
+        ) -> None:
+            events.append(type(error).__name__)
+            raise RuntimeError('masked2')
+
+    config: Any = {'configurable': {'thread_id': '1'}, 'callbacks': [Boom()]}
+    with pytest.raises(KeyError, match='boom'):
+        await remote.graph().ainvoke(user('stream'), config)
+
+    assert events == ['KeyError']
+
+
 async def test_interceptors_are_forwarded(remote: RemoteAgent) -> None:
     events: list[tuple[str, str]] = []
 
