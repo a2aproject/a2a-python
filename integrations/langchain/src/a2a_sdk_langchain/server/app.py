@@ -20,6 +20,7 @@ from a2a.server.routes import (
 )
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
+from a2a.utils.constants import PROTOCOL_VERSION_1_0, TransportProtocol
 from a2a_sdk_langchain.server.executor import (
     A2AServerConfig,
     LangGraphAgentExecutor,
@@ -162,13 +163,13 @@ def build_agent_card(*, url: str, name: str, description: str) -> AgentCard:
         ],
         supported_interfaces=[
             AgentInterface(
-                protocol_binding='JSONRPC',
-                protocol_version='1.0',
+                protocol_binding=TransportProtocol.JSONRPC,
+                protocol_version=PROTOCOL_VERSION_1_0,
                 url=f'{base}{JSONRPC_PATH}',
             ),
             AgentInterface(
-                protocol_binding='HTTP+JSON',
-                protocol_version='1.0',
+                protocol_binding=TransportProtocol.HTTP_JSON,
+                protocol_version=PROTOCOL_VERSION_1_0,
                 url=f'{base}{REST_PATH}',
             ),
         ],

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import base64
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from google.protobuf import json_format, struct_pb2
+from google.protobuf import json_format
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from a2a.helpers import get_data_parts, get_text_parts, new_data_part
 from a2a.types import Artifact, Message, Part
 
 
@@ -33,6 +34,9 @@ output travels in the reply message as `{"type": "non_standard",
 "value": {"a2a_data": ...}}`."""
 
 ContentBlock = dict[str, Any]
+ContentBlocks = list[str | dict[str, Any]]
+
+_MEDIA_BLOCK_TYPES = frozenset({'image', 'audio', 'video'})
 
 
 def structured_reply(value: Any) -> AIMessage:
@@ -96,7 +100,7 @@ def content_block_to_part(block: ContentBlock | str) -> Part | None:
         return Part(text=text) if text else None
     if block_type == 'non_standard':
         return _data_part(block.get('value'))
-    if block_type in {'image', 'audio', 'video', 'file'}:
+    if block_type in _MEDIA_BLOCK_TYPES or block_type == 'file':
         mime_type = block.get('mime_type', '')
         filename = (block.get('extras') or {}).get('filename', '')
         if url := block.get('url'):
@@ -110,17 +114,27 @@ def content_block_to_part(block: ContentBlock | str) -> Part | None:
     return None
 
 
+def blocks_to_content(
+    blocks: Sequence[str | ContentBlock],
+) -> str | ContentBlocks:
+    """Collapses a single text block to `str`, otherwise returns a list."""
+    if (
+        len(blocks) == 1
+        and isinstance(first := blocks[0], dict)
+        and first.get('type') == 'text'
+    ):
+        return cast('str', first['text'])
+    return list(blocks)
+
+
 def to_human_message(message: Message) -> HumanMessage:
     """Converts an incoming A2A user message to a LangChain `HumanMessage`."""
     blocks = [
         b for p in message.parts if (b := part_to_content_block(p)) is not None
     ]
-    content: str | list[str | dict[Any, Any]]
-    if len(blocks) == 1 and blocks[0]['type'] == 'text':
-        content = blocks[0]['text']
-    else:
-        content = list(blocks)
-    return HumanMessage(content=content, id=message.message_id or None)
+    return HumanMessage(
+        content=blocks_to_content(blocks), id=message.message_id or None
+    )
 
 
 def to_parts(message: BaseMessage) -> list[Part]:
@@ -137,12 +151,7 @@ def interrupts_to_artifact(interrupts: Sequence[Interrupt]) -> Artifact:
     or Pydantic models are turned into plain JSON first.
     """
     parts = [
-        Part(
-            data=json_format.ParseDict(
-                {'id': item.id, 'value': to_jsonable_python(item.value)},
-                struct_pb2.Value(),
-            )
-        )
+        new_data_part({'id': item.id, 'value': to_jsonable_python(item.value)})
         for item in interrupts
     ]
     return Artifact(
@@ -159,12 +168,10 @@ def resume_value(message: Message) -> Any:
     A data part `{"resume": value}` wins; otherwise all text parts are joined
     and used as the value. Returns None when the message carries neither.
     """
-    for part in message.parts:
-        if part.HasField('data'):
-            data = json_format.MessageToDict(part.data)
-            if isinstance(data, dict) and RESUME_KEY in data:
-                return data[RESUME_KEY]
-    texts = [p.text for p in message.parts if p.HasField('text')]
+    for data in get_data_parts(message.parts):
+        if isinstance(data, dict) and RESUME_KEY in data:
+            return data[RESUME_KEY]
+    texts = get_text_parts(message.parts)
     return '\n'.join(texts) if texts else None
 
 
@@ -180,10 +187,9 @@ def _data_part(value: Any) -> Part | None:
     """The A2A data part for a block made by `structured_reply`."""
     if not isinstance(value, dict) or DATA_BLOCK_KEY not in value:
         return None
-    data = json_format.ParseDict(value[DATA_BLOCK_KEY], struct_pb2.Value())
-    return Part(data=data)
+    return new_data_part(value[DATA_BLOCK_KEY])
 
 
 def _block_type_for_mime(mime_type: str) -> str:
     major = mime_type.split('/', 1)[0]
-    return major if major in {'image', 'audio', 'video'} else 'file'
+    return major if major in _MEDIA_BLOCK_TYPES else 'file'
