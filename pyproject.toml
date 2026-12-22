@@ -75,7 +75,7 @@ source = "uv-dynamic-versioning"
 packages = ["src/a2a"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["tests/"]
+exclude = ["tests/", "integrations/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -302,6 +302,7 @@ exclude = [
 case-sensitive = true
 lines-after-imports = 2
 lines-between-types = 1
+known-first-party = ["a2a_sdk_langchain"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
