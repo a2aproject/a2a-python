@@ -46,10 +46,10 @@ graph.add_edge(START, 'travel')
 
 Use or extend `RemoteAgentState` for the graph state. The node sends the latest
 user message, appends the reply as an `AIMessage`, and stores `a2a_context_ids`
-and `a2a_error` per `name` (defaulting to the URL host). Remote
-`INPUT_REQUIRED` states become local `interrupt()` calls, progress and reply
-chunks stream via `custom` and `messages`, and aborting or timing out cancels
-the remote task.
+and `a2a_error` per `name` (defaulting to the URL's host, port, and path).
+Remote `INPUT_REQUIRED` states become local `interrupt()` calls, progress and
+reply chunks stream via `custom` and `messages`, and aborting or timing out
+cancels the remote task.
 
 Pass `A2AClientConfig` to configure `httpx_client`, `timeout` (default 600 s),
 `streaming`, `signature_verifier`, or `interceptors`.

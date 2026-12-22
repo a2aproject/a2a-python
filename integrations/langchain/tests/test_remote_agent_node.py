@@ -656,5 +656,20 @@ async def test_interceptors_are_forwarded(remote: RemoteAgent) -> None:
     assert all(e == ('after', 'send_message_streaming') for e in events[1:])
 
 
-def test_name_defaults_to_host() -> None:
-    assert A2ARemoteAgentNode(AGENT_URL).name == 'remote.test'
+@pytest.mark.parametrize(
+    ('url', 'expected'),
+    [
+        (AGENT_URL, 'remote.test'),
+        ('http://localhost:8001', 'localhost:8001'),
+        ('https://agents.example.com/travel/', 'agents.example.com/travel'),
+        (
+            'https://user:secret@agents.example.com:8443/hotel',
+            'agents.example.com:8443/hotel',
+        ),
+        ('http://[::1]:8001/a', '[::1]:8001/a'),
+    ],
+)
+def test_default_name_includes_host_port_and_path(
+    url: str, expected: str
+) -> None:
+    assert A2ARemoteAgentNode(url).name == expected

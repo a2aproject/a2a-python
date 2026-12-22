@@ -173,10 +173,10 @@ class A2ARemoteAgentNode:
                 `/.well-known/agent-card.json`.
             config: How to reach the agent.
             name: Name of the reply messages and the key in the `a2a_*` state
-                keys. Defaults to the URL's host.
+                keys. Defaults to the URL's host, port, and path.
         """
         self.card_url = card_url
-        self.name = name or httpx.URL(card_url).host or card_url
+        self.name = name or _default_name(card_url)
         self._config = config or A2AClientConfig()
         self._card: AgentCard | None = None
         # A task's result is checkpointed, so on resume after interrupt()
@@ -512,6 +512,15 @@ class _RemoteRun:
                     if p.HasField('data')
                 ]
         return []
+
+
+def _default_name(card_url: str) -> str:
+    url = httpx.URL(card_url)
+    if not url.host:
+        return card_url
+    host = f'[{url.host}]' if ':' in url.host else url.host
+    authority = f'{host}:{url.port}' if url.port is not None else host
+    return f'{authority}{url.path.rstrip("/")}'
 
 
 def _parts_to_blocks(parts: Iterable[Part]) -> list[str | dict[str, Any]]:
