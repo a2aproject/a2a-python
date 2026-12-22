@@ -47,6 +47,7 @@ from langgraph.config import get_config, get_stream_writer
 from langgraph.func import task
 from langgraph.graph import MessagesState
 from langgraph.types import interrupt
+from pydantic_core import to_jsonable_python
 
 from a2a.client import (
     A2ACardResolver,
@@ -558,7 +559,7 @@ def _answer_part(answer: Any) -> Part:
     """A string answer is sent as text, anything else as `{"resume": ...}`."""
     if isinstance(answer, str):
         return Part(text=answer)
-    return new_data_part({RESUME_KEY: answer})
+    return new_data_part({RESUME_KEY: to_jsonable_python(answer)})
 
 
 def _reply_message(outcome: _Outcome, agent: str) -> AIMessage:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 
+from datetime import date
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -106,15 +107,22 @@ async def test_question_becomes_interrupt(remote: RemoteAgent) -> None:
     assert remote.executor.received == ['ask', 'May 3']
 
 
+@pytest.mark.parametrize(
+    ('answer', 'expected'),
+    [
+        ({'dates': 'May 3'}, {'dates': 'May 3'}),
+        (date(2026, 12, 22), '2026-12-22'),
+    ],
+)
 async def test_non_text_answer_is_sent_as_resume_data(
-    remote: RemoteAgent,
+    remote: RemoteAgent, answer: Any, expected: Any
 ) -> None:
     graph = remote.graph()
 
     await graph.ainvoke(user('ask'), thread())
-    await graph.ainvoke(Command(resume={'dates': 'May 3'}), thread())
+    await graph.ainvoke(Command(resume=answer), thread())
 
-    assert remote.executor.received[-1] == {'resume': {'dates': 'May 3'}}
+    assert remote.executor.received[-1] == {'resume': expected}
 
 
 @pytest.mark.parametrize('streaming', [True, False])
