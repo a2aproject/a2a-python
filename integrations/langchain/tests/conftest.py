@@ -26,8 +26,9 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
 from a2a.client import ClientConfig, create_client
-from a2a.helpers import get_artifact_text, get_message_text
+from a2a.helpers import get_artifact_text, get_data_parts, get_message_text
 from a2a.types import (
+    CancelTaskRequest,
     GetTaskRequest,
     Message,
     Part,
@@ -52,6 +53,24 @@ AGENT_URL = 'http://agent.test'
 RESPONSE_ARTIFACT_NAME = 'Assistant Response'
 
 
+def single_node_graph(
+    node_name: str,
+    action: Any,
+    *,
+    state_schema: Any = MessagesState,
+    name: str | None = None,
+    checkpointer: Any = None,
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Compiles a one-node `StateGraph` (`START -> node_name -> END`)."""
+    return (
+        StateGraph(state_schema)
+        .add_node(node_name, action)
+        .add_edge(START, node_name)
+        .add_edge(node_name, END)
+        .compile(checkpointer=checkpointer, name=name)
+    )
+
+
 def build_echo_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
     """Replies `echo: <text>`; counts the user turns it has seen."""
 
@@ -65,13 +84,7 @@ def build_echo_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
             ]
         }
 
-    return (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('reply', reply)
-        .add_edge(START, 'reply')
-        .add_edge('reply', END)
-        .compile(name='echo')
-    )
+    return single_node_graph('reply', reply, name='echo')
 
 
 def build_booking_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -86,13 +99,7 @@ def build_booking_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
             ]
         }
 
-    return (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('book', book)
-        .add_edge(START, 'book')
-        .add_edge('book', END)
-        .compile(name='booking')
-    )
+    return single_node_graph('book', book, name='booking')
 
 
 def build_slow_graph(seconds: float) -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -102,13 +109,7 @@ def build_slow_graph(seconds: float) -> CompiledStateGraph[Any, Any, Any, Any]:
         await asyncio.sleep(seconds)
         return {'messages': [{'role': 'assistant', 'content': 'done'}]}
 
-    return (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('slow', slow)
-        .add_edge(START, 'slow')
-        .add_edge('slow', END)
-        .compile(name='slow')
-    )
+    return single_node_graph('slow', slow, name='slow')
 
 
 def build_failing_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
@@ -117,13 +118,7 @@ def build_failing_graph() -> CompiledStateGraph[Any, Any, Any, Any]:
     def boom(state: MessagesState) -> dict[str, Any]:
         raise RuntimeError('secret internal detail')
 
-    return (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('boom', boom)
-        .add_edge(START, 'boom')
-        .add_edge('boom', END)
-        .compile(name='failing')
-    )
+    return single_node_graph('boom', boom, name='failing')
 
 
 STREAMED_REPLY = ['Booked', ' your', ' flight']
@@ -270,12 +265,35 @@ async def stream_artifact_updates(
     ]
 
 
+async def resume(
+    http: httpx.AsyncClient, task: Task, parts: list[Part]
+) -> tuple[Task, list[str]]:
+    """Sends a reply to an existing waiting task."""
+    return await send(http, parts, context_id=task.context_id, task_id=task.id)
+
+
+async def cancel_task(http: httpx.AsyncClient, task_id: str) -> Task:
+    """Cancels a task on the server."""
+    client = await create_client(
+        AGENT_URL, client_config=ClientConfig(httpx_client=http)
+    )
+    return await client.cancel_task(CancelTaskRequest(id=task_id))
+
+
 async def get_task(http: httpx.AsyncClient, task_id: str) -> Task:
     """Fetches the task as the server stores it."""
     client = await create_client(
         AGENT_URL, client_config=ClientConfig(httpx_client=http)
     )
     return await client.get_task(GetTaskRequest(id=task_id))
+
+
+def interrupt_data(task: Task) -> list[Any]:
+    """Deserialized data parts from the task's latest `Interrupt` artifact."""
+    artifact = next(
+        a for a in reversed(task.artifacts) if a.name == 'Interrupt'
+    )
+    return get_data_parts(artifact.parts)
 
 
 def reply_text(task: Task) -> str:

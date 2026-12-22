@@ -14,12 +14,11 @@ import pytest
 
 from google.protobuf import json_format
 from langchain_core.runnables import RunnableLambda
-from langgraph.graph import END, START, MessagesState, StateGraph
 from starlette.testclient import TestClient
 
 from a2a.types import AgentCard
 from a2a_sdk_langchain import to_a2a
-from tests.conftest import AGENT_URL, build_echo_graph
+from tests.conftest import AGENT_URL, build_echo_graph, single_node_graph
 
 
 if TYPE_CHECKING:
@@ -32,13 +31,7 @@ def served_card(app: Any) -> dict[str, Any]:
 
 
 def unnamed_graph() -> Any:
-    return (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('n', lambda state: {})
-        .add_edge(START, 'n')
-        .add_edge('n', END)
-        .compile()
-    )
+    return single_node_graph('n', lambda state: {})
 
 
 def test_description_is_required() -> None:
@@ -102,8 +95,9 @@ def test_full_agent_card_needs_neither() -> None:
 
     app = to_a2a(RunnableLambda(lambda _: 'x'), url=AGENT_URL, agent_card=card)
 
-    assert served_card(app)['name'] == 'custom'
-    assert served_card(app)['description'] == 'A hand-written card'
+    served = served_card(app)
+    assert served['name'] == 'custom'
+    assert served['description'] == 'A hand-written card'
 
 
 def test_agent_card_with_name_or_description_is_rejected() -> None:

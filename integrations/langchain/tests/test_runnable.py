@@ -18,7 +18,6 @@ from langchain_core.language_models.fake_chat_models import (
 )
 from langchain_core.messages import (
     AIMessage,
-    BaseMessage,
     HumanMessage,
     ToolMessage,
 )
@@ -27,7 +26,6 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.runnables.history import RunnableWithMessageHistory
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
 from a2a.types import TaskState
@@ -44,9 +42,15 @@ from tests.conftest import (
     build_echo_graph,
     reply_text,
     send,
+    single_node_graph,
     stream_artifact_updates,
     text,
 )
+
+
+def user_turns(prompt: Any) -> str:
+    """The user messages a prompt received, joined with ' | '."""
+    return ' | '.join(m.text for m in prompt.to_messages() if m.type == 'human')
 
 
 def recall_chain() -> Any:
@@ -55,15 +59,10 @@ def recall_chain() -> Any:
     It proves the server passes the earlier turns back in, since the chain
     itself remembers nothing between calls.
     """
-
-    def recall(messages: list[BaseMessage]) -> str:
-        users = [m.text for m in messages if isinstance(m, HumanMessage)]
-        return f'You said: {" | ".join(users)}'
-
     prompt = ChatPromptTemplate.from_messages(
         [('system', 'Be brief.'), MessagesPlaceholder('messages')]
     )
-    return prompt | RunnableLambda(lambda p: recall(p.to_messages()))
+    return prompt | RunnableLambda(lambda p: f'You said: {user_turns(p)}')
 
 
 async def test_lcel_chain_gets_conversation_memory(make_client: Any) -> None:
@@ -99,11 +98,6 @@ async def test_prompt_with_one_variable(make_client: Any) -> None:
     task, _ = await send(http, text('A2A article'))
 
     assert reply_text(task) == 'Got: Human: Summarize: A2A article'
-
-
-def user_turns(prompt: Any) -> str:
-    """The user messages a prompt received, joined with ' | '."""
-    return ' | '.join(m.text for m in prompt.to_messages() if m.type == 'human')
 
 
 async def test_history_placeholder_gets_the_conversation(
@@ -246,12 +240,11 @@ def test_graph_without_messages_key_is_rejected() -> None:
         question: str
         answer: str
 
-    graph = (
-        StateGraph(State)  # ty: ignore[invalid-argument-type]
-        .add_node('solve', lambda state: {'answer': state['question']})
-        .add_edge(START, 'solve')
-        .add_edge('solve', END)
-        .compile(name='qa')
+    graph = single_node_graph(
+        'solve',
+        lambda state: {'answer': state['question']},
+        state_schema=State,
+        name='qa',
     )
 
     with pytest.raises(RunnableNotSupportedError, match='no `messages`'):

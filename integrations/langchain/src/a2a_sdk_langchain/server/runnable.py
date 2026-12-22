@@ -72,6 +72,12 @@ def as_graph(
     return graph
 
 
+def runnable_name(runnable: Runnable[Any, Any]) -> str | None:
+    """`run_name` from `with_config(...)`, if set."""
+    config = getattr(runnable, 'config', None) or {}
+    return config.get('run_name')
+
+
 def _require_messages_key(graph: Pregel) -> None:
     properties = graph.get_input_jsonschema().get('properties') or {}
     if 'messages' not in properties:
@@ -87,8 +93,8 @@ def _runnable_as_graph(runnable: Runnable[Any, Any]) -> Pregel:
 
     The node is a LangChain pipe: build the input from the conversation, run
     the Runnable, wrap its output as a state update. Its LLM tokens stream
-    like any graph node's, and it is not compiled with a checkpointer: the
-    executor attaches one.
+    like any graph node's, and it is not compiled with a checkpointer:
+    `as_graph` attaches one.
     """
     if isinstance(runnable, RunnableWithMessageHistory):
         raise RunnableNotSupportedError(
@@ -114,12 +120,6 @@ def _runnable_as_graph(runnable: Runnable[Any, Any]) -> Pregel:
         .add_edge('runnable', END)
         .compile(name=runnable_name(runnable))
     )
-
-
-def runnable_name(runnable: Runnable[Any, Any]) -> str | None:
-    """`run_name` from `with_config(...)`, if set."""
-    config = getattr(runnable, 'config', None) or {}
-    return config.get('run_name')
 
 
 def _infer_input(runnable: Runnable[Any, Any]) -> InputBuilder:
