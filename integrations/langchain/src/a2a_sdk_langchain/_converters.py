@@ -15,7 +15,7 @@ from a2a.types import Artifact, Message, Part
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from langgraph.types import Interrupt
 
@@ -178,6 +178,50 @@ def last_ai_message(messages: Sequence[BaseMessage]) -> AIMessage | None:
     """Returns the last `AIMessage` with non-empty content, if any."""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and message.content:
+            return message
+    return None
+
+
+def parts_to_blocks(parts: Iterable[Part]) -> ContentBlocks:
+    """Converts parts to content blocks, merging adjacent text parts."""
+    blocks: ContentBlocks = []
+    text_run: list[str] = []
+    for part in parts:
+        if part.HasField('text'):
+            text_run.append(part.text)
+            continue
+        if text_run:
+            blocks.append({'type': 'text', 'text': ''.join(text_run)})
+            text_run.clear()
+        if (block := part_to_content_block(part)) is not None:
+            blocks.append(block)
+    if text_run:
+        blocks.append({'type': 'text', 'text': ''.join(text_run)})
+    return blocks
+
+
+def to_ai_message(
+    content: ContentBlocks, *, message_id: str, name: str
+) -> AIMessage:
+    """Converts reply content blocks to a LangChain `AIMessage`."""
+    return AIMessage(
+        content=blocks_to_content(content), id=message_id, name=name
+    )
+
+
+def answer_part(answer: Any) -> Part:
+    """A string answer is sent as text, anything else as `{"resume": ...}`."""
+    if isinstance(answer, str):
+        return Part(text=answer)
+    return new_data_part({RESUME_KEY: to_jsonable_python(answer)})
+
+
+def latest_user_message(
+    messages: Sequence[BaseMessage],
+) -> HumanMessage | None:
+    """Returns the last `HumanMessage`, if any."""
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
             return message
     return None
 
