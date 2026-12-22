@@ -21,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     AgentProvider,
     AgentSkill,
     AuthorizationCodeOAuthFlow,
+    DeviceCodeOAuthFlow,
     HTTPAuthSecurityScheme,
     MutualTlsSecurityScheme,
     OAuth2SecurityScheme,
@@ -616,6 +617,85 @@ class TestParseAgentCard:
         assert card.name == 'Mixed Agent'
         assert card.capabilities.streaming is True
         assert card.capabilities.extended_agent_card is True
+
+    def test_parse_served_card_keeps_1_0_security_schemes(self) -> None:
+        card = AgentCard(
+            name='Dual Agent',
+            description='Serves 1.0 and 0.3',
+            version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                ),
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='0.3',
+                ),
+            ],
+            security_schemes={
+                'device': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            device_code=DeviceCodeOAuthFlow(
+                                device_authorization_url='https://idp/device',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                            )
+                        )
+                    )
+                ),
+                'code': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            authorization_code=AuthorizationCodeOAuthFlow(
+                                authorization_url='https://idp/auth',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                                pkce_required=True,
+                            )
+                        )
+                    )
+                ),
+                'key': SecurityScheme(
+                    api_key_security_scheme=APIKeySecurityScheme(
+                        name='X-API-Key', location='header'
+                    )
+                ),
+            },
+        )
+        served = agent_card_to_dict(card)
+        assert served['securitySchemes']['device']['type'] == 'oauth2', (
+            'the served card must carry the legacy projection for this test'
+        )
+
+        parsed = parse_agent_card(served)
+
+        assert dict(parsed.security_schemes) == dict(card.security_schemes)
+
+    def test_parse_legacy_scheme_with_null_1_0_member(self) -> None:
+        card = parse_agent_card(
+            {
+                'name': 'Null Member Agent',
+                'securitySchemes': {
+                    'key': {
+                        'type': 'apiKey',
+                        'in': 'header',
+                        'name': 'X-API-Key',
+                        'apiKeySecurityScheme': None,
+                        'httpAuthSecurityScheme': None,
+                    }
+                },
+            }
+        )
+
+        assert card.security_schemes['key'] == SecurityScheme(
+            api_key_security_scheme=APIKeySecurityScheme(
+                name='X-API-Key', location='header'
+            )
+        )
 
     def test_parse_typical_030_agent_card(self) -> None:
         data = {
