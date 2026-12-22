@@ -486,16 +486,15 @@ class _RemoteRun:
             )
 
     def _content(self) -> list[str | dict[str, Any]]:
-        parts: list[Part] = []
         if self._reply is not None:
-            parts.extend(self._reply.parts)
-        else:
-            for artifact in self._task.artifacts:
-                if artifact.name != INTERRUPT_ARTIFACT_NAME:
-                    parts.extend(artifact.parts)
-            if not parts and self._task.status.HasField('message'):
-                parts.extend(self._task.status.message.parts)
-        return [b for p in parts if (b := part_to_content_block(p)) is not None]
+            return _parts_to_blocks(self._reply.parts)
+        blocks: list[str | dict[str, Any]] = []
+        for artifact in self._task.artifacts:
+            if artifact.name != INTERRUPT_ARTIFACT_NAME:
+                blocks.extend(_parts_to_blocks(artifact.parts))
+        if not blocks and self._task.status.HasField('message'):
+            return _parts_to_blocks(self._task.status.message.parts)
+        return blocks
 
     def _interrupts(self) -> list[Any]:
         for artifact in reversed(self._task.artifacts):
@@ -506,6 +505,24 @@ class _RemoteRun:
                     if p.HasField('data')
                 ]
         return []
+
+
+def _parts_to_blocks(parts: Iterable[Part]) -> list[str | dict[str, Any]]:
+    """Converts parts to content blocks, merging adjacent text parts."""
+    blocks: list[str | dict[str, Any]] = []
+    text_run: list[str] = []
+    for part in parts:
+        if part.HasField('text'):
+            text_run.append(part.text)
+            continue
+        if text_run:
+            blocks.append({'type': 'text', 'text': ''.join(text_run)})
+            text_run.clear()
+        if (block := part_to_content_block(part)) is not None:
+            blocks.append(block)
+    if text_run:
+        blocks.append({'type': 'text', 'text': ''.join(text_run)})
+    return blocks
 
 
 def _wrap_verifier(

@@ -107,21 +107,12 @@ class ScriptedExecutor(AgentExecutor):
                 last_chunk=True,
             )
             await updater.requires_input(self._say(updater, 'Which dates?'))
-        elif text == 'stream':
-            await updater.start_work(self._say(updater, 'Searching...'))
-            for i, word in enumerate(['Booked', ' your', ' flight']):
-                await updater.add_artifact(
-                    [Part(text=word)],
-                    artifact_id='reply',
-                    name='Response',
-                    append=i > 0,
-                    last_chunk=False,
-                )
+        elif text in {'stream', 'stream_append'}:
+            await self._stream_reply(updater, replace=text == 'stream')
+        elif text == 'two_data':
             await updater.add_artifact(
-                [Part(text='Booked your flight')],
-                artifact_id='reply',
+                [new_data_part({'a': 1}), new_data_part({'b': 2})],
                 name='Response',
-                append=False,
                 last_chunk=True,
             )
             await updater.complete()
@@ -155,6 +146,30 @@ class ScriptedExecutor(AgentExecutor):
         await TaskUpdater(
             event_queue, context.task_id, context.context_id
         ).cancel()
+
+    async def _stream_reply(
+        self, updater: TaskUpdater, *, replace: bool
+    ) -> None:
+        if replace:
+            await updater.start_work(self._say(updater, 'Searching...'))
+        chunks = ['Booked', ' your', ' flight']
+        for i, word in enumerate(chunks):
+            await updater.add_artifact(
+                [Part(text=word)],
+                artifact_id='reply',
+                name='Response',
+                append=i > 0,
+                last_chunk=not replace and i == len(chunks) - 1,
+            )
+        if replace:
+            await updater.add_artifact(
+                [Part(text='Booked your flight')],
+                artifact_id='reply',
+                name='Response',
+                append=False,
+                last_chunk=True,
+            )
+        await updater.complete()
 
     @staticmethod
     def _say(updater: TaskUpdater, text: str) -> Any:

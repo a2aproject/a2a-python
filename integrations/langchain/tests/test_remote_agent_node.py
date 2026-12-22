@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from typing import TYPE_CHECKING, Any, cast
@@ -475,6 +476,36 @@ async def test_streamed_tokens_keep_graph_node_name_when_unnamed(
 
     assert node.name == 'remote.test'
     assert nodes == {'travel'}
+
+
+async def test_append_only_stream_merges_text_chunks(
+    remote: RemoteAgent,
+) -> None:
+    graph = remote.graph()
+
+    tokens = [
+        part['data'][0].text
+        async for part in graph.astream(
+            user('stream_append'),
+            thread(),
+            stream_mode='messages',
+            version='v2',
+        )
+        if part['type'] == 'messages'
+        and isinstance(part['data'][0], AIMessageChunk)
+    ]
+    reply = (await graph.aget_state(thread())).values['messages'][-1]
+
+    assert tokens == ['Booked', ' your', ' flight']
+    assert reply.content == 'Booked your flight'
+
+
+async def test_adjacent_data_parts_stay_separate(remote: RemoteAgent) -> None:
+    result = await remote.graph().ainvoke(user('two_data'), thread())
+    content = result['messages'][-1].content
+
+    assert isinstance(content, list)
+    assert [json.loads(b['text']) for b in content] == [{'a': 1}, {'b': 2}]
 
 
 async def test_signature_verifier_rejection_is_an_error(
