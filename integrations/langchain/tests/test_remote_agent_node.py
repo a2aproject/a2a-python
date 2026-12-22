@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 
@@ -15,7 +16,6 @@ import pytest
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
 
 from a2a.client import ClientCallInterceptor
@@ -26,10 +26,12 @@ from a2a_sdk_langchain import (
     to_a2a,
 )
 from a2a_sdk_langchain.client import node as node_module
+from tests.conftest import single_node_graph
 from tests.remote_agent import (
     AGENT_URL,
     RemoteAgent,
     StreamingASGITransport,
+    WrapPostStreamTransport,
     agent_card,
     thread,
 )
@@ -37,6 +39,8 @@ from tests.remote_agent import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
+
+    from langgraph.graph import MessagesState
 
     from a2a.client.interceptors import AfterArgs, BeforeArgs
     from a2a.types import AgentCard
@@ -54,13 +58,28 @@ def user(text: str) -> dict[str, Any]:
 
 
 def compile_node(node: A2ARemoteAgentNode) -> Any:
-    return (
-        StateGraph(RemoteAgentState)  # ty: ignore[invalid-argument-type]
-        .add_node('travel', node)
-        .add_edge(START, 'travel')
-        .add_edge('travel', END)
-        .compile(checkpointer=InMemorySaver())
+    return single_node_graph(
+        'travel',
+        node,
+        state_schema=RemoteAgentState,
+        checkpointer=InMemorySaver(),
     )
+
+
+@contextlib.asynccontextmanager
+async def node_graph(
+    transport: httpx.AsyncBaseTransport,
+    *,
+    name: str | None = 'travel',
+    **config: Any,
+) -> AsyncGenerator[Any, None]:
+    async with httpx.AsyncClient(
+        transport=transport, base_url=AGENT_URL
+    ) as http:
+        node = A2ARemoteAgentNode(
+            AGENT_URL, A2AClientConfig(httpx_client=http, **config), name=name
+        )
+        yield compile_node(node)
 
 
 @pytest.mark.parametrize('streaming', [True, False])
@@ -134,24 +153,14 @@ async def test_repeated_interrupts_drop_earlier_pauses(
         second = interrupt('Second question?')
         return {'messages': [AIMessage(f'{first}+{second}')]}
 
-    server_graph = (
-        StateGraph(MessagesState)  # ty: ignore[invalid-argument-type]
-        .add_node('ask', ask_twice)
-        .add_edge(START, 'ask')
-        .add_edge('ask', END)
-        .compile(checkpointer=InMemorySaver())
+    server_graph = single_node_graph(
+        'ask', ask_twice, checkpointer=InMemorySaver()
     )
     app = to_a2a(server_graph, url=AGENT_URL, name='two', description='Asks')
 
-    async with httpx.AsyncClient(
-        transport=StreamingASGITransport(app), base_url=AGENT_URL
-    ) as http:
-        node = A2ARemoteAgentNode(
-            AGENT_URL,
-            A2AClientConfig(httpx_client=http, streaming=streaming),
-            name='two',
-        )
-        graph = compile_node(node)
+    async with node_graph(
+        StreamingASGITransport(app), name='two', streaming=streaming
+    ) as graph:
         cfg = thread()
 
         await graph.ainvoke(user('go'), cfg)
@@ -266,46 +275,21 @@ async def test_slow_card_fetch_times_out(remote: RemoteAgent) -> None:
 
 
 async def test_httpx_timeout_cancels_remote_task(remote: RemoteAgent) -> None:
-    class TimeoutAfterFirstEvent(httpx.AsyncBaseTransport):
-        def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
-            self._inner = inner
-            self._timed_out = False
+    async def fail_after_first_event(
+        stream: httpx.AsyncByteStream,
+    ) -> AsyncIterator[bytes]:
+        buf = b''
+        async for chunk in stream:
+            buf += chunk
+            yield chunk
+            if b'\n\n' in buf or b'\r\n\r\n' in buf:
+                raise httpx.ReadTimeout('read timed out')
 
-        async def handle_async_request(
-            self, request: httpx.Request
-        ) -> httpx.Response:
-            response = await self._inner.handle_async_request(request)
-            if request.method != 'POST' or self._timed_out:
-                return response
-            self._timed_out = True
-
-            class Body(httpx.AsyncByteStream):
-                async def __aiter__(self) -> AsyncIterator[bytes]:
-                    stream = cast('httpx.AsyncByteStream', response.stream)
-                    buf = b''
-                    async for chunk in stream:
-                        buf += chunk
-                        yield chunk
-                        if b'\n\n' in buf or b'\r\n\r\n' in buf:
-                            raise httpx.ReadTimeout('read timed out')
-
-                async def aclose(self) -> None:
-                    await response.aclose()
-
-            return httpx.Response(
-                response.status_code, headers=response.headers, stream=Body()
-            )
-
-    async with httpx.AsyncClient(
-        transport=TimeoutAfterFirstEvent(remote.transport),
-        base_url=AGENT_URL,
-    ) as http:
-        node = A2ARemoteAgentNode(
-            AGENT_URL,
-            A2AClientConfig(httpx_client=http, timeout=None),
-            name='travel',
-        )
-        result = await compile_node(node).ainvoke(user('slow'), thread())
+    transport = WrapPostStreamTransport(
+        remote.transport, fail_after_first_event, once=True
+    )
+    async with node_graph(transport, timeout=None) as graph:
+        result = await graph.ainvoke(user('slow'), thread())
 
     assert 'A2AClientTimeoutError' in result['a2a_error']['travel']
     assert len(remote.executor.canceled) == 1
@@ -334,7 +318,7 @@ async def test_hung_cancel_times_out(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(node_module, 'CANCEL_TIMEOUT', 0.1)
+    monkeypatch.setattr(node_module, '_CANCEL_TIMEOUT', 0.1)
     cancel_timeouts: list[dict[str, float | None]] = []
 
     async def stall_cancel(request: httpx.Request) -> None:
@@ -361,41 +345,17 @@ async def test_cancel_is_skipped_for_terminal_task(
 ) -> None:
     at_stream_end = asyncio.Event()
 
-    class PauseAtStreamEnd(httpx.AsyncBaseTransport):
-        def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
-            self._inner = inner
+    async def pause_at_end(
+        stream: httpx.AsyncByteStream,
+    ) -> AsyncIterator[bytes]:
+        async for chunk in stream:
+            yield chunk
+        at_stream_end.set()
+        await asyncio.Event().wait()
 
-        async def handle_async_request(
-            self, request: httpx.Request
-        ) -> httpx.Response:
-            response = await self._inner.handle_async_request(request)
-            if request.method != 'POST':
-                return response
-
-            class Body(httpx.AsyncByteStream):
-                async def __aiter__(self) -> AsyncIterator[bytes]:
-                    stream = cast('httpx.AsyncByteStream', response.stream)
-                    async for chunk in stream:
-                        yield chunk
-                    at_stream_end.set()
-                    await asyncio.Event().wait()
-
-                async def aclose(self) -> None:
-                    await response.aclose()
-
-            return httpx.Response(
-                response.status_code, headers=response.headers, stream=Body()
-            )
-
-    async with httpx.AsyncClient(
-        transport=PauseAtStreamEnd(remote.transport), base_url=AGENT_URL
-    ) as http:
-        node = A2ARemoteAgentNode(
-            AGENT_URL, A2AClientConfig(httpx_client=http), name='travel'
-        )
-        run = asyncio.create_task(
-            compile_node(node).ainvoke(user('hi'), thread())
-        )
+    transport = WrapPostStreamTransport(remote.transport, pause_at_end)
+    async with node_graph(transport) as graph:
+        run = asyncio.create_task(graph.ainvoke(user('hi'), thread()))
         await asyncio.wait_for(at_stream_end.wait(), timeout=5)
         with (
             caplog.at_level(logging.WARNING),
@@ -412,13 +372,8 @@ async def test_unreachable_agent_is_an_error() -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError('connection refused', request=request)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(refuse), base_url=AGENT_URL
-    ) as http:
-        node = A2ARemoteAgentNode(
-            AGENT_URL, A2AClientConfig(httpx_client=http), name='travel'
-        )
-        result = await compile_node(node).ainvoke(user('hi'), thread())
+    async with node_graph(httpx.MockTransport(refuse)) as graph:
+        result = await graph.ainvoke(user('hi'), thread())
 
     assert 'connection refused' in result['a2a_error']['travel']
     assert [m.type for m in result['messages']] == ['human']
@@ -432,15 +387,10 @@ async def test_malformed_response_is_an_error(remote: RemoteAgent) -> None:
             )
         return await remote.transport.handle_async_request(request)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url=AGENT_URL
-    ) as http:
-        node = A2ARemoteAgentNode(
-            AGENT_URL,
-            A2AClientConfig(httpx_client=http, streaming=False),
-            name='travel',
-        )
-        result = await compile_node(node).ainvoke(user('hi'), thread())
+    async with node_graph(
+        httpx.MockTransport(handle), streaming=False
+    ) as graph:
+        result = await graph.ainvoke(user('hi'), thread())
 
     assert 'ParseError' in result['a2a_error']['travel']
 
@@ -537,34 +487,22 @@ async def test_adjacent_data_parts_stay_separate(remote: RemoteAgent) -> None:
     assert [json.loads(b['text']) for b in content] == [{'a': 1}, {'b': 2}]
 
 
+class _BadSignatureError(Exception):
+    pass
+
+
+@pytest.mark.parametrize('error_type', [ValueError, _BadSignatureError])
 async def test_signature_verifier_rejection_is_an_error(
-    remote: RemoteAgent,
+    remote: RemoteAgent, error_type: type[Exception]
 ) -> None:
     def reject(card: AgentCard) -> None:
-        raise ValueError(f'untrusted card: {card.name}')
+        raise error_type(f'untrusted card: {card.name}')
 
     result = await remote.graph(signature_verifier=reject).ainvoke(
         user('hi'), thread()
     )
 
     assert 'untrusted card: travel' in result['a2a_error']['travel']
-    assert remote.executor.received == []
-
-
-async def test_signature_verifier_custom_exception_is_an_error(
-    remote: RemoteAgent,
-) -> None:
-    class BadSignatureError(Exception):
-        pass
-
-    def reject(card: AgentCard) -> None:
-        raise BadSignatureError(f'bad signature: {card.name}')
-
-    result = await remote.graph(signature_verifier=reject).ainvoke(
-        user('hi'), thread()
-    )
-
-    assert 'bad signature: travel' in result['a2a_error']['travel']
     assert remote.executor.received == []
 
 
@@ -579,7 +517,7 @@ async def test_unexpected_callback_error_is_not_swallowed(
         ) -> None:
             raise KeyError('boom')
 
-    config: Any = {'configurable': {'thread_id': '1'}, 'callbacks': [Boom()]}
+    config: Any = {**thread(), 'callbacks': [Boom()]}
     with pytest.raises(KeyError, match='boom'):
         await remote.graph().ainvoke(user('stream'), config)
 
@@ -596,10 +534,7 @@ async def test_failed_stream_calls_on_llm_error(remote: RemoteAgent) -> None:
         ) -> None:
             events.append(type(error).__name__)
 
-    config: Any = {
-        'configurable': {'thread_id': '1'},
-        'callbacks': [Recorder()],
-    }
+    config: Any = {**thread(), 'callbacks': [Recorder()]}
     result = await remote.graph().ainvoke(user('stream_fail'), config)
 
     assert 'Out of seats' in result['a2a_error']['travel']
@@ -629,7 +564,7 @@ async def test_callback_error_calls_on_llm_error_without_masking(
             events.append(type(error).__name__)
             raise RuntimeError('masked2')
 
-    config: Any = {'configurable': {'thread_id': '1'}, 'callbacks': [Boom()]}
+    config: Any = {**thread(), 'callbacks': [Boom()]}
     with pytest.raises(KeyError, match='boom'):
         await remote.graph().ainvoke(user('stream'), config)
 

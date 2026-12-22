@@ -1,6 +1,6 @@
 """A scripted remote A2A agent served in-process, for the client tests.
 
-No mocks: the node talks to a real a2a-sdk server over an
+No mocks: the node talks to a real a2a-sdk server over a
 streaming ASGI transport, so these tests exercise the full wire path.
 """
 
@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import asyncio
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from google.protobuf import json_format
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
 from starlette.applications import Starlette
 
 from a2a.helpers import get_message_text, new_data_part
@@ -37,9 +36,12 @@ from a2a_sdk_langchain import (
     A2ARemoteAgentNode,
     RemoteAgentState,
 )
+from tests.conftest import single_node_graph
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
     from langgraph.graph.state import CompiledStateGraph
 
     from a2a.server.events import EventQueue
@@ -53,7 +55,12 @@ class ScriptedExecutor(AgentExecutor):
 
     - `ask`: asks `Which dates?` with an `Interrupt` artifact; the answer
       completes the task with `Booked for <answer>`.
-    - `stream`: streams `Booked your flight` in chunks, with progress.
+    - `stream`: streams `Booked your flight` in chunks with progress, then
+      replaces it with a final `append=False` artifact.
+    - `stream_append`: streams `Booked your flight` with `append=True` ending
+      on `last_chunk=True` without a trailing replacement artifact.
+    - `two_data`: replies with two adjacent data parts (`{'a': 1}`, `{'b': 2}`).
+    - `stream_fail`: emits one `'Partial'` chunk, then fails the task.
     - `fail` / `reject`: fails or rejects the task.
     - `slow`: waits until canceled.
     - anything else: replies `echo: <text> (turn N)`, counting turns per
@@ -253,15 +260,15 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
             'client': ('127.0.0.1', 123),
             'root_path': '',
         }
-        app = asyncio.create_task(self._app(scope, receive, send))
-        app.add_done_callback(
-            lambda t: (
-                started.done()
-                or started.set_exception(
-                    t.exception() or RuntimeError('no reply')
+
+        def on_app_done(task: asyncio.Task[None]) -> None:
+            if not started.done():
+                started.set_exception(
+                    task.exception() or RuntimeError('no reply')
                 )
-            )
-        )
+
+        app = asyncio.create_task(self._app(scope, receive, send))
+        app.add_done_callback(on_app_done)
         status, headers = await started
 
         class Body(httpx.AsyncByteStream):
@@ -274,6 +281,45 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
                 await asyncio.gather(app, return_exceptions=True)
 
         return httpx.Response(status, headers=headers, stream=Body())
+
+
+class WrapPostStreamTransport(httpx.AsyncBaseTransport):
+    """Wraps the response body of `POST` requests with a stream generator."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        wrap: Callable[[httpx.AsyncByteStream], AsyncIterator[bytes]],
+        *,
+        once: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._wrap = wrap
+        self._once = once
+        self._wrapped = False
+
+    async def handle_async_request(
+        self, request: httpx.Request
+    ) -> httpx.Response:
+        """Forwards the request, wrapping the `POST` stream when active."""
+        response = await self._inner.handle_async_request(request)
+        if request.method != 'POST' or (self._once and self._wrapped):
+            return response
+        self._wrapped = True
+        wrap = self._wrap
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                stream = cast('httpx.AsyncByteStream', response.stream)
+                async for chunk in wrap(stream):
+                    yield chunk
+
+            async def aclose(self) -> None:
+                await response.aclose()
+
+        return httpx.Response(
+            response.status_code, headers=response.headers, stream=Body()
+        )
 
 
 class RemoteAgent:
@@ -306,12 +352,11 @@ class RemoteAgent:
             A2AClientConfig(httpx_client=self.http, **config),
             name='travel',
         )
-        return (
-            StateGraph(RemoteAgentState)  # ty: ignore[invalid-argument-type]
-            .add_node('travel', node)
-            .add_edge(START, 'travel')
-            .add_edge('travel', END)
-            .compile(checkpointer=InMemorySaver())
+        return single_node_graph(
+            'travel',
+            node,
+            state_schema=RemoteAgentState,
+            checkpointer=InMemorySaver(),
         )
 
 

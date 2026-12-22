@@ -7,10 +7,11 @@
 | COMPLETED + artifacts               | reply appended as an `AIMessage`         |
 | INPUT_REQUIRED                      | local `interrupt()`; the answer goes to  |
 |                                     | the same remote task                     |
-| FAILED / REJECTED / CANCELED, errors| `a2a_error[name]` and a warning log      |
+| FAILED / REJECTED / CANCELED /      | `a2a_error[name]` and a warning log      |
+| AUTH_REQUIRED, errors               |                                          |
 | WORKING status messages             | `custom` stream events                   |
 | streamed artifact chunks            | `messages` stream chunks                 |
-| CancelTask                          | sent when the graph run is aborted       |
+| CancelTask                          | sent on abort or timeout                 |
 """
 
 from __future__ import annotations
@@ -46,7 +47,6 @@ from langgraph.config import get_config, get_stream_writer
 from langgraph.func import task
 from langgraph.graph import MessagesState
 from langgraph.types import interrupt
-from pydantic_core import to_jsonable_python
 
 from a2a.client import (
     A2ACardResolver,
@@ -56,7 +56,7 @@ from a2a.client import (
     ClientFactory,
 )
 from a2a.client.errors import A2AClientTimeoutError, AgentCardResolutionError
-from a2a.helpers import get_data_parts, get_message_text, new_data_part
+from a2a.helpers import get_data_parts, get_message_text
 from a2a.server.tasks.task_manager import append_artifact_to_task
 from a2a.types import (
     AgentCard,
@@ -72,35 +72,42 @@ from a2a.utils.constants import TERMINAL_TASK_STATES, TransportProtocol
 from a2a.utils.errors import A2AError
 from a2a_sdk_langchain._converters import (
     INTERRUPT_ARTIFACT_NAME,
-    RESUME_KEY,
-    blocks_to_content,
-    part_to_content_block,
+    answer_part,
+    latest_user_message,
+    parts_to_blocks,
+    to_ai_message,
     to_parts,
 )
 from a2a_sdk_langchain.client.config import A2AClientConfig
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 
     from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
-    from langchain_core.messages import BaseMessage
     from langchain_core.runnables import RunnableConfig
     from langgraph.func import _TaskFunction
 
-    from a2a.types import StreamResponse
+    from a2a.types import (
+        StreamResponse,
+        TaskArtifactUpdateEvent,
+        TaskStatusUpdateEvent,
+    )
     from a2a_sdk_langchain._converters import ContentBlocks
 
 
 logger = logging.getLogger(__name__)
 
-CANCEL_TIMEOUT = 5.0
+_CANCEL_TIMEOUT = 5.0
 """Seconds to wait for the remote agent to accept a cancel request."""
 
 _OUTER_CONFIG: ContextVar[RunnableConfig | None] = ContextVar(
     'a2a_outer_config', default=None
 )
-"""Outer graph node config, so streamed tokens keep its `langgraph_node`."""
+"""Outer graph node config, since `@task` replaces the active config.
+
+Preserves the parent node's `langgraph_node` on streamed tokens.
+"""
 
 _FAILED_STATES = {
     TaskState.TASK_STATE_FAILED: 'failed',
@@ -110,7 +117,7 @@ _FAILED_STATES = {
 }
 
 
-def merge_by_agent(
+def _merge_by_agent(
     current: Mapping[str, str] | None, update: Mapping[str, str | None] | None
 ) -> dict[str, str]:
     """Reducer for per-agent state keys; a None value removes the agent."""
@@ -126,11 +133,11 @@ def merge_by_agent(
 class RemoteAgentState(MessagesState):
     """Graph state for `A2ARemoteAgentNode`; extend it with your own keys."""
 
-    a2a_context_ids: NotRequired[Annotated[dict[str, str], merge_by_agent]]
+    a2a_context_ids: NotRequired[Annotated[dict[str, str], _merge_by_agent]]
     """Remote contextId per agent name, so the next turn continues the remote
     conversation."""
 
-    a2a_error: NotRequired[Annotated[dict[str, str], merge_by_agent]]
+    a2a_error: NotRequired[Annotated[dict[str, str], _merge_by_agent]]
     """Why the last call to each agent failed. Cleared when a call succeeds."""
 
 
@@ -191,7 +198,7 @@ class A2ARemoteAgentNode:
 
     async def __call__(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """Runs one turn against the remote agent."""
-        user_message = _latest_user_message(state.get('messages', []))
+        user_message = latest_user_message(state.get('messages', []))
         if user_message is None:
             return self._error('', 'There is no user message to send.')
         context_id = (state.get('a2a_context_ids') or {}).get(self.name, '')
@@ -211,7 +218,7 @@ class A2ARemoteAgentNode:
                     question['interrupts'] = outcome['interrupts']
                 answer = interrupt(question)
                 outcome = await self._request(
-                    [json_format.MessageToDict(_answer_part(answer))],
+                    [json_format.MessageToDict(answer_part(answer))],
                     outcome['context_id'],
                     outcome['task_id'],
                 )
@@ -225,7 +232,13 @@ class A2ARemoteAgentNode:
             'a2a_error': {self.name: None},
         }
         if outcome['content']:
-            update['messages'] = [_reply_message(outcome, self.name)]
+            update['messages'] = [
+                to_ai_message(
+                    outcome['content'],
+                    message_id=outcome['reply_id'],
+                    name=self.name,
+                )
+            ]
         return update
 
     def _error(self, context_id: str, reason: str) -> dict[str, Any]:
@@ -256,26 +269,34 @@ class A2ARemoteAgentNode:
             if timeout is not None
             else None
         )
-        if self._config.httpx_client is not None:
-            http, owns_http = self._config.httpx_client, False
-        else:
-            http, owns_http = httpx.AsyncClient(timeout=timeout), True
-        try:
-            async with await self._client(http, timeout, deadline) as client:
-                await run.stream(client, timeout, deadline)
-        except (
-            A2AError,
-            httpx.HTTPError,
-            TimeoutError,
-            ValueError,
-            json_format.ParseError,
-        ) as e:
-            reason = f'{type(e).__name__}: {e}' if str(e) else type(e).__name__
-            return run.outcome('error', reason)
-        finally:
-            if owns_http:
-                await http.aclose()
+        async with self._http_client(timeout) as http:
+            try:
+                async with await self._client(
+                    http, timeout, deadline
+                ) as client:
+                    await run.stream(client, timeout, deadline)
+            except (
+                A2AError,
+                httpx.HTTPError,
+                TimeoutError,
+                ValueError,
+                json_format.ParseError,
+            ) as e:
+                reason = (
+                    f'{type(e).__name__}: {e}' if str(e) else type(e).__name__
+                )
+                return run.build_outcome('error', reason)
         return run.result()
+
+    @contextlib.asynccontextmanager
+    async def _http_client(
+        self, timeout: float | None
+    ) -> AsyncGenerator[httpx.AsyncClient, None]:
+        if self._config.httpx_client is not None:
+            yield self._config.httpx_client
+            return
+        async with httpx.AsyncClient(timeout=timeout) as http:
+            yield http
 
     async def _client(
         self,
@@ -326,7 +347,7 @@ class _RemoteRun:
         self._reply: Message | None = None
         self._reply_id = f'a2a-{uuid.uuid4()}'
         self._streamed_artifacts: set[str] = set()
-        self._tokens: AsyncCallbackManagerForLLMRun | None = None
+        self._token_run: AsyncCallbackManagerForLLMRun | None = None
 
     async def stream(
         self,
@@ -383,21 +404,21 @@ class _RemoteRun:
         if self._is_error():
             if state in _FAILED_STATES:
                 reason = f'The remote agent {_FAILED_STATES[state]}'
-                return self.outcome(
+                return self.build_outcome(
                     'error',
                     f'{reason}: {status_text}' if status_text else reason,
                 )
-            return self.outcome(
+            return self.build_outcome(
                 'error',
                 f'The remote agent stopped in state {TaskState.Name(state)}',
             )
         if self._reply is None and state == TaskState.TASK_STATE_INPUT_REQUIRED:
-            return self.outcome(
+            return self.build_outcome(
                 'input_required', status_text or 'Input required.'
             )
-        return self.outcome('completed')
+        return self.build_outcome('completed')
 
-    def outcome(self, status: _Status, text: str = '') -> _Outcome:
+    def build_outcome(self, status: _Status, text: str = '') -> _Outcome:
         return _Outcome(
             status=status,
             task_id=self._task.id,
@@ -417,27 +438,33 @@ class _RemoteRun:
                 self._task.context_id or event.message.context_id
             )
         elif event.HasField('status_update'):
-            update = event.status_update
-            self._record_ids(update.task_id, update.context_id)
-            self._task.status.CopyFrom(update.status)
-            if update.status.state == TaskState.TASK_STATE_WORKING and (
-                text := get_message_text(update.status.message)
-            ):
-                get_stream_writer()({'agent': self._agent, 'progress': text})
+            self._handle_status_update(event.status_update)
         elif event.HasField('artifact_update'):
-            update = event.artifact_update
-            self._record_ids(update.task_id, update.context_id)
-            append_artifact_to_task(self._task, update)
-            artifact = update.artifact
-            # A chunk that continues a streamed artifact, or starts one; the
-            # complete artifact sent at the end only replaces the chunks.
-            is_chunk = update.append or (
-                artifact.artifact_id not in self._streamed_artifacts
-                and not update.last_chunk
-            )
-            if is_chunk and artifact.name != INTERRUPT_ARTIFACT_NAME:
-                self._streamed_artifacts.add(artifact.artifact_id)
-                await self._emit_tokens(artifact.parts)
+            await self._handle_artifact_update(event.artifact_update)
+
+    def _handle_status_update(self, update: TaskStatusUpdateEvent) -> None:
+        self._record_ids(update.task_id, update.context_id)
+        self._task.status.CopyFrom(update.status)
+        if update.status.state == TaskState.TASK_STATE_WORKING and (
+            text := get_message_text(update.status.message)
+        ):
+            get_stream_writer()({'agent': self._agent, 'progress': text})
+
+    async def _handle_artifact_update(
+        self, update: TaskArtifactUpdateEvent
+    ) -> None:
+        self._record_ids(update.task_id, update.context_id)
+        append_artifact_to_task(self._task, update)
+        artifact = update.artifact
+        # A chunk that continues a streamed artifact, or starts one; the
+        # complete artifact sent at the end only replaces the chunks.
+        is_chunk = update.append or (
+            artifact.artifact_id not in self._streamed_artifacts
+            and not update.last_chunk
+        )
+        if is_chunk and artifact.name != INTERRUPT_ARTIFACT_NAME:
+            self._streamed_artifacts.add(artifact.artifact_id)
+            await self._emit_tokens(artifact.parts)
 
     async def _emit_tokens(self, parts: Iterable[Part]) -> None:
         """Passes reply chunks on as `messages` stream events.
@@ -448,10 +475,10 @@ class _RemoteRun:
         text = ''.join(p.text for p in parts if p.HasField('text'))
         if not text:
             return
-        if self._tokens is None:
+        if self._token_run is None:
             config = _OUTER_CONFIG.get() or get_config()
             manager = get_async_callback_manager_for_config(config)
-            [self._tokens] = await manager.on_chat_model_start(
+            [self._token_run] = await manager.on_chat_model_start(
                 {'name': self._agent},
                 [[HumanMessage(get_message_text(self._message))]],
                 name=self._agent,
@@ -459,23 +486,23 @@ class _RemoteRun:
         chunk = AIMessageChunk(
             content=text, id=self._reply_id, name=self._agent
         )
-        await self._tokens.on_llm_new_token(
+        await self._token_run.on_llm_new_token(
             text, chunk=ChatGenerationChunk(message=chunk)
         )
 
     async def _end_tokens(self, error: BaseException | None = None) -> None:
-        tokens, self._tokens = self._tokens, None
-        if tokens is None:
+        token_run, self._token_run = self._token_run, None
+        if token_run is None:
             return
         if error is not None:
             with contextlib.suppress(Exception):
-                await tokens.on_llm_error(error)
+                await token_run.on_llm_error(error)
             return
         # The final reply has the chunks' id, so it isn't streamed twice.
         final = AIMessage(
             content=self._content(), id=self._reply_id, name=self._agent
         )
-        await tokens.on_llm_end(
+        await token_run.on_llm_end(
             LLMResult(generations=[[ChatGeneration(message=final)]])
         )
 
@@ -483,10 +510,10 @@ class _RemoteRun:
         if not self._task.id or self._task.status.state in TERMINAL_TASK_STATES:
             return
         try:
-            async with asyncio.timeout(CANCEL_TIMEOUT):
+            async with asyncio.timeout(_CANCEL_TIMEOUT):
                 await client.cancel_task(
                     CancelTaskRequest(id=self._task.id),
-                    context=ClientCallContext(timeout=CANCEL_TIMEOUT),
+                    context=ClientCallContext(timeout=_CANCEL_TIMEOUT),
                 )
         except Exception:
             logger.warning(
@@ -498,13 +525,13 @@ class _RemoteRun:
 
     def _content(self) -> ContentBlocks:
         if self._reply is not None:
-            return _parts_to_blocks(self._reply.parts)
+            return parts_to_blocks(self._reply.parts)
         blocks: ContentBlocks = []
         for artifact in self._task.artifacts:
             if artifact.name != INTERRUPT_ARTIFACT_NAME:
-                blocks.extend(_parts_to_blocks(artifact.parts))
+                blocks.extend(parts_to_blocks(artifact.parts))
         if not blocks and self._task.status.HasField('message'):
-            return _parts_to_blocks(self._task.status.message.parts)
+            return parts_to_blocks(self._task.status.message.parts)
         return blocks
 
     def _interrupts(self) -> list[Any]:
@@ -521,24 +548,6 @@ def _default_name(card_url: str) -> str:
     host = f'[{url.host}]' if ':' in url.host else url.host
     authority = f'{host}:{url.port}' if url.port is not None else host
     return f'{authority}{url.path.rstrip("/")}'
-
-
-def _parts_to_blocks(parts: Iterable[Part]) -> ContentBlocks:
-    """Converts parts to content blocks, merging adjacent text parts."""
-    blocks: ContentBlocks = []
-    text_run: list[str] = []
-    for part in parts:
-        if part.HasField('text'):
-            text_run.append(part.text)
-            continue
-        if text_run:
-            blocks.append({'type': 'text', 'text': ''.join(text_run)})
-            text_run.clear()
-        if (block := part_to_content_block(part)) is not None:
-            blocks.append(block)
-    if text_run:
-        blocks.append({'type': 'text', 'text': ''.join(text_run)})
-    return blocks
 
 
 def _wrap_verifier(
@@ -559,27 +568,3 @@ def _wrap_verifier(
             raise AgentCardResolutionError(str(e) or type(e).__name__) from e
 
     return _verify
-
-
-def _latest_user_message(
-    messages: Sequence[BaseMessage],
-) -> HumanMessage | None:
-    for message in reversed(messages):
-        if isinstance(message, HumanMessage):
-            return message
-    return None
-
-
-def _answer_part(answer: Any) -> Part:
-    """A string answer is sent as text, anything else as `{"resume": ...}`."""
-    if isinstance(answer, str):
-        return Part(text=answer)
-    return new_data_part({RESUME_KEY: to_jsonable_python(answer)})
-
-
-def _reply_message(outcome: _Outcome, agent: str) -> AIMessage:
-    return AIMessage(
-        content=blocks_to_content(outcome['content']),
-        id=outcome['reply_id'],
-        name=agent,
-    )
