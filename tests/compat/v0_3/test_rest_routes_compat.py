@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from a2a.compat.v0_3 import a2a_v0_3_pb2, rest_adapter
+from a2a.compat.v0_3 import a2a_v0_3_pb2
 from a2a.compat.v0_3.rest_adapter import REST03Adapter
 from a2a.compat.v0_3.rest_transport import CompatRestTransport
 from a2a.server.request_handlers.request_handler import RequestHandler
@@ -57,8 +57,8 @@ async def test_shutdown_grace_period_is_passed_to_event_source_response(
     mock_req.auth = None
     mock_req.scope = {}
 
-    with patch.object(
-        rest_adapter, 'create_event_source_response'
+    with patch(
+        'a2a.server.routes.common.create_event_source_response'
     ) as response_class:
         await adapter._handle_streaming_request(stream, mock_req)
 
