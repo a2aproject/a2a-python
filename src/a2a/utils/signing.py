@@ -61,6 +61,9 @@ def create_agent_card_signer(
 ) -> Callable[[AgentCard], AgentCard]:
     """Creates a function that signs an AgentCard and adds the signature.
 
+    The returned function appends the signature to the card it is given, in
+    place, so call it on a copy if the original must stay unchanged.
+
     Args:
         signing_key: The private key for signing.
         protected_header: The protected header parameters.

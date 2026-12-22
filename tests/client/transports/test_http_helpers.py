@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -9,6 +10,7 @@ from a2a.client.transports.http_helpers import (
     _default_sse_error_handler,
     get_http_args,
     parse_sse_stream,
+    send_http_request,
     send_http_stream_request,
 )
 from a2a.utils._httpx_compat import httpx_lib
@@ -59,6 +61,12 @@ async def _byte_chunks(chunks: list[bytes]) -> AsyncIterator[bytes]:
     ('content_type', 'default_encoding'),
     [
         pytest.param('text/event-stream', 'utf-8', id='utf8-control'),
+        pytest.param(
+            'TEXT/EVENT-STREAM; charset=utf-8', 'utf-8', id='uppercase'
+        ),
+        pytest.param(
+            ' text/event-stream ; charset=utf-8', 'utf-8', id='whitespace'
+        ),
         pytest.param(
             'text/event-stream; charset=iso-8859-1',
             'utf-8',
@@ -147,29 +155,35 @@ async def test_parse_sse_stream_long_data_line_over_many_chunks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_http_stream_request_non_sse(mocker):
-    client = httpx_lib.AsyncClient()
-    request = httpx_lib.Request('GET', 'http://test')
-    response = httpx_lib.Response(
-        200,
-        headers={'Content-Type': 'application/json'},
-        content=b'plain error response',
-        request=request,
-    )
+@pytest.mark.parametrize(
+    'content_type',
+    [
+        'application/json',
+        'application/json; profile="text/event-stream"',
+        'text/event-stream-custom',
+    ],
+)
+async def test_send_http_stream_request_non_sse(content_type: str) -> None:
+    body = '{"error": "plain error response"}'
 
-    mocker.patch(
-        'a2a.client.transports.http_helpers._SSEEventSource.__aenter__',
-        return_value=response,
-    )
-    mocker.patch(
-        'a2a.client.transports.http_helpers._SSEEventSource.__aexit__',
-        return_value=None,
-    )
+    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+        return httpx_lib.Response(
+            200,
+            headers={'Content-Type': content_type},
+            content=_byte_chunks([body.encode('utf-8')]),
+        )
 
-    chunks = [
-        c async for c in send_http_stream_request(client, 'GET', 'http://test')
-    ]
-    assert chunks == ['plain error response']
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(respond)
+    ) as client:
+        chunks = [
+            chunk
+            async for chunk in send_http_stream_request(
+                client, 'GET', 'https://agent.example'
+            )
+        ]
+
+    assert chunks == [body]
 
 
 def test_get_http_args_passes_timeout_through_unwrapped():
@@ -322,3 +336,16 @@ async def test_closing_send_http_stream_request_closes_response() -> None:
         await stream.aclose()
         assert byte_stream.closed
         assert aiter_closed
+
+
+@pytest.mark.asyncio
+async def test_send_http_request_deeply_nested_body_raises_json_decode_error():
+    # No fixed depth reaches the recursion limit on every Python version.
+    response = MagicMock(spec=httpx_lib.Response)
+    response.json.side_effect = RecursionError('maximum recursion depth')
+    client = MagicMock(spec=httpx_lib.AsyncClient)
+    client.is_closed = False
+    client.send = AsyncMock(return_value=response)
+
+    with pytest.raises(A2AClientError, match='JSON Decode Error'):
+        await send_http_request(client, MagicMock(spec=httpx_lib.Request))

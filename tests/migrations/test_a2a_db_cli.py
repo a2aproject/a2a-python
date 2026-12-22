@@ -189,3 +189,52 @@ def test_cli_cluster_table_flags_are_optional(
     }
     assert 'tasks_table' in set_options
     assert not set_options & set(_NEW_TABLE_OPTIONS)
+
+
+def test_cli_upgrade_with_percent_in_table_and_owner(mock_alembic_command):
+    mock_upgrade, _ = mock_alembic_command
+    test_args = [
+        'a2a-db',
+        'upgrade',
+        'head',
+        '--tasks-table',
+        'tasks%v2',
+        '--push-notification-configs-table',
+        'push%v2',
+        '--add_columns_owner_last_updated-default-owner',
+        'a%b',
+    ]
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    # A real Config: an unescaped '%' fails in set_main_option with
+    # "invalid interpolation syntax", and reading back undoes the escaping.
+    cfg = mock_upgrade.call_args.args[0]
+    assert cfg.get_main_option('tasks_table') == 'tasks%v2'
+    assert cfg.get_main_option('push_notification_configs_table') == 'push%v2'
+    assert (
+        cfg.get_main_option('add_columns_owner_last_updated_default_owner')
+        == 'a%b'
+    )
+
+
+def test_cli_upgrade_with_percent_in_cluster_tables(mock_alembic_command):
+    mock_upgrade, _ = mock_alembic_command
+    expected = {
+        option: f'{value}%v2'
+        for option, (_, value) in _NEW_TABLE_OPTIONS.items()
+    }
+    flags = [
+        part
+        for option, (flag, _) in _NEW_TABLE_OPTIONS.items()
+        for part in (flag, expected[option])
+    ]
+    test_args = ['a2a-db', 'upgrade', 'head', *flags]
+    with patch('sys.argv', test_args):
+        with patch.dict(os.environ, {'DATABASE_URL': 'sqlite:///test.db'}):
+            run_migrations()
+
+    cfg = mock_upgrade.call_args.args[0]
+    for option, value in expected.items():
+        assert cfg.get_main_option(option) == value

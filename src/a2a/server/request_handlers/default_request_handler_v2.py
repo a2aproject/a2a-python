@@ -69,6 +69,7 @@ from a2a.server.request_handlers.live_session import (
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
     _check_request_params,
+    check_required_extensions,
     validate,
     validate_request_params,
 )
@@ -116,7 +117,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -417,6 +417,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('get_task')
     @validate_request_params
+    @check_required_extensions
     async def on_get_task(  # noqa: D102
         self,
         params: GetTaskRequest,
@@ -526,6 +527,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('list_tasks')
     @validate_request_params
+    @check_required_extensions
     async def on_list_tasks(  # noqa: D102
         self,
         params: ListTasksRequest,
@@ -543,6 +545,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('cancel_task')
     @validate_request_params
+    @check_required_extensions
     async def on_cancel_task(  # noqa: D102
         self,
         params: CancelTaskRequest,
@@ -1241,10 +1244,6 @@ class DefaultRequestHandlerV2(RequestHandler):
             )
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
-        if self._validate_required_extensions:
-            validate_required_extensions(
-                call_context.requested_extensions, self._agent_card
-            )
 
         task_id, context_id = get_task_context_id(params)
         if task_id:
@@ -1542,6 +1541,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self, params: self._check_user_artifacts_supported(params)
     )
     @validate_request_params
+    @check_required_extensions
     async def on_message_send(  # noqa: D102
         self,
         params: SendMessageRequest,
@@ -1756,6 +1756,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_message_send_stream(  # noqa: D102
         self,
         params: SendMessageRequest,
@@ -1948,6 +1949,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_create_task_push_notification_config(  # noqa: D102
         self,
         params: TaskPushNotificationConfig,
@@ -1982,6 +1984,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_get_task_push_notification_config(  # noqa: D102
         self,
         params: GetTaskPushNotificationConfigRequest,
@@ -2011,6 +2014,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_subscribe_to_task(  # noqa: D102, PLR0912
         self,
         params: SubscribeToTaskRequest,
@@ -2180,6 +2184,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_list_task_push_notification_configs(  # noqa: D102
         self,
         params: ListTaskPushNotificationConfigsRequest,
@@ -2207,6 +2212,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_delete_task_push_notification_config(  # noqa: D102
         self,
         params: DeleteTaskPushNotificationConfigRequest,
@@ -2228,6 +2234,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.extended_agent_card,
         error_message='The agent does not support authenticated extended cards',
     )
+    @check_required_extensions
     async def on_get_extended_agent_card(
         self,
         params: GetExtendedAgentCardRequest,
@@ -2242,8 +2249,10 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise ExtendedAgentCardNotConfiguredError
 
         if self.extended_card_modifier:
+            card_copy = AgentCard()
+            card_copy.CopyFrom(extended_card)
             extended_card = await self.extended_card_modifier(
-                extended_card, context
+                card_copy, context
             )
 
         return extended_card

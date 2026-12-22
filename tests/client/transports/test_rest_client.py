@@ -224,6 +224,29 @@ class TestRestTransport:
 
         assert type(exc_info.value) is expected_error
 
+    def test_rest_deeply_nested_error_body(
+        self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
+    ):
+        """No fixed depth reaches the recursion limit on every Python version."""
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = MagicMock(spec=httpx_lib.Response)
+        mock_response.status_code = 500
+        mock_response.json.side_effect = RecursionError(
+            'maximum recursion depth'
+        )
+        error = httpx_lib.HTTPStatusError(
+            'Error',
+            request=httpx_lib.Request('GET', 'http://test.url'),
+            response=mock_response,
+        )
+
+        with pytest.raises(A2AClientError, match='HTTP Error 500'):
+            client._handle_http_error(error)
+
     @pytest.mark.asyncio
     async def test_send_message_with_timeout_context(
         self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
@@ -1090,6 +1113,65 @@ class TestRestStreamErrors:
         mock_sse_source.return_value.__aenter__.return_value = mock_response
 
         with pytest.raises(TaskNotFoundError, match='Task t1 not found'):
+            async for _ in client.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            json.JSONDecodeError('Expecting value', '', 0),
+            RecursionError('maximum recursion depth'),
+        ],
+        ids=['not_json', 'deeply_nested'],
+    )
+    def test_unparsable_error_event_raises_client_error(
+        self,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+        error: Exception,
+    ):
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+
+        with (
+            patch('a2a.client.transports.rest.json.loads', side_effect=error),
+            pytest.raises(A2AClientError, match=r'\[\[\[\]\]\]'),
+        ):
+            client._handle_sse_error('[[[]]]')
+
+    @pytest.mark.asyncio
+    @patch('a2a.client.transports.http_helpers._SSEEventSource')
+    async def test_deeply_nested_stream_data_event_raises_client_error(
+        self,
+        mock_sse_source: AsyncMock,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+    ):
+        """A data event whose JSON parse hits RecursionError raises A2AClientError."""
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = AsyncMock(spec=httpx_lib.Response)
+        mock_response.raise_for_status = MagicMock()
+        mock_response.headers = {'content-type': 'text/event-stream'}
+        mock_response.aiter_bytes.return_value = async_iterable_from_list(
+            [b'data: [[[]]]\n\n']
+        )
+        mock_sse_source.return_value.__aenter__.return_value = mock_response
+
+        # No fixed depth reaches the recursion limit on every Python version.
+        with (
+            patch(
+                'a2a.client.transports.rest.json.loads',
+                side_effect=RecursionError('maximum recursion depth'),
+            ),
+            pytest.raises(A2AClientError, match='Invalid stream event'),
+        ):
             async for _ in client.subscribe(SubscribeToTaskRequest(id='t1')):
                 pass
 

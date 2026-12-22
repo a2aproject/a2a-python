@@ -1,5 +1,63 @@
 # Changelog
 
+## [1.4.1](https://github.com/a2aproject/a2a-python/compare/v1.4.0...v1.4.1) (2026-12-08)
+
+
+### Features
+
+* **server:** check required extensions on every method ([#1518](https://github.com/a2aproject/a2a-python/issues/1518)) ([e7d46cd](https://github.com/a2aproject/a2a-python/commit/e7d46cdf5d4cb20e2afac9a73a345172cc654220))
+
+
+### Bug Fixes
+
+* **client:** keep send-message defaults local to each request ([#1550](https://github.com/a2aproject/a2a-python/issues/1550)) ([bc3b001](https://github.com/a2aproject/a2a-python/commit/bc3b0019b3d1fbbd46172e3882339cdb39949b36))
+* **client:** match exact media type before parsing SSE responses ([#1562](https://github.com/a2aproject/a2a-python/issues/1562)) ([682bc65](https://github.com/a2aproject/a2a-python/commit/682bc6586db0508631d18015b14a02b47bfb33bd))
+* **client:** parse v0.3 agent cards that list several OAuth flows ([#1535](https://github.com/a2aproject/a2a-python/issues/1535)) ([23df779](https://github.com/a2aproject/a2a-python/commit/23df77945c8e3c57467cbc97272774b2490bd69a))
+* **client:** raise A2A errors for deeply nested JSON bodies ([#1569](https://github.com/a2aproject/a2a-python/issues/1569)) ([81d227b](https://github.com/a2aproject/a2a-python/commit/81d227b3c28ddf9e928f163dae30dc0db7db0d19))
+* **compat:** map v0.3 JSON-RPC error bodies sent with a non-2xx status ([#1519](https://github.com/a2aproject/a2a-python/issues/1519)) ([84f65ee](https://github.com/a2aproject/a2a-python/commit/84f65ee712c9c73728f10ce14980e1178caff20e))
+* **compat:** recognize v0.3 artifact updates that omit kind ([#1585](https://github.com/a2aproject/a2a-python/issues/1585)) ([0038d8f](https://github.com/a2aproject/a2a-python/commit/0038d8ff0a6ba78598988b0681f48c8f3fe050f8))
+* **db-cli:** accept '%' in the database URL and table options ([#1572](https://github.com/a2aproject/a2a-python/issues/1572)) ([0938cb6](https://github.com/a2aproject/a2a-python/commit/0938cb68978d8fd65bd73d265afeb867b7c12a64))
+* **plugins:** don't fail calls on interface URLs without a valid port ([#1573](https://github.com/a2aproject/a2a-python/issues/1573)) ([c357a8f](https://github.com/a2aproject/a2a-python/commit/c357a8f20a9e466dadf79d99c450fa68360bb694))
+* **server:** keep the tenant set by the context builder ([#1645](https://github.com/a2aproject/a2a-python/issues/1645)) ([16d0b5e](https://github.com/a2aproject/a2a-python/commit/16d0b5e0efa89cc074ef9aa3b8d7fbf8cbbfa85e))
+* **server:** pass a per-request copy of the agent card to card modifiers ([#1587](https://github.com/a2aproject/a2a-python/issues/1587)) ([3cf42e4](https://github.com/a2aproject/a2a-python/commit/3cf42e41727d944c91c636a1139ee696f2b3172b))
+* **server:** retire ActiveTask when startup is cancelled ([#1555](https://github.com/a2aproject/a2a-python/issues/1555)) ([3d63d15](https://github.com/a2aproject/a2a-python/commit/3d63d15f9627e38fdc14524e2cd8bbc8a20373ea))
+* **server:** return a parse error for a deeply nested JSON-RPC body ([#1568](https://github.com/a2aproject/a2a-python/issues/1568)) ([ada2166](https://github.com/a2aproject/a2a-python/commit/ada2166abe17156031ca8024d6746dc3f786edb3))
+* **server:** write v0.3-format rows to a custom table_name ([#1544](https://github.com/a2aproject/a2a-python/issues/1544)) ([e8de541](https://github.com/a2aproject/a2a-python/commit/e8de5418e697c3c6e13e9c0f9a537e15befda737))
+* **utils:** close underlying async generator when rest_stream_error_handler wrapper closes ([#1526](https://github.com/a2aproject/a2a-python/issues/1526)) ([1ff3d93](https://github.com/a2aproject/a2a-python/commit/1ff3d93fc024290315e67d87504565520ce6029b))
+
+## [1.4.0](https://github.com/a2aproject/a2a-python/compare/v1.3.1...v1.4.0) (2026-11-30)
+
+
+### Features
+
+* add OpenTelemetry plugin ([#1536](https://github.com/a2aproject/a2a-python/issues/1536)) ([211d13a](https://github.com/a2aproject/a2a-python/commit/211d13a58ea24978e53c5a8842ed0bcaf401c8be))
+* Add plugin wrap call hooks to Client and Server plugins ([#1491](https://github.com/a2aproject/a2a-python/issues/1491)) ([12b7847](https://github.com/a2aproject/a2a-python/commit/12b7847fb8806ae4975bee11d425b4ea08066c20))
+* Add selected interface to client ([#1492](https://github.com/a2aproject/a2a-python/issues/1492)) ([c76e640](https://github.com/a2aproject/a2a-python/commit/c76e64047989d8b2eac2ce1bdde2b104c8ca5df5))
+* **server:** add opt-in rejection of requests missing a required extension ([#1482](https://github.com/a2aproject/a2a-python/issues/1482)) ([bdef0c3](https://github.com/a2aproject/a2a-python/commit/bdef0c3c036602cfdc7aedc7119fe81b77820f46))
+
+
+### Bug Fixes
+
+* **client:** decode SSE streams as UTF-8 ([#1489](https://github.com/a2aproject/a2a-python/issues/1489)) ([830049d](https://github.com/a2aproject/a2a-python/commit/830049d7cbb6c4518b4f59347266f4d8fef27c80))
+* **client:** map JSON-RPC error bodies sent with a non-2xx HTTP status ([#1476](https://github.com/a2aproject/a2a-python/issues/1476)) ([18244bb](https://github.com/a2aproject/a2a-python/commit/18244bb2a6d46864280b638c11d8b7faee465c11))
+* **client:** notify plugins when requests are cancelled ([#1532](https://github.com/a2aproject/a2a-python/issues/1532)) ([4702c54](https://github.com/a2aproject/a2a-python/commit/4702c54e52dff035b535cf8fecd484dc8e8072d0))
+* **client:** preserve REST field validation errors ([#1511](https://github.com/a2aproject/a2a-python/issues/1511)) ([ceb97f1](https://github.com/a2aproject/a2a-python/commit/ceb97f1bc1609600b6f9fa3728c2b2ce445236fb))
+* **client:** preserve rich gRPC error metadata ([#1503](https://github.com/a2aproject/a2a-python/issues/1503)) ([14db12a](https://github.com/a2aproject/a2a-python/commit/14db12aa4a1051973dd9dd59f9adfafc857dd07a))
+* **client:** raise AgentCardResolutionError for card bodies json cannot decode ([#1540](https://github.com/a2aproject/a2a-python/issues/1540)) ([ebbfba5](https://github.com/a2aproject/a2a-python/commit/ebbfba5901c4fd589c517b705ecc3e585a46ef90))
+* **client:** skip incompatible transport bindings when selecting an interface ([#1510](https://github.com/a2aproject/a2a-python/issues/1510)) ([4a96796](https://github.com/a2aproject/a2a-python/commit/4a967967c3bf32593894456cbb0aa3c1f92fb03d))
+* **compat:** accept an empty body when deleting a v0.3 REST push config ([#1502](https://github.com/a2aproject/a2a-python/issues/1502)) ([f077eb0](https://github.com/a2aproject/a2a-python/commit/f077eb0286655cb3ea6a4c0ba55bccadd91d9cb9))
+* **compat:** guard starlette imports in the v0.3 JSON-RPC adapter ([#1528](https://github.com/a2aproject/a2a-python/issues/1528)) ([af9622b](https://github.com/a2aproject/a2a-python/commit/af9622b7c0a6bd94bb6a89edd3ba3db1fefc96a8))
+* **compat:** honor ClientCallContext.timeout in the v0.3 gRPC client ([#1497](https://github.com/a2aproject/a2a-python/issues/1497)) ([06cd528](https://github.com/a2aproject/a2a-python/commit/06cd52892e456ce7e9f81f400f816a729a60dece))
+* **compat:** percent-encode ids in v0.3 REST push config delete path ([#1486](https://github.com/a2aproject/a2a-python/issues/1486)) ([270972d](https://github.com/a2aproject/a2a-python/commit/270972d01e590ec2f6d3feb9b6d8682394b39745))
+* **compat:** raise A2A errors for malformed v0.3 JSON-RPC responses ([#1435](https://github.com/a2aproject/a2a-python/issues/1435)) ([e7114a3](https://github.com/a2aproject/a2a-python/commit/e7114a3ea2c3aeaba7daec3f3e5625c28d42122a))
+* **compat:** return result: null for v0.3 pushNotificationConfig/delete ([#1481](https://github.com/a2aproject/a2a-python/issues/1481)) ([af9437f](https://github.com/a2aproject/a2a-python/commit/af9437fea8f32ac08bc7e659e4d483224d2dc561))
+* **compat:** take the task from the path in v0.3 REST push config set ([#1500](https://github.com/a2aproject/a2a-python/issues/1500)) ([d25c7f7](https://github.com/a2aproject/a2a-python/commit/d25c7f7ee273a64eae27e717d3f7b2c31e8395b0))
+* **plugins:** unwind already-run plugins on CancelledError in SequentialPluginManager ([#1525](https://github.com/a2aproject/a2a-python/issues/1525)) ([f2a24fc](https://github.com/a2aproject/a2a-python/commit/f2a24fc1d6dcc701b4675a0f149aaafad24a3dbb))
+* **rest:** serve HTTP+JSON error responses as application/a2a+json ([#1446](https://github.com/a2aproject/a2a-python/issues/1446)) ([0fc0d3a](https://github.com/a2aproject/a2a-python/commit/0fc0d3ae281e878690258fa08aeaee24847d1b35))
+* **server:** reject deeply nested ListTasks cursors ([#1513](https://github.com/a2aproject/a2a-python/issues/1513)) ([0d8ac08](https://github.com/a2aproject/a2a-python/commit/0d8ac0842958d2039f28b8cba3597b011a808961))
+* **server:** report asyncio.CancelledError to ExecutionPlugin.after_execution ([#1514](https://github.com/a2aproject/a2a-python/issues/1514)) ([b5597a2](https://github.com/a2aproject/a2a-python/commit/b5597a230d53d453137af9a260398b5629a05f4c))
+* **server:** serialize ListTasks tasks like GetTask ([#1477](https://github.com/a2aproject/a2a-python/issues/1477)) ([6025dfc](https://github.com/a2aproject/a2a-python/commit/6025dfc8ba96e73e72478f48df03fc0b5fb721a4))
+
 ## [1.3.1](https://github.com/a2aproject/a2a-python/compare/v1.3.0...v1.3.1) (2026-11-16)
 
 

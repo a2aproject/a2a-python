@@ -72,6 +72,25 @@ def test_env_py_offline_mode(mock_alembic_setup):
     assert kwargs['url'] == db_url
 
 
+def test_env_py_percent_in_db_url(mock_alembic_setup):
+    """Test that env.py escapes '%' in DATABASE_URL for alembic's config."""
+    mock_context, mock_config = mock_alembic_setup
+    # A percent-encoded password is the usual way to put '@' or ':' in a URL.
+    db_url = 'sqlite+aiosqlite:///p%40ss.db'
+
+    mock_config.config_file_name = None
+    mock_context.is_offline_mode.return_value = True
+
+    with patch.dict(os.environ, {'DATABASE_URL': db_url}):
+        import a2a.migrations.env as env
+
+        importlib.reload(env)
+
+    mock_config.set_main_option.assert_any_call(
+        'sqlalchemy.url', 'sqlite+aiosqlite:///p%%40ss.db'
+    )
+
+
 @patch('alembic.context.run_migrations')
 @patch('sqlalchemy.ext.asyncio.async_engine_from_config')
 @patch('asyncio.run')

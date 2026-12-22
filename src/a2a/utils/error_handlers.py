@@ -3,6 +3,7 @@ import inspect
 import logging
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 
@@ -250,8 +251,9 @@ def rest_stream_error_handler(
                     Any, None
                 ]:
                     try:
-                        async for item in original_iterator:
-                            yield item
+                        async with aclosing(original_iterator) as events:
+                            async for item in events:
+                                yield item
                     except Exception as stream_error:
                         _log_error(stream_error)
                         raise stream_error
