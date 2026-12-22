@@ -755,9 +755,12 @@ async def test_on_get_task_summary_view_drops_large_fields(long_poll: bool):
     if long_poll:
         params.current_generation = 0
 
-    task = await request_handler.on_get_task(
-        params, create_server_call_context()
+    context = (
+        ServerCallContext(user=UnauthenticatedUser(), protocol_version='1.1')
+        if long_poll
+        else create_server_call_context()
     )
+    task = await request_handler.on_get_task(params, context)
 
     assert task is not None
     assert task.id == sent.id

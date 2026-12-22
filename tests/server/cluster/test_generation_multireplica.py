@@ -689,7 +689,7 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
     poll = asyncio.create_task(
         cluster.b.on_get_task(
             GetTaskRequest(id=task.id, current_generation=task.generation),
-            ServerCallContext(),
+            ServerCallContext(protocol_version='1.1'),
         )
     )
     deadline = asyncio.get_running_loop().time() + 5
@@ -709,6 +709,38 @@ async def test_long_poll_on_one_replica_wakes_on_write_from_the_other(
 
     agent.release.set()
     await send
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_long_poll_ahead_current_generation_wakes_on_remote_terminal(
+    no_wq_cluster: _Cluster,
+) -> None:
+    cluster = no_wq_cluster
+    task = await _start(cluster)
+    ahead_generation = task.generation + 10
+    poll = asyncio.create_task(
+        cluster.b.on_get_task(
+            GetTaskRequest(id=task.id, current_generation=ahead_generation),
+            ServerCallContext(protocol_version='1.1'),
+        )
+    )
+    deadline = asyncio.get_running_loop().time() + 5
+    while task.id not in cluster.b._change_notifier._waiters:  # noqa: SLF001
+        assert asyncio.get_running_loop().time() < deadline
+        await asyncio.sleep(0.01)
+    assert not poll.done()
+
+    cancelled = await cluster.a.on_cancel_task(
+        CancelTaskRequest(id=task.id), ServerCallContext()
+    )
+    assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+    assert cancelled.generation <= ahead_generation
+
+    result = await asyncio.wait_for(poll, timeout=2)
+    assert result is not None
+    assert result.status.state == TaskState.TASK_STATE_CANCELED
+    assert result.generation == cancelled.generation
 
 
 @pytest.mark.asyncio
@@ -891,7 +923,7 @@ async def test_remote_cancel_notifies_all_channels(
                 GetTaskRequest(
                     id=first.id, current_generation=snap_b.generation
                 ),
-                ServerCallContext(),
+                ServerCallContext(protocol_version='1.1'),
             )
         )
 
@@ -1105,7 +1137,7 @@ async def test_shutdown_recovery_bumps_generation_and_wakes_long_poll_and_resume
     long_poll = asyncio.create_task(
         cluster.b.on_get_task(
             GetTaskRequest(id=task.id, current_generation=working_gen),
-            ServerCallContext(),
+            ServerCallContext(protocol_version='1.1'),
         )
     )
     resumed_events: list[Any] = []
