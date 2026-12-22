@@ -259,7 +259,13 @@ class A2ARemoteAgentNode:
         try:
             async with await self._client(http, timeout, deadline) as client:
                 await run.stream(client, timeout, deadline)
-        except (A2AError, httpx.HTTPError, TimeoutError, ValueError) as e:
+        except (
+            A2AError,
+            httpx.HTTPError,
+            TimeoutError,
+            ValueError,
+            json_format.ParseError,
+        ) as e:
             reason = f'{type(e).__name__}: {e}' if str(e) else type(e).__name__
             return run.outcome('error', reason)
         finally:

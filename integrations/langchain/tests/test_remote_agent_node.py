@@ -424,6 +424,27 @@ async def test_unreachable_agent_is_an_error() -> None:
     assert [m.type for m in result['messages']] == ['human']
 
 
+async def test_malformed_response_is_an_error(remote: RemoteAgent) -> None:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == 'POST':
+            return httpx.Response(
+                200, json={'jsonrpc': '2.0', 'id': '1', 'result': {'task': 123}}
+            )
+        return await remote.transport.handle_async_request(request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url=AGENT_URL
+    ) as http:
+        node = A2ARemoteAgentNode(
+            AGENT_URL,
+            A2AClientConfig(httpx_client=http, streaming=False),
+            name='travel',
+        )
+        result = await compile_node(node).ainvoke(user('hi'), thread())
+
+    assert 'ParseError' in result['a2a_error']['travel']
+
+
 async def test_no_user_message_is_an_error(remote: RemoteAgent) -> None:
     graph = remote.graph()
 
