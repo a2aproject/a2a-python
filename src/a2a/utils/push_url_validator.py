@@ -15,8 +15,9 @@ def _ip_is_blocked(ip_str: str) -> bool:
 
     RFC 6598 shared address space (100.64.0.0/10) is not public.
     ``ipaddress`` leaves ``is_private`` false for it and ``is_global``
-    false as well, so ``not is_global`` still rejects it. An IPv4-mapped
-    IPv6 address is judged as the IPv4 address inside it.
+    false as well, so ``not is_global`` still rejects it. Deprecated IPv6
+    site-local space (fec0::/10) is the reverse: ``is_global`` is true for
+    it. An IPv4-mapped IPv6 address is judged as the IPv4 address inside it.
     """
     try:
         addr = ipaddress.ip_address(ip_str.split('%', maxsplit=1)[0])
@@ -29,6 +30,7 @@ def _ip_is_blocked(ip_str: str) -> bool:
         not addr.is_global
         or addr.is_loopback
         or addr.is_link_local
+        or getattr(addr, 'is_site_local', False)
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
@@ -39,8 +41,8 @@ async def validate_push_notification_url(url: str) -> bool:
     """Return True if a push-notification URL is safe to fetch.
 
     Blocks non-HTTP(S) schemes and hosts that resolve to loopback,
-    link-local, private, shared (100.64.0.0/10), reserved, multicast,
-    or unspecified addresses (e.g. 169.254.169.254 cloud metadata,
+    link-local, site-local, private, shared (100.64.0.0/10), reserved,
+    multicast, or unspecified addresses (e.g. 169.254.169.254 cloud metadata,
     internal services). A host that cannot be resolved is rejected:
     the POST would fail anyway, and failing closed avoids treating
     resolution errors as a bypass.
@@ -76,7 +78,8 @@ async def validate_push_notification_url(url: str) -> bool:
     try:
         loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, UnicodeError):
+        # UnicodeError: the hostname cannot be encoded for a DNS lookup.
         logger.warning(
             'Push-notification host %r could not be resolved: %s', host, url
         )
