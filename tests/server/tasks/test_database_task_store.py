@@ -1,3 +1,4 @@
+import hashlib
 import os
 
 from base64 import urlsafe_b64encode
@@ -204,6 +205,22 @@ async def test_save_task(db_store_parameterized: DatabaseTaskStore) -> None:
     await db_store_parameterized.delete(
         task_to_save.id, TEST_CONTEXT
     )  # Cleanup
+
+
+@pytest.mark.asyncio
+async def test_save_task_with_long_context_id(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """Clients choose the context ID, so it can be longer than a UUID."""
+    task = Task(
+        id='long-context-task',
+        context_id=hashlib.sha256(b'app/user/session').hexdigest(),
+        status=task_status_submitted,
+    )
+
+    await db_store_parameterized.save(task, TEST_CONTEXT)
+
+    assert await db_store_parameterized.get(task.id, TEST_CONTEXT) == task
 
 
 @pytest.mark.asyncio
