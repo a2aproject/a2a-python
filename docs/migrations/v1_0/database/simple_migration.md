@@ -68,7 +68,7 @@ If your application fails to start or encounters errors after the migration:
 
 2.  **Revert Schema (Fallback)**: If you encounter database issues, use the `downgrade` command to step back to the v0.3 structure.
     ```bash
-    uv run a2a-db downgrade -1
+    uv run a2a-db downgrade base
     ```
 3.  **Restart**: Resume operations using the v0.3 SDK.
 
