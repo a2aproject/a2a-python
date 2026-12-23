@@ -32,8 +32,8 @@ from a2a.compat.v0_3.model_conversions import (
 from a2a.server.context import ServerCallContext
 from a2a.server.models import (
     TaskModel,
+    _create_tables,
     as_model,
-    create_tables,
     create_task_model,
 )
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
@@ -133,7 +133,7 @@ class DatabaseTaskStore(TaskStore):
             tables_to_create = [
                 table for table in mapper.tables if isinstance(table, Table)
             ]
-            await create_tables(self.engine, tables_to_create)
+            await _create_tables(self.engine, tables_to_create)
         self._initialized = True
         logger.debug('Database schema initialized.')
 

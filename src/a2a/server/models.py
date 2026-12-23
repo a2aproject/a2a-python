@@ -27,7 +27,11 @@ try:
         String,
         inspect,
     )
-    from sqlalchemy.exc import IntegrityError, ProgrammingError
+    from sqlalchemy.exc import (
+        IntegrityError,
+        OperationalError,
+        ProgrammingError,
+    )
     from sqlalchemy.orm import (
         DeclarativeBase,
         Mapped,
@@ -303,27 +307,28 @@ class TaskVersionModel(TaskVersionMixin, Base):
     __tablename__ = 'task_versions'
 
 
-async def create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
+async def _create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
     """Creates `tables` if missing, safe when replicas start at the same time.
 
-    `Base.metadata.create_all` checks for each table and then creates it, which
-    is not atomic: on an empty database every replica sees no tables, and
-    the ones that lose the race fail with a duplicate-key (`IntegrityError`)
-    or duplicate-table (`ProgrammingError`) error. After such an error this
-    checks, in a fresh transaction, that every table now exists and
-    re-raises only if one is still missing.
+    `create_all` checks for a table and then creates it, so a concurrent
+    creator can make it fail. Each table gets its own transaction, so losing
+    one does not roll back the others, and the error is re-raised only if the
+    table is still missing.
     """
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all, tables=tables)
-    except (IntegrityError, ProgrammingError):
-        async with engine.connect() as conn:
-            missing = await conn.run_sync(
-                lambda sync_conn: [
-                    t.name
-                    for t in tables
-                    if not inspect(sync_conn).has_table(t.name, schema=t.schema)
-                ]
-            )
-        if missing:
-            raise
+    for table in tables:
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all, tables=[table])
+        except (  # noqa: PERF203
+            IntegrityError,
+            OperationalError,
+            ProgrammingError,
+        ):
+            async with engine.connect() as conn:
+                exists = await conn.run_sync(
+                    lambda sync_conn, t=table: inspect(sync_conn).has_table(
+                        t.name, schema=t.schema
+                    )
+                )
+            if not exists:
+                raise

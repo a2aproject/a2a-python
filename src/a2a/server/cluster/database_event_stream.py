@@ -29,7 +29,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue import Event
 from a2a.server.models import (
     TaskEventModel,
-    create_tables,
+    _create_tables,
     create_task_event_model,
 )
 from a2a.server.owner_resolver import OwnerResolver
@@ -100,7 +100,7 @@ class DatabaseTaskEventStream(TaskEventStream):
         if self._create_table:
             mapper = class_mapper(self._event_model)
             tables = [t for t in mapper.tables if isinstance(t, Table)]
-            await create_tables(self._engine, tables)
+            await _create_tables(self._engine, tables)
         self._initialized = True
 
     async def _ensure_initialized(self) -> None:

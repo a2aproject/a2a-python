@@ -31,7 +31,7 @@ from a2a.server.models import (
     TaskEventModel,
     TaskModel,
     TaskVersionModel,
-    create_tables,
+    _create_tables,
     create_task_event_model,
     create_task_version_model,
 )
@@ -130,7 +130,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                 for t in class_mapper(model).tables
                 if isinstance(t, Table)
             ]
-            await create_tables(self._db.engine, tables)
+            await _create_tables(self._db.engine, tables)
         self._cluster_tables_ready = True
 
     async def save(
