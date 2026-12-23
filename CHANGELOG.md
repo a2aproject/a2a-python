@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.4.2](https://github.com/a2aproject/a2a-python/compare/v1.4.1...v1.4.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **client:** cancel gRPC stream on caller close ([#1604](https://github.com/a2aproject/a2a-python/issues/1604)) ([a4fc78c](https://github.com/a2aproject/a2a-python/commit/a4fc78cd59ea8a5810416f9aa313a674d409758b))
+* **client:** keep 1.0 schemes in dual cards ([#1603](https://github.com/a2aproject/a2a-python/issues/1603)) ([10cb77f](https://github.com/a2aproject/a2a-python/commit/10cb77fc65f4f88b92cc8581454103c3411bb36c))
+* **client:** percent-encode REST tenant identifiers ([#1607](https://github.com/a2aproject/a2a-python/issues/1607)) ([69df182](https://github.com/a2aproject/a2a-python/commit/69df1823ec2d357b9b47150c08041cd71057ed41))
+* **compat:** raise A2A errors for malformed v0.3 JSON-RPC stream events ([#1606](https://github.com/a2aproject/a2a-python/issues/1606)) ([42bd1b9](https://github.com/a2aproject/a2a-python/commit/42bd1b9e7dded3bd9842014b559a601a8ed4c751))
+* preserve OpenTelemetry spans for unrecognized task states ([#1704](https://github.com/a2aproject/a2a-python/issues/1704)) ([b0a9bde](https://github.com/a2aproject/a2a-python/commit/b0a9bde5d50840d72147b729830fc09628fb84a7))
+* **server:** reject mismatched contextId in LegacyRequestHandler ([#1593](https://github.com/a2aproject/a2a-python/issues/1593)) ([30d03a9](https://github.com/a2aproject/a2a-python/commit/30d03a9fc777bcd16d60775d2d163f039ae6a286))
+* **server:** retain extensions from appended artifact chunks ([#1679](https://github.com/a2aproject/a2a-python/issues/1679)) ([e72d532](https://github.com/a2aproject/a2a-python/commit/e72d532394317becfbca648124d6b2b13ca5e5c1))
+* **utils:** reject malformed page tokens in decode_page_token ([#1595](https://github.com/a2aproject/a2a-python/issues/1595)) ([260454b](https://github.com/a2aproject/a2a-python/commit/260454bc98de2a8136b077f17d753b2efb6dffe0))
+* **utils:** reject malformed, site-local hosts ([#1605](https://github.com/a2aproject/a2a-python/issues/1605)) ([6760f73](https://github.com/a2aproject/a2a-python/commit/6760f73387d4181ccc475df9ee771c94245e9870))
+
+
+### Documentation
+
+* **migrations:** fix the SQLite DATABASE_URL example ([#1590](https://github.com/a2aproject/a2a-python/issues/1590)) ([9ee26de](https://github.com/a2aproject/a2a-python/commit/9ee26de2d53cdf0dd6d6818f20a346c466dd43cd))
+* **samples:** match the cluster-mode expected output to exercise.py ([#1597](https://github.com/a2aproject/a2a-python/issues/1597)) ([1fb333d](https://github.com/a2aproject/a2a-python/commit/1fb333db6d90cc9cbf169f871305bc42a91001cf))
+
 ## [1.4.1](https://github.com/a2aproject/a2a-python/compare/v1.4.0...v1.4.1) (2026-12-08)
 
 
