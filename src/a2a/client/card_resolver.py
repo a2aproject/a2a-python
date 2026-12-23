@@ -14,6 +14,7 @@ from a2a.utils._httpx_compat import (
     HTTP_STATUS_ERROR,
     REQUEST_ERROR,
     AsyncClient,
+    httpx_lib,
 )
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
@@ -187,10 +188,11 @@ class A2ACardResolver:
         Args:
             httpx_client: An async HTTP client instance (`httpx.AsyncClient`
                 or `httpx2.AsyncClient`).
-            base_url: The base URL of the agent's host.
+            base_url: The base URL of the agent's host. Its query parameters
+                are preserved when appending the agent card path.
             agent_card_path: The path to the agent card endpoint, relative to the base URL.
         """
-        self.base_url = base_url.rstrip('/')
+        self.base_url = base_url
         self.agent_card_path = agent_card_path.lstrip('/')
         self.httpx_client = httpx_client
 
@@ -208,7 +210,9 @@ class A2ACardResolver:
         Args:
             relative_card_path: Optional path to the agent card endpoint,
                 relative to the base URL. If None, uses the default public
-                agent card path. Use `'/'` for an empty path.
+                agent card path. Use `'/'` for an empty path. Query parameters
+                are appended after the base URL's query; a fragment overrides
+                the base URL's fragment.
             http_kwargs: Optional dictionary of keyword arguments to pass to the
                 underlying httpx.get request.
             signature_verifier: A callable used to verify the agent card's signatures.
@@ -227,14 +231,42 @@ class A2ACardResolver:
         else:
             path_segment = relative_card_path.lstrip('/')
 
-        target_url = (
-            f'{self.base_url}/{path_segment}' if path_segment else self.base_url
+        # Split raw delimiters without decoding/re-encoding query values or
+        # stripping control characters that the HTTP client should reject.
+        append_path = bool(path_segment)
+        base_url, base_fragment_sep, base_fragment = self.base_url.partition(
+            '#'
         )
+        base_url, base_query_sep, base_query = base_url.partition('?')
+        path_segment, card_fragment_sep, card_fragment = path_segment.partition(
+            '#'
+        )
+        path_segment, card_query_sep, card_query = path_segment.partition('?')
+        base_url = base_url.rstrip('/')
+        target_url = f'{base_url}/{path_segment}' if append_path else base_url
+        if base_query_sep or card_query_sep:
+            query = '&'.join(q for q in (base_query, card_query) if q)
+            target_url += f'?{query}'
+        if card_fragment_sep:
+            target_url += f'#{card_fragment}'
+        elif base_fragment_sep:
+            target_url += f'#{base_fragment}'
+
+        request_kwargs = dict(http_kwargs or {})
+        if self.httpx_client.params or request_kwargs.get('params') is not None:
+            # HTTPX replaces URL queries when params are supplied. Include the
+            # composed query explicitly, then apply client/request overrides.
+            query_params = httpx_lib.QueryParams(
+                '&'.join(q for q in (base_query, card_query) if q)
+            ).merge(self.httpx_client.params)
+            if request_kwargs.get('params') is not None:
+                query_params = query_params.merge(request_kwargs['params'])
+            request_kwargs['params'] = query_params
 
         try:
             response = await self.httpx_client.get(
                 target_url,
-                **(http_kwargs or {}),
+                **request_kwargs,
             )
             response.raise_for_status()
             try:
