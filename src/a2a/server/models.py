@@ -70,7 +70,8 @@ class TaskMixin:
     """Mixin providing standard task columns with proper type handling."""
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, index=True)
-    context_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    # Clients may choose the context ID, so it is not always a 36-character UUID.
+    context_id: Mapped[str] = mapped_column(String(255), nullable=False)
     kind: Mapped[str] = mapped_column(
         String(16), nullable=False, default='task'
     )

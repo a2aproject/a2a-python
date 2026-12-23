@@ -40,6 +40,8 @@ Always run this command after installing or upgrading the SDK to ensure your dat
 
 Revision `b5e3d1c8a2f7` creates two additive tables, `task_versions` and `task_events`, used only by the clustered multi-server stores (`a2a.server.cluster`). It leaves the `tasks` table untouched, so deployments that use the default `DatabaseTaskStore` need not run it and are unaffected. Run it only when adopting a `VersionedTaskStore` for multi-server deployment.
 
+Revision `a3d9c5e17b42` widens `tasks.context_id` from 36 to 255 characters, because clients may send context IDs longer than a UUID. PostgreSQL only updates the table definition. MySQL can rebuild the table, which blocks writes while it runs. SQLite does not enforce the length, so nothing changes there. Downgrading keeps the wider column.
+
 ```bash
 uv run a2a-db
 ```
