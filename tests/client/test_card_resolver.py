@@ -41,7 +41,9 @@ pytestmark = pytest.mark.httpx2
 @pytest.fixture
 def mock_httpx_client():
     """Fixture providing a mocked async httpx client."""
-    return AsyncMock(spec=httpx_lib.AsyncClient)
+    client = AsyncMock(spec=httpx_lib.AsyncClient)
+    client.params = httpx_lib.QueryParams()
+    return client
 
 
 @pytest.fixture

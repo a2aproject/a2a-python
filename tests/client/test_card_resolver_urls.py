@@ -169,3 +169,40 @@ async def test_discovery_does_not_sanitize_invalid_url_controls(
             )
 
     assert not requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['client', 'request', 'both'])
+async def test_discovery_preserves_base_query_with_params(source: str) -> None:
+    received = []
+
+    def respond(request: httpx_lib.Request) -> httpx_lib.Response:
+        received.append(request)
+        return httpx_lib.Response(
+            200, json={'name': 'agent', 'url': 'https://agent.test'}
+        )
+
+    client_params = {'client': 'default'} if source != 'request' else None
+    request_params = {'v': '2'} if source != 'client' else None
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(respond), params=client_params
+    ) as client:
+        resolver = A2ACardResolver(
+            client, 'https://agent.test?api_key=dummy&tag=one&tag=two&blank='
+        )
+        kwargs = (
+            {'params': request_params} if request_params is not None else {}
+        )
+        await resolver.get_agent_card(http_kwargs=kwargs)
+        assert kwargs == (
+            {'params': request_params} if request_params is not None else {}
+        )
+
+    (request,) = received
+    assert request.url.params['api_key'] == 'dummy'
+    assert request.url.params.get_list('tag') == ['one', 'two']
+    assert request.url.params['blank'] == ''
+    if client_params:
+        assert request.url.params['client'] == 'default'
+    if request_params:
+        assert request.url.params['v'] == '2'

@@ -14,6 +14,7 @@ from a2a.utils._httpx_compat import (
     HTTP_STATUS_ERROR,
     REQUEST_ERROR,
     AsyncClient,
+    httpx_lib,
 )
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 
@@ -244,10 +245,21 @@ class A2ACardResolver:
         elif base_fragment_sep:
             target_url += f'#{base_fragment}'
 
+        request_kwargs = dict(http_kwargs or {})
+        if self.httpx_client.params or request_kwargs.get('params') is not None:
+            # HTTPX replaces URL queries when params are supplied. Include the
+            # composed query explicitly, then apply client/request overrides.
+            query_params = httpx_lib.QueryParams(
+                '&'.join(q for q in (base_query, card_query) if q)
+            ).merge(self.httpx_client.params)
+            if request_kwargs.get('params') is not None:
+                query_params = query_params.merge(request_kwargs['params'])
+            request_kwargs['params'] = query_params
+
         try:
             response = await self.httpx_client.get(
                 target_url,
-                **(http_kwargs or {}),
+                **request_kwargs,
             )
             response.raise_for_status()
             try:
