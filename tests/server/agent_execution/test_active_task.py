@@ -12,6 +12,7 @@ from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events.event_queue_v2 import EventQueueSource as EventQueue
+from a2a.server.tasks import InMemoryTaskStore
 from a2a.server.tasks.push_notification_sender import PushNotificationSender
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.types.a2a_pb2 import (
@@ -23,7 +24,11 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils._async_queue_compat import QueueShutDown, create_async_queue
-from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
+from a2a.utils.errors import (
+    InternalError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -1503,6 +1508,86 @@ async def test_subscriber_taps_are_evict_on_full():
     for t in background:
         t.cancel()
     await asyncio.gather(*background, return_exceptions=True)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('evicted', [True, False], ids=['evicted', 'keeps-up'])
+async def test_evicted_subscriber_gets_an_error_not_a_normal_end(evicted):
+    """A dropped subscriber can tell the cut from the end of the stream.
+
+    Both cases end in `QueueShutDown` on the tapped sink. Only the evicted one
+    lost events, so only that one must raise.
+    """
+    release = asyncio.Event()
+
+    async def execute(context, event_queue):
+        await event_queue.enqueue_event(
+            Task(
+                id='task',
+                context_id='ctx',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+        await release.wait()
+        for state in (
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_WORKING,
+            TaskState.TASK_STATE_COMPLETED,
+        ):
+            await event_queue.enqueue_event(
+                TaskStatusUpdateEvent(
+                    task_id='task',
+                    context_id='ctx',
+                    status=TaskStatus(state=state),
+                )
+            )
+
+    executor = Mock(spec=AgentExecutor)
+    executor.execute = AsyncMock(side_effect=execute)
+    context = ServerCallContext()
+    active_task = ActiveTask(
+        agent_executor=executor,
+        task_id='task',
+        task_manager=TaskManager(
+            task_store=InMemoryTaskStore(),
+            context=context,
+            task_id='task',
+            context_id='ctx',
+            initial_message=None,
+        ),
+    )
+    await active_task.start(context, create_task_if_missing=True)
+
+    source = active_task._event_queue_subscribers
+    real_tap = source.tap
+    if evicted:
+        source.tap = lambda **kwargs: real_tap(
+            **{**kwargs, 'max_queue_size': 2}
+        )
+
+    stream = active_task.subscribe(
+        request=RequestContext(context, task_id='task', context_id='ctx')
+    )
+    states = [(await stream.__anext__()).status.state]
+    release.set()
+    # Not reading while the agent finishes its turn.
+    await active_task._is_finished.wait()
+    await source.test_only_join_incoming_queue()
+
+    if evicted:
+        with pytest.raises(InternalError, match='fell too far behind'):
+            async for event in stream:
+                states.append(event.status.state)
+        assert TaskState.TASK_STATE_COMPLETED not in states
+    else:
+        async for event in stream:
+            states.append(event.status.state)
+        assert states[-1] == TaskState.TASK_STATE_COMPLETED
+    assert (await active_task.get_task()).status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
 
 
 @pytest.mark.timeout(5)

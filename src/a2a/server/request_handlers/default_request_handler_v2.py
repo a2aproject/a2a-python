@@ -492,6 +492,7 @@ class DefaultRequestHandlerV2(RequestHandler):
             request=request_context,
             include_initial_task=False,
             replace_status_update_with_task=True,
+            raise_if_evicted=False,  # get_task() below covers lost events.
         ):
             event = raw_event
             logger.debug(

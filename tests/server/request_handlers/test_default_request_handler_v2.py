@@ -3903,6 +3903,52 @@ async def test_on_message_send_stream_raises_when_agent_produces_no_events():
 
 
 @pytest.mark.asyncio
+async def test_on_message_send_returns_stored_task_when_subscriber_evicted() -> (
+    None
+):
+    """Losing events does not fail a call that returns the stored task."""
+
+    class EvictingAgent(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            assert context.message is not None
+            task = new_task_from_user_message(context.message)
+            task.id = context.task_id
+            task.context_id = context.context_id
+            task.status.state = TaskState.TASK_STATE_WORKING
+            await event_queue.enqueue_event(task)
+            active_task = await handler._active_task_registry.get(task.id)
+            assert active_task is not None
+            await active_task.get_task()  # Wait until the task is stored.
+            # What the dispatcher does to a sink whose queue is full.
+            for sink in list(active_task._event_queue_subscribers._sinks):
+                sink._evicted = True
+                await sink.close(immediate=True)
+
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            pass
+
+    handler = DefaultRequestHandlerV2(
+        agent_executor=EvictingAgent(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+
+    result = await asyncio.wait_for(
+        handler.on_message_send(
+            create_hello_request(), create_server_call_context()
+        ),
+        timeout=5,
+    )
+
+    assert isinstance(result, Task)
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
 async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
     """In-place edits by the modifier must not accumulate on the stored card."""
     agent_card = create_default_agent_card()
