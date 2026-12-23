@@ -29,7 +29,28 @@ def test_with_a2a_extensions_merges_existing_header_value():
     assert parameters[HTTP_EXTENSION_HEADER] == 'ext-a,ext-b,ext-c'
 
 
-def test_with_a2a_extensions_empty_is_noop():
+def test_with_a2a_extensions_merges_header_names_case_insensitively() -> None:
+    """Header names merge regardless of case while URI case is preserved."""
+    original = {
+        'a2a-extensions': 'ext-b, ext-a',
+        'A2A-EXTENSIONS': 'ext-A',
+        HTTP_EXTENSION_HEADER: 'ext-c',
+        'X-A2A-Extensions': 'legacy',
+        'X-Trace': 'value',
+    }
+
+    parameters = ServiceParametersFactory.create_from(
+        original, [with_a2a_extensions(['ext-a', 'ext-d'])]
+    )
+
+    assert parameters == {
+        HTTP_EXTENSION_HEADER: 'ext-A,ext-a,ext-b,ext-c,ext-d',
+        'X-A2A-Extensions': 'legacy',
+        'X-Trace': 'value',
+    }
+
+
+def test_with_a2a_extensions_empty_is_noop() -> None:
     """An empty extensions list leaves the header untouched / absent."""
     parameters = ServiceParametersFactory.create(
         [
@@ -42,6 +63,11 @@ def test_with_a2a_extensions_empty_is_noop():
     assert HTTP_EXTENSION_HEADER not in ServiceParametersFactory.create(
         [with_a2a_extensions([])]
     )
+    existing = {'a2a-extensions': 'ext-b, ext-a'}
+    unchanged = ServiceParametersFactory.create_from(
+        existing, [with_a2a_extensions([])]
+    )
+    assert unchanged == existing
 
 
 def test_with_a2a_extensions_normalizes_input_strings():
