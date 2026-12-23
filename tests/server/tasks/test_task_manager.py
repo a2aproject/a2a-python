@@ -176,16 +176,12 @@ async def test_save_task_event_artifact_update(
     assert saved_task.artifacts[0].artifact_id == 'artifact-id'
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize('initial', [[], ['https://example.org/finance']])
-async def test_append_preserves_artifact_extensions(
-    task_manager: TaskManager, mock_task_store: AsyncMock, initial: list[str]
-) -> None:
+def test_append_preserves_artifact_extensions(initial: list[str]) -> None:
     task = create_minimal_task()
     task.artifacts.add(
         artifact_id='report', parts=[Part(text='Total')], extensions=initial
     )
-    mock_task_store.get.return_value = task
     citations = 'https://example.org/citations'
     incoming = [citations, *initial, citations]
     event = TaskArtifactUpdateEvent(
@@ -199,16 +195,14 @@ async def test_append_preserves_artifact_extensions(
         append=True,
     )
 
-    saved = await task_manager.save_task_event(event)
-    assert saved is not None
-    assert list(saved.artifacts[0].extensions) == [*initial, citations]
+    append_artifact_to_task(task, event)
+    assert list(task.artifacts[0].extensions) == [*initial, citations]
     assert list(event.artifact.extensions) == incoming
 
     event.append = False
     event.artifact.ClearField('extensions')
-    replaced = await task_manager.save_task_event(event)
-    assert replaced is not None
-    assert not replaced.artifacts[0].extensions
+    append_artifact_to_task(task, event)
+    assert not task.artifacts[0].extensions
 
 
 @pytest.mark.asyncio
