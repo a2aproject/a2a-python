@@ -42,10 +42,21 @@ if $FORMAT_ALL; then
     CHANGED_FILES=$(git ls-files -- '*.py' ':!src/a2a/grpc/*')
 else
     echo "Finding changed Python files based on git diff..."
-    TARGET_BRANCH="origin/${GITHUB_BASE_REF:-main}"
-    git fetch origin "${GITHUB_BASE_REF:-main}" --depth=1
+    BASE_BRANCH="${GITHUB_BASE_REF:-main}"
+    TARGET_BRANCH="origin/$BASE_BRANCH"
 
-    MERGE_BASE=$(git merge-base HEAD "$TARGET_BRANCH")
+    # A depth-limited fetch can hide the common ancestor even in a full clone.
+    # Restore existing shallow history before fetching the explicit target ref;
+    # single-branch clones may not otherwise create origin/$BASE_BRANCH.
+    if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+        git fetch --unshallow origin
+    fi
+    git fetch origin "+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"
+
+    if ! MERGE_BASE=$(git merge-base HEAD "$TARGET_BRANCH"); then
+        echo "Unable to find a common ancestor between HEAD and $TARGET_BRANCH." >&2
+        exit 1
+    fi
 
     # Get python files changed in this PR, excluding grpc generated files.
     CHANGED_FILES=$(git diff --name-only --diff-filter=ACMRTUXB "$MERGE_BASE" HEAD -- '*.py' ':!src/a2a/grpc/*')
