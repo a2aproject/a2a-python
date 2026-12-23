@@ -105,6 +105,13 @@ class _RequestCompleted:
         self.request_id = request_id
 
 
+class _TaskSnapshot:
+    def __init__(self, task: Task, revision: int) -> None:
+        self.task = Task()
+        self.task.CopyFrom(task)
+        self.revision = revision
+
+
 class EventConsumer:
     """Consumes events from the agent and updates system state."""
 
@@ -149,14 +156,16 @@ class EventConsumer:
                 # Other writers kept advancing the task; report a protocol error.
                 error = InternalError(message=str(e))
 
-            updated_task = None
+            snapshot = None
             try:
                 updated_task = await self._write_failed_status()
+                if updated_task is not None:
+                    snapshot = self.active_task._snapshot(updated_task)
             finally:
                 # Subscribers must always hear about the failure, or the
                 # request waiting on them never returns.
                 await self._enqueue_to_subscribers(
-                    cast('Event', error), updated_task
+                    cast('Event', error), snapshot
                 )
 
     async def _write_failed_status(self) -> Task | None:
@@ -216,7 +225,8 @@ class EventConsumer:
             self.active_task._task_manager.invalidate()
             task = await self.active_task._task_manager.get_task()
             if task is not None and task.status.state in TERMINAL_TASK_STATES:
-                await self._enqueue_to_subscribers(task, task)
+                snapshot = self.active_task._snapshot(task)
+                await self._enqueue_to_subscribers(snapshot.task, snapshot)
                 producer = self.active_task._producer_task
                 if producer is not None and not producer.done():
                     producer.cancel()
@@ -228,14 +238,7 @@ class EventConsumer:
             await self._process_event_inner(event)
 
     async def _process_event_inner(self, event: Event) -> None:
-        updated_task = None
-        handled_event: (
-            Task
-            | TaskStatusUpdateEvent
-            | TaskArtifactUpdateEvent
-            | PushNotificationEvent
-            | None
-        ) = None
+        snapshot = None
 
         if isinstance(event, _RequestCompleted):
             logger.debug(
@@ -278,13 +281,14 @@ class EventConsumer:
                     self.active_task._event_queue_agent.task_done()
                     return
             updated_task = await self._handle_task_event(event)
+            snapshot = self.active_task._snapshot(updated_task)
             handled_event = updated_task if isinstance(event, Task) else event
-
-        if updated_task is not None and handled_event is not None:
+            if event is updated_task:
+                event = snapshot.task
             await self._update_task_state(updated_task, handled_event)
             self.active_task._task_created.set()
 
-        await self._enqueue_to_subscribers(event, updated_task)
+        await self._enqueue_to_subscribers(event, snapshot)
 
         if isinstance(event, Message):
             self._handle_message_completion()
@@ -432,23 +436,16 @@ class EventConsumer:
         self.active_task._request_queue.shutdown(immediate=True)
 
     async def _enqueue_to_subscribers(
-        self, event: Event, updated_task: Task | None
+        self, event: Event, snapshot: _TaskSnapshot | None
     ) -> None:
-        if updated_task is not None:
-            updated_task_copy = Task()
-            updated_task_copy.CopyFrom(updated_task)
-            if event is updated_task:
-                event = updated_task_copy
-            updated_task = updated_task_copy
-
         logger.debug(
             'Consumer[%s]: Enqueuing\nEvent: %s\nUpdated Task: %s\n',
             self.active_task._task_id,
             event,
-            updated_task,
+            snapshot.task if snapshot is not None else None,
         )
         await self.active_task._event_queue_subscribers.enqueue_event(
-            cast('Any', (event, updated_task))
+            cast('Any', (event, snapshot))
         )
 
         # Fan out to other replicas
@@ -808,24 +805,26 @@ class ActiveTask:
         request_id = await self.enqueue_request(request) if request else None
 
         try:
+            initial_revision = None
             if include_initial_task:
                 logger.debug(
                     'Subscribe[%s]: Including initial task',
                     self._task_id,
                 )
-                task = await self.get_task()
-                yield task
+                initial = self._snapshot(await self.get_task())
+                initial_revision = initial.revision
+                yield initial.task
 
             while True:
                 try:
                     dequeued = await tapped_queue.dequeue_event()
-                    event, updated_task = cast('Any', dequeued)
+                    event, snapshot = cast('Any', dequeued)
                     logger.debug(
                         'Subscriber[%s] Dequeued event [%s]:\n %s\nUpdated task:\n%s\n',
                         self._task_id,
                         type(event).__name__,
                         event,
-                        updated_task,
+                        snapshot.task if snapshot is not None else None,
                     )
                     if isinstance(event, BaseException):
                         logger.debug(
@@ -836,19 +835,26 @@ class ActiveTask:
                         tapped_queue.task_done()
                         raise event
 
+                    # A tap can receive an update after its write is already
+                    # visible in the initial snapshot, even from a queue backlog.
+                    if (
+                        snapshot is not None
+                        and initial_revision is not None
+                        and snapshot.revision <= initial_revision
+                    ):
+                        tapped_queue.task_done()
+                        continue
                     if replace_status_update_with_task and isinstance(
                         event, TaskStatusUpdateEvent
                     ):
                         logger.debug(
                             'Subscriber[%s]: Replacing TaskStatusUpdateEvent with Task: %s',
                             self._task_id,
-                            updated_task,
+                            snapshot.task,
                         )
-                        event = updated_task
-                    # Acknowledge internal lifecycle events before skipping them.
-                    if isinstance(event, _RequestStarted | _RequestCompleted):
-                        tapped_queue.task_done()
+                        event = snapshot.task
                     if isinstance(event, _RequestCompleted):
+                        tapped_queue.task_done()
                         if (
                             request_id is not None
                             and event.request_id == request_id
@@ -859,7 +865,8 @@ class ActiveTask:
                             )
                             return
                         continue
-                    elif isinstance(event, _RequestStarted):
+                    if isinstance(event, _RequestStarted):
+                        tapped_queue.task_done()
                         logger.debug(
                             'Subscriber[%s]: Request started',
                             self._task_id,
@@ -879,6 +886,9 @@ class ActiveTask:
             # Evaluate if this was the last subscriber on a finished task.
             await self._maybe_cleanup()
             self.schedule_idle_release()
+
+    def _snapshot(self, task: Task) -> _TaskSnapshot:
+        return _TaskSnapshot(task, self._task_manager.local_revision)
 
     async def cancel(
         self,

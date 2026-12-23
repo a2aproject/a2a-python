@@ -51,6 +51,7 @@ from a2a.types.a2a_pb2 import (
     SendMessageRequest,
     SubscribeToTaskRequest,
     Task,
+    TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
@@ -253,6 +254,69 @@ async def test_no_plugins_request_still_works():
     handler = make_handler(None)
     result = await handler.on_message_send(send_request(), ServerCallContext())
     assert result.status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_subscribe_while_artifact_append_is_being_published() -> None:
+    """A subscriber can reconstruct exactly the same artifact as GetTask."""
+    saved = asyncio.Event()
+    resume = asyncio.Event()
+
+    class ChunkedAgent(TaskAgent):
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            task = new_task_from_user_message(context.message)
+            await event_queue.enqueue_event(task)
+            updater = TaskUpdater(event_queue, task.id, task.context_id)
+            for text in ('header', 'row', 'row'):
+                await updater.add_artifact(
+                    [Part(text=text)],
+                    artifact_id='report',
+                    append=text == 'row',
+                )
+            await updater.complete()
+
+    class Observer(Recorder):
+        task_id: str
+
+        async def on_task_event(self, info: TaskEventInfo) -> None:
+            if (
+                isinstance(info.event, TaskArtifactUpdateEvent)
+                and info.event.append
+                and not saved.is_set()
+            ):
+                self.task_id = info.task_id
+                saved.set()
+                await resume.wait()
+
+    observer = Observer()
+    handler = make_handler(observer, ChunkedAgent())
+    ctx = ServerCallContext()
+    sender = asyncio.create_task(handler.on_message_send(send_request(), ctx))
+    try:
+        await saved.wait()
+        stream = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=observer.task_id), ctx
+        )
+        snapshot = await anext(stream)
+        assert isinstance(snapshot, Task)
+        parts = [p.text for a in snapshot.artifacts for p in a.parts]
+        resume.set()
+        async for event in stream:
+            if isinstance(event, TaskArtifactUpdateEvent):
+                if not event.append:
+                    parts.clear()
+                parts.extend(p.text for p in event.artifact.parts)
+    finally:
+        resume.set()
+        await sender
+
+    stored = await handler.on_get_task(GetTaskRequest(id=observer.task_id), ctx)
+    stored_parts = [p.text for p in stored.artifacts[0].parts]
+    assert stored_parts == ['header', 'row', 'row']
+    assert parts == stored_parts
 
 
 @pytest.mark.asyncio
