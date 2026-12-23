@@ -2,6 +2,8 @@ import asyncio
 import time
 import uuid
 
+from collections.abc import Iterator
+
 import pytest
 import pytest_asyncio
 
@@ -26,9 +28,8 @@ from a2a.utils.constants import TransportProtocol
 from .agent_app import create_agent_app, create_multi_user_agent_app
 from .notifications_app import Notification, create_notifications_app
 from .utils import (
-    create_app_process,
     find_free_port,
-    wait_for_server_ready,
+    serve_app,
 )
 
 
@@ -39,62 +40,32 @@ _TEST_USER_HEADER = 'x-test-user'
 
 
 @pytest.fixture(scope='module')
-def notifications_server():
+def notifications_server() -> Iterator[str]:
     """
     Starts a simple push notifications ingesting server and yields its URL.
     """
-    host = '127.0.0.1'
-    port = find_free_port()
-    url = f'http://{host}:{port}'
-
-    process = create_app_process(create_notifications_app(), host, port)
-    process.start()
-    try:
-        wait_for_server_ready(f'{url}/health')
-    except TimeoutError as e:
-        process.terminate()
-        raise e
-
-    yield url
-
-    process.terminate()
-    process.join()
-
-
-@pytest_asyncio.fixture(scope='module')
-async def notifications_client():
-    """An async client fixture for calling the notifications server."""
-    async with httpx_lib.AsyncClient() as client:
-        yield client
+    with serve_app(
+        create_notifications_app, port=find_free_port(), ready_path='/health'
+    ) as url:
+        yield url
 
 
 @pytest.fixture(scope='module')
-def agent_server(notifications_client: httpx_lib.AsyncClient):
+def agent_server() -> Iterator[str]:
     """Starts a test agent server and yields its URL."""
-    host = '127.0.0.1'
     port = find_free_port()
-    url = f'http://{host}:{port}'
-
-    process = create_app_process(
-        create_agent_app(url, notifications_client), host, port
-    )
-    process.start()
-    try:
-        wait_for_server_ready(
-            f'{url}/extendedAgentCard', headers={'A2A-Version': '1.0'}
-        )
-    except TimeoutError as e:
-        process.terminate()
-        raise e
-
-    yield url
-
-    process.terminate()
-    process.join()
+    with serve_app(
+        create_agent_app,
+        f'http://127.0.0.1:{port}',
+        port=port,
+        ready_path='/extendedAgentCard',
+        ready_headers={'A2A-Version': '1.0'},
+    ) as url:
+        yield url
 
 
 @pytest.fixture(scope='module')
-def multi_user_agent_server(notifications_client: httpx_lib.AsyncClient):
+def multi_user_agent_server() -> Iterator[str]:
     """Starts the multi-user variant of the test agent server.
 
     This variant reads identity from an x-test-user request header
@@ -104,27 +75,15 @@ def multi_user_agent_server(notifications_client: httpx_lib.AsyncClient):
     notifications_server is shared (notifications include the
     task_id and per-config token, so collisions are avoided).
     """
-    host = '127.0.0.1'
     port = find_free_port()
-    url = f'http://{host}:{port}'
-
-    process = create_app_process(
-        create_multi_user_agent_app(url, notifications_client), host, port
-    )
-    process.start()
-    try:
-        wait_for_server_ready(
-            f'{url}/extendedAgentCard',
-            headers={'A2A-Version': '1.0', _TEST_USER_HEADER: 'health-check'},
-        )
-    except TimeoutError as e:
-        process.terminate()
-        raise e
-
-    yield url
-
-    process.terminate()
-    process.join()
+    with serve_app(
+        create_multi_user_agent_app,
+        f'http://127.0.0.1:{port}',
+        port=port,
+        ready_path='/extendedAgentCard',
+        ready_headers={'A2A-Version': '1.0', _TEST_USER_HEADER: 'health-check'},
+    ) as url:
+        yield url
 
 
 @pytest_asyncio.fixture(scope='function')
