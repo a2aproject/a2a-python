@@ -21,9 +21,14 @@ logger = logging.getLogger(__name__)
 
 
 # Regexp patterns for matching
-TASK_NAME_MATCH = re.compile(r'tasks/([^/]+)')
+TASK_NAME_MATCH = re.compile(r'tasks/([^/]+)\Z')
+# The v0.3 create binding includes the collection, while the parent field
+# documents the task name alone.
+TASK_PUSH_CONFIG_PARENT_MATCH = re.compile(
+    r'tasks/([^/]+)(?:/pushNotificationConfigs)?\Z'
+)
 TASK_PUSH_CONFIG_NAME_MATCH = re.compile(
-    r'tasks/([^/]+)/pushNotificationConfigs/([^/]+)'
+    r'tasks/([^/]+)/pushNotificationConfigs/([^/]+)\Z'
 )
 
 
@@ -841,7 +846,7 @@ class FromProto:
         cls,
         request: a2a_pb2.CreateTaskPushNotificationConfigRequest,
     ) -> types.TaskPushNotificationConfig:
-        m = TASK_NAME_MATCH.match(request.parent)
+        m = TASK_PUSH_CONFIG_PARENT_MATCH.match(request.parent)
         if not m:
             raise InvalidParamsError(message=f'No task for {request.parent}')
         return types.TaskPushNotificationConfig(
