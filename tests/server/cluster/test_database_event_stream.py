@@ -17,6 +17,8 @@ from _pytest.mark.structures import ParameterSet
 pytest.importorskip('sqlalchemy', reason='Database tests require SQLAlchemy')
 
 from a2a.auth.user import User
+from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.cluster import TaskVersion, VersionedEvent
 from a2a.server.cluster.database_event_stream import (
     DatabaseTaskEventStream,
@@ -30,11 +32,19 @@ from a2a.server.cluster.event_stream import (
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
 from a2a.server.owner_resolver import resolve_user_scope
+from a2a.server.request_handlers.default_request_handler_v2 import (
+    DefaultRequestHandlerV2,
+)
+from a2a.server.tasks.task_updater import TaskUpdater
 from a2a.types.a2a_pb2 import (
+    AgentCapabilities,
+    AgentCard,
     Message,
     Part,
     Role,
+    SendMessageRequest,
     StreamResponse,
+    SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
     TaskState,
@@ -424,3 +434,119 @@ async def test_publish_is_noop(db_url: str) -> None:
         await stream.destroy('task-abc')  # also a no-op
     finally:
         await stream_engine.dispose()
+
+
+class _AskThenFinishAgent(AgentExecutor):
+    """Asks for input on the first turn; on the next one works, then completes."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+
+    async def execute(self, context, event_queue) -> None:  # noqa: ANN001
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            await updater.requires_input(
+                updater.new_agent_message([Part(text='which city?')])
+            )
+            return
+        await updater.start_work()
+        await self.release.wait()
+        await updater.complete()
+
+    async def cancel(self, context, event_queue) -> None:  # noqa: ANN001
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
+async def test_remote_subscriber_follows_next_turn_of_waiting_task(
+    db_url: str,
+) -> None:
+    """A subscriber on another replica stays open across the follow-up turn.
+
+    The task waits in INPUT_REQUIRED when the subscriber attaches to replica
+    B. Replica A then runs the follow-up turn. Saving the follow-up message
+    to the task's history is a bookkeeping write, not an agent event, so it
+    must not reach the stream: replayed there as a Task still in
+    INPUT_REQUIRED, it ended B's stream before WORKING and COMPLETED.
+    """
+    agent = _AskThenFinishAgent()
+    card = AgentCard(
+        name='test', capabilities=AgentCapabilities(streaming=True)
+    )
+    engines = [create_async_engine(db_url), create_async_engine(db_url)]
+    replicas = [
+        DefaultRequestHandlerV2(
+            agent_executor=agent,
+            task_store=VersionedDatabaseTaskStore(
+                engine=engine, create_table=False
+            ),
+            agent_card=card,
+            event_stream=DatabaseTaskEventStream(
+                engine=engine, create_table=False, poll_interval_s=0.02
+            ),
+        )
+        for engine in engines
+    ]
+    replica_a, replica_b = replicas
+    try:
+        first = await replica_a.on_message_send(
+            SendMessageRequest(
+                message=Message(
+                    role=Role.ROLE_USER,
+                    message_id='m1',
+                    parts=[Part(text='weather?')],
+                )
+            ),
+            TEST_CONTEXT,
+        )
+        assert first.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+        seen: list[tuple[str, TaskState.ValueType]] = []
+
+        async def subscribe_on_b() -> None:
+            async for event in replica_b.on_subscribe_to_task(
+                SubscribeToTaskRequest(id=first.id), TEST_CONTEXT
+            ):
+                seen.append((type(event).__name__, event.status.state))
+
+        subscriber = asyncio.create_task(subscribe_on_b())
+        await asyncio.sleep(0.2)  # B serves the snapshot and starts tailing
+
+        follow_up = asyncio.create_task(
+            replica_a.on_message_send(
+                SendMessageRequest(
+                    message=Message(
+                        role=Role.ROLE_USER,
+                        message_id='m2',
+                        task_id=first.id,
+                        context_id=first.context_id,
+                        parts=[Part(text='Paris')],
+                    )
+                ),
+                TEST_CONTEXT,
+            )
+        )
+        await asyncio.sleep(0.2)
+        agent.release.set()
+        result = await asyncio.wait_for(follow_up, timeout=5)
+        assert result.status.state == TaskState.TASK_STATE_COMPLETED
+        # The follow-up message is still persisted.
+        assert [
+            m.message_id for m in result.history if m.role == Role.ROLE_USER
+        ] == ['m1', 'm2']
+
+        await asyncio.wait_for(subscriber, timeout=5)
+        assert seen == [
+            ('Task', TaskState.TASK_STATE_INPUT_REQUIRED),
+            ('TaskStatusUpdateEvent', TaskState.TASK_STATE_WORKING),
+            ('TaskStatusUpdateEvent', TaskState.TASK_STATE_COMPLETED),
+        ]
+    finally:
+        for replica in replicas:
+            await replica.aclose()
+        for engine in engines:
+            await engine.dispose()
