@@ -1,6 +1,7 @@
 """Helper functions for the A2A Python SDK."""
 
 from a2a.helpers.agent_card import display_agent_card
+from a2a.helpers.artifact_streamer import ArtifactStreamer
 from a2a.helpers.proto_helpers import (
     get_artifact_text,
     get_data_parts,
@@ -34,6 +35,7 @@ from a2a.helpers.proto_helpers import (
 
 
 __all__ = [
+    'ArtifactStreamer',
     'display_agent_card',
     'get_artifact_text',
     'get_data_parts',
