@@ -134,8 +134,10 @@ def message_schema(
 
     real_oneofs = [o for o in descriptor.oneofs if len(o.fields) > 1]
     oneof_field_names = {f.name for o in real_oneofs for f in o.fields}
+    # Properties use the ProtoJSON (camelCase) names, which is what A2A JSON
+    # bodies carry; `f.name` is the proto (snake_case) name.
     base_properties = {
-        f.name: field_schema(f, components)
+        f.json_name: field_schema(f, components)
         for f in descriptor.fields
         if f.name not in oneof_field_names
     }
@@ -149,8 +151,8 @@ def message_schema(
             'oneOf': [
                 {
                     'type': 'object',
-                    'properties': {f.name: field_schema(f, components)},
-                    'required': [f.name],
+                    'properties': {f.json_name: field_schema(f, components)},
+                    'required': [f.json_name],
                 }
                 for f in oneof.fields
             ]
@@ -182,6 +184,6 @@ def message_schema(
         first_example = _type_defaults.get(
             first_field_schema.get('type', 'string'), ''
         )
-    schema['example'] = {first_oneof_field.name: first_example}
+    schema['example'] = {first_oneof_field.json_name: first_example}
     components[name] = schema
     return ref

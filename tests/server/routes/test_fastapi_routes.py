@@ -14,12 +14,13 @@ from a2a.server.routes.fastapi_routes import (
     _JSONRPC_TAG,
     _REST_TAG,
 )
-from a2a.types.a2a_pb2 import AgentCard, Task
+from a2a.types.a2a_pb2 import AgentCard, Message, Task
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
     PROTOCOL_VERSION_1_0,
     VERSION_HEADER,
 )
+from google.protobuf.json_format import MessageToDict
 
 
 fastapi = pytest.importorskip('fastapi')
@@ -151,6 +152,21 @@ def test_request_body_schemas_are_attached(
         'ROLE_USER',
         'ROLE_AGENT',
     ]
+
+
+def test_request_body_schemas_use_json_field_names(
+    agent_card: AgentCard, mock_handler: AsyncMock
+) -> None:
+    """Documented body fields are the names in the JSON clients send."""
+    app = _build_app(agent_card, mock_handler)
+    components = app.openapi()['components']['schemas']
+
+    message = Message(
+        message_id='m', context_id='c', task_id='t', reference_task_ids=['r']
+    )
+    assert set(MessageToDict(message)) <= set(
+        components['Message']['properties']
+    )
 
 
 def test_routes_without_body_have_no_request_body(
