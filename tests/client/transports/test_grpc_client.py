@@ -1,3 +1,4 @@
+from collections.abc import AsyncGenerator, Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import grpc
@@ -22,6 +23,7 @@ from a2a.types.a2a_pb2 import (
     Part,
     Role,
     SendMessageRequest,
+    SubscribeToTaskRequest,
     Task,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
@@ -681,3 +683,42 @@ def test_get_grpc_metadata(
     # Filter out a2a-version as it's not being tested here directly and simplifies the assertion
     filtered_metadata = [m for m in metadata if m[0] != VERSION_HEADER.lower()]
     assert filtered_metadata == expected_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('rpc', 'call'),
+    [
+        (
+            'SendStreamingMessage',
+            lambda transport: transport.send_message_streaming(
+                SendMessageRequest(message=Message(message_id='m1'))
+            ),
+        ),
+        (
+            'SubscribeToTask',
+            lambda transport: transport.subscribe(
+                SubscribeToTaskRequest(id='task-1')
+            ),
+        ),
+    ],
+)
+async def test_stream_closed_by_caller_cancels_rpc(
+    grpc_transport: GrpcTransport,
+    mock_grpc_stub: AsyncMock,
+    sample_task: Task,
+    rpc: str,
+    call: Callable[[GrpcTransport], AsyncGenerator[a2a_pb2.StreamResponse]],
+) -> None:
+    stream = MagicMock()
+    stream.read = AsyncMock(
+        return_value=a2a_pb2.StreamResponse(task=sample_task)
+    )
+    getattr(mock_grpc_stub, rpc).return_value = stream
+
+    responses = call(grpc_transport)
+    await anext(responses)
+    stream.cancel.assert_not_called()
+    await responses.aclose()
+
+    stream.cancel.assert_called_once_with()
