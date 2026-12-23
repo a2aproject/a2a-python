@@ -80,21 +80,7 @@ class Outcome:
 
 @dataclass(frozen=True)
 class Admission:
-    """The owner's answer to `WorkQueue.submit`.
-
-    `events` is the caller's own subscription to the turn, for a streaming
-    send handled on this replica. Otherwise `outcome` resolves when the item
-    is done, and raises the item's error.
-
-    For a streaming send handled on another replica, `turn_start` resolves
-    with the task version before the turn's first saved event, once the
-    turn starts. The caller streams the shared log from there to
-    `Outcome.end_version`.
-
-    For live input, `turn_start` resolves with the task version once the
-    message is saved, and is cancelled if it never is. `outcome` resolves
-    once the agent has the input.
-    """
+    """Owner's answer to `WorkQueue.submit` (`events`, `outcome`, or `turn_start`)."""
 
     events: AsyncGenerator[TaskEvent, None] | None = None
     outcome: Awaitable[Outcome] | None = None
@@ -154,17 +140,10 @@ class TaskWorker(Protocol):
 
 
 class WorkQueue(ABC):
-    """Decides which replica runs a task and delivers the task's work there.
+    """Routes each task to one replica and delivers its work there.
 
-    Every implementation guarantees that:
-
-    1. At most one live replica owns a task.
-    2. The owner admits a task's items one at a time, in submit order
-       (serializing `TaskWorker.handle` per task without blocking admission
-       on an already-running turn).
-    3. A task whose owner died while a turn ran is passed to
-       `TaskWorker.recover` on the next owner.
-    4. Giving a task up never loses an item submitted at the same time.
+    Implementations guarantee one live owner per task, admission in submit
+    order, recovery of turns whose owner died, and no lost items on handoff.
     """
 
     @abstractmethod

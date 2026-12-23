@@ -402,37 +402,19 @@ class BaseClient(Client):
         *,
         context: ClientCallContext | None = None,
     ) -> LiveSession:
-        """Opens a `SendLiveMessage` stream, bound to one task.
-
-        Needs streaming on both sides and a transport that supports
-        `SendLiveMessage` (gRPC, JSON-RPC or REST).
-        `ClientCallInterceptor.before` and `before_client_request` run once
-        when the stream opens; `ClientCallInterceptor.after` and
-        `after_client_request` run on each response.
-
-        On JSON-RPC and REST the opening request always opens an SSE stream
-        (whether creating a task, continuing an existing task, or subscribing
-        to one). Each later `LiveSession.send()` sends a `SendMessage` call
-        with `returnImmediately: true` using the opening call's context, and
-        raises if that call fails; over gRPC a declined message arrives as a
-        `StreamResponse` whose `error` is set.
+        """Opens a `SendLiveMessage` stream bound to one task.
 
         Args:
-            request: The first request: a message that starts or continues
-                a task, or a subscription to an existing task.
-            context: Optional client call context, used for the whole stream.
+            request: Opening request or subscription.
+            context: Optional call context.
 
         Returns:
-            An open `LiveSession`. Server-side rejections during stream open
-            (such as `TaskNotFoundError` or `UnsupportedOperationError`)
-            surface when iterating the returned session.
+            An open `LiveSession`; open-time server rejections surface
+            when iterating it.
 
         Raises:
-            NotImplementedError: If the client, agent, or transport does not
-                support live streaming, or an interceptor returns early.
-            A2AClientError: If the negotiated agent interface uses a protocol
-                version older than 1.1, or `artifact_updates` is set without
-                `capabilities.user_artifacts` on the agent card.
+            NotImplementedError: Streaming unsupported.
+            A2AClientError: Pre-1.1 interface or missing `user_artifacts`.
         """
         if not self._config.streaming or not self._card.capabilities.streaming:
             raise NotImplementedError(

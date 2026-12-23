@@ -54,20 +54,11 @@ async def fail_task(  # noqa: PLR0913
     push_sender: PushNotificationSender | None = None,
     event_stream: TaskEventStream | None = None,
 ) -> FailedTask | None:
-    """Marks the task FAILED unless it is already in a terminal state.
+    """Marks a non-terminal task FAILED; returns the update or None.
 
-    Only invoked when the dead or shutting-down owner still had a turn in
-    flight (`turn_running=True`). Any non-terminal state — including an
-    interrupted state such as INPUT_REQUIRED where a follow-up user message
-    was persisted before the agent emitted WORKING — is transitioned to
-    FAILED so remote SubscribeToTask and GetTask waiters unblock.
+    Called when a dead or stopping owner had a turn in flight.
 
-    The write carries its event, which is also published to `event_stream`,
-    so it ends SubscribeToTask streams on every replica. It is applied
-    through the store's locking `update()`, so it wins against a replica
-    that keeps writing the task, and bumps the version, so that replica
-    stops at its next save.
-    Returns what was written, or None if nothing was.
+    Uses locking `update()` and `event_stream` to fence the old owner.
     """
 
     def build_status(current: Task) -> TaskStatus:

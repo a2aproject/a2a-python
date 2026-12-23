@@ -13,13 +13,9 @@ class AgentExecutor(ABC):
 
     @property
     def supports_live_input(self) -> bool:
-        """Whether the agent accepts client input while a turn runs.
+        """Whether `execute()` accepts live input via `context.inputs`.
 
-        When `True`, client input arriving during `execute()` is delivered
-        through `context.inputs`. When `False` (the default), such input is
-        declined while a turn runs, and `context.inputs` is closed and empty.
-        An agent that reads from `context.inputs` overrides this property to
-        return `True`.
+        Defaults to `False`: input is declined while a turn runs.
         """
         return False
 

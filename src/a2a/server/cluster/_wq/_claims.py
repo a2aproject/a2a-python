@@ -292,14 +292,9 @@ class ClaimManager:
     def _insert_unless_claimed(
         self, task_id: str, epoch: int, context: dict[str, Any]
     ) -> Any:
-        """An insert that adds the claim only if the task has none.
+        """Inserts the claim only if none exists.
 
-        Used on SQLite, so that a task that is already claimed raises no
-        exception: with aiosqlite, a database error leaves its cursor in a
-        reference cycle, and when the garbage collector frees it, it can block
-        the event loop for up to SQLite's busy timeout. Not used on MySQL,
-        where this statement locks the index gap it reads and two replicas
-        that claim different tasks at once deadlock.
+        SQLite-only: avoids aiosqlite cursor GC stalls and MySQL gap deadlocks.
         """
         claim_model = self._rt.models.claim
         columns = claim_model.__table__.c

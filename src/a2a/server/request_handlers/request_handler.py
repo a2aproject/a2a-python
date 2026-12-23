@@ -161,38 +161,21 @@ class RequestHandler(ABC):
         params: StreamRequest,
         context: ServerCallContext,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Handles a single-request 'SendLiveMessage' call (A2A 1.1 sections 5.9, 9.4.9, 11.3.1, 11.7).
+        """Handles a single-request 'SendLiveMessage' call.
 
-        Used by the HTTP bindings (REST and JSON-RPC), where each call carries
-        one `StreamRequest` and opens a server-sent event stream for the task
-        it creates, continues, or subscribes to. Unlike `on_send_live_message`,
-        this stream never yields `StreamError`; any rejection or failure to
-        admit or save the opening request raises before the first event is
-        yielded so the binding can return its ordinary error response without
-        opening a stream. Not supported unless a handler overrides it.
+        Used by HTTP bindings; raises before the first event instead of
+        yielding `StreamError`.
 
         Args:
-            params: The single `StreamRequest` opening the stream.
+            params: The opening `StreamRequest`.
             context: Context provided by the server.
 
         Yields:
-            `TaskEvent` objects for the bound task until it reaches a terminal
-            state (or a direct `Message` reply).
+            `TaskEvent`s until terminal state or direct `Message`.
 
         Raises:
-            InvalidParamsError: If the request payload is missing, unknown,
-                malformed, or fails validation.
-            TaskNotFoundError: If the named task does not exist.
-            TaskGenerationMismatchError: If `if_generation_match` does not
-                match the task's current generation.
-            UnavailableError: If the task cannot accept the opening input right
-                now (for example, the agent does not support live input while a
-                turn is running, the inbox is full, or the task is not created
-                yet).
-            UnsupportedOperationError: If the handler or agent does not support
-                streaming or live messages, or the task is in a terminal state.
-            A2AError: For any other protocol error raised while opening the
-                stream (including forwarded replica failures).
+            A2AError: On invalid input, missing task, generation mismatch,
+                unavailability, or unsupported operation.
         """
         raise UnsupportedOperationError
         yield

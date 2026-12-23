@@ -160,15 +160,7 @@ def record_status_change(
     tracks_generations: bool,
     tracks_timeline: bool,
 ) -> tuple[int, Timestamp]:
-    """Applies a server-written `status` to `task` outside `TaskManager`.
-
-    Used by the writes that go through `VersionedTaskStore.update` (cancel,
-    failure recovery). Sets `status.timestamp` to the write time, sets the
-    task's status and its next `generation` (0 when untracked), and, when
-    the store tracks timelines, sets `updated_at` and appends the timeline
-    entry. Returns the generation and the write time, which the caller puts
-    on the status event.
-    """
+    """Applies `status` to `task` and returns `(generation, write_time)`."""
     ts = mutation_time(task)
     status.timestamp.CopyFrom(ts)
     task.status.CopyFrom(status)

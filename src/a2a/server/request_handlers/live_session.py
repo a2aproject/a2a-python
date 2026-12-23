@@ -91,19 +91,11 @@ class LiveStreamHost:
 
 
 class LiveStreamHandler:
-    """One `SendLiveMessage` call.
+    """Handles one `SendLiveMessage` call.
 
-    The first recognized request binds the stream to one task: a `request`
-    sends the first message, and a `subscribe` attaches without one. Every
-    later request is a message for that task. The stream carries the task's
-    events (visible to every stream of the task) and `StreamError`s for this
-    connection's own requests (visible only here). It ends when the task
-    reaches a terminal state.
+    Binds to one task and yields task events plus connection `StreamError`s.
 
-    Per A2A 1.1 §3.3.4, streaming capability and required-extension validation
-    run before reading the first request, and opening tenant binding runs
-    before ``before_handler_run`` plugin hooks so plugins observe the resolved
-    tenant on ``context``.
+    Checks capabilities before reading and binds tenant before hooks.
     """
 
     def __init__(

@@ -77,17 +77,10 @@ class TaskInputs:
 
     @contextlib.asynccontextmanager
     async def interrupt_on_input(self) -> AsyncIterator[InputInterrupt]:
-        """Cancels the block when input is in the inbox.
+        """Cancels the block when input is in the inbox (leaving input unread).
 
-        Yields an `InputInterrupt`. Its `interrupted` is true once input has
-        cut the block short; the block then ends without raising. Input that
-        arrived before the block counts too. The input stays in the inbox, to
-        be read with `pending()` or `async for`. Once the inbox is closed the
-        block is never interrupted. When blocks are nested, input cancels
-        only the innermost one. A cancellation from outside, such as a task
-        cancel, passes through. On Python 3.10, which cannot tell two
-        cancellations apart, one that lands together with an interrupt is
-        taken for the interrupt.
+        Yields `InputInterrupt` with `interrupted=True` if cut short. Only the
+        innermost block is interrupted; outside cancellations pass through.
         """
         interrupt = InputInterrupt()
         if self._closed:
