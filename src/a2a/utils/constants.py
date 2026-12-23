@@ -16,6 +16,18 @@ MAX_LIST_TASKS_PAGE_SIZE = 100
 A2A_JSON_MEDIA_TYPE = 'application/a2a+json'
 """Media type for HTTP+JSON binding payloads."""
 
+LEGACY_OAUTH_FLOW_PRECEDENCE: tuple[tuple[str, str], ...] = (
+    ('authorizationCode', 'authorization_code'),
+    ('clientCredentials', 'client_credentials'),
+    ('implicit', 'implicit'),
+    ('password', 'password'),
+)
+"""Legacy OAuth2 flows as (JSON name, field name), safest first.
+
+A 0.3 card may list several, but 1.0 `OAuthFlows` is a oneof, so only one
+survives; this is the order that choice follows.
+"""
+
 
 class TransportProtocol(str, Enum):
     """Transport protocol string constants."""

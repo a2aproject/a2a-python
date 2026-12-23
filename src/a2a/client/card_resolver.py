@@ -15,7 +15,10 @@ from a2a.utils._httpx_compat import (
     REQUEST_ERROR,
     AsyncClient,
 )
-from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
+from a2a.utils.constants import (
+    AGENT_CARD_WELL_KNOWN_PATH,
+    LEGACY_OAUTH_FLOW_PRECEDENCE,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -91,15 +94,6 @@ def _map_legacy_security(
     ]
 
 
-# Legacy flow names, safest first.
-_LEGACY_OAUTH_FLOW_PRECEDENCE = (
-    'authorizationCode',
-    'clientCredentials',
-    'implicit',
-    'password',
-)
-
-
 def _keep_single_legacy_oauth_flow(scheme: dict[str, Any]) -> None:
     """Keep one flow of a legacy OAuth2 scheme.
 
@@ -111,7 +105,7 @@ def _keep_single_legacy_oauth_flow(scheme: dict[str, Any]) -> None:
     # 0.3 serializers may write unused flows as null; ignore those.
     present = [
         name
-        for name in _LEGACY_OAUTH_FLOW_PRECEDENCE
+        for name, _ in LEGACY_OAUTH_FLOW_PRECEDENCE
         if flows.get(name) is not None
     ]
     if len(present) > 1:
