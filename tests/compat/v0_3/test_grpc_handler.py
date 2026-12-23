@@ -324,13 +324,40 @@ async def test_task_subscription_success(
 
 
 @pytest.mark.asyncio
-async def test_create_push_config_success(
+async def test_create_push_config_rejects_config_name_as_parent(
     handler: compat_grpc_handler.CompatGrpcHandler,
     mock_request_handler: AsyncMock,
     mock_grpc_context: AsyncMock,
 ) -> None:
     request = a2a_v0_3_pb2.CreateTaskPushNotificationConfigRequest(
-        parent='tasks/task-1',
+        parent='tasks/task-1/pushNotificationConfigs/cfg-1',
+        config=a2a_v0_3_pb2.TaskPushNotificationConfig(
+            push_notification_config=a2a_v0_3_pb2.PushNotificationConfig(
+                url='http://example.com'
+            )
+        ),
+    )
+
+    await handler.CreateTaskPushNotificationConfig(request, mock_grpc_context)
+
+    mock_request_handler.on_create_task_push_notification_config.assert_not_called()
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.INVALID_ARGUMENT, ANY
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parent', ['tasks/task-1', 'tasks/task-1/pushNotificationConfigs']
+)
+async def test_create_push_config_success(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    parent: str,
+) -> None:
+    request = a2a_v0_3_pb2.CreateTaskPushNotificationConfigRequest(
+        parent=parent,
         config=a2a_v0_3_pb2.TaskPushNotificationConfig(
             push_notification_config=a2a_v0_3_pb2.PushNotificationConfig(
                 url='http://example.com'
