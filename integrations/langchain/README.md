@@ -53,3 +53,12 @@ cancels the remote task.
 
 Pass `A2AClientConfig` to configure `httpx_client`, `timeout` (default 600 s),
 `streaming`, `signature_verifier`, or `interceptors`.
+
+## Samples
+
+See [`samples/echo/`](samples/echo/README.md) for an interactive echo sample
+using `to_a2a` and `A2ARemoteAgentNode`:
+
+```bash
+uv run --group sample-echo python -m samples.echo.main
+```
