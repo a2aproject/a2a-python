@@ -184,40 +184,22 @@ class _QueueRuntimeView:
 class DatabaseWorkQueue(WorkQueue):
     """Runs each task on one replica and forwards its work there.
 
-    Production deployments should call `await queue.start()` during server
-    startup (e.g. ASGI lifespan), after creating the request handler that
-    registers itself as the queue's worker, so idle and read-only replicas
-    immediately watch peers, adopt orphaned tasks, and clean up stale rows.
-    `submit()` also lazily starts the queue if `start()` was not called yet.
-
-    Forwarded requests are stored as sent in the work-item table until the
-    submitter collects the answer or a later cleanup deletes the row. This
-    includes any push-notification token or authentication credentials in
-    the request. These rows are not covered by the encryption key of
-    `DatabasePushNotificationConfigStore`, so protect the database (and its
-    logs and backups) accordingly.
+    Call `await queue.start()` at server startup. Forwarded requests,
+    including push tokens and credentials, are stored unencrypted in the
+    work-item table, so protect the database, its logs and backups.
 
     Args:
-        engine: The engine of the database the replicas share.
-        replica_name: Prefix for this replica's ID (generated if omitted).
-            Each start and each rejoin after being declared dead appends a
-            random suffix, so no two processes ever share an ID.
-        poll_interval: Seconds between mailbox polls.
-        heartbeat_interval: Seconds between heartbeats.
-        liveness_timeout: Seconds without a heartbeat after which another
-            replica declares this one dead and takes its tasks over. Must be
-            strictly greater than ``2 * heartbeat_interval`` so the local
-            self-fencing lease stays valid between heartbeats.
-        admission_timeout: Seconds a forwarded item waits for the owner to
-            take it before the caller gets an error. Defaults to 15s (above
-            ``liveness_timeout + 2 * heartbeat_interval``) so normal failover
-            completes before pending items time out.
-        codec: Encodes the call context of forwarded items and of claims
-            (used to recover abandoned turns as the task's owner).
-        create_table: Whether to create the tables on `start`.
-        replica_table_name: Table name for replica heartbeats.
-        claim_table_name: Table name for task claims.
-        work_item_table_name: Table name for forwarded work items.
+        engine: Shared DB engine.
+        replica_name: Replica ID prefix.
+        poll_interval: Poll seconds.
+        heartbeat_interval: Heartbeat seconds.
+        liveness_timeout: Takeover seconds (> 2 * heartbeat_interval).
+        admission_timeout: Forwarded-item wait seconds.
+        codec: Call-context codec.
+        create_table: Create tables on `start`.
+        replica_table_name: Heartbeats table.
+        claim_table_name: Claims table.
+        work_item_table_name: Work-items table.
     """
 
     def __init__(  # noqa: PLR0913

@@ -265,19 +265,11 @@ async def update_non_terminal_status(
     *,
     context: ServerCallContext,
 ) -> tuple[StoredTask | None, StatusTransition | None]:
-    """Transitions a non-terminal task's status through `store.update()`.
-
-    Leaves terminal tasks untouched. When the task is non-terminal, moves any
-    existing status message into `history`, applies the status returned by
-    `build_status` with the monotonic write timestamp, advances `generation`
-    when `store.tracks_generations` is enabled (or stamps 0 otherwise), sets
-    `updated_at` and appends the timeline entry when the store also tracks
-    timelines, and records the matching `TaskStatusUpdateEvent`.
+    """Transitions a non-terminal task's status via `store.update()`.
 
     Returns:
-        `(None, None)` if the task does not exist;
-        `(stored, None)` if the task was already in a terminal state;
-        `(stored, transition)` when the status write was committed.
+        `(None, None)` if missing, `(stored, None)` if terminal, else
+        `(stored, transition)`.
     """
     written: list[tuple[TaskState, TaskStatusUpdateEvent]] = []
 
@@ -931,14 +923,7 @@ class TaskManager:
             )
 
     def _apply_initial_artifacts(self, task: Task, *, timeline: bool) -> None:
-        """Applies the creating request's client artifact updates to `task`.
-
-        For `K` updates, advances `task.generation` from 1 (task creation)
-        through `K + 1` in list order so each update gets its own generation
-        per A2A 1.1 section 3.2.1. When `timeline` is false, client-supplied
-        role, generation bounds, and timestamps are stripped and the
-        collaboration check is skipped.
-        """
+        """Applies creating-request client artifacts at generations `2..K+1`."""
         if not self._initial_artifact_updates:
             return
         saved_generation = task.generation
@@ -1048,14 +1033,7 @@ class TaskManager:
             artifact.role = Role.ROLE_AGENT
 
     def _stamp_replacement_task(self, task: Task, prev: Task) -> None:
-        """Sets the server-owned fields of a `Task` that replaces `prev`.
-
-        The stored `created_at` and `timeline` are kept, artifacts that already
-        exist keep their `start_generation` and `role`, new artifacts get
-        `ROLE_AGENT`, and the replacement is recorded as one status change at
-        the next generation. `task` may be `prev` itself (the cached task,
-        changed and saved back).
-        """
+        """Stamps server-owned fields on `task` replacing `prev`."""
         starts = {a.artifact_id: a.start_generation for a in prev.artifacts}
         roles = {a.artifact_id: _effective_role(a) for a in prev.artifacts}
         ts = mutation_time(prev, task.status.timestamp)
@@ -1106,13 +1084,8 @@ class TaskManager:
     async def _save_task(self, task: Task) -> None:
         """Saves the task and updates the snapshot.
 
-        Every task write goes through here except cancels and failure recovery,
-        which apply the same rules via `update_non_terminal_status` and
-        `VersionedTaskStore.update`. Advances `generation` by one per write
-        (for a new task, `_pending_generation` or 1; 0 when untracked); the
-        pending event gets the same value before reaching the store and any
-        subscriber. Threads `_current_version` so a `VersionedTaskStore` can
-        compare-and-swap, raising `ConcurrentTaskModificationError` if stale.
+        Advances `generation` on task and event, and threads `_current_version`
+        for compare-and-swap.
         """
         logger.debug('Saving task with id: %s', task.id)
         prev = self._current_task

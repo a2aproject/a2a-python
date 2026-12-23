@@ -35,14 +35,9 @@ class VersionedTaskStore(ABC):
 
     @property
     def tracks_generations(self) -> bool:
-        """Whether this store persists and tracks task generations.
+        """Whether this store tracks task generations.
 
-        Stores that initialize lazily (such as the built-in database stores)
-        report a reliable value once any store operation (`get`, `save`,
-        `update`, `list`, `delete`) has completed. A store that learns only
-        during its first `save()` that it cannot track generations must itself
-        store generation 0 for that write. A store that wraps another store
-        should forward this property to the wrapped store.
+        Reliable after first use on lazy stores; wrappers must forward.
         """
         return True
 
@@ -58,14 +53,7 @@ class VersionedTaskStore(ABC):
         return self.tracks_generations
 
     async def _ensure_tracking_ready(self) -> None:  # noqa: B027
-        """Makes `tracks_generations` and `tracks_timeline` reliable.
-
-        Called through `ensure_store_tracking_ready` before the flags are
-        read on a store that may not have been used yet. Does nothing by
-        default. A store that learns the flags lazily (for example from the
-        database schema on its first operation) overrides this to do that
-        step; a store that wraps another forwards the call.
-        """
+        """Initializes tracking flags on lazy stores (no-op by default)."""
 
     @abstractmethod
     async def save(
@@ -126,17 +114,10 @@ class VersionedTaskStore(ABC):
         *,
         context: ServerCallContext,
     ) -> StoredTask | None:
-        """Applies `change` to the current task and saves the result.
-
-        `change` edits the task it is given and returns the event for the
-        write, or `None` to leave the task as it is. It always sees the
-        latest state, so the write never discards another writer's change.
-        This implementation re-reads and calls `change` again when another
-        writer gets in first; stores that can lock the task should override
-        it so `change` applies on the first attempt.
+        """Applies `change` to the latest task (retrying conflicts).
 
         Returns:
-            The task after the change, or `None` if the task does not exist.
+            Updated task, or `None` if missing.
         """
         while True:
             stored = await self.get(task_id, context)

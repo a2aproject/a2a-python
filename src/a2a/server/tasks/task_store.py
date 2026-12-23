@@ -17,14 +17,9 @@ class TaskStore(ABC):
 
     @property
     def tracks_generations(self) -> bool:
-        """Whether this store persists and tracks task generations.
+        """Whether this store persists task generations.
 
-        Stores that initialize lazily (such as the built-in database stores)
-        report a reliable value once any store operation (`get`, `save`,
-        `list`, `delete`) has completed. A store that learns only during its
-        first `save()` that it cannot track generations must itself store
-        generation 0 for that write. A store that wraps another store
-        should forward this property to the wrapped store.
+        Reliable after the first store operation; wrappers should forward it.
         """
         return True
 
@@ -40,13 +35,9 @@ class TaskStore(ABC):
         return self.tracks_generations
 
     async def _ensure_tracking_ready(self) -> None:  # noqa: B027
-        """Makes `tracks_generations` and `tracks_timeline` reliable.
+        """Initializes tracking flags before they are read.
 
-        Called through `ensure_store_tracking_ready` before the flags are
-        read on a store that may not have been used yet. Does nothing by
-        default. A store that learns the flags lazily (for example from the
-        database schema on its first operation) overrides this to do that
-        step; a store that wraps another forwards the call.
+        Lazy stores override this; wrappers forward it.
         """
 
     @abstractmethod

@@ -20,14 +20,7 @@ async def run_in_isolated_task(
     abandoned_log: str = 'Abandoned DB operation failed',
     log: logging.Logger = logger,
 ) -> _T:
-    """Runs a DB round-trip in its own task outside caller cancel scopes.
-
-    Streaming callers such as `sse-starlette` cancel through a level-triggered
-    anyio cancel scope, which re-cancels every `await` during session teardown
-    and leaves broken connections in the pool. Isolating each round-trip in an
-    `asyncio.Task` lets the operation finish and return its connection cleanly
-    even when the caller is cancelled.
-    """
+    """Runs `coro` in its own task so cancel scopes cannot break teardown."""
     task = spawn(coro)
     waiter: asyncio.Future[_T] = asyncio.get_running_loop().create_future()
 

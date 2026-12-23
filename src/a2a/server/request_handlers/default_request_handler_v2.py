@@ -559,12 +559,8 @@ class DefaultRequestHandlerV2(RequestHandler):
         if stored.task.status.state in TERMINAL_TASK_STATES:
             raise TaskNotCancelableError
 
-        # Default queue with a shared event stream (no shared WorkQueue):
-        # if this replica has a turn running or queued, cancel locally;
-        # if the task is parked in an interrupted state, also cancel locally so
-        # AgentExecutor.cancel() runs; otherwise another replica is running it,
-        # so cancel via the store's locking update() to win against a busy
-        # writer without running AgentExecutor.cancel() on the wrong replica.
+        # Without a shared WorkQueue, cancel remote tasks in the store to avoid
+        # running cancel() on the wrong replica.
         if (
             self._event_stream is not None
             and self._uses_default_work_queue
@@ -1111,15 +1107,9 @@ class DefaultRequestHandlerV2(RequestHandler):
     async def _cancel_remote(
         self, task_id: str, context: ServerCallContext
     ) -> Task:
-        """Writes CANCELED for a task this replica does not run.
+        """Cancels a remote task via locking `update()`.
 
-        Used when no shared `WorkQueue` is configured to forward the cancel to
-        the owning replica. The cancel is applied to the task as stored at
-        write time through the store's locking `update()`, so it wins against
-        a busy writer, never overwrites a change it has not seen, and takes
-        the next generation (or 0 when generation tracking is disabled). The
-        replica running the task sees the new version on its next save and
-        stops.
+        Used without a shared `WorkQueue`; the owner stops on its next save.
         """
         try:
             stored, transition = await update_non_terminal_status(
@@ -1188,14 +1178,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         strict_push_config: bool = False,
         live: bool = False,
     ) -> tuple[str, RequestContext | None]:
-        """Checks a send request and returns its task ID and new-task context.
+        """Validates a send request; returns task ID and new context.
 
-        For a new task, `params` is left as the routing request (empty
-        `message.task_id` and generated `message.context_id`) and the returned
-        context should be passed to `_submit_work` with the same `params`
-        object so the agent sees it; the context is `None` for an existing
-        task. With `live`, also rejects live input this replica cannot deliver
-        to the task.
+        Updates `params` for routing and checks `live` delivery.
         """
         # The context built for a new task refers to the request it was
         # built from, which must keep the generated `message.task_id`.
@@ -1218,17 +1203,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         strict_push_config: bool = False,
         live: bool = False,
     ) -> tuple[str, RequestContext | None, SendMessageRequest, TaskVersion]:
-        """Checks a send request and returns its task ID and routing payload.
+        """Validates a send request; returns routing payload and version.
 
-        Also returns the version of the task read here (`TaskVersion.MISSING`
-        for a new task), so a forwarded stream reads the log from before the
-        owner could write.
-
-        A new task builds its `RequestContext` here, on the replica that
-        received the request, so the queue can route it before any agent runs.
-        The returned routing request keeps `message.task_id` empty for a new
-        task (so `_activate` distinguishes new tasks from follow-ups) while
-        carrying the generated `context_id` in case the item is forwarded.
+        New tasks build `RequestContext` here with empty `task_id` for routing.
         """
         validate_history_length(params.configuration)
         self._validate_artifact_updates(params)
@@ -1484,12 +1461,8 @@ class DefaultRequestHandlerV2(RequestHandler):
         incomplete = False
         try:
             if is_followup and not item.live:
-                # Save a non-live follow-up before its turn starts so the
-                # precondition and terminal checks see the current task and a
-                # rejected follow-up changes nothing. `ifGenerationMatch` is
-                # ignored for a new task. `EventConsumer._save_client_message`
-                # checks live inputs before the first write, so declined
-                # inputs do not mutate the task.
+                # Save before the turn so rejections mutate nothing;
+                # live inputs check before first write.
                 config = params.configuration
                 appended, incomplete = await active_task.append_client_message(
                     request_context.message,
@@ -1913,15 +1886,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         *,
         live: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Streams a turn that runs on another replica.
+        """Streams unshaped events from a turn on another replica.
 
-        The log is read from the version seen before the item was submitted,
-        so nothing the owner writes is missed. Events of turns queued before
-        this one are skipped once the owner reports where this turn starts.
-        With `live`, the stream follows the task across its later turns too.
-
-        The events are not shaped for a request: the caller applies its
-        send configuration to the `Task` snapshots it wants shaped.
+        Reads from `snapshot_version`; follows later turns if `live`.
         """
         subscription = self._task_streams.subscribe_raw(
             task_id, snapshot_version, context
@@ -2131,17 +2098,9 @@ class DefaultRequestHandlerV2(RequestHandler):
         replay_through_generation: int | None = None,
         context: ServerCallContext | None = None,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Yields events from the shared stream until the task stops.
+        """Yields shared-stream events until the task stops.
 
-        `TaskMessageUpdateEvent` is yielded only when the protocol version
-        of `context` was declared as 1.1 or later.
-
-        The stream ends on a Message, or on a status in a terminal or
-        interrupted state; for a caller on protocol 1.1 or later, only on a
-        terminal state (A2A 1.1 section 3.1.2). When
-        `replay_through_generation` is set, an interrupted state with a
-        positive generation strictly below that bound is part of the replay
-        and does not end the stream.
+        Protocol 1.1+ includes message updates and stays open past interrupts.
         """
         feature_guard = server_feature_guard(context)
         open_stream = feature_guard.allows(OPEN_STREAM, None)
@@ -2300,37 +2259,18 @@ async def _turn_events(  # noqa: PLR0912, PLR0915
     live: bool = False,
     context: ServerCallContext | None = None,
 ) -> AsyncGenerator[TaskEvent, None]:
-    """Yields the log events of a turn (or full live task) on another replica.
+    """Yields log events of a remote turn or live task.
 
-    Nothing is yielded until the owner reports where the turn starts: until
-    then the log holds turns queued before this one. Events are then passed
-    on as they arrive, up to the version where the turn ended. A turn that
-    did not end on its own, e.g. because it was cancelled, is read up to a
-    final or interrupted state.
+    Waits for turn start, then yields until `end_version` or a stopping state.
 
-    Log entries carry no turn identifier. A turn that ends in a non-final,
-    non-interrupted state (e.g. WORKING) cannot tell its own events from
-    those of the next turn until the owner reports `end_version`: an event
-    of the next turn read before that report is passed on. Once the end is
-    known, nothing past it is yielded.
+    Log entries carry no turn ID, so next-turn events read before `end_version`
+    pass through.
 
-    When `live=True`, or when `context` declares protocol 1.1 or later
-    (A2A 1.1 section 3.1.2), the subscription stays open across turns until
-    a terminal state or direct `Message` and passes `TaskMessageUpdateEvent`
-    on, so no mid-stream `Task` snapshot is duplicated and no events between
-    turns are dropped. Otherwise (`live=False` on an earlier or undeclared
-    protocol version), `TaskMessageUpdateEvent` is withheld and the stream
-    ends at the turn's `end_version` or an interrupted state.
+    With `live` or protocol 1.1+, stays open until terminal/`Message` and
+    includes `TaskMessageUpdateEvent`.
 
-    When the owner answers early with `Outcome.opening` (a streaming send that
-    joined a running turn), `opening` is yielded first and the log is tailed
-    after `start_version`. For a 1.0 or undeclared caller, because the shared
-    log carries no turn boundaries or input-taken markers, a forwarded joined
-    stream ends at the first interrupted or terminal state after its input was
-    saved, whereas a stream on the owning replica waits until the turn that
-    took the input reaches an interrupted or terminal state or finishes. For a
-    caller declaring protocol 1.1 or later, both stay open until a terminal
-    state.
+    If `Outcome.opening` arrives early, yields it first and tails from
+    `start_version`.
     """
     feature_guard = server_feature_guard(context)
     # Whether the stream ends at a terminal event, not at the turn's end.

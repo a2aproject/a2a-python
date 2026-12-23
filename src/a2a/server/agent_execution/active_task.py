@@ -624,13 +624,9 @@ class EventConsumer:
         return False
 
     async def _handle_cancel_conflict(self, event: Event) -> bool:
-        """Handles a CAS save conflict while cancellation is in progress.
+        """Handles a CAS conflict during cancel.
 
-        Non-cancel updates already in flight are dropped so the consumer keeps
-        draining subsequent events (including any producer exception or the
-        CANCELED update). A CANCELED update falls back to the store's locking
-        `update()` while `_event_queue_subscribers` is still open so local
-        streams and blocking sends observe CANCELED.
+        Drops non-cancel updates; uses locking `update()` for CANCELED.
         """
         if not (
             isinstance(event, TaskStatusUpdateEvent)
@@ -1768,13 +1764,9 @@ class ActiveTask:
                     await self._release_claim()
 
     async def _abort_unstarted_locked(self) -> None:
-        """Tears down an unstarted task when `start()` fails or is cancelled.
+        """Tears down an unstarted task (holds `_lock`).
 
-        Must be called while holding `self._lock`. Marks the task finished and
-        removes it from the registry synchronously, then closes both event
-        queues (and releases the claim if no callers still hold `try_use`) in a
-        shielded task so repeated cancellation cannot leave dispatchers or the
-        claim leaked.
+        Shields queue close and claim release on cancel.
         """
         self._is_finished.set()
         self._request_queue.shutdown(immediate=True)
@@ -2448,13 +2440,9 @@ class ActiveTask:
         opening: QueuedInput | None = None,
         in_use: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Yields a live stream's events across turns, until the task ends.
+        """Yields live stream events across turns until the task ends.
 
-        With `request`, the stream opens with the reply to it, a `Task` or a
-        `Message`. Otherwise it opens with the task: right after `opening`
-        is saved, or as it is now. If `opening` is declined, its `outcome`
-        says why. The stream includes the `TaskMessageUpdateEvent` of each
-        live message, whatever protocol version the caller declared.
+        Opens with `request`'s reply or the task snapshot.
         """
         stream = self._follow(request=request, opening=opening, in_use=in_use)
         async with contextlib.aclosing(stream):
@@ -2589,26 +2577,14 @@ class ActiveTask:
         context: ServerCallContext | None = None,
         follow_task: bool = False,
     ) -> AsyncGenerator[TaskEvent, None]:
-        """Admits `queued` and returns its event stream, attaching before it returns.
+        """Admits `queued` and attaches its event stream before returning.
 
-        When this returns, the subscriber tap exists and `queued` is admitted,
-        so a request handled later cannot overtake it. The returned stream
-        yields the `Task` as saved with `queued`, then the task's subsequent
-        events. Payloads newer than the declared protocol version in `context`
-        (or else `queued.input.call_context`), such as `TaskMessageUpdateEvent`
-        for a 1.0 or undeclared caller, are withheld. If the save stopped after
-        a partial save, the stream ends right after the opening snapshot for
-        every caller version. Otherwise, with `follow_task=True` for a caller
-        on protocol 1.1 or later, the stream stays open across interrupted
-        states, turn completion, and deduplicated inputs until a terminal state
-        (A2A 1.1 section 3.1.2). For every other caller it ends at a terminal
-        event, an interrupted state or turn completion after the agent took
-        `queued`, or right after the first item when `queued` was deduplicated.
-        The stream must be closed, even if it is never iterated.
+        Yields the saved `Task` then version-filtered events; caller must close
+        the stream, even if never iterated.
 
         Raises:
-            ActiveTaskReleasedError: The task was released while idle.
-            InputRejectedError: Admission declined `queued`; nothing was saved.
+            ActiveTaskReleasedError: Task was released while idle.
+            InputRejectedError: Admission declined `queued`.
         """
         stream = self._attach_input(
             queued,
@@ -3047,15 +3023,9 @@ class ActiveTask:
         return None
 
     async def _close_out_cancelled(self) -> Task:
-        """Writes CANCELED unless the task already reached a terminal state.
+        """Writes CANCELED unless the task is already terminal.
 
-        Used when the consumer exited without saving a terminal state: for
-        example a task that was released while idle in a non-terminal state
-        such as input-required, or a close-out by the consumer that failed
-        on a conflict. A caller that cancelled is then never left polling a
-        live task. The task is reloaded before the write, so a write by
-        another replica is not lost. A task that reached another terminal
-        state, e.g. COMPLETED, is returned as it is.
+        Reloads first to preserve concurrent writes or terminal states.
         """
         task, _ = await self._close_out_cancelled_with_event()
         return task
@@ -3236,19 +3206,11 @@ class ActiveTask:
         call_context: ServerCallContext,
         artifact_updates: Sequence[TaskArtifactUpdateEvent] = (),
     ) -> tuple[Task, bool]:
-        """Adds follow-up client input to the task before its turn starts.
+        """Saves follow-up message and artifacts before the turn starts.
 
-        `message` (if any) is saved first, then each artifact update in
-        order, one change and one event each (A2A 1.1 section 3.2.1). Raises
-        `TaskGenerationMismatchError` if `if_generation_match` is set and
-        differs from the task's generation, and `UnsupportedOperationError`
-        if the task is terminal before anything is saved; in both cases
-        nothing is saved. On a concurrent modification conflict, reloads and
-        resumes from the failed step without replaying saved steps. Returns
-        `(task, incomplete)`: when part of the request was already saved and
-        the task reaches a terminal state, a remaining update becomes invalid,
-        or conflicts exhaust retries, stops without error and returns the
-        reloaded task with `incomplete=True`; otherwise returns `(saved, False)`.
+        Resumes on conflict without replay; returns `(task, incomplete)` with
+        `incomplete=True` if stopped partway. Saves nothing and raises on a
+        generation mismatch or a terminal task.
         """
         progress = _ClientSaveProgress(total_updates=len(artifact_updates))
         while progress.attempts < _MAX_APPEND_ATTEMPTS:
@@ -3390,19 +3352,11 @@ class ActiveTask:
         event: Task | TaskStatusUpdateEvent,
         task: Task,
     ) -> None:
-        """Ends this task locally after a remote write persisted a terminal state.
-
-        Used by the request handler after it wrote a terminal state directly
-        to the task store, for example when it cancels a task that another
-        replica runs. Delivers the terminal event to local subscribers without
-        republishing to the shared event stream, and shuts down the idle
-        producer and consumer so local streams end cleanly. Does nothing if
-        the task is already finished.
+        """Ends this task locally after a remote terminal write.
 
         Args:
-            event: The event that was written, or `task` itself to deliver the
-                whole task.
-            task: The stored task after the write.
+            event: Written event or `task`.
+            task: Stored task.
         """
         close_agent_queue = False
         async with self._lock:

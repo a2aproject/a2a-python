@@ -44,21 +44,7 @@ def _task_id(response: StreamResponse) -> str:
 
 
 class HttpLiveStream(LiveStream):
-    """A live stream over HTTP: one opening SSE stream plus `SendMessage` sends.
-
-    Every opening `StreamRequest` (new task, existing task, or subscription)
-    opens an SSE stream in the background from construction on, and its
-    responses are queued for `responses()`. A failed opening call is raised
-    from `responses()` and from any waiting `send()`.
-
-    `send()` serializes later messages, waits for the stream's first event
-    (except for a `subscribe` carrying `last_seen_generation`, where the server
-    may send no opening snapshot), and sends each message via `SendMessage`
-    with `returnImmediately: true`, the session's tenant, and the session's
-    task ID when omitted. If the call fails, `send()` raises the transport's
-    mapped error. Nothing is queued into `responses()` for a `send()`, since
-    the open stream carries the task's events.
-    """
+    """HTTP live stream pairing an opening SSE stream with `SendMessage` calls."""
 
     def __init__(
         self,

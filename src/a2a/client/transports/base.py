@@ -100,15 +100,7 @@ class ClientTransport(ABC):
         *,
         context: ClientCallContext | None = None,
     ) -> LiveStream:
-        """Opens a `SendLiveMessage` stream with its first request.
-
-        The built-in gRPC, JSON-RPC and REST transports implement it; a
-        custom transport that does not raises `NotImplementedError`. On
-        JSON-RPC and REST the opening request opens an SSE stream and each
-        later `LiveStream.send()` makes a `SendMessage` call with
-        `returnImmediately: true`, raising if that call fails; over gRPC a
-        declined message arrives as a `StreamResponse` with `error` set.
-        """
+        """Opens a `SendLiveMessage` stream; raises if unsupported."""
         raise NotImplementedError(
             f'{type(self).__name__} does not support SendLiveMessage'
         )

@@ -291,14 +291,7 @@ class LiveInbox:
             self._inbox.close()
 
     def settle_all(self, *, terminal: bool) -> None:
-        """Settles or declines all unread inputs when the `ActiveTask` ends.
-
-        Per A2A 1.1 §3.1.12, a `StreamError` MUST NOT mutate task state. Any
-        input already saved to task history (`saved` resolved to a version)
-        is settled cleanly without emitting a `StreamError`, whether the task
-        ended terminally, lost its claim, or shut down. Unsaved inputs get
-        `FAILED_PRECONDITION` (if terminal) or `UNAVAILABLE` (retryable).
-        """
+        """Settles saved unread inputs; declines unsaved (`StreamError`)."""
         self._pending.clear()
         self._delivered.clear()
         if self._inbox is not None:

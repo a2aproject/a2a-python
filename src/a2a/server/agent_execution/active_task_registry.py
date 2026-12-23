@@ -91,14 +91,8 @@ class ActiveTaskRegistry:
     ) -> ActiveTask:
         """Retrieves an existing ActiveTask or creates a new one.
 
-        With `in_use`, the ActiveTask is returned in use (see
-        `ActiveTask.try_use`), so it is not released while idle before the
-        caller works with it; the caller must then call `stop_using()` once
-        it has subscribed or is done. Without it, the ActiveTask is cleaned
-        up as soon as it is finished and has no subscribers.
-
-        `claim` is this replica's ownership of the task; a new ActiveTask
-        holds it until it is cleaned up.
+        With `in_use`, the caller must call `stop_using()` once subscribed or
+        done.
         """
         while True:
             lost_task: ActiveTask | None = None

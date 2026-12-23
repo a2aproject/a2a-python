@@ -156,11 +156,7 @@ class DatabaseTaskStore(TaskStore):
     def tracks_timeline(self) -> bool:
         """Whether this store persists task timelines and timestamps.
 
-        Covers the `timeline`, `created_at`, and `updated_at` columns. False
-        when `tracks_generations` is false or when `core_to_model_conversion`
-        or `model_to_core_conversion` is set (a custom conversion defines the
-        stored format). Reliable once `initialize()` or any store operation
-        has completed.
+        False when generations are untracked or a custom conversion is set.
         """
         return (
             self._has_generation_column
