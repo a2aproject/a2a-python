@@ -404,6 +404,23 @@ class TestRestDispatcherEndpoints:
         )
         assert response.status_code == 200
 
+    @pytest.mark.parametrize(
+        'body',
+        [b'[]', b'["foo"]', b'"hello"', b'null', b'123'],
+        ids=['empty-array', 'string-array', 'json-string', 'null', 'number'],
+    )
+    async def test_on_message_send_rejects_non_object_json_body(
+        self, rest_dispatcher_instance, mock_handler, body
+    ):
+        """REST endpoints must reject non-object JSON bodies with 400."""
+        req = make_mock_request(method='POST', body=body)
+        response = await rest_dispatcher_instance.on_message_send(req)
+        assert response.status_code == 400
+        payload = json.loads(response.body)
+        assert payload['error']['status'] == 'INVALID_ARGUMENT'
+        assert 'Expected a JSON object' in payload['error']['message']
+        mock_handler.on_message_send.assert_not_called()
+
 
 @pytest.mark.asyncio
 class TestRestDispatcherStreaming:
