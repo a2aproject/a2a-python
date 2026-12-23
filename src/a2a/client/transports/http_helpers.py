@@ -2,7 +2,7 @@ import json
 import re
 
 from collections.abc import AsyncGenerator, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from a2a.client.client import ClientCallContext
@@ -119,32 +119,33 @@ async def parse_sse_stream(
     event_name = 'message'
     payload_chunks: list[str] = []
 
-    async for raw_line in _aiter_sse_lines(response):
-        # Empty line denotes the completion of the current event block
-        if not raw_line:
-            if payload_chunks:
-                yield event_name, '\n'.join(payload_chunks)
-            event_name = 'message'
-            payload_chunks = []
-            continue
+    async with aclosing(_aiter_sse_lines(response)) as lines:
+        async for raw_line in lines:
+            # Empty line denotes the completion of the current event block
+            if not raw_line:
+                if payload_chunks:
+                    yield event_name, '\n'.join(payload_chunks)
+                event_name = 'message'
+                payload_chunks = []
+                continue
 
-        # Ignore comment lines
-        if raw_line.startswith(':'):
-            continue
+            # Ignore comment lines
+            if raw_line.startswith(':'):
+                continue
 
-        # Split key and value by first colon
-        parts = raw_line.split(':', 1)
-        key = parts[0]
-        val = parts[1] if len(parts) > 1 else ''
+            # Split key and value by first colon
+            parts = raw_line.split(':', 1)
+            key = parts[0]
+            val = parts[1] if len(parts) > 1 else ''
 
-        # Strip a single optional leading space
-        if val.startswith(' '):
-            val = val[1:]
+            # Strip a single optional leading space
+            if val.startswith(' '):
+                val = val[1:]
 
-        if key == 'event':
-            event_name = val
-        elif key == 'data':
-            payload_chunks.append(val)
+            if key == 'event':
+                event_name = val
+            elif key == 'data':
+                payload_chunks.append(val)
 
 
 async def send_http_stream_request(
@@ -190,12 +191,13 @@ async def send_http_stream_request(
                 yield content.decode('utf-8')
                 return
 
-            async for event_name, data in parse_sse_stream(response):
-                if not data:
-                    continue
-                if event_name == 'error':
-                    sse_error_handler(data)
-                yield data
+            async with aclosing(parse_sse_stream(response)) as events:
+                async for event_name, data in events:
+                    if not data:
+                        continue
+                    if event_name == 'error':
+                        sse_error_handler(data)
+                    yield data
 
 
 class _SSEEventSource:

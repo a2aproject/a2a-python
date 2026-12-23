@@ -59,10 +59,14 @@ class TenantTransportDecorator(ClientTransport):
         """Sends a streaming message request to the agent and yields responses."""
         request = copy.deepcopy(request)
         request.tenant = self._resolve_tenant(request.tenant)
-        async for event in self._base.send_message_streaming(
-            request, context=context
-        ):
-            yield event
+        stream = self._base.send_message_streaming(request, context=context)
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            aclose = getattr(stream, 'aclose', None)
+            if aclose is not None:
+                await aclose()
 
     async def get_task(
         self,
@@ -158,8 +162,14 @@ class TenantTransportDecorator(ClientTransport):
         """Reconnects to get task updates."""
         request = copy.deepcopy(request)
         request.tenant = self._resolve_tenant(request.tenant)
-        async for event in self._base.subscribe(request, context=context):
-            yield event
+        stream = self._base.subscribe(request, context=context)
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            aclose = getattr(stream, 'aclose', None)
+            if aclose is not None:
+                await aclose()
 
     async def get_extended_agent_card(
         self,
