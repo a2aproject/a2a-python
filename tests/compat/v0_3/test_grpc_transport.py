@@ -176,6 +176,51 @@ def _stream() -> MagicMock:
 _PUSH_CONFIG_NAME = 'tasks/t1/pushNotificationConfigs/c1'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('page_size', 'page_token', 'next_page_token'),
+    [(0, '', ''), (2, '', 'next+/='), (2, 'next+/=', '')],
+    ids=['unpaginated', 'first-page', 'last-page'],
+)
+async def test_compat_grpc_transport_list_push_config_pagination(
+    page_size: int, page_token: str, next_page_token: str
+) -> None:
+    transport = CompatGrpcTransport(
+        channel=AsyncMock(spec=Channel), agent_card=None
+    )
+    transport.stub = MagicMock()
+    transport.stub.ListTaskPushNotificationConfig = AsyncMock(
+        return_value=a2a_v0_3_pb2.ListTaskPushNotificationConfigResponse(
+            configs=[
+                a2a_v0_3_pb2.TaskPushNotificationConfig(
+                    name=_PUSH_CONFIG_NAME,
+                    push_notification_config=a2a_v0_3_pb2.PushNotificationConfig(
+                        id='c1', url='https://example.com/hook'
+                    ),
+                ),
+            ],
+            next_page_token=next_page_token,
+        )
+    )
+
+    response = await transport.list_task_push_notification_configs(
+        ListTaskPushNotificationConfigsRequest(
+            task_id='t1', page_size=page_size, page_token=page_token
+        )
+    )
+
+    assert response.next_page_token == next_page_token
+    sent = transport.stub.ListTaskPushNotificationConfig.call_args.args[0]
+    assert sent == a2a_v0_3_pb2.ListTaskPushNotificationConfigRequest(
+        parent='tasks/t1', page_size=page_size, page_token=page_token
+    )
+    assert list(response.configs) == [
+        TaskPushNotificationConfig(
+            task_id='t1', id='c1', url='https://example.com/hook'
+        ),
+    ]
+
+
 @pytest.mark.parametrize(
     ('method', 'stub_method', 'stub', 'request_obj'),
     [

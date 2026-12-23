@@ -327,18 +327,22 @@ class CompatGrpcTransport(ClientTransport):
     ) -> a2a_pb2.ListTaskPushNotificationConfigsResponse:
         """Lists push notification configurations for a specific task (v0.3)."""
         req_proto = a2a_v0_3_pb2.ListTaskPushNotificationConfigRequest(
-            parent=f'tasks/{request.task_id}'
+            parent=f'tasks/{request.task_id}',
+            page_size=request.page_size,
+            page_token=request.page_token,
         )
         resp_proto = await self.stub.ListTaskPushNotificationConfig(
             req_proto,
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        return conversions.to_core_list_task_push_notification_config_response(
+        response = conversions.to_core_list_task_push_notification_config_response(
             proto_utils.FromProto.list_task_push_notification_config_response(
                 resp_proto
             )
         )
+        response.next_page_token = resp_proto.next_page_token
+        return response
 
     @_handle_grpc_exception
     async def delete_task_push_notification_config(
