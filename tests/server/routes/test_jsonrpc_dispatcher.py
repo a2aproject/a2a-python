@@ -902,5 +902,66 @@ class TestJsonRpcDispatcherMethodRouting:
         assert b'\\u4f60\\u597d' not in content
 
 
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        ('ListTasks', []),
+        ('ListTasks', ['foo', 'bar']),
+        ('ListTasks', None),
+        ('SendMessage', []),
+        ('SendMessage', ['message']),
+    ],
+    ids=[
+        'list-tasks-empty-array',
+        'list-tasks-string-array',
+        'list-tasks-null',
+        'send-message-empty-array',
+        'send-message-field-name-array',
+    ],
+)
+def test_non_object_params_return_invalid_params(
+    client, mock_handler, method, params
+):
+    """JSON-RPC positional array or null params must return -32602, not invoke the handler."""
+    response = client.post(
+        '/',
+        json={
+            'jsonrpc': '2.0',
+            'id': 'req-1',
+            'method': method,
+            'params': params,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert 'error' in body
+    assert body['id'] == 'req-1'
+    assert body['error']['code'] == -32602
+    assert (
+        'Expected a JSON object'
+        in body['error']['data'][0]['metadata']['parseError']
+    )
+    mock_handler.on_list_tasks.assert_not_called()
+    mock_handler.on_message_send.assert_not_called()
+
+
+def test_omitted_params_defaults_to_empty_object(client, mock_handler):
+    """Omitting params remains valid per JSON-RPC 2.0 and parses as an empty object."""
+    mock_handler.on_list_tasks.return_value = ListTasksResponse()
+    response = client.post(
+        '/',
+        json={
+            'jsonrpc': '2.0',
+            'id': 'req-1',
+            'method': 'ListTasks',
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert 'result' in body
+    assert body['id'] == 'req-1'
+    mock_handler.on_list_tasks.assert_called_once()
+
+
 if __name__ == '__main__':
     pytest.main([__file__])

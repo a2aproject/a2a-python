@@ -17,13 +17,14 @@
 This module provides helper functions for common proto type operations.
 """
 
+import json
 import logging
 
 from typing import TYPE_CHECKING, Any, TypeVar, TypedDict, cast
 
 from google.api.field_behavior_pb2 import FieldBehavior, field_behavior
 from google.protobuf.descriptor import FieldDescriptor
-from google.protobuf.json_format import Parse, ParseDict, ParseError
+from google.protobuf.json_format import ParseDict, ParseError
 from google.protobuf.message import Message as ProtobufMessage
 from google.rpc import error_details_pb2
 
@@ -56,6 +57,16 @@ Event = Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
 _MessageT = TypeVar('_MessageT', bound=ProtobufMessage)
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Object hook matching protobuf json_format duplicate-key rejection."""
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ParseError(f'Failed to load JSON: duplicate key {name}.')
+        result[name] = value
+    return result
+
+
 def parse_lenient(
     data: dict[str, Any] | str | bytes, message: _MessageT
 ) -> _MessageT:
@@ -78,16 +89,28 @@ def parse_lenient(
         except UnicodeDecodeError as e:
             raise ParseError(f'Failed to load JSON: {e}.') from e
     if isinstance(data, str):
-        return Parse(data, message, ignore_unknown_fields=True)
+        try:
+            data = json.loads(data, object_pairs_hook=_reject_duplicate_keys)
+        except ParseError:
+            raise
+        except (ValueError, RecursionError) as e:
+            raise ParseError(f'Failed to load JSON: {e}.') from e
     # A message is a JSON object. With ignore_unknown_fields, ParseDict reads
-    # an empty list as an empty message (it iterates the value as if it were
-    # the object's keys), and raises TypeError for null or a number.
+    # lists and strings as messages (it iterates the value as if it were the
+    # object's keys), and raises TypeError for null or a number.
     if not isinstance(data, dict):
         raise ParseError(
             f'Expected a JSON object for {message.DESCRIPTOR.name}, '
             f'got {type(data).__name__}.'
         )
-    return ParseDict(data, message, ignore_unknown_fields=True)
+    try:
+        return ParseDict(data, message, ignore_unknown_fields=True)
+    except ParseError:
+        raise
+    except Exception as e:
+        raise ParseError(
+            f'Failed to parse JSON: {type(e).__name__}: {e}.'
+        ) from e
 
 
 def to_stream_response(event: Event) -> StreamResponse:
