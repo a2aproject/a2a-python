@@ -1,3 +1,4 @@
+import json
 import logging
 
 from typing import Any
@@ -152,6 +153,10 @@ def test_signer_and_verifier_symmetric_multiple_signatures(
         ),
         pytest.param(base64url_encode(b'{').decode('utf-8'), id='invalid-json'),
         pytest.param(base64url_encode(b'[]').decode('utf-8'), id='non-object'),
+        pytest.param(
+            base64url_encode(b'{"x":' + b'1' * 5000 + b'}').decode('utf-8'),
+            id='integer-over-digit-limit',
+        ),
     ],
 )
 def test_verifier_skips_malformed_protected_header(
@@ -177,6 +182,48 @@ def test_verifier_skips_malformed_protected_header(
     valid_card = signer(sample_agent_card)
     valid_card.signatures.insert(0, malformed)
     verifier(valid_card)
+
+
+def test_verifier_skips_protected_header_nested_too_deeply(
+    sample_agent_card: AgentCard, monkeypatch: pytest.MonkeyPatch
+):
+    key = 'key12345'
+    signer = signing.create_agent_card_signer(
+        signing_key=key,
+        protected_header={'alg': 'HS384', 'kid': 'key1', 'jku': None},
+    )
+    verifier = signing.create_signature_verifier(
+        create_key_provider(key), ['HS256', 'HS384', 'ES256', 'RS256']
+    )
+    nested_header = '[[]]'
+    malformed = AgentCardSignature(
+        protected=base64url_encode(nested_header.encode()).decode('utf-8'),
+        signature='invalid',
+    )
+    json_loads = json.loads
+    raised = 0
+
+    # The depth that raises RecursionError depends on the interpreter, so it
+    # is raised directly for this header only.
+    def loads(s: Any, **kwargs: Any) -> Any:
+        nonlocal raised
+        if s == nested_header:
+            raised += 1
+            raise RecursionError('maximum recursion depth exceeded')
+        return json_loads(s, **kwargs)
+
+    monkeypatch.setattr(signing.json, 'loads', loads)
+
+    invalid_card = AgentCard()
+    invalid_card.CopyFrom(sample_agent_card)
+    invalid_card.signatures.append(malformed)
+    with pytest.raises(signing.InvalidSignaturesError):
+        verifier(invalid_card)
+
+    valid_card = signer(sample_agent_card)
+    valid_card.signatures.insert(0, malformed)
+    verifier(valid_card)
+    assert raised == 2
 
 
 def test_signer_and_verifier_asymmetric(sample_agent_card: AgentCard):
