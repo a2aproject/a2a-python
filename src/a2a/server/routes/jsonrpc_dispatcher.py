@@ -177,14 +177,12 @@ class JsonRpcDispatcher:
 
         Args:
             request_id: The ID of the request that caused the error.
-            error: The error object (one of the JSONRPCError types).
+            error: The error object. Non-`A2AError`, non-`JSONRPCError`
+                exceptions are logged and reported as a generic internal error.
 
         Returns:
             A `JSONResponse` object formatted as a JSON-RPC error response.
         """
-        if not isinstance(error, A2AError | JSONRPCError):
-            error = InternalError(message=str(error))
-
         response_data = build_error_response(request_id, error)
         error_info = response_data.get('error', {})
         code = error_info.get('code')
@@ -208,7 +206,7 @@ class JsonRpcDispatcher:
             status_code=200,
         )
 
-    async def handle_requests(self, request: Request) -> Response:  # noqa: PLR0911, PLR0912, PLR0915
+    async def handle_requests(self, request: Request) -> Response:  # noqa: PLR0911, PLR0912
         """Handles incoming POST requests to the main A2A endpoint.
 
         Parses the request body as JSON, validates it against A2A request types,
@@ -232,8 +230,13 @@ class JsonRpcDispatcher:
         try:
             try:
                 body = await request.json()
-            except RecursionError as e:
-                # Deep nesting is a malformed body, not a server fault.
+            except (
+                RecursionError,
+                json.decoder.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as e:
+                # Invalid JSON/UTF-8 or deep nesting is a malformed body, not a
+                # server fault.
                 return self._generate_error_response(
                     None, JSONParseError(message=str(e))
                 )
@@ -348,10 +351,6 @@ class JsonRpcDispatcher:
                 except A2AError as e:
                     handler_result = build_error_response(request_id, e)
             return self._create_response(call_context, handler_result)
-        except (json.decoder.JSONDecodeError, UnicodeDecodeError) as e:
-            return self._generate_error_response(
-                None, JSONParseError(message=str(e))
-            )
         except HTTPException as e:
             if e.status_code == HTTP_413_CONTENT_TOO_LARGE:
                 return self._generate_error_response(
@@ -359,13 +358,8 @@ class JsonRpcDispatcher:
                     InvalidRequestError(message='Payload too large'),
                 )
             raise e
-        except A2AError as e:
+        except Exception as e:  # noqa: BLE001
             return self._generate_error_response(request_id, e)
-        except Exception as e:
-            logger.exception('Unhandled exception')
-            return self._generate_error_response(
-                request_id, InternalError(message=str(e))
-            )
 
     @validate_version(constants.PROTOCOL_VERSION_1_0)
     async def _process_streaming_request(
@@ -609,7 +603,7 @@ class JsonRpcDispatcher:
                     rpc_error: A2AError | JSONRPCError = (
                         e
                         if isinstance(e, A2AError | JSONRPCError)
-                        else InternalError(message=str(e))
+                        else InternalError()
                     )
                     error_response = build_error_response(
                         context.state.get('request_id'), rpc_error

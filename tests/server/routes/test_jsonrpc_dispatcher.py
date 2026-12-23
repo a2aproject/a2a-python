@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -17,6 +19,7 @@ except ImportError:
 
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.server.context import ServerCallContext
+from a2a.server.request_handlers import response_helpers
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes import jsonrpc_dispatcher
 from a2a.server.routes.common import DefaultServerCallContextBuilder
@@ -37,6 +40,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils.errors import InternalError as A2AInternalError
 
 
 pytestmark = pytest.mark.httpx2
@@ -900,6 +904,176 @@ class TestJsonRpcDispatcherMethodRouting:
 
         assert non_ascii_text.encode('utf-8') in content
         assert b'\\u4f60\\u597d' not in content
+
+
+def _assert_error_logged(
+    records: list[logging.LogRecord],
+    logger_name: str,
+    err: BaseException,
+) -> None:
+    assert any(
+        record.name == logger_name
+        and record.levelno == logging.ERROR
+        and record.exc_info is not None
+        and record.exc_info[1] is err
+        and record.exc_info[2] is not None
+        for record in records
+    )
+
+
+class TestUnhandledExceptionSanitization:
+    """Unexpected non-A2A exceptions must not leak messages to JSON-RPC callers."""
+
+    def test_unary_unhandled_exception_returns_generic_internal_error(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        err = RuntimeError('secret database detail')
+        mock_handler.on_get_task.side_effect = err
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request('GetTask', {'id': 'task-1'}),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': -32603, 'message': 'Internal error'},
+        }
+        _assert_error_logged(caplog.records, response_helpers.__name__, err)
+
+    def test_handler_json_decode_error_returns_generic_internal_error(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        err = json.JSONDecodeError('secret upstream payload', '{"bad":', 7)
+        mock_handler.on_get_task.side_effect = err
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request('GetTask', {'id': 'task-1'}),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': -32603, 'message': 'Internal error'},
+        }
+        _assert_error_logged(caplog.records, response_helpers.__name__, err)
+
+    def test_stream_error_before_first_event_returns_generic_internal_error(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        err = RuntimeError('secret stream startup detail')
+
+        async def failing_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[Any, None]:
+            raise err
+            yield
+
+        mock_handler.on_message_send_stream = failing_stream
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request(
+                'SendStreamingMessage',
+                {
+                    'message': {
+                        'messageId': '1',
+                        'role': 'ROLE_USER',
+                        'parts': [{'text': 'hello'}],
+                    }
+                },
+            ),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': -32603, 'message': 'Internal error'},
+        }
+        _assert_error_logged(caplog.records, response_helpers.__name__, err)
+
+    def test_stream_error_mid_stream_emits_generic_internal_error_event(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        err = RuntimeError('secret mid-stream detail')
+
+        async def failing_mid_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[Any, None]:
+            yield Message(
+                message_id='msg-1',
+                role=Role.ROLE_AGENT,
+                parts=[Part(text='first chunk')],
+            )
+            raise err
+
+        mock_handler.on_message_send_stream = failing_mid_stream
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request(
+                'SendStreamingMessage',
+                {
+                    'message': {
+                        'messageId': '1',
+                        'role': 'ROLE_USER',
+                        'parts': [{'text': 'hello'}],
+                    }
+                },
+            ),
+        )
+
+        assert response.status_code == 200
+        events = [
+            json.loads(line.removeprefix('data:'))
+            for line in response.text.splitlines()
+            if line.startswith('data:')
+        ]
+        assert len(events) == 2
+        assert events[1] == {
+            'jsonrpc': '2.0',
+            'id': '1',
+            'error': {'code': -32603, 'message': 'Internal error'},
+        }
+        assert 'event: error' in response.text
+        assert 'secret mid-stream detail' not in response.text
+        _assert_error_logged(caplog.records, jsonrpc_dispatcher.__name__, err)
+
+    def test_explicit_a2a_internal_error_preserves_message(
+        self,
+        client: TestClient,
+        mock_handler: AsyncMock,
+    ) -> None:
+        mock_handler.on_get_task.side_effect = A2AInternalError(
+            message='explicit public detail'
+        )
+
+        response = client.post(
+            '/',
+            json=_make_jsonrpc_request('GetTask', {'id': 'task-1'}),
+        )
+
+        assert response.status_code == 200
+        error = response.json()['error']
+        assert error['code'] == -32603
+        assert error['message'] == 'explicit public detail'
 
 
 if __name__ == '__main__':

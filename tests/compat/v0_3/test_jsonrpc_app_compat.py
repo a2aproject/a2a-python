@@ -355,3 +355,87 @@ def test_message_stream_v03_compat_maps_a2a_error_code(
     assert events[0]['id'] == '6'
     assert events[0]['error']['code'] == -32001
     assert events[0]['error']['message'] == 'Task not found'
+
+
+def _assert_error_logged(
+    records: list[logging.LogRecord],
+    err: BaseException,
+) -> None:
+    assert any(
+        record.name == jsonrpc_adapter.__name__
+        and record.levelno == logging.ERROR
+        and record.exc_info is not None
+        and record.exc_info[1] is err
+        and record.exc_info[2] is not None
+        for record in records
+    )
+
+
+def test_unhandled_exception_v03_compat_returns_generic_internal_error(
+    client: TestClient,
+    mock_handler: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    err = RuntimeError('secret v03 db detail')
+    mock_handler.on_get_task.side_effect = err
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '8',
+        'method': 'tasks/get',
+        'params': {'id': 'test_task_id'},
+    }
+
+    response = client.post('/', json=request_payload)
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data['id'] == '8'
+    assert data['error']['code'] == -32603
+    assert data['error']['message'] == 'Internal error'
+    assert 'secret v03 db detail' not in response.text
+    _assert_error_logged(caplog.records, err)
+
+
+def test_message_stream_unhandled_exception_v03_compat_returns_generic_internal_error(
+    client: TestClient,
+    mock_handler: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    err = RuntimeError('secret v03 stream detail')
+
+    async def failing_stream(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[MagicMock]:
+        raise err
+        yield MagicMock()
+
+    mock_handler.on_message_send_stream = failing_stream
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '9',
+        'method': 'message/stream',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'text': 'hello'}],
+            }
+        },
+    }
+
+    response = client.post('/', json=request_payload)
+
+    assert response.status_code == 200
+    events = [
+        json.loads(line.removeprefix('data:'))
+        for line in response.text.splitlines()
+        if line.startswith('data:')
+    ]
+    assert len(events) == 1
+    assert events[0] == {
+        'jsonrpc': '2.0',
+        'id': '9',
+        'error': {'code': -32603, 'message': 'Internal error'},
+    }
+    assert 'secret v03 stream detail' not in response.text
+    _assert_error_logged(caplog.records, err)
