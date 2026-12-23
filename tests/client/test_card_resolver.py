@@ -33,7 +33,7 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils import AGENT_CARD_WELL_KNOWN_PATH
 from a2a.utils._httpx_compat import httpx_lib
-from google.protobuf.json_format import ParseError
+from google.protobuf.json_format import MessageToDict, ParseError
 
 
 pytestmark = pytest.mark.httpx2
@@ -1165,11 +1165,23 @@ class TestParseAgentCard:
         )
 
         assert card == expected_card
+
+        # A signed card is served as v1.0 only: the v0.3 projection would add
+        # members its signatures do not cover (#1698).
         serialized_data = agent_card_to_dict(card)
-        del original_data['capabilities']['stateTransitionHistory']
-        self._assert_agent_card_diff(original_data, serialized_data)
+        assert serialized_data == MessageToDict(card)
         re_parsed_card = parse_agent_card(copy.deepcopy(serialized_data))
         assert re_parsed_card == card
+
+        # The v0.3 conversion itself still keeps every field, as it does for
+        # an unsigned card.
+        unsigned_card = AgentCard()
+        unsigned_card.CopyFrom(card)
+        unsigned_card.ClearField('signatures')
+        compat_data = agent_card_to_dict(unsigned_card)
+        compat_data['signatures'] = serialized_data['signatures']
+        del original_data['capabilities']['stateTransitionHistory']
+        self._assert_agent_card_diff(original_data, compat_data)
 
     def test_parse_complex_030_agent_card(self) -> None:
         data = {
