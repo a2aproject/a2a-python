@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from unittest.mock import AsyncMock, MagicMock
 
 import grpc
@@ -20,6 +20,7 @@ from a2a.types.a2a_pb2 import (
     Role,
     SendMessageRequest,
     SendMessageResponse,
+    StreamResponse,
     SubscribeToTaskRequest,
     TaskPushNotificationConfig,
 )
@@ -278,3 +279,49 @@ async def test_compat_grpc_transport_passes_context_timeout(
 
     stub_mock.assert_called_once()
     assert stub_mock.call_args.kwargs['timeout'] == 12.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('rpc', 'call'),
+    [
+        (
+            'SendStreamingMessage',
+            lambda transport: transport.send_message_streaming(
+                SendMessageRequest(
+                    message=Message(message_id='m1', role=Role.ROLE_USER)
+                )
+            ),
+        ),
+        (
+            'TaskSubscription',
+            lambda transport: transport.subscribe(
+                SubscribeToTaskRequest(id='task-1')
+            ),
+        ),
+    ],
+)
+async def test_compat_grpc_stream_closed_by_caller_cancels_rpc(
+    rpc: str,
+    call: Callable[[CompatGrpcTransport], AsyncGenerator[StreamResponse]],
+) -> None:
+    transport = CompatGrpcTransport(
+        channel=AsyncMock(spec=Channel), agent_card=None
+    )
+    transport.stub = MagicMock()
+    stream = MagicMock()
+    stream.read = AsyncMock(
+        return_value=a2a_v0_3_pb2.StreamResponse(
+            msg=a2a_v0_3_pb2.Message(
+                message_id='reply', role=a2a_v0_3_pb2.Role.ROLE_AGENT
+            )
+        )
+    )
+    getattr(transport.stub, rpc).return_value = stream
+
+    responses = call(transport)
+    await anext(responses)
+    stream.cancel.assert_not_called()
+    await responses.aclose()
+
+    stream.cancel.assert_called_once_with()
