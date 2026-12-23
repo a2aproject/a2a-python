@@ -336,10 +336,11 @@ class LegacyRequestHandler(RequestHandler):
                     )
                 )
 
+            # Infer the contextId before protobuf copies the message into history.
+            if not context_id:
+                context_id = task.context_id
+                params.message.context_id = context_id
             task = task_manager.update_with_message(params.message, task)
-            # Agents must infer the contextId from the task when the message
-            # names only a taskId.
-            context_id = context_id or task.context_id
         elif params.message.task_id:
             raise TaskNotFoundError(
                 message=f'Task {params.message.task_id} was specified but does not exist'

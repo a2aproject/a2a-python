@@ -3743,7 +3743,10 @@ class _ContextRecordingAgent(AgentExecutor):
 
 
 @pytest.mark.asyncio
-async def test_task_only_message_infers_context_id_from_task(agent_card):
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_task_only_message_infers_context_id_from_task(
+    agent_card: AgentCard, streaming: bool
+) -> None:
     """A2A 3.4.3: a message naming only a taskId inherits the task's context."""
     agent = _ContextRecordingAgent()
     task_store = InMemoryTaskStore()
@@ -3768,11 +3771,23 @@ async def test_task_only_message_infers_context_id_from_task(agent_card):
         )
     )
 
-    result = await handler.on_message_send(params, call_context)
+    if streaming:
+        events = [
+            event
+            async for event in handler.on_message_send_stream(
+                params, call_context
+            )
+        ]
+    else:
+        events = [await handler.on_message_send(params, call_context)]
 
     assert agent.seen_context_ids == [task.context_id]
-    assert result.context_id == task.context_id
+    assert events
+    assert all(event.context_id == task.context_id for event in events)
     assert params.message.context_id == task.context_id
+    stored = await task_store.get(task.id, call_context)
+    assert stored is not None
+    assert stored.history[-1] == params.message
 
 
 @pytest.mark.asyncio
