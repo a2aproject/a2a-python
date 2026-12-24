@@ -1284,14 +1284,19 @@ class TestJsonRpcProtocolVersionHeader:
         ]
 
     @pytest.mark.asyncio
-    async def test_client_header_is_not_overridden(self, agent_card):
-        transport, requests = await self._send(
+    @pytest.mark.parametrize(
+        ('client_version', 'protocol_version'), [('1.0', '1.1'), ('1.1', '1.0')]
+    )
+    async def test_older_of_client_header_and_protocol_version_is_sent(
+        self, agent_card, client_version, protocol_version
+    ):
+        _, requests = await self._send(
             agent_card,
-            client_headers={'A2A-Version': '1.1'},
-            protocol_version='1.0',
+            client_headers={'A2A-Version': client_version},
+            protocol_version=protocol_version,
         )
 
-        assert requests[0].headers.get_list('a2a-version') == ['1.1']
+        assert requests[0].headers.get_list('a2a-version') == ['1.0']
 
     @pytest.mark.asyncio
     async def test_streaming_sends_protocol_version(self, agent_card):
