@@ -11,6 +11,7 @@ from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
+    get_task_request_from_subscribe,
     serialize_list_tasks_response,
 )
 from a2a.types import a2a_pb2
@@ -233,10 +234,12 @@ class RestDispatcher:
         return A2AJSONResponse(content=MessageToDict(response))
 
     @rest_stream_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
-    async def on_subscribe_to_task(
-        self, request: Request
-    ) -> EventSourceResponse:
+    async def on_subscribe_to_task(self, request: Request) -> Response:
         """Handles the 'SubscribeToTask' REST method."""
+        get_task = get_task_request_from_subscribe(request)
+        if get_task is not None:
+            return await self.on_get_task(get_task)
+
         task_id = request.path_params['id']
 
         @validate_version(constants.PROTOCOL_VERSION_1_0)

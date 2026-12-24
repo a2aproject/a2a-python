@@ -36,6 +36,7 @@ from a2a.server.routes.common import (
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
+    get_task_request_from_subscribe,
 )
 from a2a.utils import json_utils
 from a2a.utils.error_handlers import (
@@ -118,6 +119,16 @@ class REST03Adapter:
             shutdown_grace_period=self._shutdown_grace_period,
         )
 
+    async def _handle_subscribe(self, request: Request) -> Response:
+        get_task = get_task_request_from_subscribe(request)
+        if get_task is not None:
+            return await self._handle_request(
+                self.handler.on_get_task, get_task
+            )
+        return await self._handle_streaming_request(
+            self.handler.on_subscribe_to_task, request
+        )
+
     def routes(self) -> dict[tuple[str, str], Callable[[Request], Any]]:
         """Constructs a dictionary of API routes and their corresponding handlers."""
         routes: dict[tuple[str, str], Callable[[Request], Any]] = {
@@ -131,14 +142,8 @@ class REST03Adapter:
             ('/v1/tasks/{id}:cancel', 'POST'): functools.partial(
                 self._handle_request, self.handler.on_cancel_task
             ),
-            ('/v1/tasks/{id}:subscribe', 'GET'): functools.partial(
-                self._handle_streaming_request,
-                self.handler.on_subscribe_to_task,
-            ),
-            ('/v1/tasks/{id}:subscribe', 'POST'): functools.partial(
-                self._handle_streaming_request,
-                self.handler.on_subscribe_to_task,
-            ),
+            ('/v1/tasks/{id}:subscribe', 'GET'): self._handle_subscribe,
+            ('/v1/tasks/{id}:subscribe', 'POST'): self._handle_subscribe,
             ('/v1/tasks/{id}', 'GET'): functools.partial(
                 self._handle_request, self.handler.on_get_task
             ),
