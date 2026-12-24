@@ -12,6 +12,7 @@ import pytest
 from a2a.types.a2a_pb2 import (
     AgentSkill,
     ListTasksRequest,
+    ListTasksResponse,
     Message,
     Part,
     Role,
@@ -327,6 +328,42 @@ class TestRestParams:
 
 class TestValidateProtoRequiredFields:
     """Tests for validate_proto_required_fields function."""
+
+    def test_empty_list_tasks_page(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A query with no matches has an empty list, zero total and no cursor."""
+        page = ListTasksResponse(page_size=10)
+
+        proto_utils.validate_proto_required_fields(page)
+        assert proto_utils.warn_on_missing_required_fields(page, 'ListTasks')
+        assert caplog.records == []
+
+    def test_final_list_tasks_page(self) -> None:
+        """A nonempty final page also has an empty next page token."""
+        task = Task(
+            id='task-1',
+            context_id='ctx-1',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        )
+        page = ListTasksResponse(tasks=[task], page_size=10, total_size=1)
+
+        proto_utils.validate_proto_required_fields(page)
+
+    def test_invalid_list_tasks_page(self) -> None:
+        """A nonempty page still requires both sizes and valid tasks."""
+        page = ListTasksResponse(tasks=[Task()])
+
+        with pytest.raises(InvalidParamsError) as exc_info:
+            proto_utils.validate_proto_required_fields(page)
+
+        assert exc_info.value.data is not None
+        assert {err['field'] for err in exc_info.value.data['errors']} == {
+            'page_size',
+            'total_size',
+            'tasks[0].id',
+            'tasks[0].status',
+        }
 
     def test_valid_required_fields(self):
         """Test with all required fields present."""

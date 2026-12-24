@@ -39,6 +39,7 @@ else:
         QueryParams = Any
 
 from a2a.types.a2a_pb2 import (
+    ListTasksResponse,
     Message,
     StreamResponse,
     Task,
@@ -263,6 +264,14 @@ def _check_required_field_violation(
     msg: ProtobufMessage, field: FieldDescriptor
 ) -> ValidationDetail | None:
     """Check if a required field is missing or invalid."""
+    # The final page has an empty token, and a query can match zero tasks.
+    # Protobuf cannot distinguish these defaults from omitted fields.
+    if isinstance(msg, ListTasksResponse) and (
+        field.name in ('tasks', 'next_page_token')
+        or (field.name == 'total_size' and not msg.tasks)
+    ):
+        return None
+
     val = getattr(msg, field.name)
     if _field_is_repeated(field):
         if not val:
