@@ -12,7 +12,7 @@ from a2a.server.models import (
     create_push_notification_config_model,
     create_task_model,
 )
-from sqlalchemy import Column, Integer, MetaData, Table, inspect
+from sqlalchemy import Column, Index, Integer, MetaData, Table, inspect
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -140,6 +140,20 @@ async def test_reraises_when_a_table_is_still_missing(
 
     with pytest.raises(IntegrityError):
         await _create_tables(engine, tables)
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reraises_when_an_index_is_missing() -> None:
+    engine = create_async_engine(SQLITE_TEST_DSN)
+    suffix = uuid.uuid4().hex[:8]
+    taken, table = _tables(suffix)
+    Index(f'idx_{suffix}', taken.c.id)
+    Index(f'idx_{suffix}', table.c.id)
+    await _create_tables(engine, [taken])
+
+    with pytest.raises(OperationalError):
+        await _create_tables(engine, [table])
     await engine.dispose()
 
 

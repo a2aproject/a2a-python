@@ -323,7 +323,10 @@ async def _create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
             IntegrityError,
             OperationalError,
             ProgrammingError,
-        ):
+        ) as error:
+            # A lost race fails on the table itself, so an index error is real.
+            if 'INDEX' in str(error.statement).split()[:3]:
+                raise
             async with engine.connect() as conn:
                 exists = await conn.run_sync(
                     lambda sync_conn, t=table: inspect(sync_conn).has_table(
