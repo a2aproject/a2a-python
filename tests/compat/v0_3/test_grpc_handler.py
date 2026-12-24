@@ -535,3 +535,49 @@ async def test_get_agent_card_with_device_code_oauth_flow(
             flows=a2a_v0_3_pb2.OAuthFlows(),
         )
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('servicer_method', 'core_method', 'request_proto'),
+    [
+        (
+            'SendStreamingMessage',
+            'on_message_send_stream',
+            a2a_v0_3_pb2.SendMessageRequest(
+                request=a2a_v0_3_pb2.Message(
+                    message_id='msg-1', role=a2a_v0_3_pb2.Role.ROLE_USER
+                )
+            ),
+        ),
+        (
+            'TaskSubscription',
+            'on_subscribe_to_task',
+            a2a_v0_3_pb2.TaskSubscriptionRequest(name='tasks/task-1'),
+        ),
+    ],
+)
+async def test_stream_closes_core_stream_on_aclose(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    servicer_method: str,
+    core_method: str,
+    request_proto,
+) -> None:
+    closed = []
+
+    async def core_stream(*args, **kwargs):
+        try:
+            yield a2a_pb2.Task(id='task-1', context_id='ctx-1')
+            yield a2a_pb2.Task(id='task-1', context_id='ctx-1')
+        finally:
+            closed.append(True)
+
+    getattr(mock_request_handler, core_method).side_effect = core_stream
+
+    stream = getattr(handler, servicer_method)(request_proto, mock_grpc_context)
+    await anext(stream)
+    await stream.aclose()
+
+    assert closed == [True]

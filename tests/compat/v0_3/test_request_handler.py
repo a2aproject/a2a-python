@@ -464,3 +464,49 @@ async def test_on_get_extended_agent_card_success(
     assert result.capabilities.streaming is True
     assert result.capabilities.push_notifications is True
     mock_core_handler.on_get_extended_agent_card.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ('method', 'v03_req'),
+    [
+        (
+            'on_message_send_stream',
+            types_v03.SendMessageRequest(
+                id='req-1',
+                params=types_v03.MessageSendParams(
+                    message=types_v03.Message(
+                        message_id='msg-1',
+                        role='user',
+                        parts=[types_v03.TextPart(text='Hello')],
+                    )
+                ),
+            ),
+        ),
+        (
+            'on_subscribe_to_task',
+            types_v03.TaskResubscriptionRequest(
+                id='req-1', params=types_v03.TaskIdParams(id='task-1')
+            ),
+        ),
+    ],
+)
+async def test_stream_closes_core_stream_on_aclose(
+    v03_handler, mock_core_handler, mock_context, method, v03_req
+):
+    closed = []
+
+    async def core_stream(*args, **kwargs):
+        try:
+            yield V10Message(message_id='msg-2', role=2)
+            yield V10Message(message_id='msg-3', role=2)
+        finally:
+            closed.append(True)
+
+    getattr(mock_core_handler, method).side_effect = core_stream
+
+    stream = getattr(v03_handler, method)(v03_req, mock_context)
+    await anext(stream)
+    await stream.aclose()
+
+    assert closed == [True]
