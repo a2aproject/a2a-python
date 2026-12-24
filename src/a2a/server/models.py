@@ -65,6 +65,26 @@ class Base(DeclarativeBase):
     """Base class for declarative models in A2A SDK."""
 
 
+class _TaskJSON(JSON):
+    """Keep booleans distinct from numbers during ORM change detection."""
+
+    @override
+    def compare_values(self, x: Any, y: Any) -> bool:
+        """Compare nested JSON without treating true as 1 or false as 0."""
+        if x is y:
+            return True
+        if isinstance(x, dict) and isinstance(y, dict):
+            if len(x) != len(y):
+                return False
+            for key, value in x.items():
+                if key not in y or not self.compare_values(value, y[key]):
+                    return False
+            return True
+        if isinstance(x, list) and isinstance(y, list):
+            return len(x) == len(y) and all(map(self.compare_values, x, y))
+        return isinstance(x, bool) == isinstance(y, bool) and x == y
+
+
 # TaskMixin that can be used with any table name
 class TaskMixin:
     """Mixin providing standard task columns with proper type handling."""
@@ -78,11 +98,13 @@ class TaskMixin:
     last_updated: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
-    status: Mapped[TaskStatus] = mapped_column(JSON, nullable=False)
+    status: Mapped[TaskStatus] = mapped_column(_TaskJSON, nullable=False)
     artifacts: Mapped[list[Artifact] | None] = mapped_column(
-        JSON, nullable=True
+        _TaskJSON, nullable=True
     )
-    history: Mapped[list[Message] | None] = mapped_column(JSON, nullable=True)
+    history: Mapped[list[Message] | None] = mapped_column(
+        _TaskJSON, nullable=True
+    )
     protocol_version: Mapped[str | None] = mapped_column(
         String(16), nullable=True
     )
@@ -92,7 +114,7 @@ class TaskMixin:
     @classmethod
     def task_metadata(cls) -> Mapped[dict[str, Any] | None]:
         """Define the 'metadata' column, avoiding name conflicts with Pydantic."""
-        return mapped_column(JSON, nullable=True, name='metadata')
+        return mapped_column(_TaskJSON, nullable=True, name='metadata')
 
     @override
     def __repr__(self) -> str:
