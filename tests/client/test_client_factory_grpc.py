@@ -170,7 +170,7 @@ def test_grpc_unspecified_version_uses_grpc_transport(grpc_agent_card):
         factory.create(grpc_agent_card)
 
         mock_grpc.create.assert_called_once_with(
-            grpc_agent_card, 'url_no_version', config, protocol_version='1.1'
+            grpc_agent_card, 'url_no_version', config, protocol_version='1.0'
         )
 
 

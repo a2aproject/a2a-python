@@ -238,7 +238,9 @@ def _card(streaming: bool = True, user_artifacts: bool = False) -> AgentCard:
         default_output_modes=['text/plain'],
         supported_interfaces=[
             AgentInterface(
-                protocol_binding=TransportProtocol.GRPC, url='localhost:0'
+                protocol_binding=TransportProtocol.GRPC,
+                protocol_version='1.1',
+                url='localhost:0',
             )
         ],
     )
@@ -2137,7 +2139,11 @@ class HttpServer:
         card.CopyFrom(self.server.agent_handler.agent_card)
         del card.supported_interfaces[:]
         card.supported_interfaces.append(
-            AgentInterface(protocol_binding=self.binding, url=self.url)
+            AgentInterface(
+                protocol_binding=self.binding,
+                protocol_version='1.1',
+                url=self.url,
+            )
         )
         http = http or httpx_lib.AsyncClient(timeout=TIMEOUT)
         client = ClientFactory(
