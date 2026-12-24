@@ -52,7 +52,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
-from opentelemetry import trace
+from opentelemetry import baggage, context as otel_context, trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
@@ -260,6 +260,19 @@ class TaskAgent(AgentExecutor):
 
     async def cancel(self, context, event_queue):
         pass
+
+
+class ContextRecordingAgent(TaskAgent):
+    """Records the baggage and the span that are current while it runs."""
+
+    def __init__(self):
+        self.baggage = None
+        self.span_context = None
+
+    async def execute(self, context, event_queue):
+        self.baggage = dict(baggage.get_all())
+        self.span_context = trace.get_current_span().get_span_context()
+        await super().execute(context, event_queue)
 
 
 class SlowAgent(AgentExecutor):
@@ -1002,6 +1015,57 @@ async def test_server_span_continues_the_callers_trace(
     span = only_span(exporter)
     assert span.context.trace_id == TRACE_ID
     assert span.parent.span_id == PARENT_SPAN_ID
+
+
+@pytest.mark.parametrize('streaming', [False, True], ids=['unary', 'stream'])
+@pytest.mark.parametrize(
+    'make_context',
+    [
+        lambda: server_context(
+            headers={'traceparent': TRACEPARENT, 'baggage': 'tenant=t1'}
+        ),
+        lambda: grpc_context_with(
+            [('traceparent', TRACEPARENT), ('baggage', 'tenant=t1')]
+        ),
+    ],
+    ids=['headers', 'grpc'],
+)
+@pytest.mark.asyncio
+async def test_callers_baggage_is_current_only_in_the_handler(
+    exporter, make_handler, make_context, streaming
+):
+    """The agent reads the caller's baggage; the code around the call doesn't."""
+    agent = ContextRecordingAgent()
+    handler = await make_handler(executor=agent)
+
+    if streaming:
+        async for _ in handler.on_message_send_stream(
+            send_request(), make_context()
+        ):
+            assert not baggage.get_all()
+    else:
+        await handler.on_message_send(send_request(), make_context())
+
+    assert agent.baggage == {'tenant': 't1'}
+    assert agent.span_context == only_span(exporter).context
+    assert not baggage.get_all()
+
+
+@pytest.mark.asyncio
+async def test_callers_baggage_is_added_to_the_ambient_context(make_handler):
+    """Values the application attached before the call stay readable."""
+    agent = ContextRecordingAgent()
+    handler = await make_handler(executor=agent)
+
+    token = otel_context.attach(baggage.set_baggage('region', 'eu'))
+    try:
+        await handler.on_message_send(
+            send_request(), server_context(headers={'baggage': 'tenant=t1'})
+        )
+    finally:
+        otel_context.detach(token)
+
+    assert agent.baggage == {'region': 'eu', 'tenant': 't1'}
 
 
 @pytest.mark.parametrize('metadata', [None, []], ids=['none', 'empty'])
