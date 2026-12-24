@@ -1908,6 +1908,25 @@ class ActiveTask:
             raise UnsupportedOperationError(
                 message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
             )
+        # Saving the client message moved the question it answers from
+        # `status.message` to the history; show it to the agent on a copy.
+        if task and not task.status.HasField('message'):
+            last = next(
+                (
+                    e.status
+                    for e in reversed(task.timeline)
+                    if e.HasField('status')
+                ),
+                None,
+            )
+            if (
+                last is not None
+                and last.HasField('message')
+                and last.timestamp == task.status.timestamp
+            ):
+                stored, task = task, Task()
+                task.CopyFrom(stored)
+                task.status.message.CopyFrom(last.message)
         request_context.current_task = task
         await self._claim.turn_started()
         self._turn_running = True

@@ -53,12 +53,8 @@ class MockMutatingAgentExecutor(AgentExecutor):
             task.status.state = TaskState.TASK_STATE_WORKING
             await event_queue.enqueue_event(task)
 
-            await task_updater.update_status(
-                TaskState.TASK_STATE_WORKING,
-                message=task_updater.new_agent_message(
-                    [Part(text='task working')]
-                ),
-            )
+            # No status message: with one, the next turn gets a copy of the task.
+            await task_updater.update_status(TaskState.TASK_STATE_WORKING)
         else:
             # Mutate the task WITHOUT saving it properly
             assert context.current_task is not None

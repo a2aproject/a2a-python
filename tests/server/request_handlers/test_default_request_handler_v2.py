@@ -18,6 +18,7 @@ import pytest
 
 from a2a.auth.user import UnauthenticatedUser, User
 from a2a.helpers.proto_helpers import (
+    get_message_text,
     new_task_from_user_message,
     new_text_message,
 )
@@ -3323,6 +3324,7 @@ class _AsksForInputAgent(AgentExecutor):
     def __init__(self) -> None:
         self.execute_calls = 0
         self.cancel_calls = 0
+        self.seen_questions: list[str] = []
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         self.execute_calls += 1
@@ -3330,11 +3332,17 @@ class _AsksForInputAgent(AgentExecutor):
             await event_queue.enqueue_event(
                 new_task_from_user_message(context.message)
             )
+        else:
+            self.seen_questions.append(
+                get_message_text(context.current_task.status.message)
+            )
         updater = TaskUpdater(
             event_queue, context.task_id or '', context.context_id or ''
         )
         await updater.requires_input(
-            message=updater.new_agent_message([Part(text='need input')])
+            message=updater.new_agent_message(
+                [Part(text=f'question {self.execute_calls}')]
+            )
         )
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue):
@@ -3396,6 +3404,40 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
     assert stored.status.state == TaskState.TASK_STATE_CANCELED
     assert agent.execute_calls == 1
     await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('newer_status', [False, True])
+async def test_follow_up_turn_sees_the_question_it_answers(newer_status: bool):
+    """The agent sees the question in `status.message`, but never an older one."""
+    agent = _AsksForInputAgent()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    ctx = _ctx('alice')
+    try:
+        task = await handler.on_message_send(_send_request('m1'), ctx)
+        if newer_status:
+            # Another SDK version saved a newer status without a timeline entry.
+            task.history.append(task.status.message)
+            task.status.ClearField('message')
+            task.status.timestamp.GetCurrentTime()
+            await task_store.save(task, ctx)
+
+        await handler.on_message_send(_follow_up(task, 'm2'), ctx)
+        task = await handler.on_message_send(_follow_up(task, 'm3'), ctx)
+        first = '' if newer_status else 'question 1'
+        assert agent.seen_questions == [first, 'question 2']
+        # The saved task keeps each question once, in the history.
+        assert [get_message_text(m) for m in task.history] == (
+            ['hi', 'question 1', 'more', 'question 2', 'more']
+        )
+    finally:
+        await handler.aclose()
 
 
 _REQUEST_TAG: contextvars.ContextVar[str] = contextvars.ContextVar(
