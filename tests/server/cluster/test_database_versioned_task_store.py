@@ -20,16 +20,18 @@ from a2a.server.cluster import (
     TaskVersion,
     VersionedTaskStore,
 )
+from a2a.server.cluster.database_event_stream import DatabaseTaskEventStream
 from a2a.server.cluster.database_task_store import VersionedDatabaseTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.models import Base
+from a2a.server.tasks.database_task_store import DatabaseTaskStore
 from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     Task,
     TaskState,
     TaskStatus,
 )
-from sqlalchemy import event
+from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -820,3 +822,40 @@ async def test_cancel_racing_save_does_not_deadlock(
             await conn.run_sync(Base.metadata.drop_all)
         await engine_a.dispose()
         await engine_b.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not POSTGRES_TEST_DSN, reason='POSTGRES_TEST_DSN not set')
+@pytest.mark.parametrize('stream_first', [False, True])
+async def test_initialize_races_with_event_stream(stream_first: bool) -> None:
+    assert POSTGRES_TEST_DSN
+    engines = [create_async_engine(POSTGRES_TEST_DSN) for _ in range(2)]
+    names = ('task_versions', 'task_events')
+    tables = [Base.metadata.tables[name] for name in names]
+
+    async def drop() -> None:
+        async with engines[0].begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all, tables=tables)
+
+    try:
+        for _ in range(5):
+            await drop()
+            store = VersionedDatabaseTaskStore(engines[0])
+            stream = DatabaseTaskEventStream(engines[1])
+            # So that only the tables both of them create are left to race.
+            await DatabaseTaskStore(engines[0]).initialize()
+            inits = [store.initialize, stream.initialize]
+            if stream_first:
+                inits.reverse()
+
+            await asyncio.gather(*(init() for init in inits))
+
+            async with engines[0].connect() as conn:
+                for name in names:
+                    assert await conn.run_sync(
+                        lambda c, n=name: inspect(c).has_table(n)
+                    )
+    finally:
+        await drop()
+        for engine in engines:
+            await engine.dispose()
