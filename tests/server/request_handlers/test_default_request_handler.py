@@ -490,6 +490,40 @@ async def test_on_cancel_task_completes_during_cancellation(agent_card):
 
 
 @pytest.mark.asyncio
+async def test_on_cancel_task_unrecognized_result_state_is_not_cancelable(
+    agent_card,
+):
+    """An unrecognized state after cancel is reported, not a ValueError."""
+    task_id = 'task_with_unrecognized_state'
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = create_sample_task(task_id=task_id)
+    mock_queue_manager = AsyncMock(spec=QueueManager)
+    mock_queue_manager.tap.return_value = AsyncMock(spec=EventQueueLegacy)
+    mock_result_aggregator_instance = AsyncMock(spec=ResultAggregator)
+    # Proto3 keeps enum values this SDK doesn't define, e.g. from a newer peer.
+    mock_result_aggregator_instance.consume_all.return_value = (
+        create_sample_task(task_id=task_id, status_state=9)
+    )
+    request_handler = DefaultRequestHandler(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=mock_task_store,
+        queue_manager=mock_queue_manager,
+        agent_card=agent_card,
+    )
+
+    with (
+        patch(
+            'a2a.server.request_handlers.default_request_handler.ResultAggregator',
+            return_value=mock_result_aggregator_instance,
+        ),
+        pytest.raises(TaskNotCancelableError, match='current state: 9'),
+    ):
+        await request_handler.on_cancel_task(
+            CancelTaskRequest(id=task_id), create_server_call_context()
+        )
+
+
+@pytest.mark.asyncio
 async def test_on_cancel_task_already_terminal_names_state(agent_card):
     """Cancelling a finished task reports the state by name."""
     mock_task_store = AsyncMock(spec=TaskStore)
