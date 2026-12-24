@@ -457,10 +457,13 @@ class LegacyRequestHandler(RequestHandler):
             if bg_consume_task is not None:
                 bg_consume_task.set_name(f'continue_consuming:{task_id}')
                 self._track_background_task(bg_consume_task)
+                self._stop_producer_if_reader_fails(
+                    bg_consume_task, producer_task, queue
+                )
 
         except Exception:
             logger.exception('Agent execution failed')
-            producer_task.cancel()
+            await self._stop_producer(producer_task, queue)
             raise
         finally:
             if interrupted_or_non_blocking:
@@ -526,6 +529,10 @@ class LegacyRequestHandler(RequestHandler):
             )
             bg_task.set_name(f'background_consume:{task_id}')
             self._track_background_task(bg_task)
+            self._stop_producer_if_reader_fails(bg_task, producer_task, queue)
+            raise
+        except Exception:
+            await self._stop_producer(producer_task, queue)
             raise
         finally:
             cleanup_task = asyncio.create_task(
@@ -564,6 +571,36 @@ class LegacyRequestHandler(RequestHandler):
 
         task.add_done_callback(_on_done)
 
+    async def _stop_producer(
+        self, producer_task: asyncio.Task, queue: EventQueueLegacy
+    ) -> None:
+        """Stops the agent execution after the reader of its queue failed.
+
+        Nobody reads the remaining events, so they are discarded. Otherwise a
+        graceful close of the queue would wait for them forever.
+        """
+        producer_task.cancel()
+        await queue.close(immediate=True)
+
+    def _stop_producer_if_reader_fails(
+        self,
+        reader_task: asyncio.Task,
+        producer_task: asyncio.Task,
+        queue: EventQueueLegacy,
+    ) -> None:
+        """Calls `_stop_producer` if the background reader task raises."""
+
+        def _on_done(completed: asyncio.Task) -> None:
+            if completed.cancelled() or completed.exception() is None:
+                return
+            stop_task = asyncio.create_task(
+                self._stop_producer(producer_task, queue)
+            )
+            stop_task.set_name(f'stop_producer:{completed.get_name()}')
+            self._track_background_task(stop_task)
+
+        reader_task.add_done_callback(_on_done)
+
     async def _cleanup_producer(
         self,
         producer_task: asyncio.Task,
@@ -576,9 +613,11 @@ class LegacyRequestHandler(RequestHandler):
             logger.debug(
                 'Producer task %s was cancelled during cleanup', task_id
             )
-        await self._queue_manager.close(task_id)
-        with self._running_agents_lock:
-            self._running_agents.pop(task_id, None)
+        finally:
+            # Also when the agent raised: its error must not leak the queue.
+            await self._queue_manager.close(task_id)
+            with self._running_agents_lock:
+                self._running_agents.pop(task_id, None)
 
     @validate_request_params
     @validate(
