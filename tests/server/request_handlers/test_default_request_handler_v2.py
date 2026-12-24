@@ -1854,6 +1854,53 @@ async def test_on_message_send_negative_history_length_error():
 
 
 @pytest.mark.asyncio
+async def test_on_message_send_rejects_out_of_range_enum_role() -> None:
+    """Test on_message_send rejects out-of-range integer enum role before execution."""
+    from typing import Any, cast
+
+    context = create_server_call_context()
+    task_store = InMemoryTaskStore()
+    existing_task = Task(
+        id='task-followup',
+        context_id='ctx-followup',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+    )
+    await task_store.save(existing_task, context)
+
+    mock_agent_executor = AsyncMock(spec=AgentExecutor)
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=mock_agent_executor,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=cast('Any', 25700),
+            task_id='task-followup',
+            context_id='ctx-followup',
+            message_id='msg-bad-role',
+            parts=[Part(text='reply')],
+        )
+    )
+    with pytest.raises(InvalidParamsError) as exc_info:
+        await request_handler.on_message_send(params, context)
+    assert exc_info.value.data == {
+        'errors': [
+            {'field': 'message.role', 'message': 'Invalid enum value: 25700.'}
+        ]
+    }
+    with pytest.raises(InvalidParamsError) as stream_exc:
+        async for _ in request_handler.on_message_send_stream(params, context):
+            pass
+    assert stream_exc.value.data == {
+        'errors': [
+            {'field': 'message.role', 'message': 'Invalid enum value: 25700.'}
+        ]
+    }
+    mock_agent_executor.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_on_message_send_limit_history():
     task_store = InMemoryTaskStore()
     push_store = InMemoryPushNotificationConfigStore()

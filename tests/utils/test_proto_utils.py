@@ -15,6 +15,7 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageRequest,
     StreamResponse,
     Task,
     TaskArtifactUpdateEvent,
@@ -379,6 +380,43 @@ class TestValidateProtoRequiredFields:
 
         fields = [e['field'] for e in errors]
         assert 'status.state' in fields
+
+    def test_out_of_range_enum_values_rejected(self) -> None:
+        """Out-of-range integer enum values must fail required-field validation."""
+        req = proto_utils.parse_lenient(
+            {
+                'message': {
+                    'messageId': 'msg-1',
+                    'role': 25700,
+                    'parts': [{'text': 'hello'}],
+                }
+            },
+            SendMessageRequest(),
+        )
+        with pytest.raises(InvalidParamsError) as exc_info:
+            proto_utils.validate_proto_required_fields(req)
+
+        errors = (
+            exc_info.value.data.get('errors', []) if exc_info.value.data else []
+        )
+        assert errors == [
+            {'field': 'message.role', 'message': 'Invalid enum value: 25700.'}
+        ]
+
+        task = Task(
+            id='task-1',
+            context_id='ctx-1',
+            status=TaskStatus(state=cast('Any', -1)),
+        )
+        with pytest.raises(InvalidParamsError) as task_exc:
+            proto_utils.validate_proto_required_fields(task)
+
+        task_errors = (
+            task_exc.value.data.get('errors', []) if task_exc.value.data else []
+        )
+        assert task_errors == [
+            {'field': 'status.state', 'message': 'Invalid enum value: -1.'}
+        ]
 
 
 class TestWarnOnMissingRequiredFields:
