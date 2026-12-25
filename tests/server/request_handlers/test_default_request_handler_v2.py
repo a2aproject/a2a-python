@@ -3147,6 +3147,8 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
     cancelled = await handler.on_cancel_task(CancelTaskRequest(id=task.id), ctx)
     assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
     assert agent.cancel_calls == 1
+    assert not cancelled.status.HasField('message')
+    assert list(cancelled.history) == [*task.history, task.status.message]
     for _ in range(100):
         if await handler._active_task_registry.get(task.id) is None:
             break
@@ -3167,6 +3169,7 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
 
     stored = await handler.on_get_task(GetTaskRequest(id=task.id), ctx)
     assert stored.status.state == TaskState.TASK_STATE_CANCELED
+    assert stored == cancelled
     assert agent.execute_calls == 1
     await handler.aclose()
 

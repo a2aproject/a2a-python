@@ -174,6 +174,8 @@ async def test_follow_up_after_remote_cancel_of_waiting_task_is_rejected(
             CancelTaskRequest(id=r1.id), context
         )
         assert cancelled.status.state == TaskState.TASK_STATE_CANCELED
+        assert not cancelled.status.HasField('message')
+        assert list(cancelled.history) == [*r1.history, r1.status.message]
 
         with pytest.raises(UnsupportedOperationError, match='terminal state'):
             await replica_a.on_message_send(
@@ -189,6 +191,7 @@ async def test_follow_up_after_remote_cancel_of_waiting_task_is_rejected(
         final = await shared_store.get(r1.id, context)
         assert final is not None
         assert final.task.status.state == TaskState.TASK_STATE_CANCELED
+        assert final.task == cancelled
         for _ in range(100):
             if await registry_a.get(r1.id) is None:
                 break
