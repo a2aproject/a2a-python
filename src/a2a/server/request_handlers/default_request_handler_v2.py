@@ -488,43 +488,46 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         result: Message | Task | None = None
 
-        async for raw_event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-            replace_status_update_with_task=True,
-        ):
-            event = raw_event
-            logger.debug(
-                'Processing[%s] event [%s] %s',
-                params.message.task_id,
-                type(event).__name__,
-                event,
+        async with aclosing(
+            active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+                replace_status_update_with_task=True,
             )
-            if isinstance(event, Task) and (
-                params.configuration.return_immediately
-                or event.status.state
-                in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
-            ):
-                self._validate_task_id_match(task_id, event.id)
-                result = event
-                # A FAILED task may be followed by a producer exception. Keep
-                # the task as the fallback result, but let the subscription
-                # surface that exception or finish the current request.
-                if (
+        ) as events:
+            async for raw_event in events:
+                event = raw_event
+                logger.debug(
+                    'Processing[%s] event [%s] %s',
+                    params.message.task_id,
+                    type(event).__name__,
+                    event,
+                )
+                if isinstance(event, Task) and (
                     params.configuration.return_immediately
-                    or event.status.state != TaskState.TASK_STATE_FAILED
+                    or event.status.state
+                    in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
                 ):
-                    # AgentExecutor will continue to run in the background
-                    # when return_immediately is set.
-                    break
+                    self._validate_task_id_match(task_id, event.id)
+                    result = event
+                    # A FAILED task may be followed by a producer exception. Keep
+                    # the task as the fallback result, but let the subscription
+                    # surface that exception or finish the current request.
+                    if (
+                        params.configuration.return_immediately
+                        or event.status.state != TaskState.TASK_STATE_FAILED
+                    ):
+                        # AgentExecutor will continue to run in the background
+                        # when return_immediately is set.
+                        break
 
-            if isinstance(event, Message):
-                result = event
-                # Do NOT break here as Message is supposed to be the only
-                # event in "Message-only" interaction.
-                # ActiveTask consumer (see active_task.py) validates the event
-                # stream and raises InvalidAgentResponseError if more events are
-                # pushed after a Message.
+                if isinstance(event, Message):
+                    result = event
+                    # Do NOT break here as Message is supposed to be the only
+                    # event in "Message-only" interaction.
+                    # ActiveTask consumer (see active_task.py) validates the event
+                    # stream and raises InvalidAgentResponseError if more events are
+                    # pushed after a Message.
 
         if result is None:
             if not active_task.task_created:
@@ -564,22 +567,25 @@ class DefaultRequestHandlerV2(RequestHandler):
         task_id = cast('str', request_context.task_id)
 
         produced_event = False
-        async for event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-        ):
-            produced_event = True
-            # Do NOT break here as we rely on AgentExecutor to yield control.
-            # ActiveTask consumer (see active_task.py) validates the event
-            # stream and raises InvalidAgentResponseError on misbehaving agents:
-            #   - an event after a Message
-            #   - Message after entering task mode
-            #   - an event after a terminal state
-            if isinstance(event, Task):
-                self._validate_task_id_match(task_id, event.id)
-                yield apply_history_length(event, params.configuration)
-            else:
-                yield event
+        async with aclosing(
+            active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+            )
+        ) as events:
+            async for event in events:
+                produced_event = True
+                # Do NOT break here as we rely on AgentExecutor to yield control.
+                # ActiveTask consumer (see active_task.py) validates the event
+                # stream and raises InvalidAgentResponseError on misbehaving agents:
+                #   - an event after a Message
+                #   - Message after entering task mode
+                #   - an event after a terminal state
+                if isinstance(event, Task):
+                    self._validate_task_id_match(task_id, event.id)
+                    yield apply_history_length(event, params.configuration)
+                else:
+                    yield event
 
         if not produced_event and not active_task.task_created:
             # A silent executor would otherwise end the stream without the
@@ -682,23 +688,32 @@ class DefaultRequestHandlerV2(RequestHandler):
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, create_task_if_missing=False
             )
-            async for event in active.subscribe(include_initial_task=True):
-                yield event
+            async with aclosing(
+                active.subscribe(include_initial_task=True)
+            ) as events:
+                async for event in events:
+                    yield event
             return
 
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
         stream = self._event_stream
         local = await self._active_task_registry.get(task_id)
         if local is not None:
-            async for event in local.subscribe(include_initial_task=True):
-                yield event
+            async with aclosing(
+                local.subscribe(include_initial_task=True)
+            ) as events:
+                async for event in events:
+                    yield event
             return
 
         # Not running here: serve the snapshot and tail the remote stream.
-        async for event in self._subscribe_remote(
-            task_id, task, snapshot_version, stream, context
-        ):
-            yield event
+        async with aclosing(
+            self._subscribe_remote(
+                task_id, task, snapshot_version, stream, context
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def _subscribe_remote(
         self,
