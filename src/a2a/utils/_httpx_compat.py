@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     HTTP_STATUS_ERROR: tuple[
         type[httpx.HTTPStatusError], type[httpx2.HTTPStatusError]
     ]
+    LOCAL_PROTOCOL_ERROR: tuple[
+        type[httpx.LocalProtocolError], type[httpx2.LocalProtocolError]
+    ]
     REQUEST_ERROR: tuple[type[httpx.RequestError], type[httpx2.RequestError]]
     TIMEOUT_EXCEPTION: tuple[
         type[httpx.TimeoutException], type[httpx2.TimeoutException]
@@ -47,6 +50,10 @@ else:
         HTTP_STATUS_ERROR = (
             httpx.HTTPStatusError,
             httpx2.HTTPStatusError,
+        )
+        LOCAL_PROTOCOL_ERROR = (
+            httpx.LocalProtocolError,
+            httpx2.LocalProtocolError,
         )
         REQUEST_ERROR = (
             httpx.RequestError,
@@ -74,6 +81,7 @@ else:
         HTTPStatusError = httpx.HTTPStatusError
 
         HTTP_STATUS_ERROR = (httpx.HTTPStatusError,)
+        LOCAL_PROTOCOL_ERROR = (httpx.LocalProtocolError,)
         REQUEST_ERROR = (httpx.RequestError,)
         TIMEOUT_EXCEPTION = (httpx.TimeoutException,)
         STREAM_CLOSED = (httpx.StreamClosed,)
@@ -82,6 +90,7 @@ else:
 
 __all__ = [
     'HTTP_STATUS_ERROR',
+    'LOCAL_PROTOCOL_ERROR',
     'REQUEST_ERROR',
     'RESPONSE_NOT_READ',
     'STREAM_CLOSED',
