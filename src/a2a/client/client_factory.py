@@ -25,6 +25,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils.constants import (
     A2A_AGENT_CARD_MEDIA_TYPE,
     PROTOCOL_VERSION_0_3,
+    PROTOCOL_VERSION_1_0,
     PROTOCOL_VERSION_CURRENT,
     TransportProtocol,
 )
@@ -251,7 +252,7 @@ class ClientFactory:
              `server.minor < client.minor` -> send
              `{server.major}.{server.minor}` (highest `server.minor` wins).
            - `legacy`: 0.3 -> send `0.3` (compat transport).
-           - `unversioned`: empty `protocol_version` -> send client version.
+           - `unversioned`: empty `protocol_version` -> send `1.0`.
         3. Break ties by `protocol_bindings` order if `use_client_preference`,
            else card order.
         4. Return `(interface, request_version)`, or `None` if nothing matched.
@@ -277,7 +278,7 @@ class ClientFactory:
                 unversioned = _Candidate.prefer(
                     unversioned,
                     _Candidate(
-                        interface, binding_rank, 0, PROTOCOL_VERSION_CURRENT
+                        interface, binding_rank, 0, PROTOCOL_VERSION_1_0
                     ),
                 )
                 continue

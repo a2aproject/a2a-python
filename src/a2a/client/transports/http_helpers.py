@@ -5,6 +5,8 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from contextlib import aclosing, contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn
 
+from packaging.version import InvalidVersion
+
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
 from a2a.utils._httpx_compat import (
@@ -17,6 +19,7 @@ from a2a.utils._httpx_compat import (
     Response,
 )
 from a2a.utils.constants import VERSION_HEADER
+from a2a.utils.versions import major_minor
 
 
 def _default_sse_error_handler(sse_data: str) -> NoReturn:
@@ -48,6 +51,13 @@ def handle_http_exceptions(
         raise A2AClientError(f'JSON Decode Error: {e}') from e
 
 
+def _is_newer(version: str, than: str) -> bool:
+    try:
+        return major_minor(version) > major_minor(than)
+    except InvalidVersion:
+        return False
+
+
 def get_http_args(
     context: ClientCallContext | None,
     protocol_version: str | None = None,
@@ -56,16 +66,26 @@ def get_http_args(
     """Extracts HTTP arguments from the client call context.
 
     `protocol_version` is sent as `A2A-Version` unless the context or the
-    HTTP client's `client_headers` already set it.
+    HTTP client's `client_headers` already set it. A newer version in
+    `client_headers` is replaced with `protocol_version`.
     """
     http_kwargs: dict[str, Any] = {}
     headers = dict(context.service_parameters or {}) if context else {}
-    caller_set_version = any(
-        key.lower() == VERSION_HEADER.lower()
-        for key in (*headers, *(client_headers or ()))
-    )
-    if protocol_version and not caller_set_version:
-        headers[VERSION_HEADER] = protocol_version
+    if protocol_version and not any(
+        key.lower() == VERSION_HEADER.lower() for key in headers
+    ):
+        client_version = next(
+            (
+                value
+                for key, value in (client_headers or {}).items()
+                if key.lower() == VERSION_HEADER.lower()
+            ),
+            None,
+        )
+        if client_version is None or _is_newer(
+            client_version, protocol_version
+        ):
+            headers[VERSION_HEADER] = protocol_version
     if headers:
         http_kwargs['headers'] = headers
     if context and context.timeout is not None:

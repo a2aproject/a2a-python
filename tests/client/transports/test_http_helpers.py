@@ -279,12 +279,22 @@ def test_get_http_args_protocol_version(
 
 @pytest.mark.parametrize('key', ['A2A-Version', 'a2a-version'])
 def test_get_http_args_keeps_client_protocol_version(key: str) -> None:
-    """A version already on the HTTP client is not overridden or duplicated."""
-    client_headers = httpx_lib.Headers({key: '1.1'})
+    """A version on the HTTP client is kept, unless it is newer."""
+    client_headers = {key: '1.0'}
 
+    assert 'headers' not in get_http_args(None, '1.1', client_headers)
+    assert 'headers' not in get_http_args(None, '1.0', client_headers)
+
+    client_headers[key] = 'not-a-version'
+    assert 'headers' not in get_http_args(None, '1.0', client_headers)
+
+    client_headers[key] = '1.1'
     http_kwargs = get_http_args(None, '1.0', client_headers)
+    assert http_kwargs['headers'] == {'A2A-Version': '1.0'}
 
-    assert 'headers' not in http_kwargs
+    per_call = ClientCallContext(service_parameters={key: '1.1'})
+    http_kwargs = get_http_args(per_call, '1.0', client_headers)
+    assert http_kwargs['headers'] == {key: '1.1'}
 
 
 class _TrackingSSEStream(httpx_lib.AsyncByteStream):
