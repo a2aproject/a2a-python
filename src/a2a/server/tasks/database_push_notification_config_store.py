@@ -101,6 +101,8 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             encryption_key: A key for encrypting sensitive configuration data.
                 If provided, `config_data` will be encrypted in the database.
                 The key must be a URL-safe base64-encoded 32-byte key.
+                If None, `config_data` is stored unencrypted. An empty key
+                raises a ValueError.
             owner_resolver: Function to resolve the owner from the context.
             core_to_model_conversion: Optional function to convert a TaskPushNotificationConfig to a TaskPushNotificationConfigModel.
             model_to_core_conversion: Optional function to convert a TaskPushNotificationConfigModel to a TaskPushNotificationConfig.
@@ -125,7 +127,12 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         self.core_to_model_conversion = core_to_model_conversion
         self.model_to_core_conversion = model_to_core_conversion
 
-        if encryption_key:
+        if encryption_key is not None:
+            if not encryption_key:
+                raise ValueError(
+                    'encryption_key is empty. Pass a Fernet key, or None to '
+                    'store push notification configs unencrypted.'
+                )
             try:
                 from cryptography.fernet import (
                     Fernet,
