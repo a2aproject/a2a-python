@@ -609,6 +609,15 @@ async def test_data_is_not_encrypted_in_db_if_no_key_is_set(
     assert db_model.config_data == plain_json.encode('utf-8')
 
 
+@pytest.mark.parametrize('empty_key', ['', b''], ids=['str', 'bytes'])
+def test_empty_encryption_key_is_rejected(empty_key: str | bytes) -> None:
+    """An empty key must not silently disable encryption."""
+    with pytest.raises(ValueError, match='encryption_key is empty'):
+        DatabasePushNotificationConfigStore(
+            engine=MagicMock(), encryption_key=empty_key
+        )
+
+
 @pytest.mark.asyncio
 async def test_decryption_fallback_for_unencrypted_data(
     db_store_parameterized: DatabasePushNotificationConfigStore,
