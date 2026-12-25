@@ -2,9 +2,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.types.a2a_pb2 import AgentCard
+from a2a.utils.errors import InvalidParamsError
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -89,4 +91,81 @@ def test_shutdown_grace_period_is_forwarded_to_dispatcher(mock_handler) -> None:
             context_builder=None,
             enable_v0_3_compat=False,
             shutdown_grace_period=30.0,
+        )
+
+
+def test_custom_jsonrpc_method_dispatch(mock_handler) -> None:
+    """Tests that custom JSON-RPC methods registered via custom_methods are dispatched."""
+
+    async def ping(
+        params: dict[str, object], context: ServerCallContext
+    ) -> dict[str, object]:
+        return {
+            'pong': params.get('value', 'ok'),
+            'method': context.state.get('method'),
+        }
+
+    routes = create_jsonrpc_routes(
+        request_handler=mock_handler,
+        rpc_url='/a2a/jsonrpc',
+        custom_methods={'x-ext/ping': ping},
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    response = client.post(
+        '/a2a/jsonrpc',
+        json={
+            'jsonrpc': '2.0',
+            'id': 'req-1',
+            'method': 'x-ext/ping',
+            'params': {'value': 'hello'},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        'jsonrpc': '2.0',
+        'id': 'req-1',
+        'result': {'pong': 'hello', 'method': 'x-ext/ping'},
+    }
+
+
+def test_custom_jsonrpc_method_a2a_error(mock_handler) -> None:
+    """Tests that A2AError raised by a custom method is serialized as a JSON-RPC error."""
+
+    async def fail_method(
+        params: dict[str, object], context: ServerCallContext
+    ) -> dict[str, object]:
+        raise InvalidParamsError(message='bad custom params')
+
+    routes = create_jsonrpc_routes(
+        request_handler=mock_handler,
+        rpc_url='/a2a/jsonrpc',
+        custom_methods={'x-ext/fail': fail_method},
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    response = client.post(
+        '/a2a/jsonrpc',
+        json={'jsonrpc': '2.0', 'id': 'req-2', 'method': 'x-ext/fail'},
+    )
+    assert response.status_code == 200
+    resp_json = response.json()
+    assert resp_json['id'] == 'req-2'
+    assert resp_json['error']['code'] == -32602
+    assert 'bad custom params' in resp_json['error']['message']
+
+
+def test_custom_jsonrpc_method_cannot_override_builtin(mock_handler) -> None:
+    """Tests that registering a built-in A2A method name raises ValueError."""
+
+    async def noop(
+        params: dict[str, object], context: ServerCallContext
+    ) -> dict[str, object]:
+        return {}
+
+    with pytest.raises(ValueError, match='Cannot override built-in'):
+        create_jsonrpc_routes(
+            request_handler=mock_handler,
+            rpc_url='/a2a/jsonrpc',
+            custom_methods={'SendMessage': noop},
         )
