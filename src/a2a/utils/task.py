@@ -125,6 +125,9 @@ def decode_page_token(page_token: str) -> str:
     return decoded
 
 
+_PRECISE_CURSOR_VERSION: Literal[2] = 2
+
+
 @dataclass(frozen=True)
 class ListTasksCursor:
     """A position in the `ListTasks` sort order.
@@ -138,6 +141,8 @@ class ListTasksCursor:
 
     timestamp_ns: int | None
     task_id: str
+    # Database cursors issued before v2 use the stored datetime's precision.
+    version: Literal[1, 2] = 1
 
     def sort_key(self) -> tuple[bool, int, str]:
         """The cursor's position as a `(has timestamp, timestamp, id)` key."""
@@ -150,10 +155,10 @@ class ListTasksCursor:
 
 def encode_list_tasks_cursor(cursor: ListTasksCursor) -> str:
     """Encodes a `ListTasksCursor` as an opaque, URL-safe page token."""
-    payload = json.dumps(
-        {'ts': cursor.timestamp_ns, 'id': cursor.task_id},
-        separators=(',', ':'),
-    )
+    data = {'ts': cursor.timestamp_ns, 'id': cursor.task_id}
+    if cursor.version == _PRECISE_CURSOR_VERSION:
+        data['v'] = cursor.version
+    payload = json.dumps(data, separators=(',', ':'))
     return (
         urlsafe_b64encode(payload.encode(_ENCODING))
         .decode(_ENCODING)
@@ -177,7 +182,16 @@ def decode_list_tasks_cursor(page_token: str) -> ListTasksCursor | None:
         data = json.loads(urlsafe_b64decode(padded.encode(_ENCODING)))
     except (binascii.Error, ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or data.keys() != {'ts', 'id'}:
+    if not isinstance(data, dict):
+        return None
+    if data.keys() == {'ts', 'id'}:
+        version: Literal[1, 2] = 1
+    elif (
+        data.keys() == {'ts', 'id', 'v'}
+        and data['v'] == _PRECISE_CURSOR_VERSION
+    ):
+        version = _PRECISE_CURSOR_VERSION
+    else:
         return None
     timestamp_ns = data['ts']
     task_id = data['id']
@@ -186,4 +200,6 @@ def decode_list_tasks_cursor(page_token: str) -> ListTasksCursor | None:
     )
     if not timestamp_is_valid or not isinstance(task_id, str) or not task_id:
         return None
-    return ListTasksCursor(timestamp_ns=timestamp_ns, task_id=task_id)
+    return ListTasksCursor(
+        timestamp_ns=timestamp_ns, task_id=task_id, version=version
+    )
