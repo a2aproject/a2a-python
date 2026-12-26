@@ -364,8 +364,9 @@ class JsonRpcTransport(ClientTransport):
         An error response raises the A2A error mapped from its code, even when
         the error object lacks a ``message`` or carries extra members. A body
         that is not a JSON-RPC 2.0 response object (a list, a string, an object
-        with neither ``result`` nor ``error``, or an ``error`` that is not an
-        object) raises ``A2AClientError`` instead of leaking a ``TypeError`` or
+        with neither ``result`` nor ``error``, or an ``error`` that is not a
+        non-empty object; ``error: null`` alongside a result is tolerated)
+        raises ``A2AClientError`` instead of leaking a ``TypeError`` or
         ``ValueError`` from the ``json-rpc`` package.
         """
         if not isinstance(response_data, dict):
@@ -374,11 +375,11 @@ class JsonRpcTransport(ClientTransport):
                 f'{type(response_data).__name__}'
             )
         error = response_data.get('error')
-        if error:
-            if not isinstance(error, dict):
+        if error is not None:
+            if not isinstance(error, dict) or not error:
                 raise A2AClientError(
-                    f'Invalid JSON-RPC response: error is not an object: '
-                    f'{error!r}'
+                    'Invalid JSON-RPC response: error is not a non-empty '
+                    f'object: {error!r}'
                 )
             raise self._create_jsonrpc_error(error)
         if 'result' not in response_data:

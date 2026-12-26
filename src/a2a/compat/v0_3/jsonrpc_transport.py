@@ -418,11 +418,11 @@ class CompatJsonRpcTransport(ClientTransport):
                 f'{type(response_data).__name__}'
             )
         error = response_data.get('error')
-        if error:
-            if not isinstance(error, dict):
+        if error is not None:
+            if not isinstance(error, dict) or not error:
                 raise A2AClientError(
-                    f'Invalid JSON-RPC response: error is not an object: '
-                    f'{error!r}'
+                    'Invalid JSON-RPC response: error is not a non-empty '
+                    f'object: {error!r}'
                 )
             raise self._create_jsonrpc_error(error)
         if response_data.get('result') is None and not allow_null_result:
