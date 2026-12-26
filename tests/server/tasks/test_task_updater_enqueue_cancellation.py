@@ -61,6 +61,10 @@ async def test_cancelled_enqueue_can_retry_status(
         assert isinstance(event, TaskStatusUpdateEvent)
         assert event.status.state == state
 
+        # The retry published exactly one event.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(queue.dequeue_event(), timeout=0.05)
+
         if state != TaskState.TASK_STATE_WORKING:
             with pytest.raises(
                 RuntimeError, match='already in a terminal state'
