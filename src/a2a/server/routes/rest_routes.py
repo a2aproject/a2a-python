@@ -27,6 +27,15 @@ else:
 logger = logging.getLogger(__name__)
 
 
+if TYPE_CHECKING or _package_starlette_installed:
+
+    class _V03RestRoute(Route):
+        """Identifies compatibility routes independently of the path prefix."""
+
+else:
+    _V03RestRoute = Any
+
+
 def create_rest_routes(
     request_handler: RequestHandler,
     context_builder: ServerCallContextBuilder | None = None,
@@ -73,7 +82,7 @@ def create_rest_routes(
         v03_routes = v03_adapter.routes()
         for (path, method), endpoint in v03_routes.items():
             routes.append(
-                Route(
+                _V03RestRoute(
                     path=f'{path_prefix}{path}',
                     endpoint=endpoint,
                     methods=[method],
