@@ -373,6 +373,11 @@ class JsonRpcTransport(ClientTransport):
                 'Invalid JSON-RPC response: expected an object, got '
                 f'{type(response_data).__name__}'
             )
+        if response_data.get('jsonrpc') != '2.0':
+            raise A2AClientError(
+                "Invalid JSON-RPC response: 'jsonrpc' must be '2.0', got "
+                f'{response_data.get("jsonrpc")!r}'
+            )
         error = response_data.get('error')
         if error:
             if not isinstance(error, dict):
