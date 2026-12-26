@@ -231,7 +231,7 @@ class OpenTelemetryPlugin(CompletePlugin):
             return
 
         del response.context.state[_SPAN_KEY]
-        _finish(state, response.error)
+        _finish(state, response.error, client=True)
 
     async def before_handler_run(self, request: ServerRequest) -> None:
         """Enriches the transport's server span, or starts one if none."""
@@ -281,16 +281,20 @@ class OpenTelemetryPlugin(CompletePlugin):
             return
 
         del response.context.state[_SPAN_KEY]
-        _finish(state, response.error)
+        _finish(state, response.error, client=False)
 
 
-def _finish(state: _CallState, error: BaseException | None) -> None:
+def _finish(
+    state: _CallState, error: BaseException | None, *, client: bool
+) -> None:
     """Records the error, if any, and ends the call's span."""
     # A cancelled call (f.e. a timeout) was stopped, it didn't fail.
     if error is not None and not isinstance(error, CancelledError):
         if state.span.is_recording():
             state.span.set_status(StatusCode.ERROR, str(error))
-        state.set(_semconv.ERROR_TYPE, _semconv.error_type(error))
+        state.set(
+            _semconv.ERROR_TYPE, _semconv.error_type(error, client=client)
+        )
     state.end()
 
 

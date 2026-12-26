@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
+
+try:
+    import grpc  # type: ignore[reportMissingModuleSource]
+except ImportError:
+    grpc = None  # type: ignore
+
 from a2a.types import a2a_pb2
 from a2a.types.a2a_pb2 import TaskState
+from a2a.utils._httpx_compat import HTTP_STATUS_ERROR
 from a2a.utils.errors import A2A_ERROR_REASONS, A2AError
 
 
@@ -56,17 +63,29 @@ def task_state_name(state: int) -> str | None:
         return None
 
 
-def error_type(error: BaseException) -> str:
+def error_type(error: BaseException, *, client: bool = False) -> str:
     """Returns the `error.type` value for an exception.
 
-    Prefers the A2A error reason, and falls back to the canonical name of the
-    exception.
+    Prefers the A2A error reason. On the client, an error without one takes
+    the status code of the HTTP or gRPC response that caused it. Otherwise
+    falls back to the canonical name of the exception.
     """
     if isinstance(error, A2AError) and (
         reason := A2A_ERROR_REASONS.get(type(error))
     ):
         return reason
+    if client and (status := _status_code(error.__cause__)):
+        return status
     return f'{type(error).__module__}.{type(error).__qualname__}'
+
+
+def _status_code(cause: BaseException | None) -> str | None:
+    """Returns the status code of an HTTP or gRPC error, or None."""
+    if isinstance(cause, HTTP_STATUS_ERROR):
+        return str(cause.response.status_code)
+    if grpc is not None and isinstance(cause, grpc.aio.AioRpcError):
+        return cause.code().name
+    return None
 
 
 def host_port(url: str) -> tuple[str | None, int | None]:
