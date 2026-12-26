@@ -1246,3 +1246,65 @@ async def test_subscribe_preserves_tenant(
     assert events[0].task.id == 'task-1'
     assert events[0].task.context_id == tenant
     handler.on_subscribe_to_task.assert_called_once()
+
+
+class TestParseRestErrorErrorInfoDomain:
+    """Only the a2a-protocol.org ErrorInfo should map to an A2AError."""
+
+    def test_foreign_error_info_first_is_skipped(self):
+        from a2a.client.transports.rest import _parse_rest_error
+
+        exc = _parse_rest_error(
+            {
+                'error': {
+                    'code': 404,
+                    'status': 'NOT_FOUND',
+                    'message': 'Task t1 not found',
+                    'details': [
+                        {
+                            '@type': (
+                                'type.googleapis.com/google.rpc.ErrorInfo'
+                            ),
+                            'reason': 'RATE_LIMITED',
+                            'domain': 'provider.example',
+                            'metadata': {'provider': 'x'},
+                        },
+                        {
+                            '@type': (
+                                'type.googleapis.com/google.rpc.ErrorInfo'
+                            ),
+                            'reason': 'TASK_NOT_FOUND',
+                            'domain': 'a2a-protocol.org',
+                            'metadata': {'taskId': 't1'},
+                        },
+                    ],
+                }
+            },
+            'fallback',
+        )
+        assert isinstance(exc, TaskNotFoundError)
+        assert exc.data == {'taskId': 't1'}
+
+    def test_foreign_error_info_same_reason_is_ignored(self):
+        from a2a.client.transports.rest import _parse_rest_error
+
+        exc = _parse_rest_error(
+            {
+                'error': {
+                    'code': 404,
+                    'message': 'Task t1 not found',
+                    'details': [
+                        {
+                            '@type': (
+                                'type.googleapis.com/google.rpc.ErrorInfo'
+                            ),
+                            'reason': 'TASK_NOT_FOUND',
+                            'domain': 'provider.example',
+                            'metadata': {'provider': 'not-A2A-data'},
+                        }
+                    ],
+                }
+            },
+            'fallback',
+        )
+        assert exc is None

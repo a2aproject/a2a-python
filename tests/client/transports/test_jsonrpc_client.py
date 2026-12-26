@@ -743,6 +743,33 @@ class TestCreateJsonRpcError:
         assert isinstance(exc, InvalidParamsError)
         assert exc.data is None
 
+    def test_foreign_error_info_metadata_is_skipped(self, transport) -> None:
+        """Metadata comes from the a2a-protocol.org ErrorInfo only."""
+        from a2a.utils.errors import TaskNotFoundError
+
+        exc = transport._create_jsonrpc_error(
+            {
+                'code': -32001,
+                'message': 'Task not found',
+                'data': [
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.ErrorInfo'),
+                        'reason': 'TASK_NOT_FOUND',
+                        'domain': 'provider.example',
+                        'metadata': {'provider': 'not-A2A-data'},
+                    },
+                    {
+                        '@type': ('type.googleapis.com/google.rpc.ErrorInfo'),
+                        'reason': 'TASK_NOT_FOUND',
+                        'domain': 'a2a-protocol.org',
+                        'metadata': {'taskId': 'abc-123'},
+                    },
+                ],
+            }
+        )
+        assert isinstance(exc, TaskNotFoundError)
+        assert exc.data == {'taskId': 'abc-123'}
+
     def test_unknown_code_falls_back_to_a2a_client_error(
         self, transport
     ) -> None:
