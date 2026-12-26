@@ -25,9 +25,10 @@ logger = logging.getLogger(__name__)
 
 
 def parse_agent_card(agent_card_data: dict[str, Any]) -> AgentCard:
-    """Parse AgentCard JSON dictionary and handle backward compatibility."""
+    """Parse an AgentCard without modifying the caller's JSON dictionary."""
     if not isinstance(agent_card_data, dict):
         raise ParseError('Agent card must be a JSON object')
+    agent_card_data = agent_card_data.copy()
     try:
         _handle_extended_card_compatibility(agent_card_data)
         _handle_connection_fields_compatibility(agent_card_data)
@@ -43,9 +44,12 @@ def _handle_extended_card_compatibility(
 ) -> None:
     """Map legacy supportsAuthenticatedExtendedCard to capabilities."""
     if agent_card_data.pop('supportsAuthenticatedExtendedCard', None):
-        capabilities = agent_card_data.setdefault('capabilities', {})
+        capabilities = agent_card_data.get('capabilities', {})
         if 'extendedAgentCard' not in capabilities:
-            capabilities['extendedAgentCard'] = True
+            agent_card_data['capabilities'] = {
+                **capabilities,
+                'extendedAgentCard': True,
+            }
 
 
 def _handle_connection_fields_compatibility(
@@ -129,6 +133,9 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
             legacy_security
         )
 
+    skills = agent_card_data.get('skills')
+    if isinstance(skills, (list, tuple)):
+        agent_card_data['skills'] = [skill.copy() for skill in skills]
     for skill in agent_card_data.get('skills', []):
         legacy_skill_sec = skill.pop('security', None)
         if 'securityRequirements' not in skill and legacy_skill_sec is not None:
@@ -145,7 +152,11 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
             'openIdConnect': 'openIdConnectSecurityScheme',
             'mutualTLS': 'mtlsSecurityScheme',
         }
-        for scheme in security_schemes.values():
+        normalized_schemes: dict[str, Any] = {}
+        agent_card_data['securitySchemes'] = normalized_schemes
+        for scheme_name, raw_scheme in security_schemes.items():
+            scheme = raw_scheme.copy()
+            normalized_schemes[scheme_name] = scheme
             scheme_type = scheme.pop('type', None)
             # A card that also lists a 0.3 interface carries both forms;
             # the legacy one is lossy.
@@ -162,9 +173,7 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
                     _keep_single_legacy_oauth_flow(scheme)
 
                 mapped_name = type_mapping[scheme_type]
-                new_scheme_wrapper = {mapped_name: scheme.copy()}
-                scheme.clear()
-                scheme.update(new_scheme_wrapper)
+                normalized_schemes[scheme_name] = {mapped_name: scheme}
 
 
 class A2ACardResolver:
