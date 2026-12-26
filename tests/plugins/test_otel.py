@@ -818,6 +818,32 @@ async def test_server_error_ignores_the_status_of_its_cause(
     )
 
 
+def test_error_type_without_grpc_falls_back_to_the_class_name(monkeypatch):
+    """Without grpc installed, a gRPC cause is not read for its status."""
+    real_import = builtins.__import__
+
+    def without_grpc(name, *args, **kwargs):
+        if name == 'grpc' or name.startswith('grpc.'):
+            raise ImportError('simulated missing extra')
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', without_grpc)
+    reloaded = importlib.reload(_semconv)
+    monkeypatch.undo()
+
+    try:
+        assert reloaded.grpc is None
+        error = raised_from(
+            A2AClientError('down'),
+            grpc_status_error(grpc.StatusCode.UNAVAILABLE),
+        )
+        assert reloaded.error_type(error, client=True) == (
+            'a2a.client.errors.A2AClientError'
+        )
+    finally:
+        importlib.reload(_semconv)
+
+
 @pytest.mark.asyncio
 async def test_error_mid_stream_keeps_earlier_ids(exporter, make_client):
     """A stream failing midway keeps the IDs from events before the failure."""
