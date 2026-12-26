@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from a2a.plugins import PushPlugin, sequential
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
 )
@@ -46,6 +47,39 @@ def _create_sample_push_config(
     return TaskPushNotificationConfig(
         id=config_id, url=url, token=token, authentication=authentication
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel_before_send', [False, True])
+async def test_cancelled_delivery_reports_to_push_plugin(
+    cancel_before_send: bool,
+) -> None:
+    client = AsyncMock(spec=httpx_lib.AsyncClient)
+    store = AsyncMock()
+    store.get_info_for_dispatch.return_value = [_create_sample_push_config()]
+    plugin = AsyncMock(spec=PushPlugin)
+    sender = BasePushNotificationSender(
+        client, store, plugins=sequential(plugin)
+    )
+    task = _create_sample_task()
+    error = asyncio.CancelledError()
+    if cancel_before_send:
+        plugin.before_push_send.side_effect = error
+    else:
+        client.post.side_effect = error
+
+    with pytest.raises(asyncio.CancelledError):
+        await sender.send_notification(task.id, task)
+
+    plugin.on_push_sent.assert_awaited_once()
+    result = plugin.on_push_sent.await_args.args[0]
+    assert result.request is plugin.before_push_send.await_args.args[0]
+    assert result.error is error
+    assert result.status_code is None
+    assert not result.skipped
+    if cancel_before_send:
+        client.post.assert_not_awaited()
+        assert result.duration_s == 0
 
 
 class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
