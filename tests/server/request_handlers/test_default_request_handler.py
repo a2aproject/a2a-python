@@ -3900,3 +3900,86 @@ async def test_list_task_push_notification_configs_store_returning_none(
 
     assert list(result.configs) == []
     assert result.next_page_token == ''
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_rejects_mismatched_context_id(
+    agent_card,
+) -> None:
+    """A2A 3.4.3: reject a message whose contextId differs from the named task."""
+    task = create_sample_task(
+        task_id='task-ctx-mismatch',
+        status_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+        context_id='real-context',
+    )
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = task
+    executor = _ContextRecordingAgent()
+    executor.execute = AsyncMock(wraps=executor.execute)
+    request_handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg-ctx-mismatch',
+            parts=[Part(text='hello')],
+            task_id=task.id,
+            context_id='wrong-context',
+        )
+    )
+
+    with pytest.raises(InvalidParamsError) as exc_info:
+        await request_handler.on_message_send(
+            params, create_server_call_context()
+        )
+
+    assert (
+        f'Context wrong-context does not match context real-context of task {task.id}'
+        in exc_info.value.message
+    )
+    executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_rejects_mismatched_context_id(
+    agent_card,
+) -> None:
+    """A2A 3.4.3: streaming rejects a message whose contextId differs from the named task."""
+    task = create_sample_task(
+        task_id='task-stream-ctx-mismatch',
+        status_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+        context_id='real-context',
+    )
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = task
+    executor = _ContextRecordingAgent()
+    executor.execute = AsyncMock(wraps=executor.execute)
+    request_handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg-stream-ctx-mismatch',
+            parts=[Part(text='hello')],
+            task_id=task.id,
+            context_id='wrong-context',
+        )
+    )
+
+    with pytest.raises(InvalidParamsError) as exc_info:
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass  # pragma: no cover
+
+    assert (
+        f'Context wrong-context does not match context real-context of task {task.id}'
+        in exc_info.value.message
+    )
+    executor.execute.assert_not_awaited()
