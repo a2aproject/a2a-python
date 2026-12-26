@@ -450,6 +450,8 @@ def minimal_agent_card(
 ) -> AgentCard:
     """Generates a minimal card to simplify bootstrapping client creation.
 
+    Omitting `transports` selects JSON-RPC to match the default client.
+
     This minimal card is not viable itself to interact with the remote agent.
     Instead this is a shorthand way to take a known url and transport option
     and interact with the get card endpoint of the agent server to get the
@@ -457,7 +459,7 @@ def minimal_agent_card(
     as typically these servers won't expose a well known path card.
     """
     if transports is None:
-        transports = []
+        transports = [TransportProtocol.JSONRPC]
     return AgentCard(
         supported_interfaces=[
             AgentInterface(protocol_binding=t, url=url) for t in transports

@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from a2a.client import ClientConfig, ClientFactory, create_client
+from a2a.client import (
+    ClientConfig,
+    ClientFactory,
+    create_client,
+    minimal_agent_card,
+)
 from a2a.client.client_factory import TransportProducer
 from a2a.client.errors import A2AClientError
 from a2a.client.transports import (
@@ -46,6 +51,28 @@ def base_agent_card() -> AgentCard:
         default_input_modes=[],
         default_output_modes=[],
     )
+
+
+@pytest.mark.asyncio
+async def test_minimal_agent_card_works_with_default_factory() -> None:
+    url = 'https://agent.example.com'
+    card = minimal_agent_card(url)
+
+    async with ClientFactory().create(card):
+        assert list(card.supported_interfaces) == [
+            AgentInterface(url=url, protocol_binding=TransportProtocol.JSONRPC)
+        ]
+
+
+@pytest.mark.parametrize(
+    'transports', [[], [TransportProtocol.HTTP_JSON, TransportProtocol.GRPC]]
+)
+def test_minimal_agent_card_preserves_explicit_transports(
+    transports: list[str],
+) -> None:
+    card = minimal_agent_card('https://agent.example.com', transports)
+
+    assert [i.protocol_binding for i in card.supported_interfaces] == transports
 
 
 def test_client_factory_selects_preferred_transport(base_agent_card: AgentCard):
