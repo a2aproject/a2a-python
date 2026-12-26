@@ -1,7 +1,7 @@
 import asyncio
 import logging
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -170,3 +170,41 @@ async def test_get_or_create_cache_hit_is_owner_scoped():
     assert again is active
 
     await registry.aclose()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'error', [RuntimeError('store down'), asyncio.CancelledError()]
+)
+async def test_cache_hit_restarts_idle_release_on_read_failure(
+    error: BaseException,
+) -> None:
+    store = InMemoryTaskStore()
+    registry = ActiveTaskRegistry(
+        agent_executor=_SlowExecutor(),
+        task_store=store,
+        interrupted_task_timeout=0.01,
+    )
+    context = ServerCallContext()
+    task = Task(
+        id='task-1',
+        status=TaskStatus(state=TaskState.TASK_STATE_INPUT_REQUIRED),
+    )
+    await store.save(task, context)
+    try:
+        active = await registry.get_or_create(task.id, context)
+        active.schedule_idle_release()
+        with (
+            patch.object(store, 'get', side_effect=error),
+            pytest.raises(type(error)) as caught,
+        ):
+            await registry.get_or_create(task.id, context)
+
+        assert caught.value is error
+        assert active._idle_release_task is not None
+        await active._idle_release_task
+        assert active.is_finished
+        assert await store.get(task.id, context) == task
+    finally:
+        await registry.aclose()
