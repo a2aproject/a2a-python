@@ -92,13 +92,15 @@ def _parse_rest_error(
             continue
         validation_errors = bad_request_to_validation_errors(bad_request)
 
-    # The `details` array can contain multiple different error objects.
-    # We extract the first `ErrorInfo` object because it contains the
-    # specific `reason` code needed to map this back to a Python A2AError.
+    # The `details` array can contain multiple different error objects,
+    # including `ErrorInfo` entries from a gateway or proxy. Only the
+    # entry with the A2A domain carries the `reason` code needed to map
+    # this back to a Python A2AError, matching the gRPC transport.
     for d in details:
         if (
             isinstance(d, dict)
             and d.get('@type') == 'type.googleapis.com/google.rpc.ErrorInfo'
+            and d.get('domain') == 'a2a-protocol.org'
         ):
             reason = d.get('reason')
             metadata = d.get('metadata') or {}
@@ -114,7 +116,6 @@ def _parse_rest_error(
                             'errors': validation_errors,
                         }
                     return exc
-            break
 
     return None
 
