@@ -39,6 +39,7 @@ from a2a.types.a2a_pb2 import StreamResponse
 logger = logging.getLogger(__name__)
 
 _DEFAULT_POLL_INTERVAL_S = 0.5
+_POLL_BATCH_SIZE = 64
 
 
 def _as_int(version: TaskVersion) -> int:
@@ -178,6 +179,8 @@ class DatabaseTaskEventStream(TaskEventStream):
                         )
                         .where(and_(*conditions))
                         .order_by(self._event_model.seq.asc())
+                        # A slow subscriber may be many large artifacts behind.
+                        .limit(_POLL_BATCH_SIZE)
                     )
                     rows = (await session.execute(stmt)).all()
             except OperationalError:
