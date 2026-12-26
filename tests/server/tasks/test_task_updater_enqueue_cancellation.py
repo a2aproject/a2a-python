@@ -51,6 +51,10 @@ async def test_cancelled_enqueue_can_retry_status(
             assert isinstance(event, TaskStatusUpdateEvent)
             assert event.status.state == TaskState.TASK_STATE_WORKING
 
+        # The cancelled update never reached the queue.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(queue.dequeue_event(), timeout=0.05)
+
         await updater.update_status(state)
         event = await queue.dequeue_event()
         queue.task_done()
