@@ -8,6 +8,8 @@ import re
 
 from unittest.mock import AsyncMock, MagicMock
 
+import grpc
+import httpx
 import pytest
 
 from a2a import plugins
@@ -314,6 +316,26 @@ def streaming(*events, error=None):
 
 def assert_absent(span, *keys):
     assert not set(keys) & set(span.attributes)
+
+
+def raised_from(error, cause):
+    error.__cause__ = cause
+    return error
+
+
+def http_status_error(status_code):
+    request = httpx.Request('POST', 'http://agent.test')
+    return httpx.HTTPStatusError(
+        'error',
+        request=request,
+        response=httpx.Response(status_code, request=request),
+    )
+
+
+def grpc_status_error(code):
+    return grpc.aio.AioRpcError(
+        code, grpc.aio.Metadata(), grpc.aio.Metadata(), details='error'
+    )
 
 
 CALLS = [
@@ -720,8 +742,29 @@ async def test_trace_context_is_propagated(
     [
         (TaskNotFoundError(), 'TASK_NOT_FOUND'),
         (A2AClientError('down'), 'a2a.client.errors.A2AClientError'),
+        (
+            raised_from(A2AClientError('down'), http_status_error(503)),
+            '503',
+        ),
+        (
+            raised_from(
+                A2AClientError('down'),
+                grpc_status_error(grpc.StatusCode.UNAVAILABLE),
+            ),
+            'UNAVAILABLE',
+        ),
+        (
+            raised_from(TaskNotFoundError(), http_status_error(404)),
+            'TASK_NOT_FOUND',
+        ),
     ],
-    ids=['a2a-reason', 'class-name'],
+    ids=[
+        'a2a-reason',
+        'class-name',
+        'http-status',
+        'grpc-status',
+        'a2a-reason-over-status',
+    ],
 )
 @pytest.mark.asyncio
 async def test_errors_set_status_and_error_type(
@@ -756,6 +799,49 @@ async def test_server_error_sets_status_and_error_type(exporter, make_handler):
     assert span.attributes[_semconv.ERROR_TYPE] == 'TASK_NOT_FOUND'
     assert span.attributes[_semconv.A2A_TASK_ID] == 'missing'
     assert not span.events
+
+
+@pytest.mark.asyncio
+async def test_server_error_ignores_the_status_of_its_cause(
+    exporter, make_handler, monkeypatch
+):
+    """A server error keeps its own type, even if an HTTP call caused it."""
+    handler = await make_handler()
+    error = raised_from(A2AClientError('down'), http_status_error(503))
+    monkeypatch.setattr(handler.task_store, 'get', AsyncMock(side_effect=error))
+
+    with pytest.raises(A2AClientError):
+        await handler.on_get_task(GetTaskRequest(id='t-1'), server_context())
+
+    assert only_span(exporter).attributes[_semconv.ERROR_TYPE] == (
+        'a2a.client.errors.A2AClientError'
+    )
+
+
+def test_error_type_without_grpc_falls_back_to_the_class_name(monkeypatch):
+    """Without grpc installed, a gRPC cause is not read for its status."""
+    real_import = builtins.__import__
+
+    def without_grpc(name, *args, **kwargs):
+        if name == 'grpc' or name.startswith('grpc.'):
+            raise ImportError('simulated missing extra')
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', without_grpc)
+    reloaded = importlib.reload(_semconv)
+    monkeypatch.undo()
+
+    try:
+        assert reloaded.grpc is None
+        error = raised_from(
+            A2AClientError('down'),
+            grpc_status_error(grpc.StatusCode.UNAVAILABLE),
+        )
+        assert reloaded.error_type(error, client=True) == (
+            'a2a.client.errors.A2AClientError'
+        )
+    finally:
+        importlib.reload(_semconv)
 
 
 @pytest.mark.asyncio
