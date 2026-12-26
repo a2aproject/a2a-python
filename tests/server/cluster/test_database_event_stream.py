@@ -312,6 +312,49 @@ async def test_stream_delivers_events_written_by_store(db_url: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+async def test_stream_reads_backlog_in_batches(db_url: str) -> None:
+    """Catch up in order without loading the whole log or sleeping between batches."""
+    engine = create_async_engine(db_url)
+    _enforce_sqlite_foreign_keys(engine)
+    try:
+        store = VersionedDatabaseTaskStore(engine, create_table=False)
+        stream = DatabaseTaskEventStream(
+            engine, create_table=False, poll_interval_s=30
+        )
+        task = create_task(uuid.uuid4().hex)
+        update = status_event(task.id)
+        versions = [TaskVersion.MISSING]
+        for _ in range(100):
+            update.status.timestamp.GetCurrentTime()
+            task.status.CopyFrom(update.status)
+            versions.append(
+                await store.save(
+                    task,
+                    event=update,
+                    prev_version=versions[-1],
+                    context=TEST_CONTEXT,
+                )
+            )
+
+        polls = 0
+
+        @event.listens_for(engine.sync_engine, 'after_execute')
+        def count_polls(*_: object) -> None:
+            nonlocal polls
+            polls += 1
+
+        async with contextlib.aclosing(
+            stream.subscribe(task.id, after=TaskVersion.MISSING)
+        ) as events:
+            for version in versions[1:]:
+                assert (await anext(events)).version == version
+        assert polls > 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_owner_context_succeeds_on_all_methods(db_url: str) -> None:
     """The owner's context sees its own events and is accepted everywhere."""
     task_id = 'task-owner-ctx'
