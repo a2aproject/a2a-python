@@ -351,11 +351,12 @@ class TestGetAgentCard:
         valid_agent_card_data,
     ):
         """Test A2AClientJSONError is raised on agent card validation error."""
-        return_json = {'name': {'invalid': 'type'}}
+        return_json = {'name': {'invalid': 'type'}, 'url': base_url}
         mock_response.json.return_value = return_json
         mock_httpx_client.get.return_value = mock_response
         with pytest.raises(AgentCardResolutionError) as exc_info:
             await resolver.get_agent_card()
+        assert return_json == {'name': {'invalid': 'type'}, 'url': base_url}
         assert (
             f'Failed to validate agent card structure from {base_url}/{AGENT_CARD_WELL_KNOWN_PATH[1:]}'
             in str(exc_info.value)
@@ -580,8 +581,8 @@ class TestParseAgentCard:
         card = parse_agent_card(data)
         assert card.name == 'Legacy Agent'
         assert card.capabilities.extended_agent_card is True
-        # Ensure it's popped from the dict
-        assert 'supportsAuthenticatedExtendedCard' not in data
+        assert data['supportsAuthenticatedExtendedCard'] is True
+        assert 'capabilities' not in data
 
     def test_parse_agent_card_new_support(self) -> None:
         data = {
@@ -744,6 +745,7 @@ class TestParseAgentCard:
         }
         original_data = copy.deepcopy(data)
         card = parse_agent_card(data)
+        assert data == original_data
 
         expected_card = AgentCard(
             name='Typical Agent 0.3',
