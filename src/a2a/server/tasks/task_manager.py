@@ -313,6 +313,18 @@ async def update_non_terminal_status(
     return stored, StatusTransition(stored, from_state, event)
 
 
+@dataclass(frozen=True)
+class _AgentView:
+    """The copy of a task that the agent works on during a follow-up turn."""
+
+    task: Task
+    view: Task
+    # `view` as it was when its edits were last applied to `task`.
+    applied: Task
+    # The message shown in `view.status`, which `task` must not get.
+    question: Message
+
+
 class TaskManager:
     """Helps manage a task's lifecycle during execution of a request.
 
@@ -384,6 +396,7 @@ class TaskManager:
         self._initial_message = initial_message
         self._initial_artifact_updates = list(initial_artifact_updates)
         self._current_task: Task | None = None
+        self._agent_view: _AgentView | None = None
         # Version of `_current_task` as last read/written. MISSING until a
         # versioned store reports a real version.
         self._current_version: TaskVersion = TaskVersion.MISSING
@@ -496,10 +509,57 @@ class TaskManager:
             logger.debug('task_id is not set, cannot get task.')
             return None
 
+        self.take_agent_edits()
         if self._current_task:
             return self._current_task
 
         return await self._load_from_store()
+
+    def view_for_agent(self, task: Task) -> Task:
+        """Returns `task` with the question a follow-up answers, if it has one.
+
+        Saving a client message moves the question from `status.message` to the
+        history. The last timeline status still has it, if its timestamp
+        matches. It is shown on a copy, so it is neither saved nor sent out.
+        `execute()` and `cancel()` get the same copy.
+        """
+        if self._agent_view is not None and self._agent_view.task is task:
+            return self._agent_view.view
+        self._agent_view = None
+        last = next(
+            (e.status for e in reversed(task.timeline) if e.HasField('status')),
+            None,
+        )
+        if (
+            task.status.HasField('message')
+            or last is None
+            or not last.HasField('message')
+            or last.timestamp != task.status.timestamp
+        ):
+            return task
+        view = Task()
+        view.CopyFrom(task)
+        view.status.message.CopyFrom(last.message)
+        applied = Task()
+        applied.CopyFrom(view)
+        question = Message()
+        question.CopyFrom(last.message)
+        self._agent_view = _AgentView(task, view, applied, question)
+        return view
+
+    def take_agent_edits(self) -> None:
+        """Applies the edits the agent made on its copy to the cached task."""
+        shown = self._agent_view
+        if (
+            shown is None
+            or self._current_task is not shown.task
+            or shown.view == shown.applied
+        ):
+            return
+        shown.task.CopyFrom(shown.view)
+        if shown.view.status.message == shown.question:
+            shown.task.status.ClearField('message')
+        shown.applied.CopyFrom(shown.view)
 
     async def _load_from_store(self) -> Task | None:
         """Reads the task from the store and caches it.

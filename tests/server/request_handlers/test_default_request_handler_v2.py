@@ -3325,6 +3325,7 @@ class _AsksForInputAgent(AgentExecutor):
         self.execute_calls = 0
         self.cancel_calls = 0
         self.seen_questions: list[str] = []
+        self.asks = True
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         self.execute_calls += 1
@@ -3336,6 +3337,9 @@ class _AsksForInputAgent(AgentExecutor):
             self.seen_questions.append(
                 get_message_text(context.current_task.status.message)
             )
+            context.current_task.metadata['turn'] = self.execute_calls
+        if not self.asks:
+            return
         updater = TaskUpdater(
             event_queue, context.task_id or '', context.context_id or ''
         )
@@ -3347,6 +3351,9 @@ class _AsksForInputAgent(AgentExecutor):
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue):
         self.cancel_calls += 1
+        self.seen_questions.append(
+            get_message_text(context.current_task.status.message)
+        )
 
 
 @pytest.mark.timeout(10)
@@ -3436,6 +3443,16 @@ async def test_follow_up_turn_sees_the_question_it_answers(newer_status: bool):
         assert [get_message_text(m) for m in task.history] == (
             ['hi', 'question 1', 'more', 'question 2', 'more']
         )
+        # An edit made directly on `context.current_task` is saved.
+        assert task.metadata['turn'] == 3
+        # A turn without a new status does not keep the question there.
+        agent.asks = False
+        task = await handler.on_message_send(_follow_up(task, 'm4'), ctx)
+        assert agent.seen_questions[-1] == 'question 3'
+        assert not task.status.HasField('message')
+        # `cancel()` sees the same task as `execute()`.
+        await handler.on_cancel_task(CancelTaskRequest(id=task.id), ctx)
+        assert agent.seen_questions[-2:] == ['question 3', 'question 3']
     finally:
         await handler.aclose()
 
