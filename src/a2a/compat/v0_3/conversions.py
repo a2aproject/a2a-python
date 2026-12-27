@@ -42,19 +42,19 @@ def to_core_part(compat_part: types_v03.Part) -> pb2_v10.Part:  # noqa: PLR0912
             ParseDict(root.metadata, core_part.metadata)
 
     elif isinstance(root, types_v03.DataPart):
-        if root.metadata is None:
-            data_part_compat = False
-        else:
-            meta = dict(root.metadata)
-            data_part_compat = meta.pop('data_part_compat', False)
-            if meta:
-                ParseDict(meta, core_part.metadata)
-
-        if data_part_compat:
-            val = root.data['value']
-            ParseDict(val, core_part.data)
+        meta = dict(root.metadata or {})
+        # Only unwrap the single non-object value emitted by to_compat_part.
+        if (
+            meta.get('data_part_compat') is True
+            and root.data.keys() == {'value'}
+            and not isinstance(root.data['value'], dict)
+        ):
+            del meta['data_part_compat']
+            ParseDict(root.data['value'], core_part.data)
         else:
             ParseDict(root.data, core_part.data.struct_value)
+        if meta:
+            ParseDict(meta, core_part.metadata)
 
     elif isinstance(root, types_v03.FilePart):
         if isinstance(root.file, types_v03.FileWithBytes):

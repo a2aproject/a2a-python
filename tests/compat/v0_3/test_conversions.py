@@ -141,6 +141,26 @@ def test_data_part_conversion_primitive():
         assert v10_restored == v10_expected
 
 
+@pytest.mark.parametrize(
+    ('data', 'marker'),
+    [
+        ({'temperature': 20}, True),
+        ({'value': 20, 'units': 'C'}, True),
+        ({'value': {'temperature': 20}}, True),
+        ({'value': 20}, 'false'),
+        ({'value': 20}, False),
+    ],
+)
+def test_data_part_preserves_objects_with_compat_metadata(
+    data: dict[str, object], marker: bool | str
+) -> None:
+    part = pb2_v10.Part()
+    ParseDict(data, part.data)
+    part.metadata.update({'data_part_compat': marker, 'sensor': 'outside'})
+
+    assert to_core_part(to_compat_part(part)) == part
+
+
 def test_file_part_uri_conversion():
     v03_file = types_v03.FileWithUri(
         uri='http://example.com/file', mime_type='text/plain', name='file.txt'
