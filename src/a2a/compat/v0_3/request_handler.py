@@ -1,6 +1,7 @@
 import logging
 
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Callable
+from typing import TypeVar
 
 from a2a.compat.v0_3 import conversions
 from a2a.compat.v0_3 import types as types_v03
@@ -8,10 +9,30 @@ from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types.a2a_pb2 import ListTaskPushNotificationConfigsRequest, Task
 from a2a.utils import proto_utils as core_proto_utils
-from a2a.utils.errors import TaskNotFoundError
+from a2a.utils.errors import InvalidParamsError, TaskNotFoundError
 
 
 logger = logging.getLogger(__name__)
+
+_RequestT = TypeVar('_RequestT')
+_CoreRequestT = TypeVar('_CoreRequestT')
+
+
+def _to_core_request(
+    convert: Callable[[_RequestT], _CoreRequestT], request: _RequestT
+) -> _CoreRequestT:
+    """Converts v0.3 request params, reporting unrepresentable values as invalid params.
+
+    JSON numbers have no range limit, but `google.protobuf.Value` holds a
+    double, so an integer beyond the double range in metadata or a data part
+    passes v0.3 model validation and only fails here, with `OverflowError`.
+    """
+    try:
+        return convert(request)
+    except OverflowError as e:
+        raise InvalidParamsError(
+            message=f'Request contains a number out of range: {e}.'
+        ) from e
 
 
 class RequestHandler03:
@@ -26,7 +47,9 @@ class RequestHandler03:
         context: ServerCallContext,
     ) -> types_v03.Task | types_v03.Message:
         """Sends a message using v0.3 protocol types."""
-        v10_req = conversions.to_core_send_message_request(request)
+        v10_req = _to_core_request(
+            conversions.to_core_send_message_request, request
+        )
         task_or_message = await self.request_handler.on_message_send(
             v10_req, context
         )
@@ -40,7 +63,9 @@ class RequestHandler03:
         context: ServerCallContext,
     ) -> AsyncIterable[types_v03.SendStreamingMessageSuccessResponse]:
         """Sends a message stream using v0.3 protocol types."""
-        v10_req = conversions.to_core_send_message_request(request)
+        v10_req = _to_core_request(
+            conversions.to_core_send_message_request, request
+        )
         async for event in self.request_handler.on_message_send_stream(
             v10_req, context
         ):
@@ -55,7 +80,9 @@ class RequestHandler03:
         context: ServerCallContext,
     ) -> types_v03.Task:
         """Cancels a task using v0.3 protocol types."""
-        v10_req = conversions.to_core_cancel_task_request(request)
+        v10_req = _to_core_request(
+            conversions.to_core_cancel_task_request, request
+        )
         v10_task = await self.request_handler.on_cancel_task(v10_req, context)
         if v10_task:
             return conversions.to_compat_task(v10_task)

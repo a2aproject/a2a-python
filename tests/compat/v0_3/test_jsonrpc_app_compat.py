@@ -289,6 +289,85 @@ def test_invalid_params_v03_compat(
     mock_handler.on_message_send.assert_not_called()
 
 
+# An integer literal too large for a double. JSON allows it, but a
+# google.protobuf.Value cannot hold it.
+_HUGE_NUMBER = '1' + '0' * 400
+_TEXT_PART = '{"kind":"text","text":"hi"}'
+
+
+@pytest.mark.parametrize(
+    ('method', 'params'),
+    [
+        pytest.param(
+            'message/send',
+            '{"message":{"messageId":"m","role":"user","parts":[%s],'
+            '"metadata":{"n":%s}}}' % (_TEXT_PART, _HUGE_NUMBER),
+            id='message-metadata',
+        ),
+        pytest.param(
+            'message/send',
+            '{"message":{"messageId":"m","role":"user","parts":[{"kind":'
+            '"data","data":{"n":%s}}]}}' % _HUGE_NUMBER,
+            id='data-part',
+        ),
+        pytest.param(
+            'message/send',
+            '{"message":{"messageId":"m","role":"user","parts":[%s]},'
+            '"metadata":{"n":%s}}' % (_TEXT_PART, _HUGE_NUMBER),
+            id='params-metadata',
+        ),
+        pytest.param(
+            'tasks/cancel',
+            '{"id":"t","metadata":{"n":%s}}' % _HUGE_NUMBER,
+            id='cancel-metadata',
+        ),
+    ],
+)
+def test_number_out_of_double_range_v03_compat(
+    client: TestClient, mock_handler: AsyncMock, method: str, params: str
+) -> None:
+    body = '{"jsonrpc":"2.0","id":"8","method":"%s","params":%s}' % (
+        method,
+        params,
+    )
+
+    response = client.post(
+        '/', content=body, headers={'Content-Type': 'application/json'}
+    )
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data['id'] == '8'
+    assert data['error']['code'] == -32602
+    mock_handler.on_message_send.assert_not_called()
+    mock_handler.on_cancel_task.assert_not_called()
+
+
+def test_message_stream_number_out_of_double_range_v03_compat(
+    client: TestClient, mock_handler: AsyncMock
+) -> None:
+    body = (
+        '{"jsonrpc":"2.0","id":"9","method":"message/stream","params":'
+        '{"message":{"messageId":"m","role":"user","parts":[%s],'
+        '"metadata":{"n":%s}}}}' % (_TEXT_PART, _HUGE_NUMBER)
+    )
+
+    response = client.post(
+        '/', content=body, headers={'Content-Type': 'application/json'}
+    )
+    assert response.status_code == 200
+    events = [
+        json.loads(line.removeprefix('data:'))
+        for line in response.text.splitlines()
+        if line.startswith('data:')
+    ]
+
+    assert len(events) == 1
+    assert events[0]['id'] == '9'
+    assert events[0]['error']['code'] == -32602
+    mock_handler.on_message_send_stream.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ('error', 'expected_code'),
     [
