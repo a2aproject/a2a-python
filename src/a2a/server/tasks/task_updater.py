@@ -121,12 +121,6 @@ class TaskUpdater:
     ) -> None:
         """Adds an artifact chunk to the task and publishes a `TaskArtifactUpdateEvent`.
 
-        If a terminal status was already published through this updater, the
-        server drops the artifact because the task is final. The call still
-        returns normally, as before, and logs a warning so the lost artifact
-        is not silent. Add artifacts before calling `complete()`, `failed()`,
-        `reject()` or `cancel()`.
-
         Args:
             parts: A list of `Part` objects forming the artifact chunk.
             artifact_id: The ID of the artifact. A new UUID is generated if not provided.
@@ -138,10 +132,8 @@ class TaskUpdater:
         """
         if self._terminal_state_reached:
             logger.warning(
-                'Task %s: add_artifact() called after a terminal status; '
-                'the server drops artifacts for a terminal task, so this '
-                'artifact will not be delivered. Add artifacts before '
-                'complete(), failed(), reject() or cancel().',
+                'Task %s: add_artifact() called after terminal status, '
+                'artifact dropped',
                 self.task_id,
             )
 

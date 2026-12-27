@@ -639,10 +639,8 @@ async def test_add_artifact_warns_if_terminal_state_reached(
     with caplog.at_level(logging.WARNING, logger='a2a.server.tasks'):
         await task_updater.add_artifact([Part(text='late')])
     assert [r.getMessage() for r in caplog.records] == [
-        'Task test-task-id: add_artifact() called after a terminal status; '
-        'the server drops artifacts for a terminal task, so this artifact '
-        'will not be delivered. Add artifacts before complete(), failed(), '
-        'reject() or cancel().'
+        'Task test-task-id: add_artifact() called after terminal status, '
+        'artifact dropped'
     ]
     event_queue.enqueue_event.assert_called_once()
 
