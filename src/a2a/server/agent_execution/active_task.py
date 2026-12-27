@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from a2a.server.agent_execution.agent_executor import AgentExecutor
     from a2a.server.cluster.event_stream import TaskEventStream
     from a2a.server.context import ServerCallContext
+    from a2a.server.events.event_queue_v2 import EventQueueSink
     from a2a.server.tasks.push_notification_sender import (
         PushNotificationSender,
     )
@@ -771,7 +772,7 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(
         self,
         *,
         request: RequestContext | None = None,
@@ -800,14 +801,17 @@ class ActiveTask:
                 self._reference_count,
             )
 
-        # evict_on_full=True: a subscriber that falls behind is dropped, so it
-        # cannot wedge dispatch for the others. See _deliver_to_sink().
-        tapped_queue = await self._event_queue_subscribers.tap(
-            evict_on_full=True
-        )
-        request_id = await self.enqueue_request(request) if request else None
-
+        # The producer can shut down either queue during subscription setup.
+        tapped_queue = None
         try:
+            # A slow subscriber must not block dispatch to the others.
+            tapped_queue = await self._event_queue_subscribers.tap(
+                evict_on_full=True
+            )
+            request_id = (
+                await self.enqueue_request(request) if request else None
+            )
+
             if include_initial_task:
                 logger.debug(
                     'Subscribe[%s]: Including initial task',
@@ -872,8 +876,15 @@ class ActiveTask:
                 except QueueShutDown:
                     break
         finally:
-            logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
-            await tapped_queue.close(immediate=True)
+            await self._unsubscribe(tapped_queue)
+
+    async def _unsubscribe(self, tapped_queue: EventQueueSink | None) -> None:
+        """Release the subscriber reference even if setup failed before tapping."""
+        logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
+        try:
+            if tapped_queue is not None:
+                await tapped_queue.close(immediate=True)
+        finally:
             async with self._lock:
                 self._reference_count -= 1
             # Evaluate if this was the last subscriber on a finished task.
