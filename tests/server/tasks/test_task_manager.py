@@ -176,6 +176,35 @@ async def test_save_task_event_artifact_update(
     assert saved_task.artifacts[0].artifact_id == 'artifact-id'
 
 
+@pytest.mark.parametrize('initial', [[], ['https://example.org/finance']])
+def test_append_preserves_artifact_extensions(initial: list[str]) -> None:
+    task = create_minimal_task()
+    task.artifacts.add(
+        artifact_id='report', parts=[Part(text='Total')], extensions=initial
+    )
+    citations = 'https://example.org/citations'
+    incoming = [citations, *initial, citations]
+    event = TaskArtifactUpdateEvent(
+        task_id=task.id,
+        context_id=task.context_id,
+        artifact=Artifact(
+            artifact_id='report',
+            parts=[Part(text='Source')],
+            extensions=incoming,
+        ),
+        append=True,
+    )
+
+    append_artifact_to_task(task, event)
+    assert list(task.artifacts[0].extensions) == [*initial, citations]
+    assert list(event.artifact.extensions) == incoming
+
+    event.append = False
+    event.artifact.ClearField('extensions')
+    append_artifact_to_task(task, event)
+    assert not task.artifacts[0].extensions
+
+
 @pytest.mark.asyncio
 async def test_save_task_event_metadata_update(
     task_manager: TaskManager, mock_task_store: AsyncMock
