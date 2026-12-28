@@ -452,3 +452,70 @@ async def test_on_get_extended_agent_card_success(
     assert result['capabilities']['pushNotifications'] is True
 
     rest_handler.handler03.on_get_extended_agent_card.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    'content_part',
+    [
+        {},
+        {'file': {'fileWithBytes': 'iVBORw0KGgo='}},
+    ],
+    ids=['empty_part', 'non_utf8_file_bytes'],
+)
+async def test_on_message_send_invalid_part_raises_invalid_params(
+    rest_handler: REST03Handler,
+    mock_request: MagicMock,
+    mock_context: MagicMock,
+    content_part: dict[str, object],
+) -> None:
+    request_body = {
+        'request': {
+            'messageId': 'msg-1',
+            'role': 'ROLE_USER',
+            'content': [content_part],
+        }
+    }
+    mock_request.body = AsyncMock(
+        return_value=json.dumps(request_body).encode('utf-8')
+    )
+
+    with pytest.raises(InvalidParamsError):
+        await rest_handler.on_message_send(mock_request, mock_context)
+
+    rest_handler.handler03.on_message_send.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    'content_part',
+    [
+        {},
+        {'file': {'fileWithBytes': 'iVBORw0KGgo='}},
+    ],
+    ids=['empty_part', 'non_utf8_file_bytes'],
+)
+async def test_on_message_send_stream_invalid_part_raises_invalid_params(
+    rest_handler: REST03Handler,
+    mock_request: MagicMock,
+    mock_context: MagicMock,
+    content_part: dict[str, object],
+) -> None:
+    request_body = {
+        'request': {
+            'messageId': 'msg-1',
+            'role': 'ROLE_USER',
+            'content': [content_part],
+        }
+    }
+    mock_request.body = AsyncMock(
+        return_value=json.dumps(request_body).encode('utf-8')
+    )
+
+    with pytest.raises(InvalidParamsError):
+        async for _ in rest_handler.on_message_send_stream(
+            mock_request, mock_context
+        ):
+            pass
+
+    rest_handler.handler03.on_message_send_stream.assert_not_called()
