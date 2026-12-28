@@ -29,7 +29,7 @@ else:
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.context_builders import V03ServerCallContextBuilder
 from a2a.compat.v0_3.request_handler import RequestHandler03
-from a2a.server.context import ServerCallContext
+from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.jsonrpc_models import (
     InternalError as CoreInternalError,
 )
@@ -135,10 +135,11 @@ class JSONRPC03Adapter:
                 )
 
             call_context = self._context_builder.build(request)
-            call_context.tenant = (
+            apply_request_tenant(
+                call_context,
                 getattr(specific_request.params, 'tenant', '')
                 if hasattr(specific_request, 'params')
-                else getattr(specific_request, 'tenant', '')
+                else getattr(specific_request, 'tenant', ''),
             )
             call_context.state['method'] = method
             call_context.state['request_id'] = request_id
