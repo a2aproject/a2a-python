@@ -161,7 +161,11 @@ class RequestContext:
 
     @property
     def tenant(self) -> str:
-        """The tenant associated with this request."""
+        """The tenant associated with this request.
+
+        Supplied by the client unless the server's context builder sets it;
+        see `ServerCallContext.tenant`.
+        """
         return self._call_context.tenant
 
     @property

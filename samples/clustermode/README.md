@@ -43,7 +43,7 @@ python -m samples.clustermode.exercise --host 127.0.0.1 --ports 41241,41242,4124
 Expected output ends with:
 
 ```
-OK: one task was started, observed, and cancelled across three different replicas.
+OK: one task was started on replica 0, observed on replica 1, and cancelled from another replica -- consistently.
 ```
 
 ## Files

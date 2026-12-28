@@ -582,6 +582,58 @@ async def test_compat_jsonrpc_transport_send_stream_request_without_kind(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('sse_data', 'expected_error'),
+    [
+        pytest.param('not json', A2AClientError, id='not-json'),
+        pytest.param('["not", "an", "object"]', A2AClientError, id='list'),
+        pytest.param('{"error": "boom"}', A2AClientError, id='error-string'),
+        pytest.param(
+            '{"error": {"code": -32001, "message": "x"}}',
+            TaskNotFoundError,
+            id='error-object',
+        ),
+    ],
+)
+@patch('a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request')
+async def test_compat_jsonrpc_transport_send_stream_request_malformed_event(
+    mock_send_http_stream_request, transport, sse_data, expected_error
+):
+    """Malformed stream events raise A2A errors, not JSONDecodeError etc."""
+
+    async def mock_generator(*args, **kwargs):
+        yield sse_data
+
+    mock_send_http_stream_request.return_value = mock_generator()
+
+    with pytest.raises(expected_error):
+        async for _ in transport._send_stream_request({'some': 'data'}):
+            pass
+
+
+@pytest.mark.asyncio
+@patch('a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request')
+async def test_compat_jsonrpc_transport_send_stream_request_null_error(
+    mock_send_http_stream_request, transport
+):
+    """A success event that carries `"error": null` is still yielded."""
+
+    async def mock_generator(*args, **kwargs):
+        yield '{"jsonrpc": "2.0", "id": "1", "error": null, "result": {"id": "task-123", "contextId": "ctx-456", "kind": "task", "status": {"state": "working"}}}'
+
+    mock_send_http_stream_request.return_value = mock_generator()
+
+    events = [
+        event
+        async for event in transport._send_stream_request({'some': 'data'})
+    ]
+
+    assert len(events) == 1
+    assert events[0].task.id == 'task-123'
+    assert events[0].task.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
 @patch('a2a.compat.v0_3.jsonrpc_transport.send_http_request')
 async def test_compat_jsonrpc_transport_send_request(
     mock_send_http_request, transport
