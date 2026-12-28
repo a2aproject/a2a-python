@@ -71,10 +71,16 @@ async def validate_push_notification_url(url: str) -> bool:
         )
         return False
     host = parsed.hostname
-    if not host:
-        logger.warning('Push-notification URL has no hostname: %s', url)
+    if not host or explicit_port == 0:
+        logger.warning(
+            'Push-notification URL has missing hostname or port 0: %s', url
+        )
         return False
-    port = explicit_port or (443 if parsed.scheme == 'https' else 80)
+    port = (
+        explicit_port
+        if explicit_port is not None
+        else (443 if parsed.scheme == 'https' else 80)
+    )
     try:
         loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -84,12 +90,16 @@ async def validate_push_notification_url(url: str) -> bool:
             'Push-notification host %r could not be resolved: %s', host, url
         )
         return False
-    for info in infos:
-        if _ip_is_blocked(str(info[4][0])):
-            logger.warning(
-                'Push-notification host %r resolves to a non-public address: %s',
-                host,
-                url,
-            )
-            return False
-    return True
+    if not infos:
+        logger.warning(
+            'Push-notification host %r resolved to no addresses: %s', host, url
+        )
+        return False
+    blocked = any(_ip_is_blocked(str(info[4][0])) for info in infos)
+    if blocked:
+        logger.warning(
+            'Push-notification host %r resolves to a non-public address: %s',
+            host,
+            url,
+        )
+    return not blocked
