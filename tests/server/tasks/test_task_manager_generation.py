@@ -185,6 +185,59 @@ async def test_failed_client_message_append_leaves_cache_untouched() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('write', ['status', 'artifact', 'message'])
+async def test_question_shown_to_the_agent_is_not_saved(write: str) -> None:
+    tm = _manager()
+    question = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    question.status.message.CopyFrom(
+        Message(message_id='q-1', role=Role.ROLE_AGENT)
+    )
+    await tm.save_task_event(question)
+    task = await tm.append_client_message(_user_message('m-2'))
+    view = tm.view_for_agent(task)
+    assert view.status.message.message_id == 'q-1'
+    view.metadata['execute'] = True
+    view.status.timestamp.GetCurrentTime()
+    current = await tm.get_task()
+    assert current is not None
+    assert not current.status.HasField('message')
+    tm.view_for_agent(current).metadata['cancel'] = True
+    view.metadata['cleanup'] = True
+
+    history = ['q-1', 'm-2']
+    if write == 'status':
+        saved = await tm.save_task_event(_status(TaskState.TASK_STATE_WORKING))
+    elif write == 'artifact':
+        saved = await tm.save_task_event(_artifact())
+    else:
+        saved = await tm.append_client_message(_user_message('m-3'))
+        history.append('m-3')
+    assert not saved.status.HasField('message')
+    assert [m.message_id for m in saved.history] == history
+    assert set(saved.metadata) == {'execute', 'cancel', 'cleanup'}
+
+
+@pytest.mark.asyncio
+async def test_status_message_written_by_the_agent_is_kept() -> None:
+    tm = _manager()
+    question = _status(TaskState.TASK_STATE_INPUT_REQUIRED)
+    question.status.message.message_id = 'q-1'
+    await tm.save_task_event(question)
+    view = tm.view_for_agent(
+        await tm.append_client_message(_user_message('m-2'))
+    )
+
+    assert view.status.message.message_id == 'q-1'
+    view.status.message.message_id = 'own'
+    await tm.get_task()
+    view.metadata['later'] = True
+    saved = await tm.save_task_event(_artifact())
+
+    assert saved.status.message.message_id == 'own'
+    assert [m.message_id for m in saved.history] == ['q-1', 'm-2']
+
+
+@pytest.mark.asyncio
 async def test_message_update_event_carries_the_generation() -> None:
     store = _RecordingVersionedStore()
     tm = _manager(store)

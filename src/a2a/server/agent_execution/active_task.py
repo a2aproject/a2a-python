@@ -1908,6 +1908,8 @@ class ActiveTask:
             raise UnsupportedOperationError(
                 message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
             )
+        if task:
+            task = self._task_manager.view_for_agent(task)
         request_context.current_task = task
         await self._claim.turn_started()
         self._turn_running = True
@@ -1944,6 +1946,7 @@ class ActiveTask:
                 )
             finally:
                 self._live.close_turn()
+                self._task_manager.take_agent_edits()
             logger.debug(
                 'Producer[%s]: Execution finished successfully',
                 self._task_id,
@@ -2959,7 +2962,9 @@ class ActiveTask:
                     request=request,
                     task_id=self._task_id,
                     context_id=task.context_id if task else None,
-                    task=task,
+                    task=self._task_manager.view_for_agent(task)
+                    if task
+                    else None,
                 )
                 if not self._is_finished.is_set() and self._producer_task:
                     producer = self._producer_task

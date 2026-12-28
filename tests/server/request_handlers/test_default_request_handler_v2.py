@@ -18,6 +18,7 @@ import pytest
 
 from a2a.auth.user import UnauthenticatedUser, User
 from a2a.helpers.proto_helpers import (
+    get_message_text,
     new_task_from_user_message,
     new_text_message,
 )
@@ -3323,6 +3324,8 @@ class _AsksForInputAgent(AgentExecutor):
     def __init__(self) -> None:
         self.execute_calls = 0
         self.cancel_calls = 0
+        self.seen_questions: list[str] = []
+        self.asks = True
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         self.execute_calls += 1
@@ -3330,15 +3333,27 @@ class _AsksForInputAgent(AgentExecutor):
             await event_queue.enqueue_event(
                 new_task_from_user_message(context.message)
             )
+        else:
+            self.seen_questions.append(
+                get_message_text(context.current_task.status.message)
+            )
+            context.current_task.metadata['turn'] = self.execute_calls
+        if not self.asks:
+            return
         updater = TaskUpdater(
             event_queue, context.task_id or '', context.context_id or ''
         )
         await updater.requires_input(
-            message=updater.new_agent_message([Part(text='need input')])
+            message=updater.new_agent_message(
+                [Part(text=f'question {self.execute_calls}')]
+            )
         )
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue):
         self.cancel_calls += 1
+        self.seen_questions.append(
+            get_message_text(context.current_task.status.message)
+        )
 
 
 @pytest.mark.timeout(10)
@@ -3396,6 +3411,60 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
     assert stored.status.state == TaskState.TASK_STATE_CANCELED
     assert agent.execute_calls == 1
     await handler.aclose()
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('newer', [None, 'timestamp', 'message', 'state'])
+async def test_follow_up_turn_sees_the_question_it_answers(newer: str | None):
+    """The agent sees the question in `status.message`, but never an older one."""
+    agent = _AsksForInputAgent()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    ctx = _ctx('alice')
+    try:
+        task = await handler.on_message_send(_send_request('m1'), ctx)
+        if newer:
+            # A newer status was saved without a timeline entry. Only one field
+            # tells it apart from the status in the timeline.
+            task.history.append(task.status.message)
+            task.status.ClearField('message')
+            if newer == 'timestamp':
+                task.status.timestamp.GetCurrentTime()
+            elif newer == 'message':
+                task.status.message.CopyFrom(
+                    new_text_message('newer question', role=Role.ROLE_AGENT)
+                )
+            else:
+                task.status.state = TaskState.TASK_STATE_AUTH_REQUIRED
+            await task_store.save(task, ctx)
+
+        await handler.on_message_send(_follow_up(task, 'm2'), ctx)
+        task = await handler.on_message_send(_follow_up(task, 'm3'), ctx)
+        first = '' if newer else 'question 1'
+        assert agent.seen_questions == [first, 'question 2']
+        # The saved task keeps each question once, in the history.
+        assert [get_message_text(m) for m in task.history] == (
+            ['hi', 'question 1']
+            + (['newer question'] if newer == 'message' else [])
+            + ['more', 'question 2', 'more']
+        )
+        # An edit made directly on `context.current_task` is saved.
+        assert task.metadata['turn'] == 3
+        # A turn without a new status does not keep the question there.
+        agent.asks = False
+        task = await handler.on_message_send(_follow_up(task, 'm4'), ctx)
+        assert agent.seen_questions[-1] == 'question 3'
+        assert not task.status.HasField('message')
+        # `cancel()` sees the same task as `execute()`.
+        await handler.on_cancel_task(CancelTaskRequest(id=task.id), ctx)
+        assert agent.seen_questions[-2:] == ['question 3', 'question 3']
+    finally:
+        await handler.aclose()
 
 
 _REQUEST_TAG: contextvars.ContextVar[str] = contextvars.ContextVar(
