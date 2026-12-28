@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator
 
 try:
     from sqlalchemy import Table, and_, select
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DBAPIError, OperationalError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -64,6 +64,24 @@ def stream_response_to_event(response: StreamResponse) -> Event:
     if which == 'artifact_update':
         return response.artifact_update
     raise ValueError(f'StreamResponse has no known payload set: {which!r}')
+
+
+def _is_transient(error: Exception) -> bool:
+    """Whether a poll that failed with `error` is worth retrying."""
+    if isinstance(error, DBAPIError):
+        # asyncpg reports a dropped connection as InterfaceError or a plain
+        # DBAPIError rather than OperationalError.
+        return (
+            isinstance(error, OperationalError) or error.connection_invalidated
+        )
+    # asyncpg leaves connect errors unwrapped: a socket error or timeout, or
+    # SQLSTATE 08003 (lost during the handshake) and 57P03 (server restarting).
+    # InternalClientError is what it can raise when a connection dies mid-query.
+    return (
+        isinstance(error, OSError | asyncio.TimeoutError)
+        or getattr(error, 'sqlstate', None) in {'08003', '57P03'}
+        or type(error).__name__ == 'InternalClientError'
+    )
 
 
 class DatabaseTaskEventStream(TaskEventStream):
@@ -155,14 +173,15 @@ class DatabaseTaskEventStream(TaskEventStream):
             if self.owner_resolver is not None
             else None
         )
-        async with self._session_maker() as session:
-            cursor = await self._seq_at_or_before_version(
-                session, task_id, after, owner
-            )
+        cursor: int | None = None
 
         while True:
             try:
                 async with self._session_maker() as session:
+                    if cursor is None:
+                        cursor = await self._seq_at_or_before_version(
+                            session, task_id, after, owner
+                        )
                     conditions = [
                         self._event_model.task_id == task_id,
                         self._event_model.seq > cursor,
@@ -179,7 +198,9 @@ class DatabaseTaskEventStream(TaskEventStream):
                         .order_by(self._event_model.seq.asc())
                     )
                     rows = (await session.execute(stmt)).all()
-            except OperationalError:
+            except Exception as e:
+                if not _is_transient(e):
+                    raise
                 logger.debug(
                     'Transient DB error polling events for %s; retrying',
                     task_id,

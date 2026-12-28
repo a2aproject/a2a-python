@@ -7,6 +7,8 @@ import uuid
 import warnings
 
 from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -41,8 +43,13 @@ from a2a.types.a2a_pb2 import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import event, text
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    create_async_engine,
+)
 
 
 def _enforce_sqlite_foreign_keys(engine: AsyncEngine) -> None:
@@ -423,4 +430,214 @@ async def test_publish_is_noop(db_url: str) -> None:
         )
         await stream.destroy('task-abc')  # also a no-op
     finally:
+        await stream_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_resumes_after_connection_is_terminated(
+    db_url: str,
+) -> None:
+    """A dropped connection must not end the subscription."""
+    if not db_url.startswith('postgresql'):
+        pytest.skip('needs pg_terminate_backend')
+    app_name = f'stream-{uuid.uuid4().hex}'
+    task_id = str(uuid.uuid4())
+    store_engine = create_async_engine(db_url)
+    stream_engine = create_async_engine(
+        db_url, connect_args={'server_settings': {'application_name': app_name}}
+    )
+    try:
+        store = VersionedDatabaseTaskStore(
+            engine=store_engine, create_table=False
+        )
+        stream = DatabaseTaskEventStream(
+            engine=stream_engine, create_table=False, poll_interval_s=0.05
+        )
+        v1 = await store.save(
+            create_task(task_id),
+            event=status_event(task_id),
+            prev=None,
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
+        events = stream.subscribe(task_id, after=TaskVersion.MISSING)
+        first = await events.__anext__()
+        assert first.event.status.state == TaskState.TASK_STATE_WORKING
+        pending = asyncio.ensure_future(events.__anext__())
+        await asyncio.sleep(0.2)  # let the poll loop go idle
+
+        async with store_engine.connect() as conn:
+            terminated = await conn.execute(
+                text(
+                    'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+                    'WHERE application_name = :app_name'
+                ),
+                {'app_name': app_name},
+            )
+            assert terminated.all()
+        await store.save(
+            create_task(task_id),
+            event=status_event(task_id, state=TaskState.TASK_STATE_COMPLETED),
+            prev=None,
+            prev_version=v1,
+            context=TEST_CONTEXT,
+        )
+
+        second = await asyncio.wait_for(pending, timeout=5)
+        assert second.event.status.state == TaskState.TASK_STATE_COMPLETED
+        await events.aclose()
+    finally:
+        await store_engine.dispose()
+        await stream_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_raises_errors_that_are_not_disconnects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / "events.db"}'
+    )
+
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise ProgrammingError('SELECT', {}, Exception('bad query'))
+
+    try:
+        stream = DatabaseTaskEventStream(engine=engine)
+        await stream.initialize()
+        monkeypatch.setattr(AsyncSession, 'execute', fail)
+        with pytest.raises(ProgrammingError):
+            await stream.subscribe(
+                'task-abc', after=TaskVersion.MISSING
+            ).__anext__()
+    finally:
+        await engine.dispose()
+
+
+class _ServerStartingUpError(Exception):
+    """Stands in for asyncpg's `CannotConnectNowError`."""
+
+    sqlstate = '57P03'
+
+
+class _HandshakeLostError(Exception):
+    """Stands in for asyncpg's `ConnectionDoesNotExistError`."""
+
+    sqlstate = '08003'
+
+
+class InternalClientError(Exception):
+    """Stands in for asyncpg's error of the same name."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    'error',
+    [
+        ConnectionRefusedError,
+        OSError,
+        asyncio.TimeoutError,
+        _HandshakeLostError,
+        _ServerStartingUpError,
+        InternalClientError,
+    ],
+)
+async def test_stream_retries_a_failed_connect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    engine = create_async_engine(
+        f'sqlite+aiosqlite:///{tmp_path / "events.db"}'
+    )
+    execute = AsyncSession.execute
+    calls = 0
+
+    async def refuse_once(
+        self: AsyncSession, *args: Any, **kwargs: Any
+    ) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error
+        return await execute(self, *args, **kwargs)
+
+    try:
+        store = VersionedDatabaseTaskStore(engine=engine)
+        stream = DatabaseTaskEventStream(engine=engine, poll_interval_s=0.05)
+        await store.initialize()
+        await stream.initialize()
+        await store.save(
+            create_task(),
+            event=status_event(),
+            prev=None,
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
+        monkeypatch.setattr(AsyncSession, 'execute', refuse_once)
+        events = stream.subscribe('task-abc', after=TaskVersion.MISSING)
+        first = await events.__anext__()
+        assert first.event.status.state == TaskState.TASK_STATE_WORKING
+        await events.aclose()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_stream_starts_on_a_terminated_pooled_connection(
+    db_url: str,
+) -> None:
+    """The first cursor lookup must survive a disconnect too."""
+    if not db_url.startswith('postgresql'):
+        pytest.skip('needs pg_terminate_backend')
+    app_name = f'stream-{uuid.uuid4().hex}'
+    task_id = str(uuid.uuid4())
+    store_engine = create_async_engine(db_url)
+    stream_engine = create_async_engine(
+        db_url, connect_args={'server_settings': {'application_name': app_name}}
+    )
+    try:
+        store = VersionedDatabaseTaskStore(
+            engine=store_engine, create_table=False
+        )
+        stream = DatabaseTaskEventStream(
+            engine=stream_engine, create_table=False, poll_interval_s=0.05
+        )
+        v1 = await store.save(
+            create_task(task_id),
+            event=None,
+            prev=None,
+            prev_version=TaskVersion.MISSING,
+            context=TEST_CONTEXT,
+        )
+        await store.save(
+            create_task(task_id),
+            event=status_event(task_id),
+            prev=None,
+            prev_version=v1,
+            context=TEST_CONTEXT,
+        )
+        async with stream_engine.connect() as conn:
+            await conn.execute(text('SELECT 1'))  # leave one in the pool
+        async with store_engine.connect() as conn:
+            terminated = await conn.execute(
+                text(
+                    'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+                    'WHERE application_name = :app_name'
+                ),
+                {'app_name': app_name},
+            )
+            assert terminated.all()
+        await asyncio.sleep(0.2)
+
+        events = stream.subscribe(task_id, after=v1)
+        first = await asyncio.wait_for(events.__anext__(), timeout=5)
+        assert first.event.status.state == TaskState.TASK_STATE_WORKING
+        await events.aclose()
+    finally:
+        await store_engine.dispose()
         await stream_engine.dispose()
