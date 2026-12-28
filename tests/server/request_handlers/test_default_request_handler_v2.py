@@ -3415,8 +3415,8 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
 
 @pytest.mark.timeout(10)
 @pytest.mark.asyncio
-@pytest.mark.parametrize('newer_status', [False, True])
-async def test_follow_up_turn_sees_the_question_it_answers(newer_status: bool):
+@pytest.mark.parametrize('newer', [None, 'timestamp', 'message', 'state'])
+async def test_follow_up_turn_sees_the_question_it_answers(newer: str | None):
     """The agent sees the question in `status.message`, but never an older one."""
     agent = _AsksForInputAgent()
     task_store = InMemoryTaskStore()
@@ -3428,20 +3428,30 @@ async def test_follow_up_turn_sees_the_question_it_answers(newer_status: bool):
     ctx = _ctx('alice')
     try:
         task = await handler.on_message_send(_send_request('m1'), ctx)
-        if newer_status:
-            # Another SDK version saved a newer status without a timeline entry.
+        if newer:
+            # A newer status was saved without a timeline entry. Only one field
+            # tells it apart from the status in the timeline.
             task.history.append(task.status.message)
             task.status.ClearField('message')
-            task.status.timestamp.GetCurrentTime()
+            if newer == 'timestamp':
+                task.status.timestamp.GetCurrentTime()
+            elif newer == 'message':
+                task.status.message.CopyFrom(
+                    new_text_message('newer question', role=Role.ROLE_AGENT)
+                )
+            else:
+                task.status.state = TaskState.TASK_STATE_AUTH_REQUIRED
             await task_store.save(task, ctx)
 
         await handler.on_message_send(_follow_up(task, 'm2'), ctx)
         task = await handler.on_message_send(_follow_up(task, 'm3'), ctx)
-        first = '' if newer_status else 'question 1'
+        first = '' if newer else 'question 1'
         assert agent.seen_questions == [first, 'question 2']
         # The saved task keeps each question once, in the history.
         assert [get_message_text(m) for m in task.history] == (
-            ['hi', 'question 1', 'more', 'question 2', 'more']
+            ['hi', 'question 1']
+            + (['newer question'] if newer == 'message' else [])
+            + ['more', 'question 2', 'more']
         )
         # An edit made directly on `context.current_task` is saved.
         assert task.metadata['turn'] == 3

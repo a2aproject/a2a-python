@@ -227,6 +227,7 @@ async def test_status_message_written_by_the_agent_is_kept() -> None:
         await tm.append_client_message(_user_message('m-2'))
     )
 
+    assert view.status.message.message_id == 'q-1'
     view.status.message.message_id = 'own'
     await tm.get_task()
     view.metadata['later'] = True

@@ -519,22 +519,28 @@ class TaskManager:
         """Returns `task` with the question a follow-up answers, if it has one.
 
         Saving a client message moves the question from `status.message` to the
-        history. The last timeline status still has it, if its timestamp
-        matches. It is shown on a copy, so it is neither saved nor sent out.
+        history. The last timeline status still has it, if it is the current
+        status and its message is the last one in the history before the
+        follow-ups. It is shown on a copy, so it is neither saved nor sent out.
         `execute()` and `cancel()` get the same copy.
         """
         if self._agent_view is not None and self._agent_view.task is task:
             return self._agent_view.view
         self._agent_view = None
-        last = next(
-            (e.status for e in reversed(task.timeline) if e.HasField('status')),
-            None,
-        )
+        last = None
+        follow_ups = 0
+        for entry in reversed(task.timeline):
+            if entry.HasField('status'):
+                last = entry.status
+                break
+            follow_ups += entry.HasField('message')
         if (
             task.status.HasField('message')
             or last is None
             or not last.HasField('message')
             or last.timestamp != task.status.timestamp
+            or last.state != task.status.state
+            or task.history[-1 - follow_ups :][:1] != [last.message]
         ):
             return task
         view = Task()
