@@ -337,3 +337,48 @@ def test_canonicalize_agent_card_warns_about_missing_required_fields(
         'agent_card passed to _canonicalize_agent_card: AgentCard is not '
         'spec-compliant'
     )
+
+
+def test_canonicalize_and_verify_empty_agent_card():
+    """An empty AgentCard canonicalizes to '{}' and round-trips through JWS verification."""
+    empty_card = AgentCard()
+    assert signing._canonicalize_agent_card(empty_card) == '{}'
+
+    key = 'a' * 48
+    signer = signing.create_agent_card_signer(
+        signing_key=key,
+        protected_header={
+            'alg': 'HS384',
+            'kid': 'k1',
+            'jku': None,
+            'typ': 'JOSE',
+        },
+    )
+    signed = signer(empty_card)
+    verifier = signing.create_signature_verifier(
+        key_provider=create_key_provider(key),
+        algorithms=['HS384'],
+    )
+    verifier(signed)
+
+
+def test_signer_defaults_algorithm_when_alg_is_none(
+    sample_agent_card: AgentCard,
+):
+    """Explicit alg=None in ProtectedHeader falls back to HS256 instead of failing."""
+    key = 'b' * 32
+    signer = signing.create_agent_card_signer(
+        signing_key=key,
+        protected_header={
+            'alg': None,
+            'kid': 'k1',
+            'jku': None,
+            'typ': 'JOSE',
+        },
+    )
+    signed = signer(sample_agent_card)
+    verifier = signing.create_signature_verifier(
+        key_provider=create_key_provider(key),
+        algorithms=['HS256'],
+    )
+    verifier(signed)

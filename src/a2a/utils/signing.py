@@ -81,11 +81,13 @@ def create_agent_card_signer(
         # parsed dict to the JWT layer would let PyJWT re-serialize it with its
         # own json.dumps, which escapes non-ASCII, so the bytes signed would
         # differ from the bytes the verifier canonicalizes and checks.
+        algorithm = protected_header.get('alg') or 'HS256'
+        headers = {**protected_header, 'alg': algorithm}
         jws_string = api_jws.encode(
             payload=canonical_payload.encode('utf-8'),
             key=signing_key,
-            algorithm=protected_header.get('alg', 'HS256'),
-            headers=dict(protected_header),
+            algorithm=algorithm,
+            headers=headers,
         )
 
         # The result is a compact serialization: HEADER.PAYLOAD.SIGNATURE
@@ -220,5 +222,5 @@ def _canonicalize_agent_card(agent_card: AgentCard) -> str:
     card_dict.pop('signatures', None)
 
     # Recursively remove empty values
-    cleaned_dict = _clean_empty(card_dict)
+    cleaned_dict = _clean_empty(card_dict) or {}
     return canonicalize(cleaned_dict)
