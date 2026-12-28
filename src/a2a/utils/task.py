@@ -115,7 +115,9 @@ def decode_page_token(page_token: str) -> str:
     if missing_padding:
         encoded_str += '=' * (4 - missing_padding)
     try:
-        decoded = b64decode(encoded_str.encode(_ENCODING)).decode(_ENCODING)
+        decoded = b64decode(
+            encoded_str.encode(_ENCODING), validate=True
+        ).decode(_ENCODING)
     except (binascii.Error, UnicodeDecodeError) as e:
         raise InvalidParamsError(
             'Token is not a valid base64-encoded cursor.'
