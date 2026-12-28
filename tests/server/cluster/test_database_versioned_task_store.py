@@ -673,6 +673,147 @@ async def test_delete_removes_version_row(
 
 
 @pytest.mark.asyncio
+async def test_delete_removes_task_events_for_owner_only(
+    versioned_store: VersionedDatabaseTaskStore,
+) -> None:
+    from a2a.types.a2a_pb2 import TaskStatusUpdateEvent
+    from sqlalchemy import select
+
+    other_context = ServerCallContext(user=SampleUser('other_user'))
+    initial = create_task(state=TaskState.TASK_STATE_SUBMITTED)
+    v1 = await versioned_store.save(
+        initial,
+        event=initial,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    await versioned_store.save(
+        create_task(state=TaskState.TASK_STATE_WORKING),
+        event=TaskStatusUpdateEvent(
+            task_id='task-abc',
+            context_id='session-xyz',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        ),
+        prev=initial,
+        prev_version=v1,
+        context=TEST_CONTEXT,
+    )
+
+    other_initial = create_task(
+        task_id='task-other', state=TaskState.TASK_STATE_SUBMITTED
+    )
+    await versioned_store.save(
+        other_initial,
+        event=other_initial,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=other_context,
+    )
+
+    event_model = versioned_store._event_model  # noqa: SLF001
+    async with versioned_store._db.async_session_maker.begin() as session:  # noqa: SLF001
+        session.add(
+            event_model(
+                task_id='task-abc',
+                owner='other_user',
+                task_version=1,
+                event_data=b'',
+            )
+        )
+
+    await versioned_store.delete('task-abc', TEST_CONTEXT)
+
+    async with versioned_store._db.async_session_maker() as session:  # noqa: SLF001
+        rows = (
+            await session.execute(
+                select(event_model.task_id, event_model.owner).order_by(
+                    event_model.seq.asc()
+                )
+            )
+        ).all()
+    assert [(row[0], row[1]) for row in rows] == [
+        ('task-other', 'other_user'),
+        ('task-abc', 'other_user'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_does_not_replay_old_events_when_task_id_is_reused(
+    versioned_store: VersionedDatabaseTaskStore,
+) -> None:
+    from a2a.server.cluster.database_event_stream import (
+        DatabaseTaskEventStream,
+    )
+    from a2a.server.owner_resolver import resolve_user_scope
+    from a2a.types.a2a_pb2 import TaskStatusUpdateEvent
+
+    old_v1 = await versioned_store.save(
+        create_task(state=TaskState.TASK_STATE_SUBMITTED),
+        event=create_task(state=TaskState.TASK_STATE_SUBMITTED),
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    await versioned_store.save(
+        create_task(state=TaskState.TASK_STATE_COMPLETED),
+        event=TaskStatusUpdateEvent(
+            task_id='task-abc',
+            context_id='session-old',
+            status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+        ),
+        prev=None,
+        prev_version=old_v1,
+        context=TEST_CONTEXT,
+    )
+
+    await versioned_store.delete('task-abc', TEST_CONTEXT)
+
+    # Recreate task-abc with an eventless initial snapshot (as TaskManager.ensure_task_id does),
+    # then advance it to WORKING at version 2.
+    new_v1 = await versioned_store.save(
+        create_task(
+            context_id='session-new', state=TaskState.TASK_STATE_SUBMITTED
+        ),
+        event=None,
+        prev=None,
+        prev_version=TaskVersion.MISSING,
+        context=TEST_CONTEXT,
+    )
+    await versioned_store.save(
+        create_task(
+            context_id='session-new', state=TaskState.TASK_STATE_WORKING
+        ),
+        event=TaskStatusUpdateEvent(
+            task_id='task-abc',
+            context_id='session-new',
+            status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+        ),
+        prev=None,
+        prev_version=new_v1,
+        context=TEST_CONTEXT,
+    )
+
+    stream = DatabaseTaskEventStream(
+        engine=versioned_store._db.engine,  # noqa: SLF001
+        create_table=False,
+        poll_interval_s=0.01,
+        owner_resolver=resolve_user_scope,
+    )
+    subscription = stream.subscribe(
+        'task-abc', after=new_v1, context=TEST_CONTEXT
+    )
+    try:
+        delivered = await asyncio.wait_for(anext(subscription), timeout=1.0)
+    finally:
+        await subscription.aclose()
+
+    assert isinstance(delivered.event, TaskStatusUpdateEvent)
+    assert delivered.event.context_id == 'session-new'
+    assert delivered.event.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
 async def test_get_without_initialize_creates_tables(
     uninitialized_store: VersionedDatabaseTaskStore,
 ) -> None:

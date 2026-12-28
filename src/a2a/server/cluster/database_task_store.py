@@ -350,7 +350,7 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
         return await self._db.list(params, context)
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
-        """Deletes a task and its version row via the underlying store."""
+        """Deletes a task and its version and event rows via the underlying store."""
         await self._db._ensure_initialized()  # noqa: SLF001
         await self._ensure_cluster_tables()
         owner = self._db.owner_resolver(context)
@@ -361,6 +361,14 @@ class VersionedDatabaseTaskStore(VersionedTaskStore):
                     and_(
                         self._version_model.task_id == task_id,
                         self._version_model.owner == owner,
+                    )
+                )
+            )
+            await session.execute(
+                delete(self._event_model).where(
+                    and_(
+                        self._event_model.task_id == task_id,
+                        self._event_model.owner == owner,
                     )
                 )
             )
