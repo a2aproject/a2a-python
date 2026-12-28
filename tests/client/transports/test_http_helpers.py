@@ -347,3 +347,47 @@ async def test_transport_decoding_error_is_not_mislabeled_as_json() -> None:
             await send_http_request(client, request)
 
     assert error.value is transport_error
+
+
+@pytest.mark.asyncio
+async def test_parse_sse_stream_strips_single_leading_utf8_bom() -> None:
+    """A single leading UTF-8 BOM is stripped before parsing the first line."""
+    response = httpx_lib.Response(
+        200,
+        content=_byte_chunks([b'\xef\xbb\xbfdata: hello\n\n']),
+    )
+
+    events = [e async for e in parse_sse_stream(response)]
+
+    assert events == [('message', 'hello')]
+
+    double_bom = httpx_lib.Response(
+        200,
+        content=_byte_chunks(
+            [b'\xef\xbb\xbf\xef\xbb\xbfdata: ignored\n\ndata: second\n\n']
+        ),
+    )
+
+    events = [e async for e in parse_sse_stream(double_bom)]
+
+    assert events == [('message', 'second')]
+
+
+@pytest.mark.asyncio
+async def test_parse_sse_stream_defaults_empty_event_field_to_message() -> None:
+    """An empty event: field resets the event type to 'message' per SSE spec."""
+    response = httpx_lib.Response(
+        200,
+        content=_byte_chunks(
+            [
+                b'event: custom\n',
+                b'event:\n',
+                b'data: hello\n',
+                b'\n',
+            ]
+        ),
+    )
+
+    events = [e async for e in parse_sse_stream(response)]
+
+    assert events == [('message', 'hello')]
