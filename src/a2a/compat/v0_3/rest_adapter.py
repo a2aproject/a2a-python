@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from sse_starlette.event import ServerSentEvent
     from sse_starlette.sse import EventSourceResponse
     from starlette.requests import Request
     from starlette.responses import JSONResponse, Response
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     _package_starlette_installed = True
 else:
     try:
+        from sse_starlette.event import ServerSentEvent
         from sse_starlette.sse import EventSourceResponse
         from starlette.requests import Request
         from starlette.responses import JSONResponse, Response
@@ -23,6 +25,7 @@ else:
         _package_starlette_installed = True
     except ImportError:
         EventSourceResponse = Any
+        ServerSentEvent = Any
         Request = Any
         JSONResponse = Any
         Response = Any
@@ -39,6 +42,7 @@ from a2a.server.routes.common import (
 )
 from a2a.utils import json_utils
 from a2a.utils.error_handlers import (
+    build_rest_error_payload,
     rest_error_handler,
     rest_stream_error_handler,
 )
@@ -108,10 +112,17 @@ class REST03Adapter:
 
         async def event_generator(
             stream: AsyncIterable[Any],
-        ) -> AsyncIterator[str]:
+        ) -> AsyncIterator[str | ServerSentEvent]:
             yield json_utils.dumps(first_item)
-            async for item in stream:
-                yield json_utils.dumps(item)
+            try:
+                async for item in stream:
+                    yield json_utils.dumps(item)
+            except Exception as e:
+                logger.exception('Error during v0.3 REST SSE stream')
+                yield ServerSentEvent(
+                    data=json_utils.dumps(build_rest_error_payload(e)),
+                    event='error',
+                )
 
         return create_event_source_response(
             event_generator(stream),
