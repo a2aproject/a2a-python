@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from a2a.server.request_handlers.request_handler import RequestHandler
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.types.a2a_pb2 import AgentCard, ListTasksResponse, Task
 from a2a.utils.errors import TaskNotFoundError
@@ -102,6 +103,51 @@ def test_rest_endpoints_routing_tenant(agent_card, mock_handler):
     # call_args[0] is positional args. In on_message_send(params, context):
     context = call_args[0][1]
     assert context.tenant == 'my-tenant'
+
+
+class _TenantContextBuilder(DefaultServerCallContextBuilder):
+    """Sets the tenant the way a builder that authenticates the caller would."""
+
+    def build(self, request):
+        context = super().build(request)
+        context.tenant = 'caller-tenant'
+        return context
+
+
+@pytest.mark.parametrize(
+    'path', ['/message:send', '/caller-tenant/message:send']
+)
+def test_rest_builder_tenant_is_kept(mock_handler, path):
+    """A tenant set by the context builder is kept."""
+    mock_handler.on_message_send.return_value = Task(id='123')
+    routes = create_rest_routes(
+        request_handler=mock_handler, context_builder=_TenantContextBuilder()
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    response = client.post(path, json={}, headers={'A2A-Version': '1.0'})
+
+    assert response.status_code == 200
+    context = mock_handler.on_message_send.call_args[0][1]
+    assert context.tenant == 'caller-tenant'
+
+
+@pytest.mark.parametrize(
+    'path', ['/other-tenant/message:send', '/other-tenant/message:stream']
+)
+def test_rest_mismatched_tenant_is_rejected(mock_handler, path):
+    """A path tenant that differs from the builder's tenant is rejected."""
+    routes = create_rest_routes(
+        request_handler=mock_handler, context_builder=_TenantContextBuilder()
+    )
+    client = TestClient(Starlette(routes=routes))
+
+    response = client.post(path, json={}, headers={'A2A-Version': '1.0'})
+
+    assert response.status_code == 400
+    assert response.json()['error']['status'] == 'INVALID_ARGUMENT'
+    mock_handler.on_message_send.assert_not_called()
+    mock_handler.on_message_send_stream.assert_not_called()
 
 
 def test_rest_list_tasks(agent_card, mock_handler):

@@ -396,7 +396,7 @@ class RestTransport(ClientTransport):
 
     def _get_path(self, base_path: str, tenant: str) -> str:
         """Returns the full path, prepending the tenant if provided."""
-        return f'/{tenant}{base_path}' if tenant else base_path
+        return f'/{_quote_id(tenant)}{base_path}' if tenant else base_path
 
     def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
         """Handles HTTP status errors and raises the appropriate A2AError."""
