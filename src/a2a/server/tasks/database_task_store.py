@@ -6,7 +6,17 @@ from typing import Any, cast
 
 
 try:
-    from sqlalchemy import Table, and_, case, delete, func, or_, select
+    from sqlalchemy import (
+        JSON,
+        Table,
+        Text,
+        and_,
+        case,
+        delete,
+        func,
+        or_,
+        select,
+    )
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -264,8 +274,15 @@ class DatabaseTaskStore(TaskStore):
                     self.task_model.context_id == params.context_id
                 )
             if params.status:
+                status: Any = self.task_model.status
+                if self.engine.dialect.name == 'postgresql':
+                    # PostgreSQL stores \u0000 in a json column but cannot
+                    # extract any field from a value that contains it.
+                    status = func.replace(
+                        status.cast(Text), r'\u0000', r'\ufffd'
+                    ).cast(JSON)
                 base_stmt = base_stmt.where(
-                    self.task_model.status['state']
+                    status['state']
                     .as_string()
                     .in_(
                         [
