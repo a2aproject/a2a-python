@@ -45,6 +45,9 @@ class ActiveTaskRegistry:
         self._interrupted_task_timeout = interrupted_task_timeout
         self._event_stream = event_stream
         self._active_tasks: dict[str, ActiveTask] = {}
+        # Finished tasks replaced by a new request before their cleanup ran.
+        # They may still be delivering push notifications.
+        self._draining_tasks: set[ActiveTask] = set()
         self._lock = threading.RLock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -64,6 +67,7 @@ class ActiveTaskRegistry:
             existing = self._active_tasks.get(task_id)
             if existing is not None and existing.is_finished:
                 # Its removal runs asynchronously, so replace it instead.
+                self._draining_tasks.add(existing)
                 existing = None
             if existing is not None:
                 # A request is about to use it, so it must not be released.
@@ -132,6 +136,7 @@ class ActiveTaskRegistry:
     async def _remove_task(self, active_task: ActiveTask) -> None:
         task_id = active_task.task_id
         with self._lock:
+            self._draining_tasks.discard(active_task)
             # Only remove this instance; it may already have been replaced.
             if self._active_tasks.get(task_id) is active_task:
                 del self._active_tasks[task_id]
@@ -148,7 +153,7 @@ class ActiveTaskRegistry:
         """Closes the registry and drains all active tasks.
 
         Marks the registry closed so ``get_or_create`` refuses new work, then
-        force-closes every registered ``ActiveTask`` and awaits the in-flight
+        force-closes every registered or replaced ``ActiveTask`` and awaits the in-flight
         ``_remove_task`` cleanup tasks they schedule, so no SDK-owned
         ``asyncio.Task`` is left pending at event-loop shutdown. Safe to call
         multiple times.
@@ -160,7 +165,7 @@ class ActiveTaskRegistry:
         """
         with self._lock:
             self._closed = True
-            active_tasks = list(self._active_tasks.values())
+            active_tasks = [*self._active_tasks.values(), *self._draining_tasks]
 
         if active_tasks:
             results = await asyncio.gather(
@@ -177,3 +182,4 @@ class ActiveTaskRegistry:
 
         with self._lock:
             self._active_tasks.clear()
+            self._draining_tasks.clear()
