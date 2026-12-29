@@ -1,6 +1,7 @@
 """Tests for a2a.utils.error_handlers module."""
 
 import asyncio
+import json
 import logging
 
 from collections.abc import AsyncGenerator
@@ -21,10 +22,11 @@ from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
 )
+from starlette.exceptions import HTTPException
 
 
 class MockJSONResponse:
-    def __init__(self, content, status_code, media_type=None):
+    def __init__(self, content, status_code, headers=None, media_type=None):
         self.content = content
         self.status_code = status_code
         self.media_type = media_type
@@ -88,6 +90,37 @@ async def test_rest_error_handler_unknown_exception():
             'message': 'unknown exception',
         }
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'handler', [rest_error_handler, rest_stream_error_handler]
+)
+@pytest.mark.parametrize(
+    ('code', 'status'),
+    [
+        (401, 'UNAUTHENTICATED'),
+        (409, 'INVALID_ARGUMENT'),
+        (413, 'INVALID_ARGUMENT'),
+        (502, 'INTERNAL'),
+        (503, 'UNAVAILABLE'),
+    ],
+)
+async def test_http_exception_keeps_its_status_and_headers(
+    handler, code, status
+):
+    @handler
+    async def failing_func():
+        raise HTTPException(code, 'Refused', headers={'X-Reason': 'test'})
+
+    response = await failing_func()
+
+    assert response.status_code == code
+    assert response.headers['X-Reason'] == 'test'
+    error = json.loads(response.body)['error']
+    assert error['code'] == code
+    assert error['status'] == status
+    assert error['message'] == 'Refused'
 
 
 @pytest.mark.asyncio

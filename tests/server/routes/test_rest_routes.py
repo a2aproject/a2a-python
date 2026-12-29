@@ -8,6 +8,7 @@ from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.types.a2a_pb2 import AgentCard, ListTasksResponse, Task
 from a2a.utils.errors import TaskNotFoundError
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
 from starlette.routing import BaseRoute
 from starlette.testclient import TestClient
 
@@ -81,6 +82,40 @@ def test_rest_invalid_utf8_body_is_bad_request(mock_handler, path):
 
     assert response.status_code == 400
     assert response.json()['error']['status'] == 'INVALID_ARGUMENT'
+
+
+@pytest.mark.parametrize(
+    ('version', 'path'),
+    [
+        ('1.0', '/message:send'),
+        ('1.0', '/message:stream'),
+        ('0.3', '/v1/message:send'),
+        ('0.3', '/v1/message:stream'),
+    ],
+)
+def test_rest_body_limit_middleware_answers_413(
+    agent_card, mock_handler, version, path
+):
+    """A middleware that limits the body raises from receive()."""
+    mock_handler._agent_card = agent_card
+    routes = create_rest_routes(
+        request_handler=mock_handler, enable_v0_3_compat=True
+    )
+
+    async def refuse_body():
+        raise HTTPException(413)
+
+    async def body_limit(scope, receive, send):
+        await Starlette(routes=routes)(scope, refuse_body, send)
+
+    response = TestClient(body_limit).post(
+        path, json={}, headers={'A2A-Version': version}
+    )
+
+    assert response.status_code == 413
+    error = response.json()['error']
+    assert error['code'] == 413
+    assert error['details'][0]['reason'] == 'INVALID_REQUEST'
 
 
 def test_rest_endpoints_routing_tenant(agent_card, mock_handler):

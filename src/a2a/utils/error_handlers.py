@@ -4,15 +4,19 @@ import logging
 
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import aclosing
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    from starlette.exceptions import HTTPException
     from starlette.responses import JSONResponse, Response
 else:
     try:
+        from starlette.exceptions import HTTPException
         from starlette.responses import JSONResponse, Response
     except ImportError:
+        HTTPException = ()  # isinstance() needs a type or a tuple of types
         JSONResponse = Any
         Response = Any
 
@@ -37,6 +41,18 @@ ERROR_INFO_TYPE = 'type.googleapis.com/google.rpc.ErrorInfo'
 BAD_REQUEST_TYPE = 'type.googleapis.com/google.rpc.BadRequest'
 A2A_DOMAIN = 'a2a-protocol.org'
 JSON_MEDIA_TYPE = 'application/json'
+
+# The HTTP mapping of google/rpc/code.proto. Other codes are INVALID_ARGUMENT
+# below 500 and INTERNAL from there on.
+_HTTP_TO_GRPC_STATUS: dict[int, str] = {
+    HTTPStatus.UNAUTHORIZED: 'UNAUTHENTICATED',
+    HTTPStatus.FORBIDDEN: 'PERMISSION_DENIED',
+    HTTPStatus.NOT_FOUND: 'NOT_FOUND',
+    HTTPStatus.TOO_MANY_REQUESTS: 'RESOURCE_EXHAUSTED',
+    HTTPStatus.NOT_IMPLEMENTED: 'UNIMPLEMENTED',
+    HTTPStatus.SERVICE_UNAVAILABLE: 'UNAVAILABLE',
+    HTTPStatus.GATEWAY_TIMEOUT: 'DEADLINE_EXCEEDED',
+}
 
 
 def _error_info(
@@ -126,6 +142,22 @@ def build_rest_error_payload(error: Exception) -> dict[str, Any]:
             message=str(error),
             details=[_error_info('INVALID_REQUEST')],
         )
+    if isinstance(error, HTTPException):
+        code = error.status_code
+        return _build_error_payload(
+            code=code,
+            status=_HTTP_TO_GRPC_STATUS.get(
+                code,
+                'INVALID_ARGUMENT'
+                if code < HTTPStatus.INTERNAL_SERVER_ERROR
+                else 'INTERNAL',
+            ),
+            message=str(error.detail),
+            # JSON-RPC reports an oversized body as InvalidRequestError too.
+            details=[_error_info('INVALID_REQUEST')]
+            if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+            else None,
+        )
     return _build_error_payload(
         code=500,
         status='INTERNAL',
@@ -137,6 +169,7 @@ def _create_error_response(
     error: Exception, media_type: str = JSON_MEDIA_TYPE
 ) -> Response:
     """Helper function to create a JSONResponse for an error."""
+    headers = None
     if isinstance(error, A2AError):
         log_level = (
             logging.ERROR
@@ -152,6 +185,9 @@ def _create_error_response(
         )
     elif isinstance(error, ParseError):
         logger.warning('Parse error: %s', str(error))
+    elif isinstance(error, HTTPException):
+        logger.warning('HTTP error: %s', error)
+        headers = error.headers
     else:
         logger.exception('Unknown error occurred')
 
@@ -161,6 +197,7 @@ def _create_error_response(
     return JSONResponse(
         content=payload,
         status_code=http_code,
+        headers=headers,
         media_type=media_type,
     )
 
