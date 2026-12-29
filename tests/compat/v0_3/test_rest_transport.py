@@ -38,7 +38,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
-from a2a.utils._httpx_compat import httpx_lib
+from a2a.utils._httpx_compat import Request, Response, httpx_lib
 from a2a.utils.errors import (
     InvalidParamsError,
     MethodNotFoundError,
@@ -577,38 +577,77 @@ async def test_compat_rest_transport_list_tasks(transport):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('page_size', 'page_token', 'expected_params', 'next_page_token'),
+    [
+        (0, '', {}, ''),
+        (2, '', {'pageSize': '2'}, 'next+/='),
+        (
+            2,
+            'next+/=',
+            {'pageSize': '2', 'pageToken': 'next+/='},
+            '',
+        ),
+    ],
+    ids=['unpaginated', 'first-page', 'last-page'],
+)
 async def test_compat_rest_transport_list_task_push_notification_configs(
-    transport,
-):
-    mock_execute_request = AsyncMock(
-        return_value={
-            'configs': [
-                {
-                    'name': 'tasks/task-123/pushNotificationConfigs/push-1',
-                    'pushNotificationConfig': {
-                        'url': 'http://push-1',
-                        'id': 'push-1',
-                    },
-                },
-                {
-                    'name': 'tasks/task-123/pushNotificationConfigs/push-2',
-                    'pushNotificationConfig': {
-                        'url': 'http://push-2',
-                        'id': 'push-2',
-                    },
-                },
-            ]
-        }
-    )
-    transport._execute_request = mock_execute_request
+    agent_card: AgentCard,
+    page_size: int,
+    page_token: str,
+    expected_params: dict[str, str],
+    next_page_token: str,
+) -> None:
+    received: list[Request] = []
 
-    response = await transport.list_task_push_notification_configs(
-        ListTaskPushNotificationConfigsRequest(task_id='task-123')
-    )
+    def handle_request(request: Request) -> Response:
+        received.append(request)
+        return httpx_lib.Response(
+            200,
+            json={
+                'configs': [
+                    {
+                        'name': 'tasks/task-123/pushNotificationConfigs/push-1',
+                        'pushNotificationConfig': {
+                            'url': 'http://push-1',
+                            'id': 'push-1',
+                        },
+                    },
+                    {
+                        'name': 'tasks/task-123/pushNotificationConfigs/push-2',
+                        'pushNotificationConfig': {
+                            'url': 'http://push-2',
+                            'id': 'push-2',
+                        },
+                    },
+                ],
+                **(
+                    {'nextPageToken': next_page_token}
+                    if next_page_token
+                    else {}
+                ),
+            },
+        )
 
-    mock_execute_request.assert_awaited_once_with(
-        'GET', '/v1/tasks/task-123/pushNotificationConfigs', context=None
-    )
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.MockTransport(handle_request)
+    ) as httpx_client:
+        transport = CompatRestTransport(
+            httpx_client=httpx_client,
+            agent_card=agent_card,
+            url='http://example.com',
+        )
+        response = await transport.list_task_push_notification_configs(
+            ListTaskPushNotificationConfigsRequest(
+                task_id='task-123', page_size=page_size, page_token=page_token
+            )
+        )
+
+    assert response.next_page_token == next_page_token
+    (request,) = received
+    assert request.method == 'GET'
+    assert request.url.path == '/v1/tasks/task-123/pushNotificationConfigs'
+    assert dict(request.url.params) == expected_params
     assert list(response.configs) == [
         TaskPushNotificationConfig(
             id='push-1', task_id='task-123', url='http://push-1'
@@ -876,6 +915,88 @@ async def test_compat_rest_transport_get_task_with_history(transport):
     assert response == expected_response
 
 
+# v0.3 reads history_length=0 as unlimited, so the agent sends the whole
+# history back. A v1.0 caller asking for 0 still has to get none.
+_HISTORY_CASES = [
+    (None, ['m0', 'm1', 'm2']),
+    (0, []),
+    (1, ['m2']),
+    (3, ['m0', 'm1', 'm2']),
+    (5, ['m0', 'm1', 'm2']),
+]
+
+_V03_TASK_WITH_HISTORY = {
+    'id': 'task-123',
+    'contextId': 'ctx-456',
+    'status': {'state': 'TASK_STATE_WORKING'},
+    'history': [{'messageId': f'm{i}', 'role': 'ROLE_USER'} for i in range(3)],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_get_task_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_execute_request(method, path, context=None, params=None):
+        assert params.get('historyLength') == history_length
+        return _V03_TASK_WITH_HISTORY
+
+    transport._execute_request = mock_execute_request
+
+    req = GetTaskRequest(id='task-123', history_length=history_length)
+    response = await transport.get_task(req)
+
+    assert [m.message_id for m in response.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_send_message_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_execute_request(method, path, context=None, json=None):
+        return {'task': _V03_TASK_WITH_HISTORY}
+
+    transport._execute_request = mock_execute_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    response = await transport.send_message(req)
+
+    assert [m.message_id for m in response.task.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_rest_transport_send_message_streaming_history_length(
+    transport, history_length, expected_ids
+):
+    reply = StreamResponse(
+        message=Message(message_id='reply', role=Role.ROLE_AGENT)
+    )
+
+    async def mock_send_stream_request(*args, **kwargs):
+        task = Task(id='task-123')
+        for i in range(3):
+            task.history.add(message_id=f'm{i}', role=Role.ROLE_USER)
+        yield StreamResponse(task=task)
+        yield reply
+
+    transport._send_stream_request = mock_send_stream_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    events = [event async for event in transport.send_message_streaming(req)]
+
+    assert [m.message_id for m in events[0].task.history] == expected_ids
+    assert events[1] == reply
+
+
 def test_compat_rest_transport_handle_http_error_invalid_error_type(transport):
     mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 500
@@ -957,6 +1078,115 @@ def test_compat_rest_transport_handle_http_error_unknown_error_type(transport):
         transport._handle_http_error(error)
 
 
+def _sse_transport(content: str) -> CompatRestTransport:
+    """A transport whose server answers every request with this SSE body."""
+    return CompatRestTransport(
+        httpx_client=httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(
+                lambda request: httpx_lib.Response(
+                    200,
+                    headers={'content-type': 'text/event-stream'},
+                    content=content.encode(),
+                )
+            )
+        ),
+        agent_card=AgentCard(),
+        url='http://example.com',
+    )
+
+
+_TASK_EVENT = 'data: {"task": {"id": "t1", "contextId": "c1"}}\n\n'
+
+# google.rpc.Status body, as the a2a-go v0.3 REST server sends it.
+_STATUS_ERROR = {
+    'error': {
+        'code': 404,
+        'status': 'NOT_FOUND',
+        'message': 'task not found',
+        'details': [
+            {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                'reason': 'TASK_NOT_FOUND',
+                'domain': 'a2a-protocol.org',
+                'metadata': {'timestamp': '2026-01-01T00:00:00Z'},
+            }
+        ],
+    }
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_line', ['', 'event: error\n'])
+@pytest.mark.parametrize('first_event', ['', _TASK_EVENT])
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+async def test_compat_rest_transport_stream_error_is_mapped(
+    event_line, first_event, method
+):
+    request = (
+        SubscribeToTaskRequest(id='t1')
+        if method == 'subscribe'
+        else SendMessageRequest(
+            message=Message(message_id='m1', role=Role.ROLE_USER)
+        )
+    )
+    transport = _sse_transport(
+        f'{first_event}{event_line}data: {json.dumps(_STATUS_ERROR)}\n\n'
+    )
+
+    events = []
+    async with transport:
+        with pytest.raises(TaskNotFoundError, match='task not found') as exc:
+            async for event in getattr(transport, method)(request):
+                events.append(event)
+
+    assert [event.task.id for event in events] == (
+        ['t1'] if first_event else []
+    )
+    assert exc.value.data == {'timestamp': '2026-01-01T00:00:00Z'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_line', ['', 'event: error\n'])
+async def test_compat_rest_transport_stream_error_without_known_reason(
+    event_line,
+):
+    """a2a-java names the error class instead of a google.rpc.Status."""
+    body = '{"error": "io.a2a.spec.InternalError", "message": "model is down"}'
+    transport = _sse_transport(f'{event_line}data: {body}\n\n')
+
+    async with transport:
+        with pytest.raises(A2AClientError, match='model is down'):
+            async for _ in transport.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_stream_null_error_is_ignored():
+    transport = _sse_transport(
+        'data: {"task": {"id": "t1"}, "error": null}\n\n'
+    )
+
+    async with transport:
+        events = [
+            event
+            async for event in transport.subscribe(
+                SubscribeToTaskRequest(id='t1')
+            )
+        ]
+
+    assert [event.task.id for event in events] == ['t1']
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_stream_error_event_not_json():
+    transport = _sse_transport('event: error\ndata: upstream timed out\n\n')
+
+    async with transport:
+        with pytest.raises(A2AClientError, match='upstream timed out'):
+            async for _ in transport.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+
 @pytest.mark.asyncio
 @patch('a2a.compat.v0_3.rest_transport.send_http_stream_request')
 async def test_compat_rest_transport_send_stream_request(
@@ -980,6 +1210,7 @@ async def test_compat_rest_transport_send_stream_request(
         'POST',
         'http://example.com/test',
         transport._handle_http_error,
+        transport._handle_sse_error,
         json=None,
         headers={'a2a-version': '0.3'},
     )
