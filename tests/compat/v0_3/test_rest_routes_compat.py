@@ -23,7 +23,10 @@ from a2a.types.a2a_pb2 import (
     TaskStatus as TaskStatus10,
 )
 from a2a.utils._httpx_compat import httpx_lib
-from a2a.utils.errors import TaskNotFoundError
+from a2a.utils.errors import (
+    ContentTypeNotSupportedError,
+    TaskNotFoundError,
+)
 from fastapi import FastAPI
 from google.protobuf import json_format
 from starlette.applications import Starlette
@@ -429,3 +432,60 @@ async def test_v03_streaming_yields_all_events_in_order(
         {'n': 1},
         {'n': 2},
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ('error', 'expected_code', 'expected_message'),
+    [
+        (ContentTypeNotSupportedError(message='no audio'), 400, 'no audio'),
+        (RuntimeError('internal detail'), 500, 'unknown exception'),
+    ],
+)
+@pytest.mark.parametrize(
+    ('handler_name', 'path'),
+    [
+        ('on_message_send_stream', '/v1/message:stream'),
+        ('on_subscribe_to_task', '/v1/tasks/t1:subscribe'),
+    ],
+)
+async def test_v03_stream_error_after_first_event_sends_error_event(
+    client: httpx_lib.AsyncClient,
+    request_handler: MagicMock,
+    handler_name: str,
+    path: str,
+    error: Exception,
+    expected_code: int,
+    expected_message: str,
+) -> None:
+    async def fail_midway(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Task10]:
+        yield Task10(
+            id='t1',
+            context_id='c1',
+            status=TaskStatus10(state=TaskState10.TASK_STATE_WORKING),
+        )
+        raise error
+
+    getattr(request_handler, handler_name).side_effect = fail_midway
+    body = json_format.MessageToDict(
+        a2a_v0_3_pb2.SendMessageRequest(
+            request=a2a_v0_3_pb2.Message(
+                message_id='m1',
+                role=a2a_v0_3_pb2.Role.ROLE_USER,
+                content=[a2a_v0_3_pb2.Part(text='hi')],
+            )
+        )
+    )
+
+    response = await client.post(path, json=body)
+
+    assert response.status_code == 200
+    first, last = response.text.strip().split('\r\n\r\n')
+    assert json.loads(first.removeprefix('data: '))['task']['id'] == 't1'
+    event_line, data_line = last.split('\r\n')
+    assert event_line == 'event: error'
+    payload = json.loads(data_line.removeprefix('data: '))
+    assert payload['error']['code'] == expected_code
+    assert payload['error']['message'] == expected_message
