@@ -622,14 +622,20 @@ def new_url_artifact_update_event(  # noqa: PLR0913
 def get_stream_response_text(
     response: StreamResponse, delimiter: str = '\n'
 ) -> str:
-    """Extracts text content from a StreamResponse."""
+    """Extracts text content from a StreamResponse.
+
+    For a task, prefer artifact text and fall back to the current status
+    message, e.g. when the agent requests more input.
+    """
     if response.HasField('message'):
         return get_message_text(response.message, delimiter)
     if response.HasField('task'):
         texts = [
             get_artifact_text(a, delimiter) for a in response.task.artifacts
         ]
-        return delimiter.join(t for t in texts if t)
+        return delimiter.join(t for t in texts if t) or get_message_text(
+            response.task.status.message, delimiter
+        )
     if response.HasField('status_update'):
         if response.status_update.status.HasField('message'):
             return get_message_text(
