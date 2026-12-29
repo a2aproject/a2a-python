@@ -5,6 +5,7 @@ import time
 import uuid
 import warnings
 
+from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +23,8 @@ from a2a.server.agent_execution import (
     SimpleRequestContextBuilder,
 )
 from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+from a2a.server.cluster.event_stream import TaskEventStream, VersionedEvent
+from a2a.server.cluster.version import TaskVersion
 from a2a.server.context import ServerCallContext
 from a2a.server.events import Event, EventQueue, InMemoryQueueManager
 from a2a.server.events.event_queue_v2 import EventQueueSource
@@ -3930,3 +3933,228 @@ async def test_extended_card_modifier_gets_a_copy_of_the_stored_card() -> None:
         assert len(result.signatures) == 1
 
     assert len(stored.signatures) == 0
+
+
+class _TrackingEventStream(TaskEventStream):
+    """TaskEventStream double that counts active subscribe() generators."""
+
+    def __init__(self) -> None:
+        self.active_subscriptions = 0
+
+    async def publish(
+        self,
+        task_id: str,
+        event: VersionedEvent,
+        context: ServerCallContext | None = None,
+    ) -> None:
+        return None
+
+    async def subscribe(
+        self,
+        task_id: str,
+        *,
+        after: TaskVersion | None = None,
+        context: ServerCallContext | None = None,
+    ) -> AsyncGenerator[VersionedEvent, None]:
+        self.active_subscriptions += 1
+        try:
+            yield VersionedEvent(
+                event=TaskStatusUpdateEvent(
+                    task_id=task_id,
+                    context_id='context_remote',
+                    status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                ),
+                version=TaskVersion(2),
+            )
+            await asyncio.Future()
+        finally:
+            self.active_subscriptions -= 1
+
+    async def destroy(
+        self, task_id: str, context: ServerCallContext | None = None
+    ) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_on_message_send_return_immediately_closes_subscription() -> None:
+    """Breaking early in on_message_send closes its ActiveTask subscription."""
+    agent = _ReleaseThenCompleteAgent()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_close_return_immediately',
+            parts=[Part(text='hi')],
+        ),
+        configuration=SendMessageConfiguration(return_immediately=True),
+    )
+    try:
+        result = await handler.on_message_send(params, context)
+        assert isinstance(result, Task)
+        active = await handler._active_task_registry.get(result.id)
+        assert active is not None
+        assert active._reference_count == 1
+        assert len(active._event_queue_subscribers._sinks) == 0
+
+        agent.release.set()
+        assert active._consumer_task is not None
+        await active._consumer_task
+        stored = await task_store.get(result.id, context)
+        assert stored is not None
+        assert stored.status.state == TaskState.TASK_STATE_COMPLETED
+        assert await _wait_for_release(handler, result.id)
+    finally:
+        agent.release.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_on_message_send_stream_aclose_closes_subscription() -> None:
+    """Closing on_message_send_stream releases its ActiveTask subscription."""
+    agent = _ReleaseThenCompleteAgent()
+    task_store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_close_stream',
+            parts=[Part(text='hi')],
+        )
+    )
+    try:
+        stream = handler.on_message_send_stream(params, context)
+        first_event = await anext(stream)
+        assert isinstance(first_event, Task)
+        active = await handler._active_task_registry.get(first_event.id)
+        assert active is not None
+        assert active._reference_count == 2
+        assert len(active._event_queue_subscribers._sinks) == 1
+
+        await stream.aclose()
+        assert active._reference_count == 1
+        assert len(active._event_queue_subscribers._sinks) == 0
+
+        agent.release.set()
+        assert active._consumer_task is not None
+        await active._consumer_task
+        stored = await task_store.get(first_event.id, context)
+        assert stored is not None
+        assert stored.status.state == TaskState.TASK_STATE_COMPLETED
+        assert await _wait_for_release(handler, first_event.id)
+    finally:
+        agent.release.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    'with_event_stream',
+    [
+        pytest.param(False, id='single-process'),
+        pytest.param(True, id='shared-stream-local'),
+    ],
+)
+async def test_on_subscribe_to_task_local_aclose_closes_subscription(
+    with_event_stream: bool,
+) -> None:
+    """Closing local on_subscribe_to_task releases its subscription."""
+    agent = _ReleaseThenCompleteAgent()
+    task_store = InMemoryTaskStore()
+    event_stream = _TrackingEventStream() if with_event_stream else None
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+        event_stream=event_stream,
+    )
+    context = create_server_call_context()
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_close_subscribe_local',
+            parts=[Part(text='hi')],
+        ),
+        configuration=SendMessageConfiguration(return_immediately=True),
+    )
+    try:
+        task = await handler.on_message_send(params, context)
+        assert isinstance(task, Task)
+        await agent.working.wait()
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+        ref_count_before = active._reference_count
+        sinks_before = len(active._event_queue_subscribers._sinks)
+
+        subscription = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=task.id), context
+        )
+        snapshot = await anext(subscription)
+        assert isinstance(snapshot, Task)
+        assert active._reference_count == ref_count_before + 1
+        assert len(active._event_queue_subscribers._sinks) == sinks_before + 1
+
+        await subscription.aclose()
+        assert active._reference_count == ref_count_before
+        assert len(active._event_queue_subscribers._sinks) == sinks_before
+
+        agent.release.set()
+        assert active._consumer_task is not None
+        await active._consumer_task
+        stored = await task_store.get(task.id, context)
+        assert stored is not None
+        assert stored.status.state == TaskState.TASK_STATE_COMPLETED
+        assert await _wait_for_release(handler, task.id)
+    finally:
+        agent.release.set()
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_on_subscribe_to_task_remote_aclose_closes_subscription() -> None:
+    """Closing remote on_subscribe_to_task closes the event stream."""
+    task_store = InMemoryTaskStore()
+    context = create_server_call_context()
+    task = Task(
+        id='task_remote_close',
+        context_id='context_remote',
+        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    await task_store.save(task, context)
+
+    event_stream = _TrackingEventStream()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+        event_stream=event_stream,
+    )
+    try:
+        subscription = handler.on_subscribe_to_task(
+            SubscribeToTaskRequest(id=task.id), context
+        )
+        snapshot = await anext(subscription)
+        assert isinstance(snapshot, Task)
+        live_event = await anext(subscription)
+        assert isinstance(live_event, TaskStatusUpdateEvent)
+        assert event_stream.active_subscriptions == 1
+
+        await subscription.aclose()
+        assert event_stream.active_subscriptions == 0
+    finally:
+        await handler.aclose()
