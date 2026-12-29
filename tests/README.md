@@ -24,7 +24,7 @@
     uv run pytest tests/client/test_client_factory.py
 
     # Run a specific test function
-    uv run pytest tests/client/test_client_factory.py::test_client_factory_connect_with_url
+    uv run pytest tests/client/test_client_factory.py::test_client_factory_create_from_url
 
     # Run tests in a specific folder
     uv run pytest tests/client/
