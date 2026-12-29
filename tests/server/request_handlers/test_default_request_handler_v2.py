@@ -3653,7 +3653,12 @@ async def test_interrupted_task_stays_active_without_timeout() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'state',
-    [TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED],
+    [
+        TaskState.TASK_STATE_INPUT_REQUIRED,
+        TaskState.TASK_STATE_AUTH_REQUIRED,
+        # The executor returned without a terminal or interrupted state.
+        TaskState.TASK_STATE_WORKING,
+    ],
 )
 async def test_interrupted_task_released_after_timeout(
     state: TaskState,
@@ -3900,6 +3905,41 @@ async def test_on_message_send_stream_raises_when_agent_produces_no_events():
             params, create_server_call_context()
         ):
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_request_without_events_releases_active_task(
+    stream: bool,
+) -> None:
+    """No task exists to continue, so the ActiveTask must not stay alive."""
+    handler = DefaultRequestHandlerV2(
+        agent_executor=SilentExecutor(),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    baseline = asyncio.all_tasks()
+
+    for i in range(3):
+        params = SendMessageRequest(
+            message=Message(
+                role=Role.ROLE_USER,
+                message_id=f'm{i}',
+                parts=[Part(text='hi')],
+            )
+        )
+        with pytest.raises(InvalidAgentResponseError, match='no events'):
+            if stream:
+                async for _event in handler.on_message_send_stream(
+                    params, context
+                ):
+                    pass
+            else:
+                await handler.on_message_send(params, context)
+
+    assert await _wait_until_released(handler, baseline) == set()
+    assert handler._active_task_registry._active_tasks == {}
 
 
 @pytest.mark.asyncio

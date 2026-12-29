@@ -80,7 +80,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import (
-    INTERRUPTED_TASK_STATES,
+    INTERRUPTED_TASK_STATES,  # noqa: F401 - kept importable from here
     TERMINAL_TASK_STATES,
 )
 from a2a.utils.errors import (
@@ -286,13 +286,17 @@ class EventConsumer:
 
         await self._enqueue_to_subscribers(event, updated_task)
 
-        if isinstance(event, Message):
-            self._handle_message_completion()
+        if isinstance(event, Message) or (
+            isinstance(event, _RequestCompleted)
+            and not self.active_task.task_created
+        ):
+            self._finish_without_task()
 
-    def _handle_message_completion(self) -> None:
-        # A direct Message has no task to continue, so finish like a terminal state.
+    def _finish_without_task(self) -> None:
+        # A direct Message, or a request that produced no events, has no task
+        # to continue, so finish like a terminal state.
         logger.debug(
-            'Consumer[%s]: Message response, finishing',
+            'Consumer[%s]: Request ended without a task, finishing',
             self.active_task._task_id,
         )
         self.active_task._is_finished.set()
@@ -511,7 +515,7 @@ class ActiveTask:
             event_stream: Optional cross-replica stream; applied events are
                         published to it so other replicas can observe them.
             interrupted_task_timeout: Optional seconds after which an idle
-                        interrupted task is finished; ``None`` disables it.
+                        unfinished task is released; ``None`` disables it.
         """
         # --- Core Dependencies ---
         self._agent_executor = agent_executor
@@ -525,7 +529,7 @@ class ActiveTask:
         self._on_cleanup = on_cleanup
         self._event_stream = event_stream
         self._interrupted_task_timeout = interrupted_task_timeout
-        # Pending timer that releases a task parked in an interrupted state.
+        # Pending timer that releases an idle task.
         self._idle_release_task: asyncio.Task[None] | None = None
 
         # --- Synchronization Primitives ---
@@ -1027,7 +1031,7 @@ class ActiveTask:
                     logger.error('Error during aclose', exc_info=result)
 
     def schedule_idle_release(self) -> None:
-        """(Re)starts the timer that releases a parked interrupted task."""
+        """(Re)starts the timer that releases an idle task."""
         if self._interrupted_task_timeout is None or self._is_finished.is_set():
             return
         self.cancel_idle_release()
@@ -1037,13 +1041,18 @@ class ActiveTask:
         )
 
     def cancel_idle_release(self) -> None:
-        """Stops the timer that releases a parked interrupted task, if any."""
+        """Stops the timer that releases an idle task, if any."""
         if self._idle_release_task is not None:
             self._idle_release_task.cancel()
             self._idle_release_task = None
 
     async def _release_when_idle(self, timeout: float) -> None:
-        """Finishes the task if it is still parked after `timeout` seconds."""
+        """Releases the task if it is still idle after `timeout` seconds.
+
+        The task's state does not matter: once `AgentExecutor.execute` has
+        returned it must not touch the event queue, so only a new request can
+        continue the task, and that recreates the `ActiveTask` from the store.
+        """
         try:
             await asyncio.sleep(timeout)
             # Read before `_lock` so the checks and release below cannot suspend.
@@ -1058,7 +1067,6 @@ class ActiveTask:
         async with self._lock:
             if (
                 task is None
-                or task.status.state not in INTERRUPTED_TASK_STATES
                 or self._is_finished.is_set()
                 # The consumer holds one reference; more means subscribers.
                 or self._reference_count != 1
@@ -1067,7 +1075,7 @@ class ActiveTask:
             ):
                 return
             logger.debug(
-                'ActiveTask[%s]: Releasing task parked in %s',
+                'ActiveTask[%s]: Releasing idle task in %s',
                 self._task_id,
                 TaskState.Name(task.status.state),
             )

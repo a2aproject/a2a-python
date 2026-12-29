@@ -109,10 +109,11 @@ class DefaultRequestHandlerV2(RequestHandler):
     to an in-memory `ActiveTaskRegistry`. Passing a non-``None`` value emits a
     `DeprecationWarning` and logs a warning.
 
-    ``interrupted_task_timeout`` releases the `ActiveTask` of a task idle in
-    ``input-required`` or ``auth-required`` after that many seconds; a
-    follow-up recreates it from the store. ``None`` (default) never releases;
-    any other value must be greater than 0.
+    ``interrupted_task_timeout`` releases the `ActiveTask` of a task left in
+    ``input-required``, ``auth-required`` or another non-terminal state after
+    ``execute()`` has returned and that many seconds have passed without a
+    request or subscriber; a follow-up recreates it from the store. ``None``
+    (default) never releases; any other value must be greater than 0.
 
     ``plugins`` selects the plugin manager whose hooks run for this handler.
     It defaults to the global manager (`a2a.plugins.get_global()`) at
