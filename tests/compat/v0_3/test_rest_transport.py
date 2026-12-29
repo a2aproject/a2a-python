@@ -1039,6 +1039,115 @@ def test_compat_rest_transport_handle_http_error_unknown_error_type(transport):
         transport._handle_http_error(error)
 
 
+def _sse_transport(content: str) -> CompatRestTransport:
+    """A transport whose server answers every request with this SSE body."""
+    return CompatRestTransport(
+        httpx_client=httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(
+                lambda request: httpx_lib.Response(
+                    200,
+                    headers={'content-type': 'text/event-stream'},
+                    content=content.encode(),
+                )
+            )
+        ),
+        agent_card=AgentCard(),
+        url='http://example.com',
+    )
+
+
+_TASK_EVENT = 'data: {"task": {"id": "t1", "contextId": "c1"}}\n\n'
+
+# google.rpc.Status body, as the a2a-go v0.3 REST server sends it.
+_STATUS_ERROR = {
+    'error': {
+        'code': 404,
+        'status': 'NOT_FOUND',
+        'message': 'task not found',
+        'details': [
+            {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                'reason': 'TASK_NOT_FOUND',
+                'domain': 'a2a-protocol.org',
+                'metadata': {'timestamp': '2026-01-01T00:00:00Z'},
+            }
+        ],
+    }
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_line', ['', 'event: error\n'])
+@pytest.mark.parametrize('first_event', ['', _TASK_EVENT])
+@pytest.mark.parametrize('method', ['send_message_streaming', 'subscribe'])
+async def test_compat_rest_transport_stream_error_is_mapped(
+    event_line, first_event, method
+):
+    request = (
+        SubscribeToTaskRequest(id='t1')
+        if method == 'subscribe'
+        else SendMessageRequest(
+            message=Message(message_id='m1', role=Role.ROLE_USER)
+        )
+    )
+    transport = _sse_transport(
+        f'{first_event}{event_line}data: {json.dumps(_STATUS_ERROR)}\n\n'
+    )
+
+    events = []
+    async with transport:
+        with pytest.raises(TaskNotFoundError, match='task not found') as exc:
+            async for event in getattr(transport, method)(request):
+                events.append(event)
+
+    assert [event.task.id for event in events] == (
+        ['t1'] if first_event else []
+    )
+    assert exc.value.data == {'timestamp': '2026-01-01T00:00:00Z'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_line', ['', 'event: error\n'])
+async def test_compat_rest_transport_stream_error_without_known_reason(
+    event_line,
+):
+    """a2a-java names the error class instead of a google.rpc.Status."""
+    body = '{"error": "io.a2a.spec.InternalError", "message": "model is down"}'
+    transport = _sse_transport(f'{event_line}data: {body}\n\n')
+
+    async with transport:
+        with pytest.raises(A2AClientError, match='model is down'):
+            async for _ in transport.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_stream_null_error_is_ignored():
+    transport = _sse_transport(
+        'data: {"task": {"id": "t1"}, "error": null}\n\n'
+    )
+
+    async with transport:
+        events = [
+            event
+            async for event in transport.subscribe(
+                SubscribeToTaskRequest(id='t1')
+            )
+        ]
+
+    assert [event.task.id for event in events] == ['t1']
+
+
+@pytest.mark.asyncio
+async def test_compat_rest_transport_stream_error_event_not_json():
+    transport = _sse_transport('event: error\ndata: upstream timed out\n\n')
+
+    async with transport:
+        with pytest.raises(A2AClientError, match='upstream timed out'):
+            async for _ in transport.subscribe(SubscribeToTaskRequest(id='t1')):
+                pass
+
+
 @pytest.mark.asyncio
 @patch('a2a.compat.v0_3.rest_transport.send_http_stream_request')
 async def test_compat_rest_transport_send_stream_request(
@@ -1062,6 +1171,7 @@ async def test_compat_rest_transport_send_stream_request(
         'POST',
         'http://example.com/test',
         transport._handle_http_error,
+        transport._handle_sse_error,
         json=None,
         headers={'a2a-version': '0.3'},
     )
