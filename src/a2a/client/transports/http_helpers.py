@@ -1,3 +1,4 @@
+import codecs
 import json
 import re
 
@@ -109,6 +110,9 @@ async def _aiter_sse_lines(
         yield tail.decode('utf-8', errors='replace')
 
 
+_UTF8_BOM = codecs.BOM_UTF8.decode('utf-8')
+
+
 async def parse_sse_stream(
     response: Response,
 ) -> AsyncGenerator[tuple[str, str], None]:
@@ -124,7 +128,7 @@ async def parse_sse_stream(
         line = raw_line
         if first_line:
             first_line = False
-            line = line.removeprefix('\ufeff')
+            line = line.removeprefix(_UTF8_BOM)
 
         # Empty line denotes the completion of the current event block
         if not line:
