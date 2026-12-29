@@ -397,11 +397,14 @@ class CompatJsonRpcTransport(ClientTransport):
         """Raises a specific error based on jsonrpc error code."""
         code = error_dict.get('code')
         message = error_dict.get('message', 'Unknown Error')
+        data = error_dict.get('data')
 
         if isinstance(code, int):
             error_class = _JSON_RPC_ERROR_CODE_TO_A2A_ERROR.get(code)
             if error_class:
-                return error_class(message)
+                return error_class(
+                    message, data=data if isinstance(data, dict) else None
+                )
 
         return A2AClientError(message)
 
