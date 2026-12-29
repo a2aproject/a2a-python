@@ -100,6 +100,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _with_context_id(message: Message, context_id: str | None) -> Message:
+    """Returns `message` with `context_id` set if the agent left it empty.
+
+    The client needs the context ID to continue the conversation.
+    """
+    if message.context_id or not context_id:
+        return message
+    # Set it on a copy: the agent may send the same Message object again.
+    reply = Message()
+    reply.CopyFrom(message)
+    reply.context_id = context_id
+    return reply
+
+
 @trace_class(kind=SpanKind.SERVER)
 class DefaultRequestHandlerV2(RequestHandler):
     """Default request handler for all incoming requests.
@@ -522,7 +536,7 @@ class DefaultRequestHandlerV2(RequestHandler):
                         break
 
                 if isinstance(event, Message):
-                    result = event
+                    result = _with_context_id(event, request_context.context_id)
                     # Do NOT break here as Message is supposed to be the only
                     # event in "Message-only" interaction.
                     # ActiveTask consumer (see active_task.py) validates the event
@@ -584,6 +598,8 @@ class DefaultRequestHandlerV2(RequestHandler):
                 if isinstance(event, Task):
                     self._validate_task_id_match(task_id, event.id)
                     yield apply_history_length(event, params.configuration)
+                elif isinstance(event, Message):
+                    yield _with_context_id(event, request_context.context_id)
                 else:
                     yield event
 
