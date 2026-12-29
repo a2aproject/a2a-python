@@ -492,6 +492,52 @@ uvicorn.run(app, host=host, port=port)
 
 > **Example**: [`a2a-mcp-without-framework/server/__main__.py` in PR #509](https://github.com/a2aproject/a2a-samples/pull/509/files#diff-d15d39ae64c3d4e3a36cc6fb442302caf4e32a6dbd858792e7a4bed180a625ac)
 
+### Advertise a JSON-RPC URL based on the Agent Card request path
+
+If `/agent/id123456/.well-known/agent-card.json` should advertise
+`https://agents.example.com/agent/id123456`, use a custom Starlette route for
+the card. The `card_modifier` callback receives only the card, while a route
+can read the request path.
+
+This example copies the unsigned `agent_card` for each request and advertises
+one JSON-RPC interface. All paths share the same `request_handler`. Configure
+the public origin explicitly to avoid trusting the incoming `Host` header.
+
+```python
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from a2a.server.request_handlers.response_helpers import agent_card_to_dict
+from a2a.server.routes import create_jsonrpc_routes
+from a2a.types import AgentCard
+from a2a.utils import AGENT_CARD_WELL_KNOWN_PATH
+
+public_origin = 'https://agents.example.com'
+rpc_path = '/agent/id{agent_id:int}'
+
+
+async def public_card(request: Request) -> JSONResponse:
+    path = request.scope['path'].removesuffix(AGENT_CARD_WELL_KNOWN_PATH)
+    card = AgentCard()
+    card.CopyFrom(agent_card)
+    card.ClearField('supported_interfaces')
+    card.supported_interfaces.add(
+        protocol_binding='JSONRPC',
+        protocol_version='1.0',
+        url=public_origin + path,
+    )
+    return JSONResponse(agent_card_to_dict(card))
+
+
+routes = [
+    Route(rpc_path + AGENT_CARD_WELL_KNOWN_PATH, public_card),
+    *create_jsonrpc_routes(request_handler, rpc_url=rpc_path),
+]
+app = Starlette(routes=routes)
+```
+
 ---
 
 ## 6. Supporting v0.3 Clients
