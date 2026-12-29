@@ -11,6 +11,11 @@ use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
 information on using pull requests.
 
+After updating your pull request to address code review feedback, reply to the
+comments, mark them as resolved, and re-request a review.
+
+Pull requests left in the `Changes requested` state will be treated as **unanswered** and may be **closed** due to inactivity.
+
 ### Contributor Guide
 
 You may follow these steps to contribute:
@@ -24,5 +29,5 @@ You may follow these steps to contribute:
 
 Here are some additional things to keep in mind during the process:
 
-- **Test your changes.** Before you submit a pull request, make sure that your changes work as expected.
+- **Test your changes.** Before you submit a pull request, make sure that your changes work as expected. Pull requests with failing CI checks will not be reviewed and will be **closed**.
 - **Be patient.** It may take some time for your pull request to be reviewed and merged.
