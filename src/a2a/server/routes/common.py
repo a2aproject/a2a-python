@@ -3,6 +3,7 @@ from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from google.protobuf.json_format import MessageToDict
+from typing_extensions import override
 
 from a2a.types.a2a_pb2 import ListTasksResponse
 
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from sse_starlette.sse import EventSourceResponse
     from starlette.authentication import BaseUser
     from starlette.requests import Request
+    from starlette.types import Receive, Scope, Send
 else:
     try:
         from sse_starlette.sse import EventSourceResponse
@@ -27,6 +29,25 @@ from a2a.extensions.common import (
     get_requested_extensions,
 )
 from a2a.server.context import ServerCallContext
+
+
+if TYPE_CHECKING or EventSourceResponse is not Any:
+
+    class ClosingEventSourceResponse(EventSourceResponse):
+        """Close the body iterator when an ASGI response stops streaming."""
+
+        @override
+        async def __call__(
+            self, scope: 'Scope', receive: 'Receive', send: 'Send'
+        ) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                close = getattr(self.body_iterator, 'aclose', None)
+                if close is not None:
+                    await close()
+else:
+    ClosingEventSourceResponse = Any
 
 
 def serialize_list_tasks_response(
