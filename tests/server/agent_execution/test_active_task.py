@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import logging
 
 from unittest.mock import AsyncMock, Mock, patch
@@ -1205,9 +1204,11 @@ class TestActiveTask:
         # Graceful cleanup must not wait on an unacknowledged lifecycle event.
         await asyncio.wait_for(asyncio.shield(producer), timeout=2)
 
-        reader.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reader
+        # The subscriber's own request never started, so it is told so.
+        with pytest.raises(
+            UnsupportedOperationError, match='ended before this message'
+        ):
+            await asyncio.wait_for(reader, timeout=2)
         hang.set()
         await active_task.aclose()
 

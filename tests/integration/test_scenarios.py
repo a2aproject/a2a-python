@@ -1130,6 +1130,17 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
     else:
         await task1
 
+    if not use_legacy:
+        # The first execution ended the task, so the queued message never runs
+        # and its sender is told so.
+        with pytest.raises(UnsupportedOperationError, match='ended before'):
+            await task2
+        assert executions_count == 1
+        final_task = await client1.get_task(GetTaskRequest(id=task_id))
+        assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
+        assert not final_task.artifacts
+        return
+
     try:
         await task2
     except StopAsyncIteration:
@@ -1147,11 +1158,8 @@ async def test_scenario_19_no_parallel_executions(use_legacy, streaming):
     # Validate final task state.
     final_task = await client1.get_task(GetTaskRequest(id=task_id))
 
-    if use_legacy:
-        # Legacy handler fails to complete the task.
-        assert final_task.status.state == TaskState.TASK_STATE_WORKING
-    else:
-        assert final_task.status.state == TaskState.TASK_STATE_COMPLETED
+    # Legacy handler fails to complete the task.
+    assert final_task.status.state == TaskState.TASK_STATE_WORKING
 
     # TODO: What is expected state of messages and artifacts?
 

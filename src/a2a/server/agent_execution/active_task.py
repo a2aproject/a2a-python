@@ -684,6 +684,11 @@ class ActiveTask:
                     sender_context,
                 ) = await self._request_queue.get()
                 await self._request_lock.acquire()
+                if self._is_finished.is_set():
+                    # The previous request ended the task, so this one must
+                    # not run. `subscribe()` reports that to its caller.
+                    self._request_queue.task_done()
+                    return
                 # TODO: Should we create task manager every time?
                 self._task_manager._call_context = request_context.call_context
 
@@ -815,7 +820,7 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
@@ -850,6 +855,8 @@ class ActiveTask:
             evict_on_full=True
         )
         request_id = await self.enqueue_request(request) if request else None
+        # Whether `request` still waits for earlier requests to finish.
+        request_pending = request_id is not None
 
         try:
             if include_initial_task:
@@ -879,6 +886,21 @@ class ActiveTask:
                         )
                         tapped_queue.task_done()
                         raise event
+
+                    if (
+                        isinstance(event, _RequestStarted)
+                        and event.request_id == request_id
+                    ):
+                        request_pending = False
+                    if (
+                        request_pending
+                        and updated_task is not None
+                        and updated_task.status.state in TERMINAL_TASK_STATES
+                    ):
+                        # An earlier request ended the task. Its result must
+                        # not be taken for the answer to this one.
+                        tapped_queue.task_done()
+                        break
 
                     if replace_status_update_with_task and isinstance(
                         event, TaskStatusUpdateEvent
@@ -914,7 +936,14 @@ class ActiveTask:
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
+                    # A subscriber dropped for falling behind is shut down too,
+                    # but then its request may still run.
+                    request_pending &= self._event_queue_subscribers.is_closed()
                     break
+            if request_pending:
+                raise UnsupportedOperationError(
+                    f'Task {self._task_id} ended before this message was processed'
+                )
         finally:
             logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
             await tapped_queue.close(immediate=True)
