@@ -213,9 +213,10 @@ async def test_get_task_v03_invalid_history_length(
     request_handler: MagicMock,
     history_length: str,
 ) -> None:
-    response = await client.get(
-        '/v1/tasks/test_task_id', params={'historyLength': history_length}
-    )
+    async with client:
+        response = await client.get(
+            '/v1/tasks/test_task_id', params={'historyLength': history_length}
+        )
 
     assert response.status_code == 400
     assert response.json()['error']['status'] == 'INVALID_ARGUMENT'
