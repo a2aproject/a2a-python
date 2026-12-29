@@ -4,7 +4,8 @@ from unittest.mock import AsyncMock, MagicMock
 import grpc
 import pytest
 
-from a2a.client.client import ClientCallContext
+from a2a.client.base_client import BaseClient
+from a2a.client.client import ClientCallContext, ClientConfig
 from a2a.client.transports.grpc import GrpcTransport
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.helpers.proto_helpers import get_text_parts
@@ -84,6 +85,15 @@ def grpc_transport(
     )
     transport.stub = mock_grpc_stub
     return transport
+
+
+@pytest.fixture
+def grpc_client(
+    grpc_transport: GrpcTransport, sample_agent_card: AgentCard
+) -> BaseClient:
+    return BaseClient(
+        sample_agent_card, ClientConfig(streaming=True), grpc_transport, []
+    )
 
 
 @pytest.fixture
@@ -721,4 +731,48 @@ async def test_stream_closed_by_caller_cancels_rpc(
     stream.cancel.assert_not_called()
     await responses.aclose()
 
+    stream.cancel.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rpc', ['SendStreamingMessage', 'SubscribeToTask'])
+async def test_base_client_close_cancels_rpc(
+    grpc_client: BaseClient,
+    mock_grpc_stub: AsyncMock,
+    rpc: str,
+) -> None:
+    stream = getattr(mock_grpc_stub, rpc).return_value
+    stream.read = AsyncMock(
+        return_value=a2a_pb2.StreamResponse(task=Task(id='t'))
+    )
+    responses = (
+        grpc_client.send_message(SendMessageRequest())
+        if rpc == 'SendStreamingMessage'
+        else grpc_client.subscribe(SubscribeToTaskRequest(id='t'))
+    )
+
+    await anext(responses)
+    stream.cancel.assert_not_called()
+    await responses.aclose()
+
+    stream.cancel.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_base_client_direct_message_cancels_rpc(
+    grpc_client: BaseClient,
+    mock_grpc_stub: AsyncMock,
+    sample_message_send_params: SendMessageRequest,
+) -> None:
+    stream = mock_grpc_stub.SendStreamingMessage.return_value
+    reply = a2a_pb2.StreamResponse(message=Message(message_id='reply'))
+    stream.read = AsyncMock(side_effect=[reply, grpc.aio.EOF])
+
+    events = [
+        event
+        async for event in grpc_client.send_message(sample_message_send_params)
+    ]
+
+    assert events == [reply]
+    stream.read.assert_awaited_once_with()
     stream.cancel.assert_called_once_with()
