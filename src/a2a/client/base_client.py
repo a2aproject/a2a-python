@@ -2,7 +2,7 @@ import asyncio
 
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from a2a.client.client import (
     Client,
@@ -31,11 +31,16 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     ListTasksResponse,
     SendMessageRequest,
+    SendMessageResponse,
     StreamResponse,
     SubscribeToTaskRequest,
     Task,
     TaskPushNotificationConfig,
 )
+from a2a.utils.proto_utils import warn_on_missing_required_fields
+
+
+_Response = TypeVar('_Response')
 
 
 class BaseClient(Client):
@@ -158,6 +163,9 @@ class BaseClient(Client):
         before_args: BeforeArgs,
     ) -> AsyncGenerator[StreamResponse, None]:
         async for stream_response in stream:
+            warn_on_missing_required_fields(
+                stream_response, f'{before_args.method} response:'
+            )
             after_args = AfterArgs(
                 result=stream_response,
                 method=before_args.method,
@@ -430,9 +438,9 @@ class BaseClient(Client):
         method: str,
         context: ClientCallContext | None,
         transport_call: Callable[
-            [Any, ClientCallContext | None], Awaitable[Any]
+            [Any, ClientCallContext | None], Awaitable[_Response]
         ],
-    ) -> Any:
+    ) -> _Response:
         """Runs a unary call through plugins, interceptors and the transport.
 
         ``method`` is reported to both plugins and interceptors.
@@ -463,7 +471,7 @@ class BaseClient(Client):
                     request.method, result, request.context, error=error
                 )
             )
-        return result
+        return cast('_Response', result)
 
     async def _call_through_interceptors(
         self,
@@ -471,9 +479,9 @@ class BaseClient(Client):
         method: str,
         context: ClientCallContext | None,
         transport_call: Callable[
-            [Any, ClientCallContext | None], Awaitable[Any]
+            [Any, ClientCallContext | None], Awaitable[_Response]
         ],
-    ) -> Any:
+    ) -> _Response:
         before_args = BeforeArgs(
             input=input_data,
             method=method,
@@ -493,9 +501,11 @@ class BaseClient(Client):
                 early_after_args,
                 before_result['executed'],
             )
-            return early_after_args.result
+            return cast('_Response', early_after_args.result)
 
         result = await transport_call(before_args.input, before_args.context)
+        if isinstance(result, (Task, SendMessageResponse)):
+            warn_on_missing_required_fields(result, f'{method} response:')
 
         after_args = AfterArgs(
             result=result,
@@ -505,7 +515,7 @@ class BaseClient(Client):
         )
         await self._intercept_after(after_args)
 
-        return after_args.result
+        return cast('_Response', after_args.result)
 
     async def _execute_stream_with_interceptors(
         self,

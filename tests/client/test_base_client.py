@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,6 +10,9 @@ from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
     AgentInterface,
+    GetTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
     Message,
     Part,
     Role,
@@ -17,8 +21,10 @@ from a2a.types.a2a_pb2 import (
     SendMessageResponse,
     StreamResponse,
     Task,
+    TaskArtifactUpdateEvent,
     TaskState,
     TaskStatus,
+    TaskStatusUpdateEvent,
 )
 
 
@@ -112,11 +118,93 @@ class TestClientTransport:
         mock_transport.close.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_get_task_warns_without_rejecting_incomplete_task(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        task = Task(id='t')
+        mock_transport.get_task.return_value = task
+
+        assert await base_client.get_task(GetTaskRequest(id='t')) is task
+        assert 'get_task' in caplog.text
+        assert 'REQUIRED fields missing or empty: status.' in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_send_message_warns_for_missing_task_id_without_streaming(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        base_client._config.streaming = False
+        task = Task(status=TaskStatus(state=TaskState.TASK_STATE_WORKING))
+        mock_transport.send_message.return_value = SendMessageResponse(
+            task=task
+        )
+
+        request = SendMessageRequest(message=sample_message)
+        [event] = [e async for e in base_client.send_message(request)]
+
+        assert event.task == task
+        assert 'task.id' in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_send_message_warns_for_incomplete_stream_events(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        sample_message: Message,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        events = [
+            StreamResponse(
+                status_update=TaskStatusUpdateEvent(task_id='t', context_id='c')
+            ),
+            StreamResponse(
+                artifact_update=TaskArtifactUpdateEvent(
+                    task_id='t', context_id='c'
+                )
+            ),
+            StreamResponse(message=Message(message_id='m')),
+        ]
+
+        async def stream() -> AsyncIterator[StreamResponse]:
+            for event in events:
+                yield event
+
+        mock_transport.send_message_streaming.return_value = stream()
+        request = SendMessageRequest(message=sample_message)
+        assert [
+            event async for event in base_client.send_message(request)
+        ] == events
+        assert 'status_update.status' in caplog.text
+        assert 'artifact_update.artifact' in caplog.text
+        assert 'message.role' in caplog.text
+        assert 'message.parts' in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_empty_list_tasks_page_does_not_warn(
+        self,
+        base_client: BaseClient,
+        mock_transport: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        page = ListTasksResponse(page_size=10)
+        mock_transport.list_tasks.return_value = page
+
+        assert await base_client.list_tasks(ListTasksRequest()) is page
+        assert 'REQUIRED fields' not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_send_message_streaming(
         self,
         base_client: BaseClient,
         mock_transport: MagicMock,
         sample_message: Message,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         async def create_stream(*args, **kwargs):
             task = Task(
@@ -144,6 +232,7 @@ class TestClientTransport:
         assert len(events) == 1
         response = events[0]
         assert response.task.id == 'task-123'
+        assert 'REQUIRED fields' not in caplog.text
 
     @pytest.mark.asyncio
     async def test_send_message_non_streaming(
