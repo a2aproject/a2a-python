@@ -1,3 +1,5 @@
+import base64
+
 import grpc
 import pytest
 
@@ -58,6 +60,90 @@ def test_status_to_grpc_invalid_code():
     status = status_pb2.Status(code=999, message='Bad status code')
     with pytest.raises(ValueError, match='Invalid status code 999'):
         status_to_grpc(status)
+
+
+def _status(message: str, violations: int = 0) -> status_pb2.Status:
+    status = status_pb2.Status(
+        code=grpc.StatusCode.INVALID_ARGUMENT.value[0], message=message
+    )
+    status.details.add().Pack(
+        error_details_pb2.ErrorInfo(
+            reason='INVALID_PARAMS', domain='a2a-protocol.org'
+        )
+    )
+    if violations:
+        bad_request = error_details_pb2.BadRequest()
+        for i in range(violations):
+            bad_request.field_violations.add(
+                field=f'message.parts[{i}].url',
+                description='Field is required.',
+            )
+        status.details.add().Pack(bad_request)
+    return status
+
+
+def _trailers_size(message: str, details: bytes) -> int:
+    """Counts the trailers of an error like HTTP/2: name + value + 32 bytes."""
+    percent_encoded = sum(
+        1 if 0x20 <= byte <= 0x7E and byte != ord('%') else 3
+        for byte in message.encode()
+    )
+    return (
+        len('grpc-message')
+        + percent_encoded
+        + 32
+        + len(GRPC_STATUS_DETAILS_BIN_KEY)
+        + len(base64.b64encode(details))
+        + 32
+    )
+
+
+@pytest.mark.parametrize('violations', [0, 5, 1000])
+@pytest.mark.parametrize(
+    'text', ['x', '%', '\u044f', '\U0001f600', 'a \u044f%']
+)
+@pytest.mark.parametrize('length', [10, 1_000, 3_000, 20_000])
+def test_status_to_grpc_fits_into_default_client_limit(
+    length: int, text: str, violations: int
+):
+    status = _status(text * length, violations)
+
+    grpc_status = status_to_grpc(status)
+
+    details = grpc_status.trailing_metadata[0][1]
+    assert _trailers_size(grpc_status.details, details) < 7.5 * 1024
+    sent = status_pb2.Status.FromString(details)
+    assert sent.code == status.code
+    assert sent.message == grpc_status.details
+    assert sent.details[0] == status.details[0]
+
+
+@pytest.mark.parametrize('violations', [0, 5, 50])
+def test_status_to_grpc_keeps_an_error_that_fits(violations: int):
+    status = _status('Validation failed: 100% wrong', violations)
+
+    grpc_status = status_to_grpc(status)
+
+    assert grpc_status.details == status.message
+    sent = status_pb2.Status.FromString(grpc_status.trailing_metadata[0][1])
+    assert sent == status
+
+
+def test_status_to_grpc_marks_a_shortened_message():
+    grpc_status = status_to_grpc(_status('x' * 20_000, violations=5))
+
+    assert grpc_status.details == 'x' * 3072 + '...'
+    sent = status_pb2.Status.FromString(grpc_status.trailing_metadata[0][1])
+    assert len(sent.details) == 1
+
+
+@pytest.mark.parametrize(
+    ('character', 'kept'), [('\u044f', 512), ('\u4e2d', 341)]
+)
+def test_status_to_grpc_keeps_as_much_text_as_fits(character: str, kept: int):
+    grpc_status = status_to_grpc(_status(character * 20_000))
+
+    assert grpc_status.details == character * kept + '...'
 
 
 def test_status_from_call_no_metadata():

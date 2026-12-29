@@ -27,6 +27,7 @@ from a2a.server.request_handlers.grpc_handler import (
 )
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.utils.errors import A2AError, InvalidParamsError
+from a2a.utils.grpc_status import truncate_message
 
 
 logger = logging.getLogger(__name__)
@@ -110,12 +111,12 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
         if code:
             await context.abort(
                 code,
-                f'{type(error).__name__}: {error.message}',
+                truncate_message(f'{type(error).__name__}: {error.message}'),
             )
         else:
             await context.abort(
                 grpc.StatusCode.UNKNOWN,
-                f'Unknown error type: {error}',
+                truncate_message(f'Unknown error type: {error}'),
             )
 
     async def SendMessage(

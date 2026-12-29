@@ -32,7 +32,7 @@ from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types import a2a_pb2
 from a2a.utils import proto_utils
 from a2a.utils.errors import A2A_ERROR_REASONS, A2AError, TaskNotFoundError
-from a2a.utils.grpc_status import status_to_grpc
+from a2a.utils.grpc_status import status_to_grpc, truncate_message
 from a2a.utils.proto_utils import validation_errors_to_bad_request
 
 
@@ -415,7 +415,7 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
         else:
             await context.abort(
                 grpc.StatusCode.UNKNOWN,
-                f'Unknown error type: {error}',
+                truncate_message(f'Unknown error type: {error}'),
             )
 
     def _build_call_context(
