@@ -571,6 +571,50 @@ def test_compat_jsonrpc_transport_create_jsonrpc_error(transport):
     assert str(error) == 'Invalid parameters'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_compat_jsonrpc_transport_error_keeps_data(streaming):
+    """The caller gets the `data` object that the server sent with the error."""
+    data = {'errors': [{'field': 'message.message_id', 'message': 'required'}]}
+    body = {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'error': {'code': -32602, 'message': 'Invalid', 'data': data},
+    }
+    transport = CompatJsonRpcTransport(
+        httpx_client=httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(
+                lambda request: httpx_lib.Response(200, json=body)
+            )
+        ),
+        agent_card=AgentCard(),
+        url='http://example.com',
+    )
+    request = SendMessageRequest(message=Message(role=Role.ROLE_USER))
+
+    async with transport:
+        with pytest.raises(InvalidParamsError, match='Invalid') as exc_info:
+            if streaming:
+                async for _ in transport.send_message_streaming(request):
+                    pass
+            else:
+                await transport.send_message(request)
+
+    assert exc_info.value.data == data
+
+
+@pytest.mark.parametrize('data', [None, 'details', ['details'], 1])
+def test_compat_jsonrpc_transport_create_jsonrpc_error_non_object_data(
+    transport, data
+):
+    """`A2AError.data` is a dict or None, so other JSON values are left out."""
+    error = transport._create_jsonrpc_error(
+        {'code': -32602, 'message': 'Invalid parameters', 'data': data}
+    )
+    assert isinstance(error, InvalidParamsError)
+    assert error.data is None
+
+
 def test_compat_jsonrpc_transport_create_jsonrpc_error_unknown(transport):
     error_dict = {'code': -12345, 'message': 'Unknown Error'}
 
