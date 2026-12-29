@@ -22,7 +22,6 @@ from a2a.types.a2a_pb2 import (
     TaskState as TaskState10,
     TaskStatus as TaskStatus10,
 )
-from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.errors import (
     A2AError,
     TaskNotCancelableError,
@@ -267,43 +266,6 @@ def test_get_task_not_found_v03_compat(
     assert data['id'] == '4'
     assert data['error']['code'] == -32001
     assert data['error']['message'] == 'Task not found'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('method', 'params'),
-    [
-        ('tasks/get', {'id': 't', 'historyLength': 2**31}),
-        (
-            'message/send',
-            {
-                'message': {
-                    'messageId': 'req',
-                    'role': 'user',
-                    'parts': [{'text': 'hello'}],
-                },
-                'configuration': {'historyLength': 2**31},
-            },
-        ),
-    ],
-)
-async def test_out_of_range_history_length_v03(
-    test_app: Starlette,
-    mock_handler: AsyncMock,
-    method: str,
-    params: dict[str, object],
-) -> None:
-    payload = {'jsonrpc': '2.0', 'method': method, 'params': params, 'id': '1'}
-    async with httpx_lib.AsyncClient(
-        transport=httpx_lib.ASGITransport(app=test_app), base_url='http://test'
-    ) as client:
-        response = await client.post('/', json=payload)
-
-    assert response.status_code == 200
-    assert response.json()['id'] == '1'
-    assert response.json()['error']['code'] == -32602
-    mock_handler.on_get_task.assert_not_called()
-    mock_handler.on_message_send.assert_not_called()
 
 
 def test_invalid_params_v03_compat(

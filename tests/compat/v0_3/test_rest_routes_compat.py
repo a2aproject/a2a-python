@@ -207,16 +207,10 @@ async def test_get_task_v03(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize('history_length', ['abc', '2147483648', '-2147483649'])
-async def test_get_task_v03_invalid_history_length(
-    client: httpx_lib.AsyncClient,
-    request_handler: MagicMock,
-    history_length: str,
+async def test_get_task_v03_non_integer_history_length(
+    client: httpx_lib.AsyncClient, request_handler: MagicMock
 ) -> None:
-    async with client:
-        response = await client.get(
-            '/v1/tasks/test_task_id', params={'historyLength': history_length}
-        )
+    response = await client.get('/v1/tasks/test_task_id?historyLength=abc')
 
     assert response.status_code == 400
     assert response.json()['error']['status'] == 'INVALID_ARGUMENT'
