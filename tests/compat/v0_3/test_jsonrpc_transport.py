@@ -17,6 +17,7 @@ from a2a.types.a2a_pb2 import (
     ListTasksRequest,
     Message,
     Role,
+    SendMessageConfiguration,
     SendMessageRequest,
     SendMessageResponse,
     StreamResponse,
@@ -441,6 +442,91 @@ async def test_compat_jsonrpc_transport_subscribe(transport):
     assert events[0] == StreamResponse(task=expected_task)
 
 
+# v0.3 reads history_length=0 as unlimited, so the agent sends the whole
+# history back. A v1.0 caller asking for 0 still has to get none.
+_HISTORY_CASES = [
+    (None, ['m0', 'm1', 'm2']),
+    (0, []),
+    (1, ['m2']),
+    (3, ['m0', 'm1', 'm2']),
+    (5, ['m0', 'm1', 'm2']),
+]
+
+_V03_TASK_WITH_HISTORY = {
+    'kind': 'task',
+    'id': 'task-123',
+    'contextId': 'ctx-456',
+    'status': {'state': 'working'},
+    'history': [
+        {'messageId': f'm{i}', 'role': 'user', 'parts': []} for i in range(3)
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_get_task_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_send_request(rpc_request, context=None):
+        assert rpc_request['params'].get('historyLength') == history_length
+        return {'result': _V03_TASK_WITH_HISTORY}
+
+    transport._send_request = mock_send_request
+
+    req = GetTaskRequest(id='task-123', history_length=history_length)
+    response = await transport.get_task(req)
+
+    assert [m.message_id for m in response.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_send_message_history_length(
+    transport, history_length, expected_ids
+):
+    async def mock_send_request(*args, **kwargs):
+        return {'result': _V03_TASK_WITH_HISTORY}
+
+    transport._send_request = mock_send_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    response = await transport.send_message(req)
+
+    assert [m.message_id for m in response.task.history] == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('history_length', 'expected_ids'), _HISTORY_CASES)
+async def test_compat_jsonrpc_transport_send_message_streaming_history_length(
+    transport, history_length, expected_ids
+):
+    reply = StreamResponse(
+        message=Message(message_id='reply', role=Role.ROLE_AGENT)
+    )
+
+    async def mock_send_stream_request(*args, **kwargs):
+        task = Task(id='task-123', context_id='ctx')
+        for i in range(3):
+            task.history.add(message_id=f'm{i}', role=Role.ROLE_USER)
+        yield StreamResponse(task=task)
+        yield reply
+
+    transport._send_stream_request = mock_send_stream_request
+
+    req = SendMessageRequest(
+        message=Message(message_id='msg-1', role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(history_length=history_length),
+    )
+    events = [event async for event in transport.send_message_streaming(req)]
+
+    assert [m.message_id for m in events[0].task.history] == expected_ids
+    assert events[1] == reply
+
+
 def test_compat_jsonrpc_transport_handle_http_error(transport):
     mock_response = MagicMock(spec=httpx_lib.Response)
     mock_response.status_code = 400
@@ -483,6 +569,50 @@ def test_compat_jsonrpc_transport_create_jsonrpc_error(transport):
     error = transport._create_jsonrpc_error(error_dict)
     assert isinstance(error, InvalidParamsError)
     assert str(error) == 'Invalid parameters'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_compat_jsonrpc_transport_error_keeps_data(streaming):
+    """The caller gets the `data` object that the server sent with the error."""
+    data = {'errors': [{'field': 'message.message_id', 'message': 'required'}]}
+    body = {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'error': {'code': -32602, 'message': 'Invalid', 'data': data},
+    }
+    transport = CompatJsonRpcTransport(
+        httpx_client=httpx_lib.AsyncClient(
+            transport=httpx_lib.MockTransport(
+                lambda request: httpx_lib.Response(200, json=body)
+            )
+        ),
+        agent_card=AgentCard(),
+        url='http://example.com',
+    )
+    request = SendMessageRequest(message=Message(role=Role.ROLE_USER))
+
+    async with transport:
+        with pytest.raises(InvalidParamsError, match='Invalid') as exc_info:
+            if streaming:
+                async for _ in transport.send_message_streaming(request):
+                    pass
+            else:
+                await transport.send_message(request)
+
+    assert exc_info.value.data == data
+
+
+@pytest.mark.parametrize('data', [None, 'details', ['details'], 1])
+def test_compat_jsonrpc_transport_create_jsonrpc_error_non_object_data(
+    transport, data
+):
+    """`A2AError.data` is a dict or None, so other JSON values are left out."""
+    error = transport._create_jsonrpc_error(
+        {'code': -32602, 'message': 'Invalid parameters', 'data': data}
+    )
+    assert isinstance(error, InvalidParamsError)
+    assert error.data is None
 
 
 def test_compat_jsonrpc_transport_create_jsonrpc_error_unknown(transport):
@@ -579,6 +709,58 @@ async def test_compat_jsonrpc_transport_send_stream_request_without_kind(
     assert (
         events[2].status_update.status.state == TaskState.TASK_STATE_COMPLETED
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('sse_data', 'expected_error'),
+    [
+        pytest.param('not json', A2AClientError, id='not-json'),
+        pytest.param('["not", "an", "object"]', A2AClientError, id='list'),
+        pytest.param('{"error": "boom"}', A2AClientError, id='error-string'),
+        pytest.param(
+            '{"error": {"code": -32001, "message": "x"}}',
+            TaskNotFoundError,
+            id='error-object',
+        ),
+    ],
+)
+@patch('a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request')
+async def test_compat_jsonrpc_transport_send_stream_request_malformed_event(
+    mock_send_http_stream_request, transport, sse_data, expected_error
+):
+    """Malformed stream events raise A2A errors, not JSONDecodeError etc."""
+
+    async def mock_generator(*args, **kwargs):
+        yield sse_data
+
+    mock_send_http_stream_request.return_value = mock_generator()
+
+    with pytest.raises(expected_error):
+        async for _ in transport._send_stream_request({'some': 'data'}):
+            pass
+
+
+@pytest.mark.asyncio
+@patch('a2a.compat.v0_3.jsonrpc_transport.send_http_stream_request')
+async def test_compat_jsonrpc_transport_send_stream_request_null_error(
+    mock_send_http_stream_request, transport
+):
+    """A success event that carries `"error": null` is still yielded."""
+
+    async def mock_generator(*args, **kwargs):
+        yield '{"jsonrpc": "2.0", "id": "1", "error": null, "result": {"id": "task-123", "contextId": "ctx-456", "kind": "task", "status": {"state": "working"}}}'
+
+    mock_send_http_stream_request.return_value = mock_generator()
+
+    events = [
+        event
+        async for event in transport._send_stream_request({'some': 'data'})
+    ]
+
+    assert len(events) == 1
+    assert events[0].task.id == 'task-123'
+    assert events[0].task.status.state == TaskState.TASK_STATE_WORKING
 
 
 @pytest.mark.asyncio
