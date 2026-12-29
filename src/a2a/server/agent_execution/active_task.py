@@ -86,6 +86,7 @@ from a2a.utils.constants import (
 from a2a.utils.errors import (
     InternalError,
     InvalidAgentResponseError,
+    TaskNotCancelableError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -937,10 +938,16 @@ class ActiveTask:
                 # caller receives the exception), and it is recoverable: a
                 # later cancel() takes the else branch and reaches the
                 # terminal write.
+                declined = False
                 try:
                     await self._agent_executor.cancel(
                         request_context, self._event_queue_agent
                     )
+                except (UnsupportedOperationError, TaskNotCancelableError):
+                    # The executor declined to cancel. The caller is told the
+                    # task is not cancelable, so leave it running untouched.
+                    declined = True
+                    raise
                 except Exception as e:
                     logger.exception(
                         'Cancel[%s]: Agent cancel failed', self._task_id
@@ -948,7 +955,8 @@ class ActiveTask:
                     await self._mark_task_as_failed(e)
                     raise
                 finally:
-                    self._producer_task.cancel()
+                    if not declined:
+                        self._producer_task.cancel()
             else:
                 logger.debug(
                     'Cancel[%s]: Task already finished [%s] or producer not started [%s], not cancelling',
