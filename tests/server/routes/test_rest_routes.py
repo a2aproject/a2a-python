@@ -150,6 +150,87 @@ def test_rest_mismatched_tenant_is_rejected(mock_handler, path):
     mock_handler.on_message_send_stream.assert_not_called()
 
 
+_REQUESTS_WITH_BODY = [
+    ('/message:send', 'on_message_send'),
+    ('/message:stream', 'on_message_send_stream'),
+    ('/tasks/1:cancel', 'on_cancel_task'),
+    (
+        '/tasks/1/pushNotificationConfigs',
+        'on_create_task_push_notification_config',
+    ),
+]
+
+
+@pytest.mark.parametrize(('path', 'operation'), _REQUESTS_WITH_BODY)
+def test_rest_tenant_in_body(mock_handler, path, operation):
+    """The tenant field of the request body reaches the call context."""
+    client = TestClient(Starlette(routes=create_rest_routes(mock_handler)))
+
+    client.post(
+        path, json={'tenant': 'my-tenant'}, headers={'A2A-Version': '1.0'}
+    )
+
+    context = getattr(mock_handler, operation).call_args[0][1]
+    assert context.tenant == 'my-tenant'
+
+
+@pytest.mark.parametrize(('path', 'operation'), _REQUESTS_WITH_BODY)
+def test_rest_path_and_body_tenants_must_match(mock_handler, path, operation):
+    """The SDK client sends the tenant in both; two different ones are an error."""
+    client = TestClient(Starlette(routes=create_rest_routes(mock_handler)))
+    handler_method = getattr(mock_handler, operation)
+
+    response = client.post(
+        f'/my-tenant{path}',
+        json={'tenant': 'other-tenant'},
+        headers={'A2A-Version': '1.0'},
+    )
+    assert response.status_code == 400
+    assert response.json()['error']['status'] == 'INVALID_ARGUMENT'
+    handler_method.assert_not_called()
+
+    client.post(
+        f'/my-tenant{path}',
+        json={'tenant': 'my-tenant'},
+        headers={'A2A-Version': '1.0'},
+    )
+    assert handler_method.call_args[0][1].tenant == 'my-tenant'
+
+
+@pytest.mark.parametrize(
+    ('method', 'path', 'operation'),
+    [
+        ('GET', '/tasks', 'on_list_tasks'),
+        ('GET', '/tasks/1', 'on_get_task'),
+        ('GET', '/tasks/1:subscribe', 'on_subscribe_to_task'),
+        ('GET', '/extendedAgentCard', 'on_get_extended_agent_card'),
+        (
+            'GET',
+            '/tasks/1/pushNotificationConfigs',
+            'on_list_task_push_notification_configs',
+        ),
+        (
+            'DELETE',
+            '/tasks/1/pushNotificationConfigs/2',
+            'on_delete_task_push_notification_config',
+        ),
+    ],
+)
+def test_rest_tenant_in_query(mock_handler, method, path, operation):
+    """Requests without a body can name the tenant in the query."""
+    client = TestClient(Starlette(routes=create_rest_routes(mock_handler)))
+
+    client.request(
+        method,
+        path,
+        params={'tenant': 'my-tenant'},
+        headers={'A2A-Version': '1.0'},
+    )
+
+    context = getattr(mock_handler, operation).call_args[0][1]
+    assert context.tenant == 'my-tenant'
+
+
 def test_rest_list_tasks(agent_card, mock_handler):
     """Tests that list tasks endpoint is routed to the handler."""
     mock_handler.on_list_tasks.return_value = ListTasksResponse()

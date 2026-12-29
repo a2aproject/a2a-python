@@ -519,6 +519,7 @@ def _request() -> Request:
             'type': 'http',
             'method': 'POST',
             'path': '/',
+            'query_string': b'',
             'headers': [(b'a2a-version', b'1.0')],
             'path_params': {'id': 'task'},
         },

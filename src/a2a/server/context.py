@@ -39,7 +39,8 @@ class ServerCallContext(BaseModel):
 def apply_request_tenant(call_context: ServerCallContext, tenant: str) -> None:
     """Applies the tenant named in a request to the call context.
 
-    A tenant already set by the context builder is kept.
+    A tenant already set by the context builder is kept. A REST request can
+    name the tenant in several places; each of them is applied in turn.
 
     Args:
         call_context: The context returned by the context builder.
@@ -47,7 +48,7 @@ def apply_request_tenant(call_context: ServerCallContext, tenant: str) -> None:
 
     Raises:
         InvalidParamsError: If the request names a tenant that differs from
-            the one set by the context builder.
+            the one already set.
     """
     if not call_context.tenant:
         call_context.tenant = tenant
