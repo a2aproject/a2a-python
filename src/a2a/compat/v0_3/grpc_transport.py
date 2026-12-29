@@ -1,6 +1,7 @@
 import logging
 
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from functools import wraps
 from typing import Any, NoReturn, cast
 
@@ -38,6 +39,7 @@ from a2a.compat.v0_3.extension_headers import add_legacy_extension_header
 from a2a.types import a2a_pb2
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.grpc_status import status_from_call
+from a2a.utils.task import apply_history_length
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -90,8 +92,9 @@ def _handle_grpc_stream_exception(
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
-            async for item in func(*args, **kwargs):
-                yield item
+            async with aclosing(func(*args, **kwargs)) as stream:
+                async for item in stream:
+                    yield item
         except grpc.aio.AioRpcError as e:
             _map_grpc_error(e)
 
@@ -148,8 +151,11 @@ class CompatGrpcTransport(ClientTransport):
         which = resp_proto.WhichOneof('payload')
         if which == 'task':
             return a2a_pb2.SendMessageResponse(
-                task=conversions.to_core_task(
-                    proto_utils.FromProto.task(resp_proto.task)
+                task=apply_history_length(
+                    conversions.to_core_task(
+                        proto_utils.FromProto.task(resp_proto.task)
+                    ),
+                    request.configuration,
                 )
             )
         if which == 'msg':
@@ -184,15 +190,26 @@ class CompatGrpcTransport(ClientTransport):
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    break
+                event = conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+                if event.HasField('task'):
+                    yield a2a_pb2.StreamResponse(
+                        task=apply_history_length(
+                            event.task, request.configuration
+                        )
+                    )
+                else:
+                    yield event
+        finally:
+            stream.cancel()
 
     @_handle_grpc_stream_exception
     async def subscribe(
@@ -211,15 +228,18 @@ class CompatGrpcTransport(ClientTransport):
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        while True:
-            response = await stream.read()
-            if response == grpc.aio.EOF:  # type: ignore[attr-defined]
-                break
-            yield conversions.to_core_stream_response(
-                types_v03.SendStreamingMessageSuccessResponse(
-                    result=proto_utils.FromProto.stream_response(response)
+        try:
+            while True:
+                response = await stream.read()
+                if response == grpc.aio.EOF:  # type: ignore[attr-defined]
+                    break
+                yield conversions.to_core_stream_response(
+                    types_v03.SendStreamingMessageSuccessResponse(
+                        result=proto_utils.FromProto.stream_response(response)
+                    )
                 )
-            )
+        finally:
+            stream.cancel()
 
     @_handle_grpc_exception
     async def get_task(
@@ -238,7 +258,12 @@ class CompatGrpcTransport(ClientTransport):
             metadata=self._get_grpc_metadata(context),
             timeout=self._get_grpc_timeout(context),
         )
-        return conversions.to_core_task(proto_utils.FromProto.task(resp_proto))
+        # v0.3 reads history_length=0 as unlimited, so apply the v1.0
+        # semantics to the task that comes back.
+        return apply_history_length(
+            conversions.to_core_task(proto_utils.FromProto.task(resp_proto)),
+            request,
+        )
 
     @_handle_grpc_exception
     async def list_tasks(

@@ -84,6 +84,9 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
         existing_artifact.metadata.update(
             dict(new_artifact_data.metadata.items())
         )
+        for uri in new_artifact_data.extensions:
+            if uri not in existing_artifact.extensions:
+                existing_artifact.extensions.append(uri)
     else:
         # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
