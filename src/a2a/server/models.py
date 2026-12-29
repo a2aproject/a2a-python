@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 
 if TYPE_CHECKING:
+    from sqlalchemy import Table
+    from sqlalchemy.ext.asyncio import AsyncEngine
     from typing_extensions import override
 else:
 
@@ -24,6 +26,11 @@ try:
         LargeBinary,
         String,
         inspect,
+    )
+    from sqlalchemy.exc import (
+        IntegrityError,
+        OperationalError,
+        ProgrammingError,
     )
     from sqlalchemy.orm import (
         DeclarativeBase,
@@ -298,3 +305,33 @@ class TaskVersionModel(TaskVersionMixin, Base):
     """Default task-version model with standard table name."""
 
     __tablename__ = 'task_versions'
+
+
+async def _create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
+    """Creates `tables` if missing, safe when replicas start at the same time.
+
+    `create_all` checks for a table and then creates it, so a concurrent
+    creator can make it fail. Each table gets its own transaction, so losing
+    one does not roll back the others, and the error is re-raised only if the
+    table is still missing.
+    """
+    for table in tables:
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all, tables=[table])
+        except (  # noqa: PERF203
+            IntegrityError,
+            OperationalError,
+            ProgrammingError,
+        ) as error:
+            # A lost race fails on the table itself, so an index error is real.
+            if 'INDEX' in str(error.statement).split()[:3]:
+                raise
+            async with engine.connect() as conn:
+                exists = await conn.run_sync(
+                    lambda sync_conn, t=table: inspect(sync_conn).has_table(
+                        t.name, schema=t.schema
+                    )
+                )
+            if not exists:
+                raise
