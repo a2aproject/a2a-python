@@ -422,6 +422,7 @@ def test_method_names_cover_the_a2a_service():
         (TaskState.TASK_STATE_COMPLETED, 'TASK_STATE_COMPLETED'),
         (TaskState.TASK_STATE_WORKING, 'TASK_STATE_WORKING'),
         (TaskState.TASK_STATE_UNSPECIFIED, None),
+        pytest.param(max(TaskState.values()) + 1, None, id='unknown-state'),
     ],
 )
 @pytest.mark.asyncio
