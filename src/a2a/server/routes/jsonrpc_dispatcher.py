@@ -232,8 +232,9 @@ class JsonRpcDispatcher:
         try:
             try:
                 body = await request.json()
-            except RecursionError as e:
-                # Deep nesting is a malformed body, not a server fault.
+            except (RecursionError, ValueError) as e:
+                # Deep nesting or an integer over the interpreter's digit limit
+                # (a plain ValueError) is a parse error, not a server fault.
                 return self._generate_error_response(
                     None, JSONParseError(message=str(e))
                 )
