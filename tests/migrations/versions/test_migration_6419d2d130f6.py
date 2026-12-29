@@ -308,3 +308,64 @@ def test_migration_6419d2d130f6_offline(
     assert 'owner' not in columns
 
     conn.close()
+
+
+@pytest.mark.asyncio
+async def test_migration_6419d2d130f6_empty_default_owner_readable_unauthenticated(
+    temp_db: str,
+) -> None:
+    """Empty default owner matches UnauthenticatedUser.user_name ('') after upgrade."""
+    import asyncio
+
+    from a2a.server.context import ServerCallContext
+    from a2a.server.tasks.database_push_notification_config_store import (
+        DatabasePushNotificationConfigStore,
+    )
+    from a2a.server.tasks.database_task_store import DatabaseTaskStore
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    db_url = f'sqlite+aiosqlite:///{temp_db}'
+    _setup_initial_schema(temp_db)
+
+    conn = sqlite3.connect(temp_db)
+    conn.execute(
+        "INSERT INTO tasks (id, context_id, kind, status) VALUES ('t-legacy', 'c-1', 'task', '{\"state\": \"submitted\"}')"
+    )
+    conn.execute(
+        "INSERT INTO push_notification_configs (task_id, config_id, config_data) VALUES ('t-legacy', 'cfg-1', ?)",
+        (b'{"id": "cfg-1", "url": "https://example.com/hook"}',),
+    )
+    conn.commit()
+    conn.close()
+
+    test_args = [
+        'a2a-db',
+        '--database-url',
+        db_url,
+        'upgrade',
+        'head',
+        '--add_columns_owner_last_updated-default-owner',
+        '',
+    ]
+    with patch('sys.argv', test_args):
+        await asyncio.to_thread(run_migrations)
+
+    engine = create_async_engine(db_url)
+    try:
+        task_store = DatabaseTaskStore(engine, create_table=False)
+        push_store = DatabasePushNotificationConfigStore(
+            engine, create_table=False
+        )
+        unauthenticated_ctx = ServerCallContext()
+
+        migrated_task = await task_store.get('t-legacy', unauthenticated_ctx)
+        assert migrated_task is not None
+        assert migrated_task.id == 't-legacy'
+
+        migrated_configs = await push_store.get_info(
+            't-legacy', unauthenticated_ctx
+        )
+        assert len(migrated_configs) == 1
+        assert migrated_configs[0].url == 'https://example.com/hook'
+    finally:
+        await engine.dispose()

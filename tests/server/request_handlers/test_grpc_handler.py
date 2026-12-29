@@ -8,7 +8,11 @@ import pytest
 from a2a import types
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.server.context import ServerCallContext
-from a2a.server.request_handlers import GrpcHandler, RequestHandler
+from a2a.server.request_handlers import (
+    GrpcHandler,
+    GrpcServerCallContextBuilder,
+    RequestHandler,
+)
 from a2a.types import a2a_pb2
 from google.rpc import error_details_pb2, status_pb2
 
@@ -746,3 +750,76 @@ class TestTenantExtraction:
         server_context = call_args[0][1]
         assert isinstance(server_context, ServerCallContext)
         assert server_context.tenant == ''
+
+
+class _TenantContextBuilder(GrpcServerCallContextBuilder):
+    """Sets the tenant the way a builder that authenticates the caller would."""
+
+    def build(self, context: grpc.aio.ServicerContext) -> ServerCallContext:
+        return ServerCallContext(tenant='caller-tenant')
+
+
+@pytest.mark.asyncio
+class TestContextBuilderTenant:
+    @pytest.fixture
+    def grpc_handler(self, mock_request_handler: AsyncMock) -> GrpcHandler:
+        return GrpcHandler(
+            request_handler=mock_request_handler,
+            context_builder=_TenantContextBuilder(),
+        )
+
+    @pytest.mark.parametrize('request_tenant', ['', 'caller-tenant'])
+    async def test_builder_tenant_is_kept(
+        self,
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        mock_grpc_context: AsyncMock,
+        request_tenant: str,
+    ) -> None:
+        mock_request_handler.on_list_tasks.return_value = (
+            a2a_pb2.ListTasksResponse()
+        )
+
+        await grpc_handler.ListTasks(
+            a2a_pb2.ListTasksRequest(tenant=request_tenant), mock_grpc_context
+        )
+
+        server_context = mock_request_handler.on_list_tasks.call_args[0][1]
+        assert server_context.tenant == 'caller-tenant'
+
+    async def test_mismatched_tenant_is_rejected(
+        self,
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        mock_grpc_context: AsyncMock,
+    ) -> None:
+        await grpc_handler.ListTasks(
+            a2a_pb2.ListTasksRequest(tenant='other-tenant'), mock_grpc_context
+        )
+
+        mock_request_handler.on_list_tasks.assert_not_called()
+        mock_grpc_context.abort.assert_awaited_once_with(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            'The tenant in the request does not match the caller.',
+        )
+
+    async def test_mismatched_tenant_is_rejected_for_streaming(
+        self,
+        grpc_handler: GrpcHandler,
+        mock_request_handler: AsyncMock,
+        mock_grpc_context: AsyncMock,
+    ) -> None:
+        results = [
+            item
+            async for item in grpc_handler.SendStreamingMessage(
+                a2a_pb2.SendMessageRequest(tenant='other-tenant'),
+                mock_grpc_context,
+            )
+        ]
+
+        assert results == []
+        mock_request_handler.on_message_send_stream.assert_not_called()
+        mock_grpc_context.abort.assert_awaited_once_with(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            'The tenant in the request does not match the caller.',
+        )

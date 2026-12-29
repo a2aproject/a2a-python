@@ -119,7 +119,7 @@ class LegacyRequestHandler(RequestHandler):
             request_context_builder: The `RequestContextBuilder` instance used
               to build request contexts. Defaults to `SimpleRequestContextBuilder`.
             extended_agent_card: An optional, distinct `AgentCard` to be served at the extended card endpoint.
-            extended_card_modifier: An optional callback to dynamically modify the extended `AgentCard` before it is served.
+            extended_card_modifier: An optional callback to dynamically modify the extended `AgentCard` before it is served. It receives a copy of the stored card, so editing it in place does not change what later requests see.
             push_url_validator: Async callable that returns True to accept
               a push URL, or False to reject it. Defaults to None (no
               library screening). The spec lists these checks as SHOULD,
@@ -325,6 +325,15 @@ class LegacyRequestHandler(RequestHandler):
             if task.status.state in TERMINAL_TASK_STATES:
                 raise UnsupportedOperationError(
                     message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+                )
+            # Agents must reject a message whose contextId differs from that
+            # of the task it names.
+            if context_id and task.context_id != context_id:
+                raise InvalidParamsError(
+                    message=(
+                        f'Context {context_id} does not match '
+                        f'context {task.context_id} of task {task.id}'
+                    )
                 )
 
             task = task_manager.update_with_message(params.message, task)
@@ -769,8 +778,10 @@ class LegacyRequestHandler(RequestHandler):
             raise ExtendedAgentCardNotConfiguredError
 
         if self.extended_card_modifier:
+            card_copy = AgentCard()
+            card_copy.CopyFrom(extended_card)
             extended_card = await self.extended_card_modifier(
-                extended_card, context
+                card_copy, context
             )
 
         return extended_card

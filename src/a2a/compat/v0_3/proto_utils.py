@@ -844,10 +844,13 @@ class FromProto:
         m = TASK_NAME_MATCH.match(request.parent)
         if not m:
             raise InvalidParamsError(message=f'No task for {request.parent}')
+        push_notification_config = cls.push_notification_config(
+            request.config.push_notification_config,
+        )
+        if not push_notification_config.id and request.config_id:
+            push_notification_config.id = request.config_id
         return types.TaskPushNotificationConfig(
-            push_notification_config=cls.push_notification_config(
-                request.config.push_notification_config,
-            ),
+            push_notification_config=push_notification_config,
             task_id=m.group(1),
         )
 

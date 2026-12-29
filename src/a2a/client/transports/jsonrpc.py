@@ -339,7 +339,10 @@ class JsonRpcTransport(ClientTransport):
         """
         try:
             body = e.response.json()
-        except ValueError:  # Not JSON, or not valid UTF-8.
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
             body = None
         error = (
             body.get('error')
@@ -402,7 +405,7 @@ class JsonRpcTransport(ClientTransport):
         ):
             try:
                 response_data = json.loads(sse_data)
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, RecursionError) as e:
                 raise A2AClientError(
                     f'Invalid JSON-RPC response in SSE stream: {e}'
                 ) from e
@@ -416,7 +419,7 @@ class JsonRpcTransport(ClientTransport):
         """Handles SSE error events by parsing JSON-RPC error payload and raising the appropriate domain error."""
         try:
             response_data = json.loads(sse_data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             response_data = None
         if isinstance(response_data, dict) and isinstance(
             response_data.get('error'), dict

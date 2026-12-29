@@ -396,7 +396,7 @@ class RestTransport(ClientTransport):
 
     def _get_path(self, base_path: str, tenant: str) -> str:
         """Returns the full path, prepending the tenant if provided."""
-        return f'/{tenant}{base_path}' if tenant else base_path
+        return f'/{_quote_id(tenant)}{base_path}' if tenant else base_path
 
     def _handle_http_error(self, e: HTTPStatusError) -> NoReturn:
         """Handles HTTP status errors and raises the appropriate A2AError."""
@@ -405,7 +405,7 @@ class RestTransport(ClientTransport):
             mapped = _parse_rest_error(error_payload, str(e))
             if mapped:
                 raise mapped from e
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
 
         status_code = e.response.status_code
@@ -418,7 +418,10 @@ class RestTransport(ClientTransport):
 
     def _handle_sse_error(self, sse_data: str) -> NoReturn:
         """Handles SSE error events by parsing the REST error payload and raising the appropriate A2AError."""
-        error_payload = json.loads(sse_data)
+        try:
+            error_payload = json.loads(sse_data)
+        except (json.JSONDecodeError, RecursionError) as e:
+            raise A2AClientError(sse_data) from e
         mapped = _parse_rest_error(error_payload, sse_data)
         if mapped:
             raise mapped

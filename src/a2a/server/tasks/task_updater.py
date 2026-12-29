@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from datetime import datetime, timezone
 from typing import Any
@@ -22,6 +23,9 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.constants import TERMINAL_TASK_STATES
+
+
+logger = logging.getLogger(__name__)
 
 
 class TaskUpdater:
@@ -126,6 +130,13 @@ class TaskUpdater:
             last_chunk: Optional boolean indicating if this is the last chunk.
             extensions: Optional list of extensions for the artifact.
         """
+        if self._terminal_state_reached:
+            logger.warning(
+                'Task %s: add_artifact() called after terminal status, '
+                'artifact dropped',
+                self.task_id,
+            )
+
         if not artifact_id:
             artifact_id = self._artifact_id_generator.generate(
                 IDGeneratorContext(

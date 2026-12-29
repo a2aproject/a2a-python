@@ -31,11 +31,16 @@ Data Flow and Event Handling:
      queues created within the `ActiveTask.subscribe()` method.
    - The `ActiveTask.subscribe()` method is also used to actively run requests, creating a temporary
      subscription that yields events and automatically finishes once the request is completed.
+
+4. Push sender (`ActiveTask._run_push_sender`):
+   - Delivers the events the consumer puts into `ActiveTask._push_queue`, one at a time and in order,
+     so a slow webhook delays neither the subscribers nor the caller.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import uuid
@@ -62,6 +67,7 @@ from a2a.server.cluster.event_stream import (
     _stream_accepts_context,
 )
 from a2a.server.cluster.task_store import ConcurrentTaskModificationError
+from a2a.server.events.event_queue import DEFAULT_MAX_QUEUE_SIZE
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
     Event,
@@ -86,6 +92,7 @@ from a2a.utils.constants import (
 from a2a.utils.errors import (
     InternalError,
     InvalidAgentResponseError,
+    TaskNotCancelableError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
@@ -398,29 +405,18 @@ class EventConsumer:
             await self._handle_terminal_state(updated_task)
 
         if (
-            self.active_task._push_sender
+            self.active_task._push_queue is not None
             and self.active_task._task_id
             and isinstance(event, PushNotificationEvent)
         ):
             logger.debug(
-                'Consumer[%s]: Sending push notification',
+                'Consumer[%s]: Queueing push notification',
                 self.active_task._task_id,
             )
-            try:
-                await self.active_task._push_sender.send_notification(
-                    self.active_task._task_id, event
-                )
-            except Exception:
-                # Push delivery is best-effort: a sender failure must not
-                # fail the task or disturb the event stream. This guard is
-                # defense-in-depth on top of the boundary inside
-                # BasePushNotificationSender, and also protects against
-                # custom PushNotificationSender implementations.
-                logger.exception(
-                    'Consumer[%s]: Push notification sender raised; '
-                    'ignoring the failure.',
-                    self.active_task._task_id,
-                )
+            # The task may change before the notification is delivered.
+            snapshot = type(event)()
+            snapshot.CopyFrom(event)
+            await self.active_task._push_queue.put(snapshot)
 
     async def _handle_terminal_state(self, updated_task: Task) -> None:
         logger.debug(
@@ -549,6 +545,14 @@ class ActiveTask:
         # The background task reading from _event_queue and updating the DB.
         self._consumer_task: asyncio.Task[None] | None = None
 
+        # The background task delivering push notifications.
+        self._push_task: asyncio.Task[None] | None = None
+        # Notifications waiting for delivery. A full queue makes the consumer
+        # wait, so a stuck webhook cannot grow it without limit.
+        self._push_queue: AsyncQueue[PushNotificationEvent] | None = (
+            create_async_queue(DEFAULT_MAX_QUEUE_SIZE) if push_sender else None
+        )
+
         # Tracks how many active SSE/gRPC streams are currently tailing this task.
         # Protected by `_lock`.
         self._reference_count = 0
@@ -631,7 +635,7 @@ class ActiveTask:
                 elif not create_task_if_missing:
                     raise TaskNotFoundError
 
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 logger.debug(
                     'ActiveTask[%s]: Setup failed, cleaning up',
                     self._task_id,
@@ -651,6 +655,11 @@ class ActiveTask:
             self._consumer_task = asyncio.create_task(
                 self._run_consumer(), name=f'consumer:{self._task_id}'
             )
+            if self._push_sender and self._push_queue is not None:
+                self._push_task = asyncio.create_task(
+                    self._run_push_sender(self._push_sender, self._push_queue),
+                    name=f'push:{self._task_id}',
+                )
             logger.debug(
                 'ActiveTask[%s]: Background tasks created', self._task_id
             )
@@ -744,6 +753,33 @@ class ActiveTask:
             await self._event_queue_subscribers.close(immediate=False)
             logger.debug('Producer[%s]: Completed', self._task_id)
 
+    async def _run_push_sender(
+        self,
+        push_sender: PushNotificationSender,
+        push_queue: AsyncQueue[PushNotificationEvent],
+    ) -> None:
+        """Delivers push notifications one at a time, in event order."""
+        while True:
+            try:
+                event = await push_queue.get()
+            except QueueShutDown:
+                return
+            try:
+                await push_sender.send_notification(self._task_id, event)
+            except Exception:
+                # Push delivery is best-effort: a sender failure must not
+                # stop later deliveries. This guard is defense-in-depth on
+                # top of the boundary inside BasePushNotificationSender, and
+                # also protects against custom PushNotificationSender
+                # implementations.
+                logger.exception(
+                    'Push[%s]: Push notification sender raised; '
+                    'ignoring the failure.',
+                    self._task_id,
+                )
+            finally:
+                push_queue.task_done()
+
     async def _run_consumer(self) -> None:
         """Consumes events from the agent and updates system state."""
         try:
@@ -765,6 +801,14 @@ class ActiveTask:
                         self._task_id,
                         e,
                     )
+
+            # Callers already see the task as finished. It stays registered
+            # until the queued notifications are out, so aclose() finds it.
+            if self._push_queue is not None:
+                self._push_queue.shutdown()
+            if self._push_task:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._push_task
 
             async with self._lock:
                 self._reference_count -= 1
@@ -937,10 +981,16 @@ class ActiveTask:
                 # caller receives the exception), and it is recoverable: a
                 # later cancel() takes the else branch and reaches the
                 # terminal write.
+                declined = False
                 try:
                     await self._agent_executor.cancel(
                         request_context, self._event_queue_agent
                     )
+                except (UnsupportedOperationError, TaskNotCancelableError):
+                    # The executor declined to cancel. The caller is told the
+                    # task is not cancelable, so leave it running untouched.
+                    declined = True
+                    raise
                 except Exception as e:
                     logger.exception(
                         'Cancel[%s]: Agent cancel failed', self._task_id
@@ -948,7 +998,8 @@ class ActiveTask:
                     await self._mark_task_as_failed(e)
                     raise
                 finally:
-                    self._producer_task.cancel()
+                    if not declined:
+                        self._producer_task.cancel()
             else:
                 logger.debug(
                     'Cancel[%s]: Task already finished [%s] or producer not started [%s], not cancelling',
@@ -1012,7 +1063,11 @@ class ActiveTask:
             self.cancel_idle_release()
             background_tasks = [
                 task
-                for task in (self._producer_task, self._consumer_task)
+                for task in (
+                    self._producer_task,
+                    self._consumer_task,
+                    self._push_task,
+                )
                 if task is not None
             ]
             for task in background_tasks:
@@ -1046,6 +1101,9 @@ class ActiveTask:
         """Finishes the task if it is still parked after `timeout` seconds."""
         try:
             await asyncio.sleep(timeout)
+            # A follow-up must not overtake notifications of this ActiveTask.
+            if self._push_queue is not None:
+                await self._push_queue.join()
             # Read before `_lock` so the checks and release below cannot suspend.
             task = await self._task_manager.get_task()
         except asyncio.CancelledError:

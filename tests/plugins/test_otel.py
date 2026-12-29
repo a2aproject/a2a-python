@@ -422,6 +422,7 @@ def test_method_names_cover_the_a2a_service():
         (TaskState.TASK_STATE_COMPLETED, 'TASK_STATE_COMPLETED'),
         (TaskState.TASK_STATE_WORKING, 'TASK_STATE_WORKING'),
         (TaskState.TASK_STATE_UNSPECIFIED, None),
+        pytest.param(max(TaskState.values()) + 1, None, id='unknown-state'),
     ],
 )
 @pytest.mark.asyncio
@@ -574,6 +575,12 @@ ADDRESS_KEYS = (
             '',
             {_semconv.SERVER_ADDRESS: 'localhost', _semconv.SERVER_PORT: 50051},
         ),
+        (
+            AgentInterface(url='ipv4:10.0.0.1:50051', protocol_binding='GRPC'),
+            '',
+            {},
+        ),
+        (AgentInterface(url='http://remote:invalid'), '', {}),
         (None, '', {}),
         (
             INTERFACE,
@@ -586,7 +593,15 @@ ADDRESS_KEYS = (
             },
         ),
     ],
-    ids=['full', 'no-port', 'grpc', 'no-interface', 'request-tenant-wins'],
+    ids=[
+        'full',
+        'no-port',
+        'grpc',
+        'grpc-ipv4-target',
+        'invalid-port',
+        'no-interface',
+        'request-tenant-wins',
+    ],
 )
 @pytest.mark.asyncio
 async def test_interface_and_tenant_attributes(

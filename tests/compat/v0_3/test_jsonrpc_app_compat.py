@@ -11,6 +11,7 @@ from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes import create_jsonrpc_routes
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -28,6 +29,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 
@@ -144,6 +146,44 @@ def test_send_message_v03_compat(
     assert data['result']['parts'][0]['text'] == 'response message'
 
 
+def test_send_message_v03_compat_keeps_builder_tenant(
+    mock_handler: AsyncMock, agent_card: AgentCard
+) -> None:
+    class TenantContextBuilder(DefaultServerCallContextBuilder):
+        def build(self, request: Request) -> ServerCallContext:
+            context = super().build(request)
+            context.tenant = 'caller-tenant'
+            return context
+
+    mock_handler._agent_card = agent_card
+    routes = create_jsonrpc_routes(
+        request_handler=mock_handler,
+        enable_v0_3_compat=True,
+        rpc_url='/',
+        context_builder=TenantContextBuilder(),
+    )
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'method': 'message/send',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'text': 'hello'}],
+            }
+        },
+    }
+
+    response = TestClient(Starlette(routes=routes)).post(
+        '/', json=request_payload
+    )
+
+    assert 'result' in response.json()
+    call_context = mock_handler.on_message_send.call_args[0][1]
+    assert call_context.tenant == 'caller-tenant'
+
+
 def test_get_task_v03_compat(
     client: TestClient, mock_handler: AsyncMock
 ) -> None:
@@ -247,6 +287,65 @@ def test_invalid_params_v03_compat(
     assert data['id'] == '7'
     assert data['error']['code'] == -32602
     mock_handler.on_message_send.assert_not_called()
+
+
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
+def test_invalid_file_bytes_v03_compat(
+    client: TestClient, mock_handler: AsyncMock, file_bytes: str
+) -> None:
+    # `bytes` passes v0.3 model validation as a plain string, so invalid
+    # base64 is only caught during conversion and must return -32602.
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '8',
+        'method': 'message/send',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'kind': 'file', 'file': {'bytes': file_bytes}}],
+            }
+        },
+    }
+
+    response = client.post('/', json=request_payload)
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data['id'] == '8'
+    assert data['error']['code'] == -32602
+    mock_handler.on_message_send.assert_not_called()
+
+
+@pytest.mark.parametrize('file_bytes', ['a', '\u00e9'])
+def test_message_stream_invalid_file_bytes_v03_compat(
+    client: TestClient, mock_handler: AsyncMock, file_bytes: str
+) -> None:
+    request_payload = {
+        'jsonrpc': '2.0',
+        'id': '9',
+        'method': 'message/stream',
+        'params': {
+            'message': {
+                'messageId': 'req',
+                'role': 'user',
+                'parts': [{'kind': 'file', 'file': {'bytes': file_bytes}}],
+            }
+        },
+    }
+
+    response = client.post('/', json=request_payload)
+    assert response.status_code == 200
+    events = [
+        json.loads(line.removeprefix('data:'))
+        for line in response.text.splitlines()
+        if line.startswith('data:')
+    ]
+
+    assert len(events) == 1
+    assert events[0]['id'] == '9'
+    assert events[0]['error']['code'] == -32602
+    mock_handler.on_message_send_stream.assert_not_called()
 
 
 @pytest.mark.parametrize(

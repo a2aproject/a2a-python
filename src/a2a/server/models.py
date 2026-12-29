@@ -1,8 +1,10 @@
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 
 if TYPE_CHECKING:
+    from sqlalchemy import Table
+    from sqlalchemy.ext.asyncio import AsyncEngine
     from typing_extensions import override
 else:
 
@@ -23,10 +25,17 @@ try:
         Integer,
         LargeBinary,
         String,
+        inspect,
+    )
+    from sqlalchemy.exc import (
+        IntegrityError,
+        OperationalError,
+        ProgrammingError,
     )
     from sqlalchemy.orm import (
         DeclarativeBase,
         Mapped,
+        class_mapper,
         declared_attr,
         mapped_column,
     )
@@ -39,6 +48,23 @@ except ImportError as e:
         "'pip install a2a-sdk[sqlite]', "
         "or 'pip install a2a-sdk[sql]'"
     ) from e
+
+
+ModelT = TypeVar('ModelT')
+
+
+def as_model(model: Any, model_class: type[ModelT]) -> ModelT:
+    """Returns `model` as a `model_class` instance, copying only the column attributes it set."""
+    if isinstance(model, model_class):
+        return model
+    values = inspect(model).dict
+    return model_class(
+        **{
+            attr.key: values[attr.key]
+            for attr in class_mapper(model_class).column_attrs
+            if attr.key in values
+        }
+    )
 
 
 # Base class for all database models
@@ -279,3 +305,33 @@ class TaskVersionModel(TaskVersionMixin, Base):
     """Default task-version model with standard table name."""
 
     __tablename__ = 'task_versions'
+
+
+async def _create_tables(engine: 'AsyncEngine', tables: 'list[Table]') -> None:
+    """Creates `tables` if missing, safe when replicas start at the same time.
+
+    `create_all` checks for a table and then creates it, so a concurrent
+    creator can make it fail. Each table gets its own transaction, so losing
+    one does not roll back the others, and the error is re-raised only if the
+    table is still missing.
+    """
+    for table in tables:
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all, tables=[table])
+        except (  # noqa: PERF203
+            IntegrityError,
+            OperationalError,
+            ProgrammingError,
+        ) as error:
+            # A lost race fails on the table itself, so an index error is real.
+            if 'INDEX' in str(error.statement).split()[:3]:
+                raise
+            async with engine.connect() as conn:
+                exists = await conn.run_sync(
+                    lambda sync_conn, t=table: inspect(sync_conn).has_table(
+                        t.name, schema=t.schema
+                    )
+                )
+            if not exists:
+                raise

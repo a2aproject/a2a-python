@@ -46,10 +46,14 @@ def get_method_name(sdk_method: str) -> str:
 
 
 def task_state_name(state: int) -> str | None:
-    """Returns the conventions' name for a `TaskState`, or None if unset."""
+    """Returns the conventions' name for a `TaskState`, or None if unset or unknown."""
     if state == TaskState.TASK_STATE_UNSPECIFIED:
         return None
-    return TaskState.Name(state)
+    try:
+        return TaskState.Name(state)
+    except ValueError:
+        # A newer peer may send a numeric enum value this SDK cannot name.
+        return None
 
 
 def error_type(error: BaseException) -> str:
@@ -69,5 +73,10 @@ def host_port(url: str) -> tuple[str | None, int | None]:
     """Splits an interface URL into its `server.address` and `server.port`."""
     if not url:
         return None, None
-    parsed = urlparse(url if '//' in url else f'//{url}')
-    return parsed.hostname, parsed.port
+    try:
+        parsed = urlparse(url if '//' in url else f'//{url}')
+        port = parsed.port
+    except ValueError:
+        # Not a host:port URL, e.g. the gRPC target 'ipv4:10.0.0.1:50051'.
+        return None, None
+    return parsed.hostname, port

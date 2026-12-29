@@ -39,6 +39,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils._httpx_compat import AsyncClient, HTTPStatusError
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP
+from a2a.utils.task import apply_history_length
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -47,6 +48,19 @@ logger = logging.getLogger(__name__)
 _JSON_RPC_ERROR_CODE_TO_A2A_ERROR = {
     code: error_type for error_type, code in JSON_RPC_ERROR_CODE_MAP.items()
 }
+
+
+def _infer_stream_event_kind(result: dict[str, Any]) -> str | None:
+    """Guesses the `kind` of a stream event from a server that omits it."""
+    if 'taskId' in result and 'final' in result:
+        return 'status-update'
+    if 'taskId' in result and 'artifact' in result:
+        return 'artifact-update'
+    if 'messageId' in result:
+        return 'message'
+    if 'id' in result:
+        return 'task'
+    return None
 
 
 @trace_class(kind=SpanKind.CLIENT)
@@ -103,8 +117,11 @@ class CompatJsonRpcTransport(ClientTransport):
 
         if kind == 'task':
             return SendMessageResponse(
-                task=conversions.to_core_task(
-                    types_v03.Task.model_validate(result_dict)
+                task=apply_history_length(
+                    conversions.to_core_task(
+                        types_v03.Task.model_validate(result_dict)
+                    ),
+                    request.configuration,
                 )
             )
         if kind == 'message':
@@ -138,7 +155,12 @@ class CompatJsonRpcTransport(ClientTransport):
             dict(rpc_request.data),
             context,
         ):
-            yield event
+            if event.HasField('task'):
+                yield StreamResponse(
+                    task=apply_history_length(event.task, request.configuration)
+                )
+            else:
+                yield event
 
     async def get_task(
         self,
@@ -160,7 +182,12 @@ class CompatJsonRpcTransport(ClientTransport):
             dict(rpc_request.data), context
         )
         result = response_data['result']
-        return conversions.to_core_task(types_v03.Task.model_validate(result))
+        # v0.3 reads history_length=0 as unlimited, so apply the v1.0
+        # semantics to the task that comes back.
+        return apply_history_length(
+            conversions.to_core_task(types_v03.Task.model_validate(result)),
+            request,
+        )
 
     async def list_tasks(
         self,
@@ -384,11 +411,14 @@ class CompatJsonRpcTransport(ClientTransport):
         """Raises a specific error based on jsonrpc error code."""
         code = error_dict.get('code')
         message = error_dict.get('message', 'Unknown Error')
+        data = error_dict.get('data')
 
         if isinstance(code, int):
             error_class = _JSON_RPC_ERROR_CODE_TO_A2A_ERROR.get(code)
             if error_class:
-                return error_class(message)
+                return error_class(
+                    message, data=data if isinstance(data, dict) else None
+                )
 
         return A2AClientError(message)
 
@@ -422,7 +452,10 @@ class CompatJsonRpcTransport(ClientTransport):
         """Raises the A2A error a non-2xx JSON-RPC error body carries, else HTTP Error."""
         try:
             body = e.response.json()
-        except ValueError:  # Not JSON, or not valid UTF-8.
+        except (
+            ValueError,
+            RecursionError,
+        ):  # Not JSON, not valid UTF-8, or nested too deeply.
             body = None
         error = (
             body.get('error')
@@ -457,23 +490,21 @@ class CompatJsonRpcTransport(ClientTransport):
             json=json_data,
             **http_kwargs,
         ):
-            data = json.loads(sse_data)
-            if 'error' in data:
-                raise self._create_jsonrpc_error(data['error'])
+            try:
+                data = json.loads(sse_data)
+            except (json.JSONDecodeError, RecursionError) as e:
+                raise A2AClientError(
+                    f'Invalid JSON-RPC response in SSE stream: {e}'
+                ) from e
+            data = self._check_jsonrpc_response(data, allow_null_result=True)
 
             result_dict = data.get('result', {})
             if not isinstance(result_dict, dict):
                 continue
 
-            kind = result_dict.get('kind')
-
-            if not kind:
-                if 'taskId' in result_dict and 'final' in result_dict:
-                    kind = 'status-update'
-                elif 'messageId' in result_dict:
-                    kind = 'message'
-                elif 'id' in result_dict:
-                    kind = 'task'
+            kind = result_dict.get('kind') or _infer_stream_event_kind(
+                result_dict
+            )
 
             result: (
                 types_v03.Task
