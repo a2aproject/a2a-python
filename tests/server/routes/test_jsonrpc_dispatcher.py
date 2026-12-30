@@ -230,6 +230,16 @@ class TestMalformedJsonBody:
 
         assert response.json()['error']['code'] == -32700
 
+    def test_integer_over_the_digit_limit_is_a_parse_error(self, client):
+        response = client.post(
+            '/',
+            content='{"jsonrpc": "2.0", "id": ' + '9' * 5000 + '}',
+            headers={'Content-Type': 'application/json'},
+        )
+
+        assert response.json()['error']['code'] == -32700
+        assert response.json()['id'] is None
+
     def test_reported_through_logging_not_stderr(self, client, capsys, caplog):
         response = client.post(
             '/',
