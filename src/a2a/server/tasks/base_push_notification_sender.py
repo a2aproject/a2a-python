@@ -139,6 +139,9 @@ class BasePushNotificationSender(PushNotificationSender):
             # validated URL is captured above and cannot be redirected.
             try:
                 await plugins.before_push_send(request)
+            except asyncio.CancelledError as e:
+                await self._report(plugins, PushResult(request, 0.0, None, e))
+                raise
             except Exception as e:
                 logger.exception(
                     'Push plugin failed before sending for task_id=%s to '
@@ -162,7 +165,7 @@ class BasePushNotificationSender(PushNotificationSender):
 
         start = time.monotonic()
         status_code: int | None = None
-        error: Exception | None = None
+        error: BaseException | None = None
         try:
             response = await self._client.post(
                 url,
@@ -171,6 +174,9 @@ class BasePushNotificationSender(PushNotificationSender):
             )
             status_code = response.status_code
             response.raise_for_status()
+        except asyncio.CancelledError as e:
+            error = e
+            raise
         except Exception as e:
             error = e
             logger.exception(
@@ -182,13 +188,14 @@ class BasePushNotificationSender(PushNotificationSender):
             logger.info(
                 'Push-notification sent for task_id=%s to URL: %s', task_id, url
             )
-        if plugins is not None:
-            await self._report(
-                plugins,
-                PushResult(
-                    request, time.monotonic() - start, status_code, error
-                ),
-            )
+        finally:
+            if plugins is not None:
+                await self._report(
+                    plugins,
+                    PushResult(
+                        request, time.monotonic() - start, status_code, error
+                    ),
+                )
         return error is None
 
     def _build_headers(
