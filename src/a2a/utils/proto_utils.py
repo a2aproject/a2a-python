@@ -270,13 +270,23 @@ def _check_required_field_violation(
                 field=field.name,
                 message='Field must contain at least one element.',
             )
-    elif field.has_presence:
+        return None
+    if field.has_presence:
         if not msg.HasField(field.name):
             return ValidationDetail(
                 field=field.name, message='Field is required.'
             )
     elif val == field.default_value:
         return ValidationDetail(field=field.name, message='Field is required.')
+    if (
+        field.type == FieldDescriptor.TYPE_ENUM
+        and field.enum_type is not None
+        and val not in field.enum_type.values_by_number
+    ):
+        return ValidationDetail(
+            field=field.name,
+            message=f'Invalid enum value: {val}.',
+        )
     return None
 
 
