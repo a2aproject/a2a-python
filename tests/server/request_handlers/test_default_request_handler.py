@@ -57,6 +57,7 @@ from a2a.types import (
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
+    AgentCardSignature,
     AgentExtension,
     AgentInterface,
     AgentSkill,
@@ -3772,3 +3773,117 @@ async def test_task_only_message_infers_context_id_from_task(agent_card):
     assert agent.seen_context_ids == [task.context_id]
     assert result.context_id == task.context_id
     assert params.message.context_id == task.context_id
+
+
+@pytest.mark.asyncio
+async def test_extended_card_modifier_gets_a_copy_of_the_stored_card(
+    agent_card,
+) -> None:
+    """In-place edits by the modifier must not accumulate on the stored card."""
+    agent_card.capabilities.extended_agent_card = True
+    stored = AgentCard(name='Extended Agent')
+
+    async def modifier(
+        card: AgentCard, context: ServerCallContext
+    ) -> AgentCard:
+        card.signatures.append(AgentCardSignature(protected='p', signature='s'))
+        return card
+
+    request_handler = DefaultRequestHandler(
+        agent_executor=AsyncMock(spec=AgentExecutor),
+        task_store=AsyncMock(spec=TaskStore),
+        agent_card=agent_card,
+        extended_agent_card=stored,
+        extended_card_modifier=modifier,
+    )
+
+    for _ in range(2):
+        result = await request_handler.on_get_extended_agent_card(
+            GetExtendedAgentCardRequest(), create_server_call_context()
+        )
+        assert len(result.signatures) == 1
+
+    assert len(stored.signatures) == 0
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_rejects_mismatched_context_id(
+    agent_card,
+) -> None:
+    """A2A 3.4.3: reject a message whose contextId differs from the named task."""
+    task = create_sample_task(
+        task_id='task-ctx-mismatch',
+        status_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+        context_id='real-context',
+    )
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = task
+    executor = _ContextRecordingAgent()
+    executor.execute = AsyncMock(wraps=executor.execute)
+    request_handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg-ctx-mismatch',
+            parts=[Part(text='hello')],
+            task_id=task.id,
+            context_id='wrong-context',
+        )
+    )
+
+    with pytest.raises(InvalidParamsError) as exc_info:
+        await request_handler.on_message_send(
+            params, create_server_call_context()
+        )
+
+    assert (
+        f'Context wrong-context does not match context real-context of task {task.id}'
+        in exc_info.value.message
+    )
+    executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_rejects_mismatched_context_id(
+    agent_card,
+) -> None:
+    """A2A 3.4.3: streaming rejects a message whose contextId differs from the named task."""
+    task = create_sample_task(
+        task_id='task-stream-ctx-mismatch',
+        status_state=TaskState.TASK_STATE_INPUT_REQUIRED,
+        context_id='real-context',
+    )
+    mock_task_store = AsyncMock(spec=TaskStore)
+    mock_task_store.get.return_value = task
+    executor = _ContextRecordingAgent()
+    executor.execute = AsyncMock(wraps=executor.execute)
+    request_handler = DefaultRequestHandler(
+        agent_executor=executor,
+        task_store=mock_task_store,
+        agent_card=agent_card,
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg-stream-ctx-mismatch',
+            parts=[Part(text='hello')],
+            task_id=task.id,
+            context_id='wrong-context',
+        )
+    )
+
+    with pytest.raises(InvalidParamsError) as exc_info:
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass  # pragma: no cover
+
+    assert (
+        f'Context wrong-context does not match context real-context of task {task.id}'
+        in exc_info.value.message
+    )
+    executor.execute.assert_not_awaited()

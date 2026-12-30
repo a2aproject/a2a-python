@@ -12,7 +12,7 @@ from a2a.client.transports.rest import RestTransport
 from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.helpers.proto_helpers import new_text_message
 from a2a.server.context import ServerCallContext
-from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers import DefaultRequestHandler, RequestHandler
 from a2a.server.routes import create_rest_routes
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
@@ -212,6 +212,29 @@ class TestRestTransport:
         )
 
         with pytest.raises(expected_error):
+            client._handle_http_error(error)
+
+    def test_rest_deeply_nested_error_body(
+        self, mock_httpx_client: AsyncMock, mock_agent_card: MagicMock
+    ):
+        """No fixed depth reaches the recursion limit on every Python version."""
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+        mock_response = MagicMock(spec=httpx_lib.Response)
+        mock_response.status_code = 500
+        mock_response.json.side_effect = RecursionError(
+            'maximum recursion depth'
+        )
+        error = httpx_lib.HTTPStatusError(
+            'Error',
+            request=httpx_lib.Request('GET', 'http://test.url'),
+            response=mock_response,
+        )
+
+        with pytest.raises(A2AClientError, match='HTTP Error 500'):
             client._handle_http_error(error)
 
     @pytest.mark.asyncio
@@ -1083,6 +1106,32 @@ class TestRestStreamErrors:
             async for _ in client.subscribe(SubscribeToTaskRequest(id='t1')):
                 pass
 
+    @pytest.mark.parametrize(
+        'error',
+        [
+            json.JSONDecodeError('Expecting value', '', 0),
+            RecursionError('maximum recursion depth'),
+        ],
+        ids=['not_json', 'deeply_nested'],
+    )
+    def test_unparsable_error_event_raises_client_error(
+        self,
+        mock_httpx_client: AsyncMock,
+        mock_agent_card: MagicMock,
+        error: Exception,
+    ):
+        client = RestTransport(
+            httpx_client=mock_httpx_client,
+            agent_card=mock_agent_card,
+            url='http://agent.example.com/api',
+        )
+
+        with (
+            patch('a2a.client.transports.rest.json.loads', side_effect=error),
+            pytest.raises(A2AClientError, match=r'\[\[\[\]\]\]'),
+        ):
+            client._handle_sse_error('[[[]]]')
+
     @pytest.mark.asyncio
     @patch('a2a.client.transports.http_helpers._SSEEventSource')
     async def test_stream_event_of_unknown_type_is_still_yielded(
@@ -1112,3 +1161,88 @@ class TestRestStreamErrors:
 
         assert len(events) == 1
         assert events[0].WhichOneof('payload') is None
+
+
+@pytest_asyncio.fixture
+async def tenant_routes_transport() -> AsyncGenerator[
+    tuple[RestTransport, AsyncMock], None
+]:
+    handler = AsyncMock(spec=RequestHandler)
+    handler.on_get_task.return_value = Task(id='task-1')
+    handler.on_delete_task_push_notification_config.return_value = None
+
+    async def events(
+        params: SubscribeToTaskRequest, context: ServerCallContext
+    ) -> AsyncGenerator[Task, None]:
+        yield Task(id=params.id, context_id=context.tenant)
+
+    handler.on_subscribe_to_task = MagicMock(side_effect=events)
+    app = Starlette(routes=create_rest_routes(handler))
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app),
+        headers={VERSION_HEADER: PROTOCOL_VERSION_CURRENT},
+    ) as http_client:
+        yield RestTransport(http_client, AgentCard(), 'http://agent'), handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'tenant', ['team#blue', 'team?blue', 'team%2Fblue', 'team-blue', '']
+)
+async def test_get_task_preserves_tenant(
+    tenant: str, tenant_routes_transport: tuple[RestTransport, AsyncMock]
+) -> None:
+    transport, handler = tenant_routes_transport
+
+    task = await transport.get_task(GetTaskRequest(id='task-1', tenant=tenant))
+
+    assert task.id == 'task-1'
+    handler.on_get_task.assert_awaited_once()
+    params, context = handler.on_get_task.call_args.args
+    assert params.id == 'task-1'
+    assert context.tenant == tenant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'tenant', ['team#blue', 'team?blue', 'team%2Fblue', 'team-blue', '']
+)
+async def test_delete_push_config_preserves_tenant(
+    tenant: str, tenant_routes_transport: tuple[RestTransport, AsyncMock]
+) -> None:
+    transport, handler = tenant_routes_transport
+
+    await transport.delete_task_push_notification_config(
+        DeleteTaskPushNotificationConfigRequest(
+            task_id='task-1', id='config-1', tenant=tenant
+        )
+    )
+
+    handler.on_delete_task_push_notification_config.assert_awaited_once()
+    params, context = (
+        handler.on_delete_task_push_notification_config.call_args.args
+    )
+    assert (params.task_id, params.id) == ('task-1', 'config-1')
+    assert context.tenant == tenant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'tenant', ['team#blue', 'team?blue', 'team%2Fblue', 'team-blue', '']
+)
+async def test_subscribe_preserves_tenant(
+    tenant: str, tenant_routes_transport: tuple[RestTransport, AsyncMock]
+) -> None:
+    transport, handler = tenant_routes_transport
+
+    events = [
+        event
+        async for event in transport.subscribe(
+            SubscribeToTaskRequest(id='task-1', tenant=tenant)
+        )
+    ]
+
+    assert len(events) == 1
+    assert events[0].task.id == 'task-1'
+    assert events[0].task.context_id == tenant
+    handler.on_subscribe_to_task.assert_called_once()

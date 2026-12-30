@@ -30,7 +30,12 @@ from a2a.compat.v0_3.model_conversions import (
     compat_task_model_to_core,
 )
 from a2a.server.context import ServerCallContext
-from a2a.server.models import Base, TaskModel, create_task_model
+from a2a.server.models import (
+    TaskModel,
+    _create_tables,
+    as_model,
+    create_task_model,
+)
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.task_store import TaskStore
 from a2a.types import a2a_pb2
@@ -124,14 +129,11 @@ class DatabaseTaskStore(TaskStore):
 
         logger.debug('Initializing database schema...')
         if self.create_table:
-            async with self.engine.begin() as conn:
-                mapper = class_mapper(self.task_model)
-                tables_to_create = [
-                    table for table in mapper.tables if isinstance(table, Table)
-                ]
-                await conn.run_sync(
-                    Base.metadata.create_all, tables=tables_to_create
-                )
+            mapper = class_mapper(self.task_model)
+            tables_to_create = [
+                table for table in mapper.tables if isinstance(table, Table)
+            ]
+            await _create_tables(self.engine, tables_to_create)
         self._initialized = True
         logger.debug('Database schema initialized.')
 
@@ -143,7 +145,10 @@ class DatabaseTaskStore(TaskStore):
     def _to_orm(self, task: Task, owner: str) -> TaskModel:
         """Maps a Proto Task to a SQLAlchemy TaskModel instance."""
         if self.core_to_model_conversion:
-            return self.core_to_model_conversion(task, owner)
+            # The conversion may return the default `TaskModel`; re-map it to a custom table.
+            return as_model(
+                self.core_to_model_conversion(task, owner), self.task_model
+            )
 
         return self.task_model(
             id=task.id,

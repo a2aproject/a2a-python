@@ -20,6 +20,7 @@ from a2a.client.transports.http_helpers import (
     send_http_request,
     send_http_stream_request,
 )
+from a2a.client.transports.rest import _parse_rest_error
 from a2a.compat.v0_3 import (
     a2a_v0_3_pb2,
     conversions,
@@ -58,6 +59,7 @@ from a2a.utils._httpx_compat import (
 from a2a.utils.constants import PROTOCOL_VERSION_0_3, VERSION_HEADER
 from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, MethodNotFoundError
 from a2a.utils.proto_utils import warn_on_missing_required_fields
+from a2a.utils.task import apply_history_length
 from a2a.utils.telemetry import SpanKind, trace_class
 
 
@@ -127,8 +129,11 @@ class CompatRestTransport(ClientTransport):
         which = resp_proto.WhichOneof('payload')
         if which == 'task':
             return SendMessageResponse(
-                task=conversions.to_core_task(
-                    proto_utils.FromProto.task(resp_proto.task)
+                task=apply_history_length(
+                    conversions.to_core_task(
+                        proto_utils.FromProto.task(resp_proto.task)
+                    ),
+                    request.configuration,
                 )
             )
         if which == 'msg':
@@ -163,7 +168,12 @@ class CompatRestTransport(ClientTransport):
             context=context,
             json=MessageToDict(req_proto),
         ):
-            yield event
+            if event.HasField('task'):
+                yield StreamResponse(
+                    task=apply_history_length(event.task, request.configuration)
+                )
+            else:
+                yield event
 
     async def get_task(
         self,
@@ -185,7 +195,12 @@ class CompatRestTransport(ClientTransport):
         resp_proto = ParseDict(
             response_data, a2a_v0_3_pb2.Task(), ignore_unknown_fields=True
         )
-        return conversions.to_core_task(proto_utils.FromProto.task(resp_proto))
+        # v0.3 reads history_length=0 as unlimited, so apply the v1.0
+        # semantics to the task that comes back.
+        return apply_history_length(
+            conversions.to_core_task(proto_utils.FromProto.task(resp_proto)),
+            request,
+        )
 
     async def list_tasks(
         self,
@@ -278,21 +293,29 @@ class CompatRestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> ListTaskPushNotificationConfigsResponse:
         """Lists push notification configurations for a specific task."""
+        params: dict[str, int | str] = {}
+        if request.page_size:
+            params['pageSize'] = request.page_size
+        if request.page_token:
+            params['pageToken'] = request.page_token
         response_data = await self._execute_request(
             'GET',
             f'/v1/tasks/{_quote_id(request.task_id)}/pushNotificationConfigs',
             context=context,
+            params=params or None,
         )
         resp_proto = ParseDict(
             response_data,
             a2a_v0_3_pb2.ListTaskPushNotificationConfigResponse(),
             ignore_unknown_fields=True,
         )
-        return conversions.to_core_list_task_push_notification_config_response(
+        response = conversions.to_core_list_task_push_notification_config_response(
             proto_utils.FromProto.list_task_push_notification_config_response(
                 resp_proto
             )
         )
+        response.next_page_token = resp_proto.next_page_token
+        return response
 
     async def delete_task_push_notification_config(
         self,
@@ -402,7 +425,12 @@ class CompatRestTransport(ClientTransport):
 
             try:
                 error_data = e.response.json()
-            except (json.JSONDecodeError, ValueError, *RESPONSE_NOT_READ):
+            except (
+                json.JSONDecodeError,
+                ValueError,
+                RecursionError,
+                *RESPONSE_NOT_READ,
+            ):
                 error_data = {}
             if not isinstance(error_data, dict):
                 error_data = {}
@@ -425,6 +453,29 @@ class CompatRestTransport(ClientTransport):
 
         raise A2AClientError(f'HTTP Error {status_code}: {e}') from e
 
+    def _handle_sse_error(self, sse_data: str) -> NoReturn:
+        """Raises the A2A error that an error in a stream stands for."""
+        try:
+            error_payload = json.loads(sse_data)
+        except (json.JSONDecodeError, RecursionError) as e:
+            raise A2AClientError(sse_data) from e
+        mapped = _parse_rest_error(error_payload, sse_data)
+        raise mapped or A2AClientError(sse_data)
+
+    def _raise_in_band_error(self, sse_data: str) -> None:
+        """Raises the error carried by a data event, if it carries one.
+
+        a2a-go and a2a-java send a stream error as an ordinary data event.
+        This runs before the event is parsed, because a2a-java puts the text
+        in ``message``, which would parse to an empty agent message.
+        """
+        try:
+            payload = json.loads(sse_data)
+        except (json.JSONDecodeError, RecursionError):
+            return
+        if isinstance(payload, dict) and payload.get('error') is not None:
+            self._handle_sse_error(sse_data)
+
     async def _send_stream_request(
         self,
         method: str,
@@ -443,9 +494,11 @@ class CompatRestTransport(ClientTransport):
             method,
             f'{self.url}{path}',
             self._handle_http_error,
+            self._handle_sse_error,
             json=json,
             **http_kwargs,
         ):
+            self._raise_in_band_error(sse_data)
             event_proto = a2a_v0_3_pb2.StreamResponse()
             Parse(sse_data, event_proto, ignore_unknown_fields=True)
             yield conversions.to_core_stream_response(

@@ -9,6 +9,8 @@ import pytest
 
 from a2a.client import A2ACardResolver, AgentCardResolutionError
 from a2a.client.card_resolver import parse_agent_card
+from a2a.compat.v0_3 import types as types_v03
+from a2a.compat.v0_3.conversions import to_core_oauth_flows
 from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.types import AgentCard
 from a2a.types.a2a_pb2 import (
@@ -19,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     AgentProvider,
     AgentSkill,
     AuthorizationCodeOAuthFlow,
+    DeviceCodeOAuthFlow,
     HTTPAuthSecurityScheme,
     MutualTlsSecurityScheme,
     OAuth2SecurityScheme,
@@ -615,6 +618,85 @@ class TestParseAgentCard:
         assert card.capabilities.streaming is True
         assert card.capabilities.extended_agent_card is True
 
+    def test_parse_served_card_keeps_1_0_security_schemes(self) -> None:
+        card = AgentCard(
+            name='Dual Agent',
+            description='Serves 1.0 and 0.3',
+            version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                ),
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='0.3',
+                ),
+            ],
+            security_schemes={
+                'device': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            device_code=DeviceCodeOAuthFlow(
+                                device_authorization_url='https://idp/device',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                            )
+                        )
+                    )
+                ),
+                'code': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            authorization_code=AuthorizationCodeOAuthFlow(
+                                authorization_url='https://idp/auth',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                                pkce_required=True,
+                            )
+                        )
+                    )
+                ),
+                'key': SecurityScheme(
+                    api_key_security_scheme=APIKeySecurityScheme(
+                        name='X-API-Key', location='header'
+                    )
+                ),
+            },
+        )
+        served = agent_card_to_dict(card)
+        assert served['securitySchemes']['device']['type'] == 'oauth2', (
+            'the served card must carry the legacy projection for this test'
+        )
+
+        parsed = parse_agent_card(served)
+
+        assert dict(parsed.security_schemes) == dict(card.security_schemes)
+
+    def test_parse_legacy_scheme_with_null_1_0_member(self) -> None:
+        card = parse_agent_card(
+            {
+                'name': 'Null Member Agent',
+                'securitySchemes': {
+                    'key': {
+                        'type': 'apiKey',
+                        'in': 'header',
+                        'name': 'X-API-Key',
+                        'apiKeySecurityScheme': None,
+                        'httpAuthSecurityScheme': None,
+                    }
+                },
+            }
+        )
+
+        assert card.security_schemes['key'] == SecurityScheme(
+            api_key_security_scheme=APIKeySecurityScheme(
+                name='X-API-Key', location='header'
+            )
+        )
+
     def test_parse_typical_030_agent_card(self) -> None:
         data = {
             'additionalInterfaces': [
@@ -732,6 +814,88 @@ class TestParseAgentCard:
         # Re-parse from the serialized payload and verify identical to original parsing
         re_parsed_card = parse_agent_card(copy.deepcopy(serialized_data))
         assert re_parsed_card == card
+
+    def test_parse_030_agent_card_with_multiple_oauth_flows(self) -> None:
+        # A 0.3 OAuthFlows may list several flows; the 1.0 one is a oneof.
+        flows = {
+            'authorizationCode': {
+                'authorizationUrl': 'http://auth.example.com',
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'clientCredentials': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'password': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'Lists three OAuth flows',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'security': [{'test_oauth': ['read']}],
+            'securitySchemes': {
+                'test_oauth': {'type': 'oauth2', 'flows': copy.deepcopy(flows)}
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        # The safest flow listed is kept.
+        expected_flows = to_core_oauth_flows(
+            types_v03.OAuthFlows.model_validate(
+                {'authorizationCode': flows['authorizationCode']}
+            )
+        )
+        assert parsed_flows == expected_flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.authorization_url == (
+            'http://auth.example.com'
+        )
+
+    def test_parse_030_agent_card_with_null_oauth_flows(self) -> None:
+        # 0.3 serializers write unused flows as null; they are not flows.
+        auth_code = {
+            'authorizationUrl': 'http://auth.example.com',
+            'tokenUrl': 'http://token.example.com',
+            'scopes': {'read': 'Read access'},
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'One OAuth flow, others null',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'securitySchemes': {
+                'test_oauth': {
+                    'type': 'oauth2',
+                    'flows': {
+                        'authorizationCode': copy.deepcopy(auth_code),
+                        'clientCredentials': None,
+                        'implicit': None,
+                        'password': None,
+                    },
+                }
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.token_url == (
+            'http://token.example.com'
+        )
 
     def test_parse_agent_card_security_scheme_without_in(self) -> None:
         data = {
