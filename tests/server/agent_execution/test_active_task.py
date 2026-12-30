@@ -936,6 +936,30 @@ class TestActiveTask:
         # wait() was removed, no need to wait here.
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('closed_queue', ['requests', 'subscribers'])
+    async def test_subscribe_releases_resources_if_setup_fails(
+        self,
+        active_task: ActiveTask,
+        request_context: Mock,
+        closed_queue: str,
+    ) -> None:
+        """A failing producer can close either queue before the consumer finishes."""
+        subscribers = active_task._event_queue_subscribers
+        try:
+            if closed_queue == 'requests':
+                active_task._request_queue.shutdown(immediate=True)
+            else:
+                await subscribers.close(immediate=True)
+
+            with pytest.raises(QueueShutDown):
+                await anext(active_task.subscribe(request=request_context))
+
+            assert not subscribers._sinks
+            assert active_task._reference_count == 0
+        finally:
+            await active_task.aclose()
+
+    @pytest.mark.asyncio
     async def test_active_task_subscribe_dequeue_failure(
         self,
         active_task: ActiveTask,
