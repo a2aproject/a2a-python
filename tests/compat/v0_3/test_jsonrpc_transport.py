@@ -650,7 +650,7 @@ async def test_compat_jsonrpc_transport_send_stream_request(
     mock_send_http_stream_request, transport
 ):
     async def mock_generator(*args, **kwargs):
-        yield b'{"result": {"id": "task-123", "contextId": "ctx-456", "kind": "task", "status": {"state": "working", "message": {"messageId": "msg-1", "role": "agent", "parts": []}}}}'
+        yield b'{"jsonrpc": "2.0", "id": "1", "result": {"id": "task-123", "contextId": "ctx-456", "kind": "task", "status": {"state": "working", "message": {"messageId": "msg-1", "role": "agent", "parts": []}}}}'
 
     mock_send_http_stream_request.return_value = mock_generator()
 
@@ -684,10 +684,10 @@ async def test_compat_jsonrpc_transport_send_stream_request_without_kind(
     """Events from a server that omits `kind` are still recognized."""
 
     async def mock_generator(*args, **kwargs):
-        yield b'{"result": {"id": "task-123", "contextId": "ctx-456", "status": {"state": "working"}}}'
-        yield b'{"result": {"taskId": "task-123", "contextId": "ctx-456", "artifact": {"artifactId": "art-1", "parts": [{"text": "Hello"}]}}}'
-        yield b'{"result": {"taskId": "task-123", "contextId": "ctx-456", "status": {"state": "completed"}, "final": true}}'
-        yield b'{"result": {"messageId": "msg-1", "role": "agent", "parts": [{"text": "Bye"}]}}'
+        yield b'{"jsonrpc": "2.0", "id": "1", "result": {"id": "task-123", "contextId": "ctx-456", "status": {"state": "working"}}}'
+        yield b'{"jsonrpc": "2.0", "id": "1", "result": {"taskId": "task-123", "contextId": "ctx-456", "artifact": {"artifactId": "art-1", "parts": [{"text": "Hello"}]}}}'
+        yield b'{"jsonrpc": "2.0", "id": "1", "result": {"taskId": "task-123", "contextId": "ctx-456", "status": {"state": "completed"}, "final": true}}'
+        yield b'{"jsonrpc": "2.0", "id": "1", "result": {"messageId": "msg-1", "role": "agent", "parts": [{"text": "Bye"}]}}'
 
     mock_send_http_stream_request.return_value = mock_generator()
 
@@ -719,7 +719,7 @@ async def test_compat_jsonrpc_transport_send_stream_request_without_kind(
         pytest.param('["not", "an", "object"]', A2AClientError, id='list'),
         pytest.param('{"error": "boom"}', A2AClientError, id='error-string'),
         pytest.param(
-            '{"error": {"code": -32001, "message": "x"}}',
+            '{"jsonrpc": "2.0", "error": {"code": -32001, "message": "x"}}',
             TaskNotFoundError,
             id='error-object',
         ),
@@ -768,12 +768,20 @@ async def test_compat_jsonrpc_transport_send_stream_request_null_error(
 async def test_compat_jsonrpc_transport_send_request(
     mock_send_http_request, transport
 ):
-    mock_send_http_request.return_value = {'result': {'ok': True}}
+    mock_send_http_request.return_value = {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'result': {'ok': True},
+    }
     mock_request = httpx_lib.Request('POST', 'http://example.com')
     transport.httpx_client.build_request.return_value = mock_request
 
     res = await transport._send_request({'some': 'data'})
-    assert res == {'result': {'ok': True}}
+    assert res == {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'result': {'ok': True},
+    }
 
     transport.httpx_client.build_request.assert_called_once_with(
         'POST',
@@ -795,7 +803,11 @@ async def test_compat_jsonrpc_transport_mirrors_extension_header(
     that v0.3 servers (which only know that name) understand the request."""
     from a2a.client.client import ClientCallContext
 
-    mock_send_http_request.return_value = {'result': {'ok': True}}
+    mock_send_http_request.return_value = {
+        'jsonrpc': '2.0',
+        'id': '1',
+        'result': {'ok': True},
+    }
     transport.httpx_client.build_request.return_value = httpx_lib.Request(
         'POST', 'http://example.com'
     )
@@ -831,6 +843,9 @@ async def test_compat_jsonrpc_transport_mirrors_extension_header(
         ({'jsonrpc': '2.0', 'id': '1', 'error': 'boom'}, A2AClientError),
         ({'jsonrpc': '2.0', 'id': '1'}, A2AClientError),
         ({'jsonrpc': '2.0', 'id': '1', 'result': None}, A2AClientError),
+        ({'id': '1', 'result': {}}, A2AClientError),
+        ({'jsonrpc': '1.0', 'id': '1', 'result': {}}, A2AClientError),
+        ({'jsonrpc': 2.0, 'id': '1', 'result': {}}, A2AClientError),
         (['not', 'a', 'response'], A2AClientError),
     ],
 )
