@@ -3,6 +3,7 @@ import logging
 
 from unittest.mock import AsyncMock
 
+import jwt
 import pytest
 
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
@@ -13,9 +14,11 @@ from a2a.types.a2a_pb2 import (
     AgentInterface,
     AgentSkill,
 )
+from a2a.utils._jcs import canonicalize
 from a2a.utils.signing import create_agent_card_signer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from jwt.utils import base64url_encode
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -340,3 +343,69 @@ def test_card_modifier_sees_stored_card_changes_made_after_startup() -> None:
     stored.name = 'late'
 
     assert client.get('/.well-known/agent-card.json').json()['name'] == 'late'
+
+
+def _prune_empty(value):
+    """Drops empty strings, lists and objects, as A2A 8.4.1 canonicalization does."""
+    if isinstance(value, dict):
+        pruned = {
+            k: p for k, v in value.items() if (p := _prune_empty(v)) is not None
+        }
+        return pruned or None
+    if isinstance(value, list):
+        pruned = [p for v in value if (p := _prune_empty(v)) is not None]
+        return pruned or None
+    if value == '':
+        return None
+    return value
+
+
+def test_signed_card_with_a_0_3_interface_verifies_as_served():
+    """The served document, not a re-parsed AgentCard, must verify.
+
+    Other SDKs canonicalize the JSON they receive. Before this was fixed,
+    the v0.3 projection (url, preferredTransport, protocolVersion, ...) was
+    merged in after signing, so those verifiers rejected every signed card
+    that listed a 0.3 interface. See a2aproject/a2a-python#1698.
+    """
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    sign = create_agent_card_signer(
+        signing_key=private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+        protected_header={
+            'alg': 'ES256',
+            'kid': 'k',
+            'jku': None,
+            'typ': 'JOSE',
+        },
+    )
+    card = _complete_agent_card()
+    card.supported_interfaces.append(
+        AgentInterface(
+            url='http://localhost:8003',
+            protocol_binding='JSONRPC',
+            protocol_version='0.3',
+        )
+    )
+
+    served = card_client(agent_card=sign(card)).get(
+        '/.well-known/agent-card.json'
+    )
+    served_card = served.json()
+
+    assert 'url' not in served_card
+    assert 'preferredTransport' not in served_card
+    assert 'protocolVersion' not in served_card
+
+    (signature,) = served_card.pop('signatures')
+    payload = base64url_encode(
+        canonicalize(_prune_empty(served_card)).encode('utf-8')
+    ).decode('ascii')
+    jwt.decode(
+        f'{signature["protected"]}.{payload}.{signature["signature"]}',
+        key=private_key.public_key(),
+        algorithms=['ES256'],
+    )

@@ -86,11 +86,20 @@ EventTypes = (
 
 
 def agent_card_to_dict(card: AgentCard) -> dict[str, Any]:
-    """Convert AgentCard to dict and inject backward compatibility fields."""
+    """Convert AgentCard to dict and inject backward compatibility fields.
+
+    A signed card is returned without the v0.3 compatibility fields. Its
+    signatures cover the v1.0 members only, and a verifier that checks the
+    document as served (rather than parsing it back into an `AgentCard`)
+    would find members the signature does not cover and reject the card.
+    """
     warn_on_missing_required_fields(
         card, 'agent_card passed to agent_card_to_dict:'
     )
     result = MessageToDict(card)
+
+    if card.signatures:
+        return result
 
     try:
         compat_card = to_compat_agent_card(card)
