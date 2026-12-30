@@ -303,7 +303,11 @@ class JsonRpcTransport(ClientTransport):
         a2a_data: dict[str, Any] | None = None
         if isinstance(raw_data, list):
             for d in raw_data:
-                if isinstance(d, dict) and d.get('@type') == _ERROR_INFO_TYPE:
+                if (
+                    isinstance(d, dict)
+                    and d.get('@type') == _ERROR_INFO_TYPE
+                    and d.get('domain') == 'a2a-protocol.org'
+                ):
                     a2a_data = d.get('metadata') or None
                     break
 
