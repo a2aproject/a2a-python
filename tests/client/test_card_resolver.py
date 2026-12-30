@@ -1373,3 +1373,32 @@ class TestParseAgentCard:
         self._assert_agent_card_diff(original_data, serialized_data)
         re_parsed_card = parse_agent_card(copy.deepcopy(serialized_data))
         assert re_parsed_card == card
+
+
+def test_parse_agent_card_null_legacy_transport_and_version_use_defaults() -> (
+    None
+):
+    """Explicit null preferredTransport/protocolVersion should fall back to defaults."""
+    card = parse_agent_card(
+        {
+            'name': 'NullTransportAgent',
+            'description': 'Agent with null legacy transport fields',
+            'version': '1.0.0',
+            'url': 'https://example.com/a2a',
+            'preferredTransport': None,
+            'protocolVersion': None,
+            'additionalInterfaces': [
+                {
+                    'url': 'https://example.com/grpc',
+                    'transport': 'GRPC',
+                }
+            ],
+        }
+    )
+    assert len(card.supported_interfaces) == 2
+    assert card.supported_interfaces[0].url == 'https://example.com/a2a'
+    assert card.supported_interfaces[0].protocol_binding == 'JSONRPC'
+    assert card.supported_interfaces[0].protocol_version == '0.3.0'
+    assert card.supported_interfaces[1].url == 'https://example.com/grpc'
+    assert card.supported_interfaces[1].protocol_binding == 'GRPC'
+    assert card.supported_interfaces[1].protocol_version == '0.3.0'
