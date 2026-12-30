@@ -554,6 +554,39 @@ async def test_list_tasks_fails(
 
 
 @pytest.mark.asyncio
+async def test_list_tasks_filters_by_status_when_a_task_contains_nul(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """A NUL in one task must not break the status filter for its owner."""
+    texts = {'nul': 'a\0b', 'escaped': r'a\u0000b', 'plain': 'ab'}
+    for task_id, text in texts.items():
+        await db_store_parameterized.save(
+            Task(
+                id=task_id,
+                context_id='nul-context',
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_INPUT_REQUIRED,
+                    message=Message(message_id='m', parts=[Part(text=text)]),
+                ),
+            ),
+            TEST_CONTEXT,
+        )
+
+    page = await db_store_parameterized.list(
+        ListTasksRequest(status=TaskState.TASK_STATE_INPUT_REQUIRED),
+        TEST_CONTEXT,
+    )
+    assert {
+        task.id: task.status.message.parts[0].text for task in page.tasks
+    } == texts
+
+    page = await db_store_parameterized.list(
+        ListTasksRequest(status=TaskState.TASK_STATE_COMPLETED), TEST_CONTEXT
+    )
+    assert page.total_size == 0
+
+
+@pytest.mark.asyncio
 async def test_get_nonexistent_task(
     db_store_parameterized: DatabaseTaskStore,
 ) -> None:

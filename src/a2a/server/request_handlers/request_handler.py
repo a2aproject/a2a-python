@@ -27,9 +27,12 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskPushNotificationConfig,
 )
-from a2a.utils.errors import UnsupportedOperationError
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 from a2a.utils.extension_validator import validate_required_extensions
-from a2a.utils.proto_utils import validate_proto_required_fields
+from a2a.utils.proto_utils import (
+    ValidationDetail,
+    validate_proto_required_fields,
+)
 
 
 class RequestHandler(ABC):
@@ -245,8 +248,32 @@ class RequestHandler(ABC):
         """
 
 
+def _validate_ids(params: ProtoMessage) -> None:
+    """Rejects NUL in identifiers: PostgreSQL cannot store or compare it."""
+    scopes: dict[str, ProtoMessage] = {'': params}
+    if isinstance(params, SendMessageRequest):
+        push_config = params.configuration.task_push_notification_config
+        scopes = {
+            'message.': params.message,
+            'configuration.task_push_notification_config.': push_config,
+        }
+    errors = [
+        ValidationDetail(
+            field=f'{prefix}{name}',
+            message='Field must not contain a NUL character.',
+        )
+        for prefix, scope in scopes.items()
+        for name in ('id', 'task_id', 'context_id')
+        if '\0' in getattr(scope, name, '')
+    ]
+    if errors:
+        raise InvalidParamsError(
+            message='Validation failed', data={'errors': errors}
+        )
+
+
 def validate_request_params(method: Callable) -> Callable:
-    """Decorator for RequestHandler methods to validate required fields on incoming requests."""
+    """Decorator for RequestHandler methods to validate required fields and identifiers on incoming requests."""
     if inspect.isasyncgenfunction(method):
 
         @functools.wraps(method)
@@ -259,6 +286,7 @@ def validate_request_params(method: Callable) -> Callable:
         ) -> Any:
             if params is not None:
                 validate_proto_required_fields(params)
+                _validate_ids(params)
             # Ensure the inner async generator is closed explicitly;
             # bare async-for does not call aclose() on GeneratorExit,
             # which on Python 3.12+ prevents the except/finally blocks
@@ -283,6 +311,7 @@ def validate_request_params(method: Callable) -> Callable:
     ) -> Any:
         if params is not None:
             validate_proto_required_fields(params)
+            _validate_ids(params)
         return await method(self, params, context, *args, **kwargs)
 
     return async_wrapper

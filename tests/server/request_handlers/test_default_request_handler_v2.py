@@ -84,6 +84,7 @@ from a2a.types.a2a_pb2 import (
 from a2a.utils._httpx_compat import httpx_lib
 from a2a.utils.constants import TERMINAL_TASK_STATES
 from a2a.utils.errors import A2AError
+from google.protobuf.message import Message as ProtoMessage
 
 
 pytestmark = pytest.mark.httpx2
@@ -458,6 +459,71 @@ async def test_on_list_tasks_negative_history_length_error():
     with pytest.raises(InvalidParamsError) as exc_info:
         await request_handler.on_list_tasks(params, context)
     assert 'history length must be non-negative' in exc_info.value.message
+
+
+def _message_with(**ids: str) -> Message:
+    return Message(
+        message_id='m', role=Role.ROLE_USER, parts=[Part(text='hi')], **ids
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'method, params, field',
+    [
+        ('on_get_task', GetTaskRequest(id='a\0'), 'id'),
+        ('on_list_tasks', ListTasksRequest(context_id='a\0'), 'context_id'),
+        (
+            'on_message_send',
+            SendMessageRequest(message=_message_with(context_id='a\0')),
+            'message.context_id',
+        ),
+        (
+            'on_message_send_stream',
+            SendMessageRequest(message=_message_with(task_id='a\0')),
+            'message.task_id',
+        ),
+        (
+            'on_message_send',
+            SendMessageRequest(
+                message=_message_with(),
+                configuration=SendMessageConfiguration(
+                    task_push_notification_config=TaskPushNotificationConfig(
+                        id='a\0', url='https://example.com'
+                    )
+                ),
+            ),
+            'configuration.task_push_notification_config.id',
+        ),
+    ],
+)
+async def test_identifier_with_nul_is_rejected(
+    method: str, params: ProtoMessage, field: str
+) -> None:
+    """A database cannot store or compare NUL, so it must not reach the store."""
+    mock_task_store = AsyncMock(spec=TaskStore)
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=MockAgentExecutor(),
+        task_store=mock_task_store,
+        agent_card=create_default_agent_card(),
+    )
+    call = getattr(request_handler, method)(
+        params, create_server_call_context()
+    )
+    with pytest.raises(InvalidParamsError) as exc_info:
+        if method.endswith('_stream'):
+            await anext(call)
+        else:
+            await call
+    assert exc_info.value.data == {
+        'errors': [
+            {
+                'field': field,
+                'message': 'Field must not contain a NUL character.',
+            }
+        ]
+    }
+    mock_task_store.assert_not_awaited()
 
 
 @pytest.mark.asyncio
