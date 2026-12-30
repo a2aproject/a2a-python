@@ -9,6 +9,7 @@ from a2a.client.client import (
     ClientCallContext,
     ClientConfig,
 )
+from a2a.client.errors import A2AClientError
 from a2a.client.interceptors import (
     AfterArgs,
     BeforeArgs,
@@ -115,7 +116,13 @@ class BaseClient(Client):
             elif response.HasField('message'):
                 stream_response.message.CopyFrom(response.message)
             else:
-                raise ValueError('Response has neither task nor message')
+                # The server sent a malformed response, e.g. a JSON-RPC
+                # `"result": {}` or a Task that is not wrapped in the
+                # SendMessageResponse oneof.
+                raise A2AClientError(
+                    'Invalid SendMessage response: it has neither a task '
+                    'nor a message'
+                )
 
             yield stream_response
             return

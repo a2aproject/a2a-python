@@ -4,6 +4,7 @@ import pytest
 
 from a2a.client.base_client import BaseClient
 from a2a.client.client import ClientConfig
+from a2a.client.errors import A2AClientError
 from a2a.client.transports.base import ClientTransport
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -199,6 +200,24 @@ class TestClientTransport:
         assert len(events) == 1
         response = events[0]
         assert response.task.id == 'task-789'
+
+    @pytest.mark.asyncio
+    async def test_send_message_non_streaming_empty_response_raises_client_error(
+        self,
+        base_client: BaseClient,
+        mock_transport: MagicMock,
+        sample_message: Message,
+    ) -> None:
+        # A server that answers with neither a task nor a message (e.g. a
+        # JSON-RPC `"result": {}`) is a malformed response, not a caller bug.
+        base_client._config.streaming = False
+        mock_transport.send_message.return_value = SendMessageResponse()
+
+        request = SendMessageRequest(message=sample_message)
+        with pytest.raises(
+            A2AClientError, match='neither a task nor a message'
+        ):
+            _ = [event async for event in base_client.send_message(request)]
 
     @pytest.mark.asyncio
     async def test_send_message_callsite_config_overrides_non_streaming(
