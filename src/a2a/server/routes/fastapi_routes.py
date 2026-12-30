@@ -10,7 +10,12 @@ from a2a.server.routes._proto_schema import (
     REST_BODY_TYPES,
     message_schema,
 )
-from a2a.utils.constants import PROTOCOL_VERSION_1_0, VERSION_HEADER
+from a2a.server.routes.rest_routes import _V03RestRoute
+from a2a.utils.constants import (
+    PROTOCOL_VERSION_0_3,
+    PROTOCOL_VERSION_1_0,
+    VERSION_HEADER,
+)
 
 
 if TYPE_CHECKING:
@@ -45,18 +50,21 @@ _AGENT_CARD_TAG = 'A2A: Agent Card'
 _JSONRPC_TAG = 'A2A: JSON-RPC'
 _REST_TAG = 'A2A: REST'
 
-_A2A_VERSION_HEADER = {
-    'in': 'header',
-    'name': VERSION_HEADER,
-    'required': True,
-    'schema': {'type': 'string', 'enum': [PROTOCOL_VERSION_1_0]},
-    'example': PROTOCOL_VERSION_1_0,
-}
-
-
 _OPTIONAL_REST_BODIES: frozenset[tuple[str, str]] = frozenset(
     {('/tasks/{id}:cancel', 'POST')}
 )
+
+
+def _version_header(route: 'Route') -> dict[str, Any]:
+    legacy = isinstance(route, _V03RestRoute)
+    version = PROTOCOL_VERSION_0_3 if legacy else PROTOCOL_VERSION_1_0
+    return {
+        'in': 'header',
+        'name': VERSION_HEADER,
+        'required': not legacy,
+        'schema': {'type': 'string', 'enum': [version]},
+        'example': version,
+    }
 
 
 def _request_body_extra(
@@ -86,16 +94,16 @@ def _attach_route(
     route: 'BaseRoute',
     tag: str,
     openapi_extra: dict[str, Any] | None,
-    require_version_header: bool = False,
+    include_version_header: bool = False,
 ) -> None:
     if not (isinstance(route, Route) and route.methods):
         app.routes.append(route)
         return
     # Drop HEAD: Starlette adds it alongside GET, but FastAPI registers duplicate operation IDs.
     methods = sorted(m for m in route.methods if m != 'HEAD')
-    if require_version_header:
+    if include_version_header:
         extra = dict(openapi_extra or {})
-        extra.setdefault('parameters', [_A2A_VERSION_HEADER])
+        extra.setdefault('parameters', [_version_header(route)])
         openapi_extra = extra
     app.routes.append(
         _A2ARoute(
@@ -171,7 +179,7 @@ def add_a2a_routes_to_fastapi(
             route,
             _JSONRPC_TAG,
             openapi_extra=extra,
-            require_version_header=True,
+            include_version_header=True,
         )
 
     for route in rest_routes or ():
@@ -185,7 +193,7 @@ def add_a2a_routes_to_fastapi(
             route,
             _REST_TAG,
             openapi_extra=extra,
-            require_version_header=True,
+            include_version_header=True,
         )
 
     original_openapi = app.openapi

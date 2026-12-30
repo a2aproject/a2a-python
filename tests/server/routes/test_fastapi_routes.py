@@ -17,6 +17,7 @@ from a2a.server.routes.fastapi_routes import (
 from a2a.types.a2a_pb2 import AgentCard, Task
 from a2a.utils.constants import (
     AGENT_CARD_WELL_KNOWN_PATH,
+    PROTOCOL_VERSION_0_3,
     PROTOCOL_VERSION_1_0,
     VERSION_HEADER,
 )
@@ -186,3 +187,33 @@ def test_a2a_version_header_on_dispatcher_routes(
     assert _has_version_header(paths['/tasks']['get'])
     assert _has_version_header(paths['/tasks/{id}:cancel']['post'])
     assert not _has_version_header(paths[AGENT_CARD_WELL_KNOWN_PATH]['get'])
+
+
+@pytest.mark.parametrize(
+    ('path', 'version', 'required'),
+    [
+        ('/v1/tasks/{id}', PROTOCOL_VERSION_1_0, True),
+        ('/v1/v1/tasks/{id}', PROTOCOL_VERSION_0_3, False),
+    ],
+)
+def test_rest_version_header_matches_handler(
+    mock_handler: AsyncMock, path: str, version: str, required: bool
+) -> None:
+    """A user-supplied /v1 prefix must not identify a compatibility route."""
+    mock_handler.on_get_task.return_value = Task(id='t')
+    app = FastAPI()
+    routes = create_rest_routes(
+        mock_handler, enable_v0_3_compat=True, path_prefix='/v1'
+    )
+    add_a2a_routes_to_fastapi(app, rest_routes=routes)
+    params = app.openapi()['paths'][path]['get']['parameters']
+    header = next(p for p in params if p['name'] == VERSION_HEADER)
+    client = TestClient(app)
+    url = path.format(id='t')
+    response = client.get(url, headers={VERSION_HEADER: header['example']})
+    assert response.status_code == 200
+    assert header['schema']['enum'] == [version]
+    assert header['example'] == version
+    assert header['required'] is required
+    if not required:
+        assert client.get(url).status_code == 200
