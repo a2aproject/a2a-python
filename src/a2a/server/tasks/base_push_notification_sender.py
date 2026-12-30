@@ -17,11 +17,31 @@ from a2a.server.tasks.push_notification_sender import (
     PushNotificationSender,
 )
 from a2a.types.a2a_pb2 import TaskPushNotificationConfig
-from a2a.utils._httpx_compat import AsyncClient
+from a2a.utils._httpx_compat import (
+    HTTP_STATUS_ERROR,
+    LOCAL_PROTOCOL_ERROR,
+    AsyncClient,
+    httpx_lib,
+)
 from a2a.utils.proto_utils import to_stream_response
 
 
 logger = logging.getLogger(__name__)
+
+_INVALID_URL = '<invalid URL>'
+
+
+def _redact_url(url: str) -> str:
+    """Returns only the `scheme://host[:port]` of a webhook URL, for logging.
+
+    The user info, the path and the query may each hold the webhook's secret.
+    """
+    try:
+        parsed = httpx_lib.URL(url)
+        netloc = parsed.netloc.decode('ascii')
+    except (httpx_lib.InvalidURL, ValueError):
+        return _INVALID_URL
+    return f'{parsed.scheme}://{netloc}' if netloc else _INVALID_URL
 
 
 class BasePushNotificationSender(PushNotificationSender):
@@ -116,15 +136,17 @@ class BasePushNotificationSender(PushNotificationSender):
         task_id: str,
     ) -> bool:
         url = push_info.url
+        redacted_url = _redact_url(url)
         if self._push_url_validator is not None:
             try:
                 accepted = await self._push_url_validator(url)
             except Exception:
                 logger.exception(
-                    'Push URL validator raised for task_id=%s, URL: %s. '
-                    'Failing closed and treating the URL as rejected.',
+                    'Push URL validator raised for task_id=%s, config_id=%s, '
+                    'URL: %s. Failing closed and treating the URL as rejected.',
                     task_id,
-                    url,
+                    push_info.id,
+                    redacted_url,
                 )
                 return False
             if not accepted:
@@ -141,19 +163,21 @@ class BasePushNotificationSender(PushNotificationSender):
                 await plugins.before_push_send(request)
             except Exception as e:
                 logger.exception(
-                    'Push plugin failed before sending for task_id=%s to '
-                    'URL: %s.',
+                    'Push plugin failed before sending for task_id=%s, '
+                    'config_id=%s to URL: %s.',
                     task_id,
-                    url,
+                    push_info.id,
+                    redacted_url,
                 )
                 await self._report(plugins, PushResult(request, 0.0, None, e))
                 return False
             if request.skip:
                 logger.debug(
-                    'Push-notification for task_id=%s to URL: %s skipped by a '
-                    'plugin',
+                    'Push-notification for task_id=%s, config_id=%s to URL: %s '
+                    'skipped by a plugin',
                     task_id,
-                    url,
+                    push_info.id,
+                    redacted_url,
                 )
                 await self._report(
                     plugins, PushResult(request, 0.0, None, None, skipped=True)
@@ -173,14 +197,28 @@ class BasePushNotificationSender(PushNotificationSender):
             response.raise_for_status()
         except Exception as e:
             error = e
+            reason = type(e).__name__
+            # The text of these errors repeats the URL or a header value.
+            quotes_request = redacted_url == _INVALID_URL or isinstance(
+                e, (*HTTP_STATUS_ERROR, *LOCAL_PROTOCOL_ERROR)
+            )
+            if isinstance(e, HTTP_STATUS_ERROR):
+                reason = f'HTTP status {e.response.status_code}'
             logger.exception(
-                'Error sending push-notification for task_id=%s to URL: %s.',
+                'Error sending push-notification for task_id=%s, config_id=%s '
+                'to URL: %s (%s).',
                 task_id,
-                url,
+                push_info.id,
+                redacted_url,
+                reason,
+                exc_info=not quotes_request,
             )
         else:
             logger.info(
-                'Push-notification sent for task_id=%s to URL: %s', task_id, url
+                'Push-notification sent for task_id=%s, config_id=%s to URL: %s',
+                task_id,
+                push_info.id,
+                redacted_url,
             )
         if plugins is not None:
             await self._report(

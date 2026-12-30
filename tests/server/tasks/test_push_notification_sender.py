@@ -1,10 +1,15 @@
 import asyncio
+import logging
 import unittest
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from a2a.plugins.base import PushPlugin
+from a2a.plugins.manager import sequential
+from a2a.plugins.types import PushRequest
 from a2a.server.tasks.base_push_notification_sender import (
     BasePushNotificationSender,
 )
@@ -356,6 +361,126 @@ class TestBasePushNotificationSender(unittest.IsolatedAsyncioTestCase):
 
         self.mock_httpx_client.post.assert_not_called()
         mock_logger.exception.assert_called_once()
+
+
+class _FailingPlugin(PushPlugin):
+    async def before_push_send(self, request: PushRequest) -> None:
+        raise RuntimeError('boom')
+
+
+class _SkippingPlugin(PushPlugin):
+    async def before_push_send(self, request: PushRequest) -> None:
+        request.skip = True
+
+
+_SECRETS = ('PASSWORD', 'PATHSECRET', 'QUERYSECRET', 'TOKENSECRET')
+
+
+def _leaked(log: str) -> list[str]:
+    return [secret for secret in _SECRETS if secret in log]
+
+
+async def _deliver(
+    answer: httpx_lib.Response | Exception,
+    url: str = 'https://user:PASSWORD@hooks.example:8443/PATHSECRET?key=QUERYSECRET',
+    **sender_kwargs: Any,
+) -> None:
+    config_store = AsyncMock()
+    config_store.get_info_for_dispatch.return_value = [
+        _create_sample_push_config(url=url)
+    ]
+    transport = httpx_lib.MockTransport(MagicMock(side_effect=[answer]))
+    async with httpx_lib.AsyncClient(transport=transport) as client:
+        sender = BasePushNotificationSender(
+            client, config_store, **sender_kwargs
+        )
+        await sender.send_notification('task123', _create_sample_task())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('answer', 'sender_kwargs', 'expected'),
+    [
+        pytest.param(httpx_lib.Response(200), {}, 'sent', id='sent'),
+        pytest.param(
+            httpx_lib.Response(500), {}, '(HTTP status 500)', id='refused'
+        ),
+        pytest.param(
+            httpx_lib.ConnectError('certificate verify failed'),
+            {},
+            'ConnectError: certificate verify failed',
+            id='connection fails',
+        ),
+        pytest.param(
+            # What h11 says about a token that ends with a newline.
+            httpx_lib.LocalProtocolError(
+                r"Illegal header value b'TOKENSECRET\n'"
+            ),
+            {},
+            '(LocalProtocolError)',
+            id='header rejected',
+        ),
+        pytest.param(
+            httpx_lib.Response(200),
+            {'push_url_validator': AsyncMock(side_effect=ValueError('boom'))},
+            'ValueError: boom',
+            id='validator raises',
+        ),
+        pytest.param(
+            httpx_lib.Response(200),
+            {'plugins': sequential(_FailingPlugin())},
+            'RuntimeError: boom',
+            id='plugin raises',
+        ),
+        pytest.param(
+            httpx_lib.Response(200),
+            {'plugins': sequential(_SkippingPlugin())},
+            'skipped',
+            id='plugin skips',
+        ),
+    ],
+)
+async def test_log_holds_no_webhook_secret(
+    caplog: pytest.LogCaptureFixture,
+    answer: httpx_lib.Response | Exception,
+    sender_kwargs: dict[str, Any],
+    expected: str,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger='a2a')
+
+    await _deliver(answer, **sender_kwargs)
+
+    assert not _leaked(caplog.text)
+    assert 'task_id=task123, config_id=cfg1' in caplog.text
+    assert 'https://hooks.example:8443' in caplog.text
+    assert expected in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('url', 'logged'),
+    [
+        (
+            'http://user:PASSWORD@[2001:db8::1]:8080/PATHSECRET',
+            'http://[2001:db8::1]:8080',
+        ),
+        # With an unescaped slash, httpx quotes 'PASSWORD' as an invalid port.
+        ('https://user:PASSWORD/x@hooks.example/', '<invalid URL>'),
+        ('hooks.example/PATHSECRET', '<invalid URL>'),
+        # httpx raises on these hosts: the sender must log it, not raise too.
+        ('https://xn--ls8h.la/PATHSECRET', 'https://xn--ls8h.la'),
+        ('http://[fe80::1%é]/PATHSECRET', '<invalid URL>'),
+    ],
+)
+async def test_log_holds_no_secret_of_an_unusual_url(
+    caplog: pytest.LogCaptureFixture, url: str, logged: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger='a2a')
+
+    await _deliver(httpx_lib.Response(200), url=url)
+
+    assert not _leaked(caplog.text)
+    assert logged in caplog.text
 
 
 def _gai_result(ip: str, port: int = 80):
