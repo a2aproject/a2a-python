@@ -388,6 +388,17 @@ class EventConsumer:
                 )
             self.message_to_save = None
 
+        if (
+            isinstance(event, TaskStatusUpdateEvent)
+            and event.status.state == TaskState.TASK_STATE_CANCELED
+        ):
+            # A CANCELED write is not version-checked, so apply it to the
+            # stored task: the cached one lacks what another replica saved
+            # since this one last ran a turn. Dropping the cached task is safe
+            # here because every earlier event of this turn is already saved.
+            self.active_task._task_manager.invalidate()
+            await self.active_task._task_manager.get_task()
+
         self.active_task._task_manager.context_id = event.context_id
         await self.active_task._task_manager.process(event)
 

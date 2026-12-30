@@ -3,7 +3,11 @@ import contextlib
 
 import pytest
 
-from a2a.types.a2a_pb2 import CancelTaskRequest, TaskState
+from a2a.helpers.proto_helpers import new_task_from_user_message
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.events.event_queue import EventQueue
+from a2a.server.tasks.task_updater import TaskUpdater
+from a2a.types.a2a_pb2 import CancelTaskRequest, Part, TaskState
 from a2a.utils.errors import (
     TaskNotCancelableError,
     TaskNotFoundError,
@@ -194,6 +198,73 @@ async def test_follow_up_after_remote_cancel_of_waiting_task_is_rejected(
                 break
             await asyncio.sleep(0.01)
         assert await registry_a.get(r1.id) is None
+    finally:
+        await replica_a.aclose()
+        await replica_b.aclose()
+
+
+class _ReportAgent(AgentExecutor):
+    """Asks for input, then works on a report until it is cancelled."""
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        updater = TaskUpdater(
+            event_queue, context.task_id or '', context.context_id or ''
+        )
+        if context.current_task is None:
+            assert context.message is not None
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+            await updater.requires_input()
+            return
+        await updater.add_artifact([Part(text='page 1')], artifact_id='report')
+        await updater.start_work()
+        await asyncio.Event().wait()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await TaskUpdater(
+            event_queue, context.task_id or '', context.context_id or ''
+        ).cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_cancel_on_replica_of_an_earlier_turn_keeps_later_turns(
+    shared_store, shared_stream, context
+) -> None:
+    """A ran the first turn and still holds the waiting task, B runs the second.
+    A cancel routed to A must not write A's outdated copy over B's work."""
+    replica_a = make_replica(shared_store, shared_stream, _ReportAgent())
+    replica_b = make_replica(shared_store, shared_stream, _ReportAgent())
+    try:
+        task = await replica_a.on_message_send(
+            build_send_request('q1', message_id='m1'), context
+        )
+        assert task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+        follow_up = build_send_request(
+            'a1',
+            task_id=task.id,
+            context_id=task.context_id,
+            message_id='m2',
+        )
+        follow_up.configuration.return_immediately = True
+        running = await replica_b.on_message_send(follow_up, context)
+        assert running.status.state == TaskState.TASK_STATE_WORKING
+
+        cancelled = await replica_a.on_cancel_task(
+            CancelTaskRequest(id=task.id), context
+        )
+
+        final = await shared_store.get(task.id, context)
+        assert final is not None
+        for result in (cancelled, final.task):
+            assert result.status.state == TaskState.TASK_STATE_CANCELED
+            assert [m.message_id for m in result.history] == ['m1', 'm2']
+            assert [a.artifact_id for a in result.artifacts] == ['report']
     finally:
         await replica_a.aclose()
         await replica_b.aclose()
