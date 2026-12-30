@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
     from a2a.server.context import ServerCallContext
     from a2a.server.request_handlers.request_handler import RequestHandler
+    from a2a.server.routes.common import ServerCallContextBuilder
 
     _package_starlette_installed = True
 else:
@@ -35,11 +36,6 @@ else:
 
 from a2a.compat.v0_3.context_builders import V03ServerCallContextBuilder
 from a2a.compat.v0_3.rest_handler import REST03Handler
-from a2a.server.routes.common import (
-    DefaultServerCallContextBuilder,
-    ServerCallContextBuilder,
-    create_event_source_response,
-)
 from a2a.utils import json_utils
 from a2a.utils.error_handlers import (
     build_rest_error_payload,
@@ -67,6 +63,12 @@ class REST03Adapter:
         shutdown_grace_period: float = 0,
     ) -> None:
         self.handler = REST03Handler(request_handler=http_handler)
+        # Imported here: a2a.server.routes imports this module, so a
+        # module-level import would be circular when this module is imported first.
+        from a2a.server.routes.common import (  # noqa: PLC0415
+            DefaultServerCallContextBuilder,
+        )
+
         self._context_builder = V03ServerCallContextBuilder(
             context_builder or DefaultServerCallContextBuilder()
         )
@@ -105,6 +107,10 @@ class REST03Adapter:
         try:
             first_item = await anext(stream)
         except StopAsyncIteration:
+            from a2a.server.routes.common import (  # noqa: PLC0415
+                create_event_source_response,
+            )
+
             return create_event_source_response(
                 iter([]),
                 shutdown_grace_period=self._shutdown_grace_period,
@@ -123,6 +129,10 @@ class REST03Adapter:
                     data=json_utils.dumps(build_rest_error_payload(e)),
                     event='error',
                 )
+
+        from a2a.server.routes.common import (  # noqa: PLC0415
+            create_event_source_response,
+        )
 
         return create_event_source_response(
             event_generator(stream),
