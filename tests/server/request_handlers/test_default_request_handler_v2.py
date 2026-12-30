@@ -3176,6 +3176,122 @@ async def test_cancel_of_input_required_task_cannot_be_undone():
     await handler.aclose()
 
 
+class _SlowCancelAgent(_AsksForInputAgent):
+    """cancel() blocks until `release` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelling = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.cancel_calls += 1
+        self.cancelling.set()
+        await self.release.wait()
+        await TaskUpdater(
+            event_queue, context.task_id or '', context.context_id or ''
+        ).cancel()
+
+
+async def _start_slow_cancel(
+    interrupted_task_timeout: float | None = None,
+) -> tuple[DefaultRequestHandlerV2, _SlowCancelAgent, Task, asyncio.Task]:
+    """Parks a task for input and leaves its cancel() call unfinished."""
+    agent = _SlowCancelAgent()
+    handler = _interrupting_handler(agent, interrupted_task_timeout)
+    task = await _send(handler, 'hi')
+    cancel = asyncio.create_task(
+        handler.on_cancel_task(
+            CancelTaskRequest(id=task.id), create_server_call_context()
+        )
+    )
+    await asyncio.wait_for(agent.cancelling.wait(), timeout=2)
+    return handler, agent, task, cancel
+
+
+@pytest.mark.asyncio
+async def test_subscribe_during_slow_cancel() -> None:
+    """A subscriber can attach while the executor is still cancelling."""
+    handler, agent, task, cancel = await _start_slow_cancel()
+    stream = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), create_server_call_context()
+    )
+
+    first = await asyncio.wait_for(anext(stream), timeout=2)
+
+    assert isinstance(first, Task)
+    assert first.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+    agent.release.set()
+    last = [event async for event in stream][-1]
+    assert last.status.state == TaskState.TASK_STATE_CANCELED
+    assert (await cancel).status.state == TaskState.TASK_STATE_CANCELED
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_message_during_slow_cancel_is_rejected() -> None:
+    """A message to a task being cancelled fails at once, without a new turn."""
+    handler, agent, task, cancel = await _start_slow_cancel()
+
+    with pytest.raises(UnsupportedOperationError, match='being cancelled'):
+        await asyncio.wait_for(_send(handler, 'more', task), timeout=2)
+
+    agent.release.set()
+    assert (await cancel).status.state == TaskState.TASK_STATE_CANCELED
+    assert agent.execute_calls == 1
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclose_during_slow_cancel() -> None:
+    """An executor that is stuck in cancel() does not block the shutdown."""
+    handler, agent, _, cancel = await _start_slow_cancel()
+
+    await asyncio.wait_for(handler.aclose(), timeout=2)
+
+    agent.release.set()
+    await cancel
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancels_reach_the_executor_once() -> None:
+    """A second CancelTask waits for the first and gets the same outcome."""
+    handler, agent, task, cancel = await _start_slow_cancel()
+    second = asyncio.create_task(
+        handler.on_cancel_task(
+            CancelTaskRequest(id=task.id), create_server_call_context()
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    agent.release.set()
+
+    for result in await asyncio.gather(cancel, second):
+        assert result.status.state == TaskState.TASK_STATE_CANCELED
+    assert agent.cancel_calls == 1
+    await handler.aclose()
+
+
+@pytest.mark.asyncio
+async def test_idle_release_waits_for_slow_cancel() -> None:
+    """A subscriber that leaves during cancel() does not get the task released
+    under the executor, which still has to write the outcome."""
+    handler, agent, task, cancel = await _start_slow_cancel(0.05)
+    stream = handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), create_server_call_context()
+    )
+    await asyncio.wait_for(anext(stream), timeout=2)
+    await stream.aclose()
+
+    assert not await _wait_for_release(handler, task.id, timeout=0.3)
+
+    agent.release.set()
+    assert (await cancel).status.state == TaskState.TASK_STATE_CANCELED
+    await handler.aclose()
+
+
 _REQUEST_TAG: contextvars.ContextVar[str] = contextvars.ContextVar(
     'request_tag', default='unset'
 )

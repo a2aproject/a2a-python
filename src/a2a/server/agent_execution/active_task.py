@@ -532,6 +532,10 @@ class ActiveTask:
         # `_request_lock` protects parallel request processing.
         self._request_lock = asyncio.Lock()
 
+        # `_cancel_lock` is held while the executor cancels the task. It may be
+        # held for long, so it is only awaited by other cancel() calls.
+        self._cancel_lock = asyncio.Lock()
+
         # _task_created is set when initial version of task is stored in DB.
         self._task_created = asyncio.Event()
 
@@ -815,7 +819,7 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
@@ -836,6 +840,10 @@ class ActiveTask:
             if self._is_finished.is_set():
                 raise UnsupportedOperationError(
                     f'Task {self._task_id} is already completed.'
+                )
+            if request and self._cancel_lock.locked():
+                raise UnsupportedOperationError(
+                    f'Task {self._task_id} is being cancelled.'
                 )
             self._reference_count += 1
             logger.debug(
@@ -938,9 +946,11 @@ class ActiveTask:
         observe the terminal state.
 
         Concurrency Guarantee:
-        Uses `_lock` to ensure we don't attempt to cancel a producer that is
-        already winding down or hasn't started. It fires the cancellation signal
-        and blocks until the consumer processes the cancellation events.
+        Uses `_cancel_lock` to run one `AgentExecutor.cancel` at a time and to
+        keep new requests out meanwhile. `_lock` is not held during that call,
+        so a slow executor does not block subscribers or `aclose()`. It fires
+        the cancellation signal and blocks until the consumer processes the
+        cancellation events.
         """
         logger.debug('Cancel[%s]: Cancelling task', self._task_id)
 
@@ -956,8 +966,11 @@ class ActiveTask:
             task=task,
         )
 
-        async with self._lock:
-            if not self._is_finished.is_set() and self._producer_task:
+        async with self._cancel_lock:
+            # start() holds `_lock` until the producer exists.
+            async with self._lock:
+                producer_task = self._producer_task
+            if not self._is_finished.is_set() and producer_task:
                 logger.debug(
                     'Cancel[%s]: Cancelling producer task', self._task_id
                 )
@@ -999,16 +1012,18 @@ class ActiveTask:
                     raise
                 finally:
                     if not declined:
-                        self._producer_task.cancel()
+                        producer_task.cancel()
             else:
                 logger.debug(
                     'Cancel[%s]: Task already finished [%s] or producer not started [%s], not cancelling',
                     self._task_id,
                     self._is_finished.is_set(),
-                    self._producer_task,
+                    producer_task,
                 )
+            # Still under `_cancel_lock`, so that a concurrent cancel() finds
+            # the task finished and does not call the executor again.
+            await self._is_finished.wait()
 
-        await self._is_finished.wait()
         self._task_manager.invalidate()
         task = await self._task_manager.get_task()
         if not task:
@@ -1121,6 +1136,7 @@ class ActiveTask:
                 # The consumer holds one reference; more means subscribers.
                 or self._reference_count != 1
                 or self._request_lock.locked()
+                or self._cancel_lock.locked()
                 or not self._request_queue.empty()
             ):
                 return
