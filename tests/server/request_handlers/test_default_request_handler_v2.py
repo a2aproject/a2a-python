@@ -4396,3 +4396,108 @@ async def test_on_subscribe_to_task_remote_aclose_closes_subscription() -> None:
         assert event_stream.active_subscriptions == 0
     finally:
         await handler.aclose()
+
+
+class _EndsOnReleaseAgent(AgentExecutor):
+    """Works until released, or cancelled without writing a state itself."""
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        self.release = asyncio.Event()
+
+    async def execute(self, context: RequestContext, event_queue: EventQueue):
+        assert context.message is not None
+        self.seen.append(context.message.message_id)
+        if context.current_task is None:
+            await event_queue.enqueue_event(
+                new_task_from_user_message(context.message)
+            )
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.start_work()
+        await self.release.wait()
+        await updater.complete()
+
+    async def cancel(self, context: RequestContext, event_queue: EventQueue):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_messages_queued_behind_the_request_that_ends_the_task(
+    cancelled: bool,
+) -> None:
+    """They never reach the agent, and their senders are told so."""
+    agent = _EndsOnReleaseAgent()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    def request(message_id: str, **ids: str) -> SendMessageRequest:
+        return SendMessageRequest(
+            message=Message(
+                message_id=message_id,
+                role=Role.ROLE_USER,
+                parts=[Part(text=message_id)],
+                **ids,
+            )
+        )
+
+    async def collect(stream: AsyncGenerator[Event, None]) -> list[Event]:
+        return [event async for event in stream]
+
+    try:
+        first = request('first')
+        first.configuration.return_immediately = True
+        task = await handler.on_message_send(first, context)
+        assert isinstance(task, Task)
+        watcher = asyncio.create_task(
+            collect(
+                handler.on_subscribe_to_task(
+                    SubscribeToTaskRequest(id=task.id), context
+                )
+            )
+        )
+        queued = [
+            asyncio.create_task(coroutine)
+            for coroutine in (
+                handler.on_message_send(
+                    request('sent', task_id=task.id), context
+                ),
+                collect(
+                    handler.on_message_send_stream(
+                        request('streamed', task_id=task.id), context
+                    )
+                ),
+            )
+        ]
+        active = await handler._active_task_registry.get(task.id)
+        assert active is not None
+        # The watcher, both senders and the consumer.
+        while active._reference_count < 4:
+            await asyncio.sleep(0)
+
+        if cancelled:
+            await handler.on_cancel_task(CancelTaskRequest(id=task.id), context)
+        else:
+            agent.release.set()
+
+        for sender in queued:
+            with pytest.raises(UnsupportedOperationError, match='ended before'):
+                await sender
+        # Other subscribers are not told about the queued messages.
+        await watcher
+        assert agent.seen == ['first']
+        stored = await handler.on_get_task(GetTaskRequest(id=task.id), context)
+        assert stored is not None
+        assert stored.status.state == (
+            TaskState.TASK_STATE_CANCELED
+            if cancelled
+            else TaskState.TASK_STATE_COMPLETED
+        )
+    finally:
+        agent.release.set()
+        await handler.aclose()
