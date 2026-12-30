@@ -1,5 +1,6 @@
 import logging
 
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 
@@ -17,6 +18,7 @@ else:
 
         _package_starlette_installed = False
 
+from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes.common import ServerCallContextBuilder
 from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
@@ -25,12 +27,19 @@ from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
 logger = logging.getLogger(__name__)
 
 
-def create_jsonrpc_routes(
+def create_jsonrpc_routes(  # noqa: PLR0913
     request_handler: RequestHandler,
     rpc_url: str,
     context_builder: ServerCallContextBuilder | None = None,
     enable_v0_3_compat: bool = False,
     shutdown_grace_period: float = 0,
+    custom_methods: (
+        Mapping[
+            str,
+            Callable[[dict[str, Any], ServerCallContext], Awaitable[Any]],
+        ]
+        | None
+    ) = None,
 ) -> list['Route']:
     """Creates the Starlette Route for the A2A protocol JSON-RPC endpoint.
 
@@ -50,6 +59,8 @@ def create_jsonrpc_routes(
           before force-cancellation during shutdown. This value should be less
           than the ASGI server's graceful shutdown timeout. Defaults to 0,
           matching the ``sse-starlette`` default behavior.
+        custom_methods: Optional mapping of custom JSON-RPC method names to
+          async handlers ``(params, context) -> result``.
     """
     if not _package_starlette_installed:
         raise ImportError(
@@ -58,12 +69,16 @@ def create_jsonrpc_routes(
             ' `a2a-sdk[http-server]`.'
         )
 
-    dispatcher = JsonRpcDispatcher(
-        request_handler=request_handler,
-        context_builder=context_builder,
-        enable_v0_3_compat=enable_v0_3_compat,
-        shutdown_grace_period=shutdown_grace_period,
-    )
+    dispatcher_kwargs: dict[str, Any] = {
+        'request_handler': request_handler,
+        'context_builder': context_builder,
+        'enable_v0_3_compat': enable_v0_3_compat,
+        'shutdown_grace_period': shutdown_grace_period,
+    }
+    if custom_methods is not None:
+        dispatcher_kwargs['custom_methods'] = custom_methods
+
+    dispatcher = JsonRpcDispatcher(**dispatcher_kwargs)
 
     return [
         Route(
