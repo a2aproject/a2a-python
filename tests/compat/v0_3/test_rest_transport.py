@@ -1,6 +1,6 @@
 import json
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +11,7 @@ from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.rest_transport import CompatRestTransport
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes import create_rest_routes
 from a2a.server.tasks import (
     InMemoryPushNotificationConfigStore,
@@ -40,8 +41,10 @@ from a2a.types.a2a_pb2 import (
 )
 from a2a.utils._httpx_compat import Request, Response, httpx_lib
 from a2a.utils.errors import (
+    A2AError,
     InvalidParamsError,
     MethodNotFoundError,
+    TaskNotCancelableError,
     TaskNotFoundError,
 )
 from starlette.applications import Starlette
@@ -1078,6 +1081,113 @@ def test_compat_rest_transport_handle_http_error_unknown_error_type(transport):
         transport._handle_http_error(error)
 
 
+@pytest.mark.parametrize(
+    ('status_code', 'status', 'reason', 'message', 'expected_error'),
+    [
+        (
+            404,
+            'NOT_FOUND',
+            'TASK_NOT_FOUND',
+            'Task not found',
+            TaskNotFoundError,
+        ),
+        (
+            400,
+            'FAILED_PRECONDITION',
+            'TASK_NOT_CANCELABLE',
+            'Task cannot be canceled',
+            TaskNotCancelableError,
+        ),
+    ],
+)
+def test_compat_rest_transport_handle_http_error_google_rpc_status(
+    transport: CompatRestTransport,
+    status_code: int,
+    status: str,
+    reason: str,
+    message: str,
+    expected_error: type[A2AError],
+) -> None:
+    mock_response = MagicMock(spec=httpx_lib.Response)
+    mock_response.status_code = status_code
+    mock_response.json.return_value = {
+        'error': {
+            'code': status_code,
+            'status': status,
+            'message': message,
+            'details': [
+                {
+                    '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                    'reason': reason,
+                    'domain': 'a2a-protocol.org',
+                    'metadata': {},
+                }
+            ],
+        }
+    }
+
+    mock_request = MagicMock(spec=httpx_lib.Request)
+    mock_request.url = 'http://example.com'
+
+    error = httpx_lib.HTTPStatusError(
+        'Error', request=mock_request, response=mock_response
+    )
+
+    with pytest.raises(expected_error) as exc_info:
+        transport._handle_http_error(error)
+
+    assert str(exc_info.value) == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('handler_method', 'handler_error', 'call'),
+    [
+        (
+            'on_get_task',
+            TaskNotFoundError,
+            lambda t: t.get_task(GetTaskRequest(id='missing')),
+        ),
+        (
+            'on_cancel_task',
+            TaskNotFoundError,
+            lambda t: t.cancel_task(CancelTaskRequest(id='missing')),
+        ),
+        (
+            'on_cancel_task',
+            TaskNotCancelableError,
+            lambda t: t.cancel_task(CancelTaskRequest(id='done')),
+        ),
+    ],
+    ids=['get_missing', 'cancel_missing', 'cancel_completed'],
+)
+async def test_compat_rest_transport_maps_errors_from_v03_compat_server(
+    agent_card: AgentCard,
+    handler_method: str,
+    handler_error: type[A2AError],
+    call: Callable[[CompatRestTransport], Awaitable[Task]],
+) -> None:
+    request_handler = MagicMock(spec=RequestHandler)
+    getattr(request_handler, handler_method).side_effect = handler_error()
+    app = Starlette(
+        routes=create_rest_routes(
+            request_handler=request_handler, enable_v0_3_compat=True
+        )
+    )
+
+    async with httpx_lib.AsyncClient(
+        transport=httpx_lib.ASGITransport(app=app), base_url='http://testserver'
+    ) as httpx_client:
+        transport = CompatRestTransport(
+            httpx_client=httpx_client,
+            agent_card=agent_card,
+            url='http://testserver',
+        )
+
+        with pytest.raises(handler_error):
+            await call(transport)
+
+
 def _sse_transport(content: str) -> CompatRestTransport:
     """A transport whose server answers every request with this SSE body."""
     return CompatRestTransport(
@@ -1307,9 +1417,7 @@ class TestCompatRestTransportPathEncoding:
     async def test_get_task_does_not_return_task_named_by_id_prefix(
         self, transport: CompatRestTransport
     ):
-        # The v0.3 client maps the server's 404 for an unknown task to
-        # MethodNotFoundError.
-        with pytest.raises(MethodNotFoundError):
+        with pytest.raises(TaskNotFoundError):
             await transport.get_task(GetTaskRequest(id='t1?x'))
 
     @pytest.mark.asyncio
