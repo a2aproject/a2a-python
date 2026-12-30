@@ -1,6 +1,7 @@
 import logging
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from google.protobuf.json_format import MessageToDict
@@ -8,6 +9,7 @@ from google.protobuf.json_format import MessageToDict
 from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.routes.common import (
+    ClosingEventSourceResponse,
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
@@ -62,6 +64,7 @@ else:
         Response = Any
 
         _package_starlette_installed = False
+
 
 logger = logging.getLogger(__name__)
 
@@ -155,20 +158,26 @@ class RestDispatcher:
             )
 
         async def event_generator() -> AsyncIterator[ServerSentEvent]:
-            yield ServerSentEvent(data=json_utils.dumps(first_item))
             try:
-                async for item in stream:
-                    yield ServerSentEvent(data=json_utils.dumps(item))
-            except Exception as e:
-                logger.exception('Error during REST SSE stream')
-                yield ServerSentEvent(
-                    data=json_utils.dumps(build_rest_error_payload(e)),
-                    event='error',
-                )
+                yield ServerSentEvent(data=json_utils.dumps(first_item))
+                try:
+                    async for item in stream:
+                        yield ServerSentEvent(data=json_utils.dumps(item))
+                except Exception as e:
+                    logger.exception('Error during REST SSE stream')
+                    yield ServerSentEvent(
+                        data=json_utils.dumps(build_rest_error_payload(e)),
+                        event='error',
+                    )
+            finally:
+                close = getattr(stream, 'aclose', None)
+                if close is not None:
+                    await close()
 
         return create_event_source_response(
             event_generator(),
             shutdown_grace_period=self._shutdown_grace_period,
+            response_class=ClosingEventSourceResponse,
         )
 
     @rest_error_handler(media_type=constants.A2A_JSON_MEDIA_TYPE)
@@ -205,11 +214,12 @@ class RestDispatcher:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
             proto_utils.parse_lenient(body, params)
-            async for event in self.request_handler.on_message_send_stream(
-                params, context
-            ):
-                response = proto_utils.to_stream_response(event)
-                yield MessageToDict(response)
+            async with aclosing(
+                self.request_handler.on_message_send_stream(params, context)
+            ) as events:
+                async for event in events:
+                    response = proto_utils.to_stream_response(event)
+                    yield MessageToDict(response)
 
         return await self._handle_streaming(request, _handler)
 
@@ -243,11 +253,14 @@ class RestDispatcher:
         async def _handler(
             context: ServerCallContext,
         ) -> AsyncIterator[dict[str, Any]]:
-            async for event in self.request_handler.on_subscribe_to_task(
-                SubscribeToTaskRequest(id=task_id), context
-            ):
-                response = proto_utils.to_stream_response(event)
-                yield MessageToDict(response)
+            async with aclosing(
+                self.request_handler.on_subscribe_to_task(
+                    SubscribeToTaskRequest(id=task_id), context
+                )
+            ) as events:
+                async for event in events:
+                    response = proto_utils.to_stream_response(event)
+                    yield MessageToDict(response)
 
         return await self._handle_streaming(request, _handler)
 
