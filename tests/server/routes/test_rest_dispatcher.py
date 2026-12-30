@@ -1,6 +1,8 @@
+import asyncio
 import json
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -30,6 +32,7 @@ from a2a.utils.errors import (
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.types import Message as ASGIMessage, Scope
 
 
 @pytest.fixture
@@ -508,3 +511,112 @@ class TestRestDispatcherStreaming:
                 payload = payload.decode('utf-8')
             assert non_ascii_text in payload
             assert '\\u4f60\\u597d' not in payload
+
+
+def _request() -> Request:
+    return Request(
+        {
+            'type': 'http',
+            'method': 'POST',
+            'path': '/',
+            'headers': [(b'a2a-version', b'1.0')],
+            'path_params': {'id': 'task'},
+        },
+        receive=AsyncMock(
+            return_value={
+                'type': 'http.request',
+                'body': b'{}',
+                'more_body': False,
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('endpoint', ['message', 'subscribe'])
+@pytest.mark.parametrize('disconnect', ['aclose', 'asgi', 'send-error'])
+async def test_rest_stream_closes_handler_on_disconnect(
+    endpoint: str, disconnect: str
+) -> None:
+    closed = asyncio.Event()
+
+    async def events() -> AsyncGenerator[Task, None]:
+        try:
+            yield Task(id='first')
+            yield Task(id='second')
+        finally:
+            closed.set()
+
+    # Retain the producer so garbage collection cannot satisfy the assertion.
+    stream = events()
+    handler = MagicMock(spec=RequestHandler)
+    handler.on_message_send_stream.return_value = stream
+    handler.on_subscribe_to_task.return_value = stream
+    dispatcher = RestDispatcher(handler)
+    request = _request()
+    if endpoint == 'message':
+        response = await dispatcher.on_message_send_stream(request)
+    else:
+        response = await dispatcher.on_subscribe_to_task(request)
+
+    if disconnect == 'aclose':
+        await anext(response.body_iterator)
+        assert not closed.is_set()
+        await response.body_iterator.aclose()
+    else:
+        frame_sent = asyncio.Event()
+
+        async def receive() -> ASGIMessage:
+            await frame_sent.wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message: ASGIMessage) -> None:
+            if message['type'] == 'http.response.body' and message.get('body'):
+                if disconnect == 'send-error':
+                    raise ConnectionError('Disconnected during send')
+                frame_sent.set()
+                await asyncio.Event().wait()
+
+        scope: Scope = {'type': 'http', 'method': 'POST', 'path': '/'}
+        if disconnect == 'send-error':
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(
+                    response(scope, receive, send), timeout=1
+                )
+        else:
+            await asyncio.wait_for(response(scope, receive, send), timeout=1)
+
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid_first', [True, False])
+async def test_rest_stream_closes_on_serialization_error(
+    invalid_first: bool,
+) -> None:
+    closed = asyncio.Event()
+
+    async def events(
+        context: ServerCallContext,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        try:
+            if not invalid_first:
+                yield {'message': 'first'}
+            yield {'invalid': object()}
+            yield {'unreachable': True}
+        finally:
+            closed.set()
+
+    stream = events(ServerCallContext())
+    response = await RestDispatcher(MagicMock())._handle_streaming(
+        _request(), lambda context: stream
+    )
+    if invalid_first:
+        with pytest.raises(TypeError):
+            await anext(response.body_iterator)
+    else:
+        await anext(response.body_iterator)
+        error = await anext(response.body_iterator)
+        assert error.event == 'error'
+        await response.body_iterator.aclose()
+    assert closed.is_set()
