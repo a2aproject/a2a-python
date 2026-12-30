@@ -275,8 +275,16 @@ class LegacyRequestHandler(RequestHandler):
             )
 
         if result.status.state != TaskState.TASK_STATE_CANCELED:
+            # The agent can report a state this SDK doesn't define, which
+            # TaskState.Name() would reject with ValueError.
+            state = result.status.state
+            state_name = (
+                TaskState.Name(state)
+                if state in TaskState.values()
+                else str(state)
+            )
             raise TaskNotCancelableError(
-                message=f'Task cannot be canceled - current state: {TaskState.Name(result.status.state)}'
+                message=f'Task cannot be canceled - current state: {state_name}'
             )
 
         return result
