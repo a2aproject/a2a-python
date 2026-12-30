@@ -502,3 +502,44 @@ class TestParseLenient:
         """A str is raw ProtoJSON text, so it never reaches the object check."""
         with pytest.raises(ParseError, match='Failed to load JSON'):
             proto_utils.parse_lenient('id', Task())
+
+    @pytest.mark.parametrize(
+        'data',
+        [
+            '[]',
+            '["foo"]',
+            '"hello"',
+            'null',
+            '0',
+            'true',
+            b'[]',
+            b'["foo"]',
+            b'"hello"',
+            b'null',
+        ],
+        ids=[
+            'str-empty-list',
+            'str-string-list',
+            'str-json-string',
+            'str-null',
+            'str-int',
+            'str-bool',
+            'bytes-empty-list',
+            'bytes-string-list',
+            'bytes-json-string',
+            'bytes-null',
+        ],
+    )
+    def test_text_or_bytes_decoding_to_non_object_raises(
+        self, data: str | bytes
+    ) -> None:
+        """Raw JSON text/bytes whose top-level value is not an object must raise."""
+        with pytest.raises(ParseError, match='Expected a JSON object'):
+            proto_utils.parse_lenient(data, Task())
+
+    def test_text_and_bytes_reject_duplicate_keys(self) -> None:
+        """Duplicate keys in raw ProtoJSON still raise ParseError."""
+        with pytest.raises(ParseError, match='duplicate key'):
+            proto_utils.parse_lenient('{"id": "1", "id": "2"}', Task())
+        with pytest.raises(ParseError, match='duplicate key'):
+            proto_utils.parse_lenient(b'{"id": "1", "id": "2"}', Task())

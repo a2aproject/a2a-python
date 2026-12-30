@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any, cast
 
-from google.protobuf.json_format import MessageToDict, ParseDict
+from google.protobuf.json_format import MessageToDict
 from jsonrpc.jsonrpc2 import JSONRPC20Request, JSONRPC20Response
 
 from a2a.compat.v0_3.jsonrpc_adapter import JSONRPC03Adapter
@@ -307,12 +307,12 @@ class JsonRpcDispatcher:
                     request_id, MethodNotFoundError()
                 )
             try:
-                # Unknown fields are ignored for forward compatibility. The
-                # flag also defaults unknown enum values to 0, which protobuf
-                # gives no way to opt out of separately.
+                # Unknown fields are ignored for forward compatibility
+                # (protobuf's ignore_unknown_fields also defaults unknown enum
+                # values to 0, with no separate opt-out).
                 params = body.get('params', {})
-                specific_request = ParseDict(
-                    params, model_class(), ignore_unknown_fields=True
+                specific_request = proto_utils.parse_lenient(
+                    params, model_class()
                 )
             except Exception as e:
                 logger.exception('Failed to parse request params')
