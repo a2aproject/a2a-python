@@ -829,6 +829,26 @@ async def test_compat_jsonrpc_transport_mirrors_extension_header(
             TaskNotFoundError,
         ),
         ({'jsonrpc': '2.0', 'id': '1', 'error': 'boom'}, A2AClientError),
+        (
+            {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': {}},
+            A2AClientError,
+        ),
+        (
+            {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': 0},
+            A2AClientError,
+        ),
+        (
+            {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': False},
+            A2AClientError,
+        ),
+        (
+            {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': ''},
+            A2AClientError,
+        ),
+        (
+            {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': []},
+            A2AClientError,
+        ),
         ({'jsonrpc': '2.0', 'id': '1'}, A2AClientError),
         ({'jsonrpc': '2.0', 'id': '1', 'result': None}, A2AClientError),
         (['not', 'a', 'response'], A2AClientError),

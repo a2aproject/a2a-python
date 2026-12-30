@@ -881,6 +881,26 @@ class TestMalformedJsonRpcResponses:
                 {'jsonrpc': '2.0', 'id': '1', 'error': 'boom'},
                 id='error-not-an-object',
             ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': {}},
+                id='empty-error-with-result',
+            ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': 0},
+                id='zero-error-with-result',
+            ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': False},
+                id='false-error-with-result',
+            ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': ''},
+                id='empty-string-error-with-result',
+            ),
+            pytest.param(
+                {'jsonrpc': '2.0', 'id': '1', 'result': {}, 'error': []},
+                id='list-error-with-result',
+            ),
         ],
     )
     @pytest.mark.asyncio
