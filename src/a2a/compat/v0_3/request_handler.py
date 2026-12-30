@@ -1,6 +1,7 @@
 import logging
 
-from collections.abc import AsyncIterable
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 from a2a.compat.v0_3 import conversions
 from a2a.compat.v0_3 import types as types_v03
@@ -38,16 +39,17 @@ class RequestHandler03:
         self,
         request: types_v03.SendMessageRequest,
         context: ServerCallContext,
-    ) -> AsyncIterable[types_v03.SendStreamingMessageSuccessResponse]:
+    ) -> AsyncGenerator[types_v03.SendStreamingMessageSuccessResponse]:
         """Sends a message stream using v0.3 protocol types."""
         v10_req = conversions.to_core_send_message_request(request)
-        async for event in self.request_handler.on_message_send_stream(
-            v10_req, context
-        ):
-            v10_stream_resp = core_proto_utils.to_stream_response(event)
-            yield conversions.to_compat_stream_response(
-                v10_stream_resp, request.id
-            )
+        async with aclosing(
+            self.request_handler.on_message_send_stream(v10_req, context)
+        ) as events:
+            async for event in events:
+                v10_stream_resp = core_proto_utils.to_stream_response(event)
+                yield conversions.to_compat_stream_response(
+                    v10_stream_resp, request.id
+                )
 
     async def on_cancel_task(
         self,
@@ -65,16 +67,17 @@ class RequestHandler03:
         self,
         request: types_v03.TaskResubscriptionRequest,
         context: ServerCallContext,
-    ) -> AsyncIterable[types_v03.SendStreamingMessageSuccessResponse]:
+    ) -> AsyncGenerator[types_v03.SendStreamingMessageSuccessResponse]:
         """Subscribes to a task using v0.3 protocol types."""
         v10_req = conversions.to_core_subscribe_to_task_request(request)
-        async for event in self.request_handler.on_subscribe_to_task(
-            v10_req, context
-        ):
-            v10_stream_resp = core_proto_utils.to_stream_response(event)
-            yield conversions.to_compat_stream_response(
-                v10_stream_resp, request.id
-            )
+        async with aclosing(
+            self.request_handler.on_subscribe_to_task(v10_req, context)
+        ) as events:
+            async for event in events:
+                v10_stream_resp = core_proto_utils.to_stream_response(event)
+                yield conversions.to_compat_stream_response(
+                    v10_stream_resp, request.id
+                )
 
     async def on_get_task_push_notification_config(
         self,
