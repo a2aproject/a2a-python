@@ -10,7 +10,7 @@ from a2a.compat.v0_3 import (
 )
 from a2a.server.request_handlers import RequestHandler
 from a2a.types import a2a_pb2
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import A2AError, InvalidParamsError, TaskNotFoundError
 
 
 @pytest.fixture
@@ -237,6 +237,25 @@ async def test_get_task_not_found(
     mock_request_handler.on_get_task.assert_called_once_with(expected_req, ANY)
     mock_grpc_context.abort.assert_called()
     assert mock_grpc_context.abort.call_args[0][0] == grpc.StatusCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error_cls', [TaskNotFoundError, A2AError])
+async def test_get_task_shortens_a_long_error(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    error_cls: type[A2AError],
+) -> None:
+    mock_request_handler.on_get_task.side_effect = error_cls('x' * 20_000)
+
+    await handler.GetTask(
+        a2a_v0_3_pb2.GetTaskRequest(name='tasks/task-1'), mock_grpc_context
+    )
+
+    message = mock_grpc_context.abort.call_args[0][1]
+    assert len(message) < 7.5 * 1024
+    assert message.endswith('xxx...')
 
 
 @pytest.mark.asyncio

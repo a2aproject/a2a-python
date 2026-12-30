@@ -13,7 +13,8 @@ from a2a.server.request_handlers import (
     GrpcServerCallContextBuilder,
     RequestHandler,
 )
-from a2a.types import a2a_pb2
+from a2a.types import a2a_pb2, a2a_pb2_grpc
+from a2a.utils.errors import A2AError
 from google.rpc import error_details_pb2, status_pb2
 
 
@@ -410,6 +411,35 @@ async def test_abort_context_rich_error_format(
 
     assert error_info.reason == 'TASK_NOT_FOUND'
     assert error_info.domain == 'a2a-protocol.org'
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize('error_cls', [types.TaskNotFoundError, A2AError])
+async def test_long_error_reaches_the_client(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    error_cls: type[A2AError],
+) -> None:
+    mock_request_handler.on_get_task.side_effect = error_cls('x' * 20_000)
+    server = grpc.aio.server()
+    a2a_pb2_grpc.add_A2AServiceServicer_to_server(grpc_handler, server)
+    port = server.add_insecure_port('127.0.0.1:0')
+    await server.start()
+    try:
+        async with grpc.aio.insecure_channel(f'127.0.0.1:{port}') as channel:
+            stub = a2a_pb2_grpc.A2AServiceStub(channel)
+            with pytest.raises(grpc.aio.AioRpcError) as exc:
+                await stub.GetTask(a2a_pb2.GetTaskRequest(id='task-1'))
+    finally:
+        await server.stop(None)
+
+    assert exc.value.code() == (
+        grpc.StatusCode.NOT_FOUND
+        if error_cls is types.TaskNotFoundError
+        else grpc.StatusCode.UNKNOWN
+    )
+    assert exc.value.details().endswith('xxx...')
 
 
 @pytest.mark.asyncio
