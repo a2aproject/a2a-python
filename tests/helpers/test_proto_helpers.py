@@ -430,6 +430,23 @@ def test_get_stream_response_text_task() -> None:
     assert get_stream_response_text(resp) == 'hello'
 
 
+def test_get_stream_response_text_task_status_message() -> None:
+    """A non-streaming response carries the follow-up question on the task."""
+    update = new_text_status_update_event(
+        't', 'c', TaskState.TASK_STATE_INPUT_REQUIRED, 'Where from?'
+    )
+    update.status.message.parts.add(text='Where to?')
+    resp = StreamResponse(task=Task(status=update.status))
+
+    assert get_stream_response_text(resp, ' ') == 'Where from? Where to?'
+
+    resp.task.artifacts.append(new_data_artifact('route', {'legs': 1}))
+    assert get_stream_response_text(resp, ' ') == 'Where from? Where to?'
+
+    resp.task.artifacts.append(new_text_artifact('route', 'London to Paris'))
+    assert get_stream_response_text(resp) == 'London to Paris'
+
+
 def test_get_stream_response_text_status_update() -> None:
     resp = StreamResponse(
         status_update=new_text_status_update_event(
