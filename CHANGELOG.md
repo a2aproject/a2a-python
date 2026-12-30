@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.4.2](https://github.com/a2aproject/a2a-python/compare/v1.4.1...v1.4.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **client:** cancel gRPC stream on caller close ([#1604](https://github.com/a2aproject/a2a-python/issues/1604)) ([a4fc78c](https://github.com/a2aproject/a2a-python/commit/a4fc78cd59ea8a5810416f9aa313a674d409758b))
+* **client:** keep 1.0 schemes in dual cards ([#1603](https://github.com/a2aproject/a2a-python/issues/1603)) ([10cb77f](https://github.com/a2aproject/a2a-python/commit/10cb77fc65f4f88b92cc8581454103c3411bb36c))
+* **client:** percent-encode REST tenant identifiers ([#1607](https://github.com/a2aproject/a2a-python/issues/1607)) ([69df182](https://github.com/a2aproject/a2a-python/commit/69df1823ec2d357b9b47150c08041cd71057ed41))
+* **client:** wrap response body decoding failures ([#1668](https://github.com/a2aproject/a2a-python/issues/1668)) ([2aaf0d0](https://github.com/a2aproject/a2a-python/commit/2aaf0d0aa0f5acb29f7409671224f80a44566863))
+* **compat:** honour history_length=0 in the v0.3 client ([#1637](https://github.com/a2aproject/a2a-python/issues/1637)) ([78ca73a](https://github.com/a2aproject/a2a-python/commit/78ca73ad66cd354c58aaada43cb00e09d270852f))
+* **compat:** keep JSON-RPC error data in the v0.3 client ([#1782](https://github.com/a2aproject/a2a-python/issues/1782)) ([7b7d872](https://github.com/a2aproject/a2a-python/commit/7b7d872ec6d1839c9dd58684a05b14b7b51d23ae))
+* **compat:** preserve v0.3 push config pagination ([#1686](https://github.com/a2aproject/a2a-python/issues/1686)) ([8999337](https://github.com/a2aproject/a2a-python/commit/8999337fd19c0802c27dbd800c7ce3115ec61b70))
+* **compat:** preserve v0.3 push notification config ID ([#1671](https://github.com/a2aproject/a2a-python/issues/1671)) ([f921a69](https://github.com/a2aproject/a2a-python/commit/f921a69b8c824a7f58d927f20a8e2b341c9157f9))
+* **compat:** raise A2A errors for malformed v0.3 JSON-RPC stream events ([#1606](https://github.com/a2aproject/a2a-python/issues/1606)) ([42bd1b9](https://github.com/a2aproject/a2a-python/commit/42bd1b9e7dded3bd9842014b559a601a8ed4c751))
+* **compat:** raise stream errors in the v0.3 REST client ([#1783](https://github.com/a2aproject/a2a-python/issues/1783)) ([72d6549](https://github.com/a2aproject/a2a-python/commit/72d654959a3d76c59a52f346423bd2708e5feca7))
+* **compat:** return invalid params for bad base64 file bytes ([#1639](https://github.com/a2aproject/a2a-python/issues/1639)) ([20391be](https://github.com/a2aproject/a2a-python/commit/20391be867b0fe4870bf3ba025fd6c156322a2d0))
+* **compat:** send an error event when a v0.3 REST stream fails midway ([#1781](https://github.com/a2aproject/a2a-python/issues/1781)) ([95222b6](https://github.com/a2aproject/a2a-python/commit/95222b61bc60e7b08b5af1974a865321e8ff6964))
+* **migrations:** honor an empty default owner in a2a-db ([#1775](https://github.com/a2aproject/a2a-python/issues/1775)) ([599385a](https://github.com/a2aproject/a2a-python/commit/599385ab24a3b3d34289767838a8fb42d3450aea))
+* preserve OpenTelemetry spans for unrecognized task states ([#1704](https://github.com/a2aproject/a2a-python/issues/1704)) ([b0a9bde](https://github.com/a2aproject/a2a-python/commit/b0a9bde5d50840d72147b729830fc09628fb84a7))
+* **server:** close REST stream producers when responses end ([#1677](https://github.com/a2aproject/a2a-python/issues/1677)) ([fb8d6d9](https://github.com/a2aproject/a2a-python/commit/fb8d6d96adf56000313fafbda4b211707bf9e0f2))
+* **server:** close task subscriptions when V2 handlers exit early ([#1674](https://github.com/a2aproject/a2a-python/issues/1674)) ([493a98a](https://github.com/a2aproject/a2a-python/commit/493a98a0380b8dee769e9d138b5d7ba05733cdc0))
+* **server:** deliver push notifications outside the event consumer ([#1791](https://github.com/a2aproject/a2a-python/issues/1791)) ([27aaf9b](https://github.com/a2aproject/a2a-python/commit/27aaf9b916b39e16eb80d573a6acfd2832dc64cf))
+* **server:** keep task running when executor declines cancellation ([#1684](https://github.com/a2aproject/a2a-python/issues/1684)) ([6d5d4e3](https://github.com/a2aproject/a2a-python/commit/6d5d4e3d4f3233c240dd45a44f23ba254c2df6dd))
+* **server:** make table creation safe when replicas initialize at once ([#1660](https://github.com/a2aproject/a2a-python/issues/1660)) ([2412622](https://github.com/a2aproject/a2a-python/commit/24126221b95ba170b6ef2316caf1fabb10e9adf4))
+* **server:** reject mismatched contextId in LegacyRequestHandler ([#1593](https://github.com/a2aproject/a2a-python/issues/1593)) ([30d03a9](https://github.com/a2aproject/a2a-python/commit/30d03a9fc777bcd16d60775d2d163f039ae6a286))
+* **server:** release the ActiveTask teardown deadlock from the consumer side ([#1564](https://github.com/a2aproject/a2a-python/issues/1564)) ([b2d1b4b](https://github.com/a2aproject/a2a-python/commit/b2d1b4b0353fc82be091435103a163f8a95f5344))
+* **server:** retain extensions from appended artifact chunks ([#1679](https://github.com/a2aproject/a2a-python/issues/1679)) ([e72d532](https://github.com/a2aproject/a2a-python/commit/e72d532394317becfbca648124d6b2b13ca5e5c1))
+* **server:** warn when TaskUpdater.add_artifact is called after a terminal status ([#1644](https://github.com/a2aproject/a2a-python/issues/1644)) ([f974887](https://github.com/a2aproject/a2a-python/commit/f974887dd50960771606030dd690ef257f904056))
+* **utils:** reject malformed page tokens in decode_page_token ([#1595](https://github.com/a2aproject/a2a-python/issues/1595)) ([260454b](https://github.com/a2aproject/a2a-python/commit/260454bc98de2a8136b077f17d753b2efb6dffe0))
+* **utils:** reject malformed, site-local hosts ([#1605](https://github.com/a2aproject/a2a-python/issues/1605)) ([6760f73](https://github.com/a2aproject/a2a-python/commit/6760f73387d4181ccc475df9ee771c94245e9870))
+
+
+### Documentation
+
+* add review followup policy + CI check ([#1780](https://github.com/a2aproject/a2a-python/issues/1780)) ([e429eb8](https://github.com/a2aproject/a2a-python/commit/e429eb8bdf7440b144e191293ee99df55add838e))
+* fix Hello World commands in README ([#1776](https://github.com/a2aproject/a2a-python/issues/1776)) ([d266d45](https://github.com/a2aproject/a2a-python/commit/d266d451e93b310ef2304701d1c5083182d4fccb))
+* **migrations:** fix the SQLite DATABASE_URL example ([#1590](https://github.com/a2aproject/a2a-python/issues/1590)) ([9ee26de](https://github.com/a2aproject/a2a-python/commit/9ee26de2d53cdf0dd6d6818f20a346c466dd43cd))
+* **samples:** match the cluster-mode expected output to exercise.py ([#1597](https://github.com/a2aproject/a2a-python/issues/1597)) ([1fb333d](https://github.com/a2aproject/a2a-python/commit/1fb333db6d90cc9cbf169f871305bc42a91001cf))
+* **tests:** point the single-test example at an existing test ([#1787](https://github.com/a2aproject/a2a-python/issues/1787)) ([36879a2](https://github.com/a2aproject/a2a-python/commit/36879a27a5d8d9e3b01f94cab88a955ad53b8db3))
+
 ## [1.4.1](https://github.com/a2aproject/a2a-python/compare/v1.4.0...v1.4.1) (2026-12-08)
 
 
