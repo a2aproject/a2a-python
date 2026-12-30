@@ -3,7 +3,48 @@ from a2a.server.routes._proto_schema import (
     field_schema,
     message_schema,
 )
-from a2a.types.a2a_pb2 import Message, Part, SendMessageRequest
+from a2a.types.a2a_pb2 import Message, Part, SecurityScheme, SendMessageRequest
+
+
+def test_message_schema_uses_json_field_names() -> None:
+    # A2A JSON uses the camelCase ProtoJSON names, not the proto field names.
+    components: dict = {}
+    message_schema(SendMessageRequest.DESCRIPTOR, components)
+
+    message_properties = components['Message']['properties']
+    assert {'messageId', 'contextId', 'taskId', 'referenceTaskIds'} <= set(
+        message_properties
+    )
+    assert 'message_id' not in message_properties
+
+    configuration_properties = components['SendMessageConfiguration'][
+        'properties'
+    ]
+    assert {
+        'acceptedOutputModes',
+        'taskPushNotificationConfig',
+        'historyLength',
+        'returnImmediately',
+    } == set(configuration_properties)
+
+
+def test_message_schema_oneof_variants_use_json_field_names() -> None:
+    components: dict = {}
+    message_schema(SecurityScheme.DESCRIPTOR, components)
+    schema = components['SecurityScheme']
+
+    variants = schema['oneOf']
+    assert [variant['required'] for variant in variants] == [
+        [name] for variant in variants for name in variant['properties']
+    ]
+    assert {
+        'apiKeySecurityScheme',
+        'httpAuthSecurityScheme',
+        'oauth2SecurityScheme',
+        'openIdConnectSecurityScheme',
+        'mtlsSecurityScheme',
+    } == {name for variant in variants for name in variant['properties']}
+    assert list(schema['example']) == ['apiKeySecurityScheme']
 
 
 def test_message_schema_registers_ref():
