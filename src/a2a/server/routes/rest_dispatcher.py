@@ -109,9 +109,9 @@ class RestDispatcher:
 
     def _build_call_context(self, request: Request) -> ServerCallContext:
         call_context = self._context_builder.build(request)
-        apply_request_tenant(
-            call_context, request.path_params.get('tenant', '')
-        )
+        # Requests without a body can only name the tenant in the path or query.
+        for params in (request.path_params, request.query_params):
+            apply_request_tenant(call_context, params.get('tenant', ''))
         return call_context
 
     async def _handle_non_streaming(
@@ -191,6 +191,7 @@ class RestDispatcher:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
             proto_utils.parse_lenient(body, params)
+            apply_request_tenant(context, params.tenant)
             task_or_message = await self.request_handler.on_message_send(
                 params, context
             )
@@ -214,6 +215,7 @@ class RestDispatcher:
             body = await request.body()
             params = a2a_pb2.SendMessageRequest()
             proto_utils.parse_lenient(body, params)
+            apply_request_tenant(context, params.tenant)
             async with aclosing(
                 self.request_handler.on_message_send_stream(params, context)
             ) as events:
@@ -233,6 +235,7 @@ class RestDispatcher:
             body = await request.body()
             if body.strip():
                 proto_utils.parse_lenient(body, params)
+                apply_request_tenant(context, params.tenant)
             params.id = request.path_params['id']
             task = await self.request_handler.on_cancel_task(params, context)
             if task:
@@ -332,6 +335,7 @@ class RestDispatcher:
             body = await request.body()
             params = a2a_pb2.TaskPushNotificationConfig()
             proto_utils.parse_lenient(body, params)
+            apply_request_tenant(context, params.tenant)
             params.task_id = request.path_params['id']
             return await self.request_handler.on_create_task_push_notification_config(
                 params, context
