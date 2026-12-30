@@ -49,16 +49,20 @@ class ServiceParametersFactory:
 def with_a2a_extensions(extensions: list[str]) -> ServiceParametersUpdate:
     """Create a ServiceParametersUpdate that merges A2A extension URIs.
 
-    Unions the supplied URIs with any already present in the A2A-Extensions
-    parameter, deduplicating and emitting them in sorted order. Repeated
-    calls accumulate rather than overwrite.
+    Merges the supplied URIs with all case variants of the A2A-Extensions
+    header. Repeated calls accumulate unique URIs in sorted order.
     """
 
     def update(parameters: ServiceParameters) -> None:
         if not extensions:
             return
-        existing = parameters.get(HTTP_EXTENSION_HEADER, '')
-        merged = sorted(get_requested_extensions([existing, *extensions]))
+        header = HTTP_EXTENSION_HEADER.lower()
+        existing = [
+            parameters.pop(key)
+            for key in list(parameters)
+            if key.lower() == header
+        ]
+        merged = sorted(get_requested_extensions([*existing, *extensions]))
         parameters[HTTP_EXTENSION_HEADER] = ','.join(merged)
 
     return update
