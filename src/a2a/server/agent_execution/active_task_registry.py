@@ -108,9 +108,13 @@ class ActiveTaskRegistry:
             # outside _lock because the store read is I/O and the miss-path
             # check runs outside the lock too.
             if not create_task_if_missing:
-                existing_task = await self._task_store.get(
-                    task_id, call_context
-                )
+                try:
+                    existing_task = await self._task_store.get(
+                        task_id, call_context
+                    )
+                except (Exception, asyncio.CancelledError):
+                    existing.schedule_idle_release()
+                    raise
                 # A VersionedTaskStore returns a StoredTask; a plain store
                 # returns the task (or None). Normalize before the check.
                 if isinstance(existing_task, StoredTask):
