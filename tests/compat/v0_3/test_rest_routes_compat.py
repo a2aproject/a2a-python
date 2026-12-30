@@ -390,6 +390,45 @@ async def test_v03_message_stream_malformed_json_returns_400(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    'endpoint',
+    ['/v1/message:send', '/v1/message:stream'],
+)
+@pytest.mark.parametrize(
+    'content_part',
+    [
+        {},
+        {'file': {'fileWithBytes': 'iVBORw0KGgo='}},
+    ],
+    ids=['empty_part', 'non_utf8_file_bytes'],
+)
+async def test_v03_message_endpoints_invalid_part_returns_400(
+    client: httpx_lib.AsyncClient,
+    request_handler: MagicMock,
+    endpoint: str,
+    content_part: dict[str, object],
+) -> None:
+    response = await client.post(
+        endpoint,
+        json={
+            'request': {
+                'messageId': 'msg-1',
+                'role': 'ROLE_USER',
+                'content': [content_part],
+            }
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.headers['content-type'].startswith('application/json')
+    body = response.json()
+    assert body['error']['status'] == 'INVALID_ARGUMENT'
+    assert body['error']['details'][0]['reason'] == 'INVALID_PARAMS'
+    request_handler.on_message_send.assert_not_called()
+    request_handler.on_message_send_stream.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_v03_subscribe_unknown_task_returns_404(
     client: httpx_lib.AsyncClient, request_handler: MagicMock
 ) -> None:

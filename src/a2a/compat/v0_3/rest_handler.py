@@ -37,6 +37,19 @@ from a2a.utils.version_validator import validate_version
 logger = logging.getLogger(__name__)
 
 
+def _parse_send_message_request(body: bytes) -> types_v03.SendMessageRequest:
+    """Parses a v0.3 REST SendMessage body into a compat request model."""
+    v03_pb_msg = pb2_v03.SendMessageRequest()
+    parse_lenient(body, v03_pb_msg)
+    try:
+        v03_params_msg = proto_utils.FromProto.message_send_params(v03_pb_msg)
+        return types_v03.SendMessageRequest(id='', params=v03_params_msg)
+    except ValueError as e:
+        raise InvalidParamsError(
+            message=f'Invalid message parameters: {e}'
+        ) from e
+
+
 @trace_class(kind=SpanKind.SERVER)
 class REST03Handler:
     """Maps incoming REST-like (JSON+HTTP) requests to the appropriate request handler method and formats responses for v0.3 compatibility."""
@@ -68,10 +81,7 @@ class REST03Handler:
             A `dict` containing the result (Task or Message) in v0.3 format.
         """
         body = await request.body()
-        v03_pb_msg = pb2_v03.SendMessageRequest()
-        parse_lenient(body, v03_pb_msg)
-        v03_params_msg = proto_utils.FromProto.message_send_params(v03_pb_msg)
-        rpc_req = types_v03.SendMessageRequest(id='', params=v03_params_msg)
+        rpc_req = _parse_send_message_request(body)
 
         v03_resp = await self.handler03.on_message_send(rpc_req, context)
 
@@ -94,10 +104,7 @@ class REST03Handler:
             JSON serialized objects containing streaming events in v0.3 format.
         """
         body = await request.body()
-        v03_pb_msg = pb2_v03.SendMessageRequest()
-        parse_lenient(body, v03_pb_msg)
-        v03_params_msg = proto_utils.FromProto.message_send_params(v03_pb_msg)
-        rpc_req = types_v03.SendMessageRequest(id='', params=v03_params_msg)
+        rpc_req = _parse_send_message_request(body)
 
         async for v03_stream_resp in self.handler03.on_message_send_stream(
             rpc_req, context
