@@ -1,3 +1,4 @@
+import codecs
 import json
 import re
 
@@ -109,6 +110,9 @@ async def _aiter_sse_lines(
         yield tail.decode('utf-8', errors='replace')
 
 
+_UTF8_BOM = codecs.BOM_UTF8.decode('utf-8')
+
+
 async def parse_sse_stream(
     response: Response,
 ) -> AsyncGenerator[tuple[str, str], None]:
@@ -118,22 +122,28 @@ async def parse_sse_stream(
     """
     event_name = 'message'
     payload_chunks: list[str] = []
+    first_line = True
 
     async for raw_line in _aiter_sse_lines(response):
+        line = raw_line
+        if first_line:
+            first_line = False
+            line = line.removeprefix(_UTF8_BOM)
+
         # Empty line denotes the completion of the current event block
-        if not raw_line:
+        if not line:
             if payload_chunks:
-                yield event_name, '\n'.join(payload_chunks)
+                yield event_name or 'message', '\n'.join(payload_chunks)
             event_name = 'message'
             payload_chunks = []
             continue
 
         # Ignore comment lines
-        if raw_line.startswith(':'):
+        if line.startswith(':'):
             continue
 
         # Split key and value by first colon
-        parts = raw_line.split(':', 1)
+        parts = line.split(':', 1)
         key = parts[0]
         val = parts[1] if len(parts) > 1 else ''
 
