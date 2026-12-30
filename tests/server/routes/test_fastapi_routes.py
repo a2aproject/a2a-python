@@ -1,3 +1,6 @@
+import re
+
+from typing import Annotated
 from unittest.mock import AsyncMock
 
 import pytest
@@ -167,6 +170,57 @@ def test_routes_without_body_have_no_request_body(
         'requestBody'
         not in paths['/tasks/{id}/pushNotificationConfigs/{push_id}']['delete']
     )
+
+
+@pytest.mark.parametrize('prefix', ['', '/api/{workspace}'])
+def test_rest_openapi_declares_path_parameters(
+    mock_handler: AsyncMock, prefix: str
+) -> None:
+    """Each operation declares every template parameter exactly once."""
+    app = FastAPI()
+    add_a2a_routes_to_fastapi(
+        app, rest_routes=create_rest_routes(mock_handler, path_prefix=prefix)
+    )
+    paths = app.openapi()['paths']
+    assert prefix + '/tasks/{id}/pushNotificationConfigs/{push_id}' in paths
+    for path, operations in paths.items():
+        names = re.findall(r'{([^}]+)}', path)
+        for operation in operations.values():
+            parameters = operation['parameters']
+            assert [p for p in parameters if p['in'] == 'path'] == [
+                {
+                    'in': 'path',
+                    'name': name,
+                    'required': True,
+                    'schema': {'type': 'string'},
+                }
+                for name in names
+            ]
+            assert [p['name'] for p in parameters if p['in'] == 'header'] == [
+                VERSION_HEADER
+            ]
+
+
+@pytest.mark.parametrize('via_dependency', [False, True])
+def test_openapi_keeps_inferred_path_parameter(via_dependency: bool) -> None:
+    """Parameters inferred from endpoints or dependencies keep their type."""
+
+    async def direct(task_id: int) -> int:
+        return task_id
+
+    async def dependent(task: Annotated[int, fastapi.Depends(direct)]) -> int:
+        return task
+
+    endpoint = dependent if via_dependency else direct
+    app = FastAPI()
+    path = '/tasks/{task_id}'
+    add_a2a_routes_to_fastapi(
+        app, rest_routes=[fastapi.routing.APIRoute(path, endpoint)]
+    )
+    parameters = app.openapi()['paths'][path]['get']['parameters']
+    path_params = [p for p in parameters if p['in'] == 'path']
+    assert [p['name'] for p in path_params] == ['task_id']
+    assert path_params[0]['schema']['type'] == 'integer'
 
 
 def test_a2a_version_header_on_dispatcher_routes(
