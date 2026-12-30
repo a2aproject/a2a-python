@@ -305,6 +305,21 @@ def to_compat_push_notification_config(
     )
 
 
+def _set_history_length(
+    target: pb2_v10.GetTaskRequest | pb2_v10.SendMessageConfiguration,
+    history_length: int | None,
+) -> None:
+    # v0.3 treats 0 as unlimited, so leave it unset.
+    if not history_length:
+        return
+    try:
+        target.history_length = history_length
+    except ValueError as e:
+        raise errors.InvalidParamsError(
+            message='historyLength must fit in a signed 32-bit integer.'
+        ) from e
+
+
 def to_core_send_message_configuration(
     compat_config: types_v03.MessageSendConfiguration,
 ) -> pb2_v10.SendMessageConfiguration:
@@ -321,9 +336,7 @@ def to_core_send_message_configuration(
                 compat_config.push_notification_config
             )
         )
-    # v0.3 treats 0 as unlimited, so leave it unset.
-    if compat_config.history_length:
-        core_config.history_length = compat_config.history_length
+    _set_history_length(core_config, compat_config.history_length)
     if compat_config.blocking is not None:
         core_config.return_immediately = not compat_config.blocking
     return core_config
@@ -1111,9 +1124,7 @@ def to_core_get_task_request(
     """Convert get task request to v1.0 core type."""
     core_req = pb2_v10.GetTaskRequest()
     core_req.id = compat_req.params.id
-    # v0.3 treats 0 as unlimited, so leave it unset.
-    if compat_req.params.history_length:
-        core_req.history_length = compat_req.params.history_length
+    _set_history_length(core_req, compat_req.params.history_length)
     return core_req
 
 
