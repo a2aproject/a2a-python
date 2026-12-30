@@ -16,6 +16,7 @@ from sqlalchemy import Column, Index, Integer, MetaData, Table, inspect
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm.attributes import NO_VALUE
 
 
 SQLITE_TEST_DSN = 'sqlite+aiosqlite://'
@@ -38,6 +39,25 @@ def test_create_task_model():
     custom_task_model = create_task_model('test_tasks_2', TestBase)
     assert custom_task_model.__tablename__ == 'test_tasks_2'
     assert custom_task_model.__name__ == 'TaskModel_test_tasks_2'
+
+
+def test_custom_task_model_compares_json_values() -> None:
+    """Only changes to JSON values should mark a task column dirty."""
+
+    class TestBase(DeclarativeBase):
+        pass
+
+    model = create_task_model('custom_tasks', TestBase)
+    compare = model.task_metadata.type.compare_values
+    original = {'nested': [None, 1, False], 'key': 'value'}
+    assert compare(original, {'key': 'value', 'nested': [None, 1.0, False]})
+    assert not compare(
+        original, {'nested': [None, True, False], 'key': 'value'}
+    )
+    assert not compare(original, {'nested': [None, 1], 'key': 'value'})
+    assert not compare(original, {'nested': [None, 1, False]})
+    assert not compare(original, {'nested': [None, 1, False], 'k': 'value'})
+    assert not compare(None, NO_VALUE)
 
 
 def test_create_push_notification_config_model():

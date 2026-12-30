@@ -709,6 +709,32 @@ async def test_update_task(db_store_parameterized: DatabaseTaskStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_save_preserves_boolean_and_number_changes(
+    db_store_parameterized: DatabaseTaskStore,
+) -> None:
+    """A replacement may change only the JSON type in any task column."""
+    for value in (1, True, 1, 0, False, 0):
+        part = Part()
+        part.data.struct_value['nested'] = [value]
+        message = Message(message_id='msg', role=Role.ROLE_AGENT, parts=[part])
+        task = Task(
+            id='json-types',
+            context_id='ctx',
+            status=TaskStatus(
+                state=TaskState.TASK_STATE_WORKING, message=message
+            ),
+            artifacts=[Artifact(artifact_id='artifact', parts=[part])],
+            history=[message],
+            metadata={'nested': [value]},
+        )
+
+        await db_store_parameterized.save(task, TEST_CONTEXT)
+
+        # Comparing dicts would miss the same 1 == True and 0 == False bug.
+        assert await db_store_parameterized.get(task.id, TEST_CONTEXT) == task
+
+
+@pytest.mark.asyncio
 async def test_metadata_field_mapping(
     db_store_parameterized: DatabaseTaskStore,
 ) -> None:
