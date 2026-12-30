@@ -19,6 +19,7 @@ from a2a.types.a2a_pb2 import (
     TaskState,
     TaskStatus,
 )
+from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, JSONParseError
 from google.protobuf.json_format import MessageToDict
 
 
@@ -331,6 +332,27 @@ class TestResponseHelpers(unittest.TestCase):
         data = response['error']['data']
         self.assertEqual(len(data), 1)
         self.assertEqual(data[0]['metadata'], {})
+
+    def test_build_error_response_with_json_parse_error(self) -> None:
+        error = JSONParseError('Upstream agent sent invalid JSON')
+        response = build_error_response('req-parse', error)
+
+        self.assertEqual(response.get('id'), 'req-parse')
+        self.assertEqual(response['error']['code'], -32700)
+        self.assertEqual(
+            response['error']['message'], 'Upstream agent sent invalid JSON'
+        )
+
+    def test_build_error_response_keeps_code_of_every_mapped_error(
+        self,
+    ) -> None:
+        for error_type, code in JSON_RPC_ERROR_CODE_MAP.items():
+            with self.subTest(error_type=error_type.__name__):
+                response = build_error_response('req-all', error_type())
+                self.assertEqual(response['error']['code'], code)
+                self.assertEqual(
+                    response['error']['message'], error_type.message
+                )
 
     def test_build_error_response_with_request_id_string(self) -> None:
         request_id = 'string_id_test'
