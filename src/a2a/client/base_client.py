@@ -513,7 +513,8 @@ class BaseClient(Client):
         method: str,
         context: ClientCallContext | None,
         transport_call: Callable[
-            [Any, ClientCallContext | None], AsyncIterator[StreamResponse]
+            [Any, ClientCallContext | None],
+            AsyncGenerator[StreamResponse, None],
         ],
     ) -> AsyncGenerator[StreamResponse, None]:
         """Runs a streaming call through plugins, interceptors and the transport.
@@ -573,7 +574,8 @@ class BaseClient(Client):
         method: str,
         context: ClientCallContext | None,
         transport_call: Callable[
-            [Any, ClientCallContext | None], AsyncIterator[StreamResponse]
+            [Any, ClientCallContext | None],
+            AsyncGenerator[StreamResponse, None],
         ],
     ) -> AsyncGenerator[StreamResponse, None]:
         before_args = BeforeArgs(
@@ -598,8 +600,13 @@ class BaseClient(Client):
 
         stream = transport_call(before_args.input, before_args.context)
 
-        async for client_event in self._process_stream(stream, before_args):
-            yield client_event
+        # A direct message can end processing before transport EOF.
+        async with (
+            aclosing(stream),
+            aclosing(self._process_stream(stream, before_args)) as events,
+        ):
+            async for event in events:
+                yield event
 
     async def _intercept_before(
         self,
