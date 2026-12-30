@@ -38,6 +38,7 @@ from a2a.server.request_handlers.request_handler import (
 from a2a.server.tasks.push_notification_config_store import (
     normalize_push_notification_config,
 )
+from a2a.server.tasks.task_manager import archive_status_message
 from a2a.types.a2a_pb2 import (
     AgentCard,
     CancelTaskRequest,
@@ -359,6 +360,7 @@ class DefaultRequestHandlerV2(RequestHandler):
     ) -> Task:
         cancelled = Task()
         cancelled.CopyFrom(current)
+        archive_status_message(cancelled)
         cancelled.status.state = TaskState.TASK_STATE_CANCELED
         event = TaskStatusUpdateEvent(
             task_id=task_id,

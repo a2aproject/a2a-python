@@ -76,6 +76,7 @@ from a2a.server.events.event_queue_v2 import (
     create_async_queue,
 )
 from a2a.server.tasks import PushNotificationEvent
+from a2a.server.tasks.task_manager import archive_status_message
 from a2a.types.a2a_pb2 import (
     CancelTaskRequest,
     Message,
@@ -1042,6 +1043,7 @@ class ActiveTask:
             # Making every write copy-on-yield is tracked in #1175 and #1191.
             updated = Task()
             updated.CopyFrom(task)
+            archive_status_message(updated)
             updated.status.state = TaskState.TASK_STATE_CANCELED
             await self._task_manager.save_task_event(updated)
             task = updated

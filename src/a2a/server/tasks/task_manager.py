@@ -30,6 +30,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def archive_status_message(task: Task) -> None:
+    """Move the current status message into history before changing the task."""
+    if task.status.HasField('message'):
+        task.history.append(task.status.message)
+        task.status.ClearField('message')
+
+
 @trace_function()
 def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
     """Helper method for updating a Task object with new artifact data from an event.
@@ -440,9 +447,7 @@ class TaskManager:
         Returns:
             The updated `Task` object (updated in-place).
         """
-        if task.status.HasField('message'):
-            task.history.append(task.status.message)
-            task.status.ClearField('message')
+        archive_status_message(task)
         task.history.append(message)
         self._current_task = task
         return task
