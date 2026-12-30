@@ -2397,6 +2397,94 @@ class MessageAfterTaskEventAgentExecutor(AgentExecutor):
         pass
 
 
+class SharedReplyAgentExecutor(AgentExecutor):
+    """Agent that answers every request with the same Message object."""
+
+    def __init__(self, context_id: str | None = None) -> None:
+        self.reply = new_text_message('Hello!', context_id=context_id)
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        await event_queue.enqueue_event(self.reply)
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+async def _send_and_get_reply(
+    request_handler: DefaultRequestHandlerV2,
+    streaming: bool,
+    context_id: str | None = None,
+) -> Message:
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id=str(uuid.uuid4()),
+            context_id=context_id,
+            parts=[Part(text='Hi')],
+        )
+    )
+    context = create_server_call_context()
+    if streaming:
+        events = [
+            event
+            async for event in request_handler.on_message_send_stream(
+                params, context
+            )
+        ]
+        assert len(events) == 1
+        result = events[0]
+    else:
+        result = await request_handler.on_message_send(params, context)
+    assert isinstance(result, Message)
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'streaming', [False, True], ids=['blocking', 'streaming']
+)
+async def test_direct_message_reply_carries_the_context_id(
+    streaming: bool,
+) -> None:
+    """The client needs the context ID of a direct reply to continue."""
+    agent = SharedReplyAgentExecutor()
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=agent,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+
+    first = await _send_and_get_reply(request_handler, streaming)
+    assert first.context_id
+    follow_up = await _send_and_get_reply(
+        request_handler, streaming, first.context_id
+    )
+    assert follow_up.context_id == first.context_id
+
+    # The agent reuses its Message object, so another conversation must not
+    # get the context ID of this one.
+    other = await _send_and_get_reply(request_handler, streaming)
+    assert other.context_id not in ('', first.context_id)
+    assert not agent.reply.context_id
+
+
+@pytest.mark.asyncio
+async def test_direct_message_reply_keeps_the_context_id_of_the_agent() -> None:
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=SharedReplyAgentExecutor(context_id='agent-context'),
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+
+    reply = await _send_and_get_reply(request_handler, streaming=False)
+
+    assert reply.context_id == 'agent-context'
+
+
 class TaskEventAfterMessageAgentExecutor(AgentExecutor):
     """Misbehaving agent that yields a Message and then a task-mode event."""
 
