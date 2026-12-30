@@ -148,7 +148,12 @@ def create_signature_verifier(
                     agent_card_signature.protected.encode('utf-8')
                 ).decode('utf-8')
                 protected_header = json.loads(protected_header_json)
-            except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+            except (
+                binascii.Error,
+                UnicodeDecodeError,
+                ValueError,
+                RecursionError,
+            ):
                 continue
 
             if not isinstance(protected_header, dict):
