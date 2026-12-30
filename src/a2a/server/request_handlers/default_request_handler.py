@@ -21,6 +21,7 @@ from a2a.server.events import (
 )
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
+    check_required_extensions,
     validate,
     validate_request_params,
 )
@@ -63,7 +64,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -119,7 +119,7 @@ class LegacyRequestHandler(RequestHandler):
             request_context_builder: The `RequestContextBuilder` instance used
               to build request contexts. Defaults to `SimpleRequestContextBuilder`.
             extended_agent_card: An optional, distinct `AgentCard` to be served at the extended card endpoint.
-            extended_card_modifier: An optional callback to dynamically modify the extended `AgentCard` before it is served.
+            extended_card_modifier: An optional callback to dynamically modify the extended `AgentCard` before it is served. It receives a copy of the stored card, so editing it in place does not change what later requests see.
             push_url_validator: Async callable that returns True to accept
               a push URL, or False to reject it. Defaults to None (no
               library screening). The spec lists these checks as SHOULD,
@@ -132,7 +132,7 @@ class LegacyRequestHandler(RequestHandler):
               because an agent whose declared modes do not spell the media
               types its clients really send would start refusing traffic it
               previously accepted.
-            validate_required_extensions: Reject a message whose request
+            validate_required_extensions: Reject any call whose request
               does not declare every extension the card marks ``required``
               with ``ExtensionSupportRequiredError``. Defaults to False,
               because a card that marks an extension required its clients
@@ -179,6 +179,7 @@ class LegacyRequestHandler(RequestHandler):
             raise InvalidParamsError(message='Invalid push notification URL')
 
     @validate_request_params
+    @check_required_extensions
     async def on_get_task(
         self,
         params: GetTaskRequest,
@@ -195,6 +196,7 @@ class LegacyRequestHandler(RequestHandler):
         return apply_history_length(task, params)
 
     @validate_request_params
+    @check_required_extensions
     async def on_list_tasks(
         self,
         params: ListTasksRequest,
@@ -217,6 +219,7 @@ class LegacyRequestHandler(RequestHandler):
         return page
 
     @validate_request_params
+    @check_required_extensions
     async def on_cancel_task(
         self,
         params: CancelTaskRequest,
@@ -304,10 +307,6 @@ class LegacyRequestHandler(RequestHandler):
         """
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
-        if self._validate_required_extensions:
-            validate_required_extensions(
-                context.requested_extensions, self._agent_card
-            )
 
         # Create task manager and validate existing task
         # Proto empty strings should be treated as None
@@ -326,6 +325,15 @@ class LegacyRequestHandler(RequestHandler):
             if task.status.state in TERMINAL_TASK_STATES:
                 raise UnsupportedOperationError(
                     message=f'Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}'
+                )
+            # Agents must reject a message whose contextId differs from that
+            # of the task it names.
+            if context_id and task.context_id != context_id:
+                raise InvalidParamsError(
+                    message=(
+                        f'Context {context_id} does not match '
+                        f'context {task.context_id} of task {task.id}'
+                    )
                 )
 
             task = task_manager.update_with_message(params.message, task)
@@ -404,6 +412,7 @@ class LegacyRequestHandler(RequestHandler):
                 )
 
     @validate_request_params
+    @check_required_extensions
     async def on_message_send(
         self,
         params: SendMessageRequest,
@@ -478,6 +487,7 @@ class LegacyRequestHandler(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_message_send_stream(
         self,
         params: SendMessageRequest,
@@ -576,6 +586,7 @@ class LegacyRequestHandler(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_create_task_push_notification_config(
         self,
         params: TaskPushNotificationConfig,
@@ -611,6 +622,7 @@ class LegacyRequestHandler(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_get_task_push_notification_config(
         self,
         params: GetTaskPushNotificationConfigRequest,
@@ -644,6 +656,7 @@ class LegacyRequestHandler(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_subscribe_to_task(
         self,
         params: SubscribeToTaskRequest,
@@ -692,6 +705,7 @@ class LegacyRequestHandler(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_list_task_push_notification_configs(
         self,
         params: ListTaskPushNotificationConfigsRequest,
@@ -723,6 +737,7 @@ class LegacyRequestHandler(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_delete_task_push_notification_config(
         self,
         params: DeleteTaskPushNotificationConfigRequest,
@@ -748,6 +763,7 @@ class LegacyRequestHandler(RequestHandler):
         lambda self: self._agent_card.capabilities.extended_agent_card,
         error_message='The agent does not support authenticated extended cards',
     )
+    @check_required_extensions
     async def on_get_extended_agent_card(
         self,
         params: GetExtendedAgentCardRequest,
@@ -762,8 +778,10 @@ class LegacyRequestHandler(RequestHandler):
             raise ExtendedAgentCardNotConfiguredError
 
         if self.extended_card_modifier:
+            card_copy = AgentCard()
+            card_copy.CopyFrom(extended_card)
             extended_card = await self.extended_card_modifier(
-                extended_card, context
+                card_copy, context
             )
 
         return extended_card

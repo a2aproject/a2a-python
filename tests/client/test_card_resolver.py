@@ -9,6 +9,8 @@ import pytest
 
 from a2a.client import A2ACardResolver, AgentCardResolutionError
 from a2a.client.card_resolver import parse_agent_card
+from a2a.compat.v0_3 import types as types_v03
+from a2a.compat.v0_3.conversions import to_core_oauth_flows
 from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.types import AgentCard
 from a2a.types.a2a_pb2 import (
@@ -19,6 +21,7 @@ from a2a.types.a2a_pb2 import (
     AgentProvider,
     AgentSkill,
     AuthorizationCodeOAuthFlow,
+    DeviceCodeOAuthFlow,
     HTTPAuthSecurityScheme,
     MutualTlsSecurityScheme,
     OAuth2SecurityScheme,
@@ -278,6 +281,53 @@ class TestGetAgentCard:
         with pytest.raises(AgentCardResolutionError) as exc_info:
             await resolver.get_agent_card()
         assert 'Failed to parse JSON' in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_get_agent_card_undecodable_body(self) -> None:
+        """A body json.loads rejects with a UnicodeDecodeError resolves to the documented error."""
+        response_body = '{"name": "Caf\u00e9"}'.encode('latin-1')
+        transport = httpx_lib.MockTransport(
+            lambda _request: httpx_lib.Response(200, content=response_body)
+        )
+        async with httpx_lib.AsyncClient(transport=transport) as client:
+            resolver = A2ACardResolver(client, 'https://example.com')
+            with pytest.raises(AgentCardResolutionError) as exc_info:
+                await resolver.get_agent_card()
+
+        assert 'Failed to parse JSON' in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
+
+    @pytest.mark.asyncio
+    async def test_get_agent_card_recursion_error(
+        self, resolver, mock_httpx_client, mock_response
+    ):
+        """A body nested past the decoder's depth limit resolves to the documented error.
+
+        The depth that triggers RecursionError depends on the interpreter
+        (Python 3.14 bounds C recursion by stack size), so it is raised directly.
+        """
+        mock_response.json.side_effect = RecursionError(
+            'maximum recursion depth exceeded while decoding a JSON array'
+        )
+        mock_httpx_client.get.return_value = mock_response
+        with pytest.raises(AgentCardResolutionError) as exc_info:
+            await resolver.get_agent_card()
+        assert 'Failed to parse JSON' in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RecursionError)
+
+    @pytest.mark.asyncio
+    async def test_get_agent_card_signature_verifier_error_propagates(
+        self, resolver, mock_httpx_client, mock_response, valid_agent_card_data
+    ):
+        """An error raised by the caller's verifier is not relabelled as a JSON error."""
+        mock_response.json.return_value = valid_agent_card_data
+        mock_httpx_client.get.return_value = mock_response
+
+        def verifier(_card: AgentCard) -> None:
+            raise RecursionError('verifier bug')
+
+        with pytest.raises(RecursionError, match='verifier bug'):
+            await resolver.get_agent_card(signature_verifier=verifier)
 
     @pytest.mark.asyncio
     async def test_get_agent_card_request_error(
@@ -568,6 +618,85 @@ class TestParseAgentCard:
         assert card.capabilities.streaming is True
         assert card.capabilities.extended_agent_card is True
 
+    def test_parse_served_card_keeps_1_0_security_schemes(self) -> None:
+        card = AgentCard(
+            name='Dual Agent',
+            description='Serves 1.0 and 0.3',
+            version='1.0',
+            supported_interfaces=[
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='1.0',
+                ),
+                AgentInterface(
+                    url='http://agent/a2a',
+                    protocol_binding='JSONRPC',
+                    protocol_version='0.3',
+                ),
+            ],
+            security_schemes={
+                'device': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            device_code=DeviceCodeOAuthFlow(
+                                device_authorization_url='https://idp/device',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                            )
+                        )
+                    )
+                ),
+                'code': SecurityScheme(
+                    oauth2_security_scheme=OAuth2SecurityScheme(
+                        flows=OAuthFlows(
+                            authorization_code=AuthorizationCodeOAuthFlow(
+                                authorization_url='https://idp/auth',
+                                token_url='https://idp/token',
+                                scopes={'r': 'read'},
+                                pkce_required=True,
+                            )
+                        )
+                    )
+                ),
+                'key': SecurityScheme(
+                    api_key_security_scheme=APIKeySecurityScheme(
+                        name='X-API-Key', location='header'
+                    )
+                ),
+            },
+        )
+        served = agent_card_to_dict(card)
+        assert served['securitySchemes']['device']['type'] == 'oauth2', (
+            'the served card must carry the legacy projection for this test'
+        )
+
+        parsed = parse_agent_card(served)
+
+        assert dict(parsed.security_schemes) == dict(card.security_schemes)
+
+    def test_parse_legacy_scheme_with_null_1_0_member(self) -> None:
+        card = parse_agent_card(
+            {
+                'name': 'Null Member Agent',
+                'securitySchemes': {
+                    'key': {
+                        'type': 'apiKey',
+                        'in': 'header',
+                        'name': 'X-API-Key',
+                        'apiKeySecurityScheme': None,
+                        'httpAuthSecurityScheme': None,
+                    }
+                },
+            }
+        )
+
+        assert card.security_schemes['key'] == SecurityScheme(
+            api_key_security_scheme=APIKeySecurityScheme(
+                name='X-API-Key', location='header'
+            )
+        )
+
     def test_parse_typical_030_agent_card(self) -> None:
         data = {
             'additionalInterfaces': [
@@ -685,6 +814,88 @@ class TestParseAgentCard:
         # Re-parse from the serialized payload and verify identical to original parsing
         re_parsed_card = parse_agent_card(copy.deepcopy(serialized_data))
         assert re_parsed_card == card
+
+    def test_parse_030_agent_card_with_multiple_oauth_flows(self) -> None:
+        # A 0.3 OAuthFlows may list several flows; the 1.0 one is a oneof.
+        flows = {
+            'authorizationCode': {
+                'authorizationUrl': 'http://auth.example.com',
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'clientCredentials': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+            'password': {
+                'tokenUrl': 'http://token.example.com',
+                'scopes': {'read': 'Read access'},
+            },
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'Lists three OAuth flows',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'security': [{'test_oauth': ['read']}],
+            'securitySchemes': {
+                'test_oauth': {'type': 'oauth2', 'flows': copy.deepcopy(flows)}
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        # The safest flow listed is kept.
+        expected_flows = to_core_oauth_flows(
+            types_v03.OAuthFlows.model_validate(
+                {'authorizationCode': flows['authorizationCode']}
+            )
+        )
+        assert parsed_flows == expected_flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.authorization_url == (
+            'http://auth.example.com'
+        )
+
+    def test_parse_030_agent_card_with_null_oauth_flows(self) -> None:
+        # 0.3 serializers write unused flows as null; they are not flows.
+        auth_code = {
+            'authorizationUrl': 'http://auth.example.com',
+            'tokenUrl': 'http://token.example.com',
+            'scopes': {'read': 'Read access'},
+        }
+        data = {
+            'name': 'OAuth Agent',
+            'description': 'One OAuth flow, others null',
+            'version': '1.0',
+            'url': 'http://agent.example.com/api',
+            'protocolVersion': '0.3.0',
+            'securitySchemes': {
+                'test_oauth': {
+                    'type': 'oauth2',
+                    'flows': {
+                        'authorizationCode': copy.deepcopy(auth_code),
+                        'clientCredentials': None,
+                        'implicit': None,
+                        'password': None,
+                    },
+                }
+            },
+        }
+
+        card = parse_agent_card(data)
+
+        parsed_flows = card.security_schemes[
+            'test_oauth'
+        ].oauth2_security_scheme.flows
+        assert parsed_flows.WhichOneof('flow') == 'authorization_code'
+        assert parsed_flows.authorization_code.token_url == (
+            'http://token.example.com'
+        )
 
     def test_parse_agent_card_security_scheme_without_in(self) -> None:
         data = {

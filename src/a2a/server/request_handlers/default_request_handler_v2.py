@@ -31,6 +31,7 @@ from a2a.server.cluster.task_store import (
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.request_handler import (
     RequestHandler,
+    check_required_extensions,
     validate,
     validate_request_params,
 )
@@ -70,7 +71,6 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
 )
-from a2a.utils.extension_validator import validate_required_extensions
 from a2a.utils.input_mode_validator import validate_input_modes
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 from a2a.utils.task import (
@@ -242,6 +242,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('get_task')
     @validate_request_params
+    @check_required_extensions
     async def on_get_task(  # noqa: D102
         self,
         params: GetTaskRequest,
@@ -258,6 +259,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('list_tasks')
     @validate_request_params
+    @check_required_extensions
     async def on_list_tasks(  # noqa: D102
         self,
         params: ListTasksRequest,
@@ -280,6 +282,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('cancel_task')
     @validate_request_params
+    @check_required_extensions
     async def on_cancel_task(  # noqa: D102
         self,
         params: CancelTaskRequest,
@@ -411,10 +414,6 @@ class DefaultRequestHandlerV2(RequestHandler):
         validate_history_length(params.configuration)
         if self._validate_input_modes:
             validate_input_modes(params.message, self._agent_card)
-        if self._validate_required_extensions:
-            validate_required_extensions(
-                call_context.requested_extensions, self._agent_card
-            )
 
         original_task_id = params.message.task_id or None
         original_context_id = params.message.context_id or None
@@ -476,6 +475,7 @@ class DefaultRequestHandlerV2(RequestHandler):
 
     @server_plugin_hooks('send_message')
     @validate_request_params
+    @check_required_extensions
     async def on_message_send(  # noqa: D102
         self,
         params: SendMessageRequest,
@@ -488,43 +488,46 @@ class DefaultRequestHandlerV2(RequestHandler):
 
         result: Message | Task | None = None
 
-        async for raw_event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-            replace_status_update_with_task=True,
-        ):
-            event = raw_event
-            logger.debug(
-                'Processing[%s] event [%s] %s',
-                params.message.task_id,
-                type(event).__name__,
-                event,
+        async with aclosing(
+            active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+                replace_status_update_with_task=True,
             )
-            if isinstance(event, Task) and (
-                params.configuration.return_immediately
-                or event.status.state
-                in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
-            ):
-                self._validate_task_id_match(task_id, event.id)
-                result = event
-                # A FAILED task may be followed by a producer exception. Keep
-                # the task as the fallback result, but let the subscription
-                # surface that exception or finish the current request.
-                if (
+        ) as events:
+            async for raw_event in events:
+                event = raw_event
+                logger.debug(
+                    'Processing[%s] event [%s] %s',
+                    params.message.task_id,
+                    type(event).__name__,
+                    event,
+                )
+                if isinstance(event, Task) and (
                     params.configuration.return_immediately
-                    or event.status.state != TaskState.TASK_STATE_FAILED
+                    or event.status.state
+                    in (TERMINAL_TASK_STATES | INTERRUPTED_TASK_STATES)
                 ):
-                    # AgentExecutor will continue to run in the background
-                    # when return_immediately is set.
-                    break
+                    self._validate_task_id_match(task_id, event.id)
+                    result = event
+                    # A FAILED task may be followed by a producer exception. Keep
+                    # the task as the fallback result, but let the subscription
+                    # surface that exception or finish the current request.
+                    if (
+                        params.configuration.return_immediately
+                        or event.status.state != TaskState.TASK_STATE_FAILED
+                    ):
+                        # AgentExecutor will continue to run in the background
+                        # when return_immediately is set.
+                        break
 
-            if isinstance(event, Message):
-                result = event
-                # Do NOT break here as Message is supposed to be the only
-                # event in "Message-only" interaction.
-                # ActiveTask consumer (see active_task.py) validates the event
-                # stream and raises InvalidAgentResponseError if more events are
-                # pushed after a Message.
+                if isinstance(event, Message):
+                    result = event
+                    # Do NOT break here as Message is supposed to be the only
+                    # event in "Message-only" interaction.
+                    # ActiveTask consumer (see active_task.py) validates the event
+                    # stream and raises InvalidAgentResponseError if more events are
+                    # pushed after a Message.
 
         if result is None:
             if not active_task.task_created:
@@ -551,6 +554,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_message_send_stream(  # noqa: D102
         self,
         params: SendMessageRequest,
@@ -563,22 +567,25 @@ class DefaultRequestHandlerV2(RequestHandler):
         task_id = cast('str', request_context.task_id)
 
         produced_event = False
-        async for event in active_task.subscribe(
-            request=request_context,
-            include_initial_task=False,
-        ):
-            produced_event = True
-            # Do NOT break here as we rely on AgentExecutor to yield control.
-            # ActiveTask consumer (see active_task.py) validates the event
-            # stream and raises InvalidAgentResponseError on misbehaving agents:
-            #   - an event after a Message
-            #   - Message after entering task mode
-            #   - an event after a terminal state
-            if isinstance(event, Task):
-                self._validate_task_id_match(task_id, event.id)
-                yield apply_history_length(event, params.configuration)
-            else:
-                yield event
+        async with aclosing(
+            active_task.subscribe(
+                request=request_context,
+                include_initial_task=False,
+            )
+        ) as events:
+            async for event in events:
+                produced_event = True
+                # Do NOT break here as we rely on AgentExecutor to yield control.
+                # ActiveTask consumer (see active_task.py) validates the event
+                # stream and raises InvalidAgentResponseError on misbehaving agents:
+                #   - an event after a Message
+                #   - Message after entering task mode
+                #   - an event after a terminal state
+                if isinstance(event, Task):
+                    self._validate_task_id_match(task_id, event.id)
+                    yield apply_history_length(event, params.configuration)
+                else:
+                    yield event
 
         if not produced_event and not active_task.task_created:
             # A silent executor would otherwise end the stream without the
@@ -594,6 +601,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_create_task_push_notification_config(  # noqa: D102
         self,
         params: TaskPushNotificationConfig,
@@ -625,6 +633,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_get_task_push_notification_config(  # noqa: D102
         self,
         params: GetTaskPushNotificationConfigRequest,
@@ -654,6 +663,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.streaming,
         'Streaming is not supported by the agent',
     )
+    @check_required_extensions
     async def on_subscribe_to_task(  # noqa: D102
         self,
         params: SubscribeToTaskRequest,
@@ -678,23 +688,32 @@ class DefaultRequestHandlerV2(RequestHandler):
             active = await self._active_task_registry.get_or_create(
                 task_id, call_context=context, create_task_if_missing=False
             )
-            async for event in active.subscribe(include_initial_task=True):
-                yield event
+            async with aclosing(
+                active.subscribe(include_initial_task=True)
+            ) as events:
+                async for event in events:
+                    yield event
             return
 
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
         stream = self._event_stream
         local = await self._active_task_registry.get(task_id)
         if local is not None:
-            async for event in local.subscribe(include_initial_task=True):
-                yield event
+            async with aclosing(
+                local.subscribe(include_initial_task=True)
+            ) as events:
+                async for event in events:
+                    yield event
             return
 
         # Not running here: serve the snapshot and tail the remote stream.
-        async for event in self._subscribe_remote(
-            task_id, task, snapshot_version, stream, context
-        ):
-            yield event
+        async with aclosing(
+            self._subscribe_remote(
+                task_id, task, snapshot_version, stream, context
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def _subscribe_remote(
         self,
@@ -739,6 +758,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_list_task_push_notification_configs(  # noqa: D102
         self,
         params: ListTaskPushNotificationConfigsRequest,
@@ -766,6 +786,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         error_message='Push notifications are not supported by the agent',
         error_type=PushNotificationNotSupportedError,
     )
+    @check_required_extensions
     async def on_delete_task_push_notification_config(  # noqa: D102
         self,
         params: DeleteTaskPushNotificationConfigRequest,
@@ -787,6 +808,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         lambda self: self._agent_card.capabilities.extended_agent_card,
         error_message='The agent does not support authenticated extended cards',
     )
+    @check_required_extensions
     async def on_get_extended_agent_card(
         self,
         params: GetExtendedAgentCardRequest,
@@ -801,8 +823,10 @@ class DefaultRequestHandlerV2(RequestHandler):
             raise ExtendedAgentCardNotConfiguredError
 
         if self.extended_card_modifier:
+            card_copy = AgentCard()
+            card_copy.CopyFrom(extended_card)
             extended_card = await self.extended_card_modifier(
-                extended_card, context
+                card_copy, context
             )
 
         return extended_card

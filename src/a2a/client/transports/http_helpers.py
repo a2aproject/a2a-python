@@ -68,7 +68,10 @@ async def send_http_request(
     with handle_http_exceptions(status_error_handler):
         response = await httpx_client.send(request)
         response.raise_for_status()
-        return response.json()
+        try:
+            return response.json()
+        except RecursionError as e:  # Nested too deeply to parse.
+            raise A2AClientError(f'JSON Decode Error: {e}') from e
 
 
 _SSE_LINE_END = re.compile(rb'\r\n|\r|\n')
@@ -179,11 +182,10 @@ async def send_http_stream_request(
                 await response.aread()
                 raise e
 
+            content_type = response.headers.get('content-type', '')
+            media_type = content_type.split(';', 1)[0].strip().lower()
             # If the response is not a stream, read it standardly (e.g., upfront JSON-RPC error payload)
-            if (
-                'text/event-stream'
-                not in response.headers.get('content-type', '').lower()
-            ):
+            if media_type != 'text/event-stream':
                 content = await response.aread()
                 yield content.decode('utf-8')
                 return
