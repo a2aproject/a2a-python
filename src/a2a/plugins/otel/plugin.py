@@ -332,12 +332,14 @@ def _parent_context(request: ServerRequest) -> Context | None:
     if trace.get_current_span().get_span_context().is_valid:
         return None
     state = request.context.state
-    # Without a base, extract() starts empty and drops what the app attached.
-    base = otel_context.get_current()
+    # Without it, extract() starts empty and drops what the app attached.
+    current_context = otel_context.get_current()
     if headers := state.get('headers'):
-        return extract(headers, base)
+        return extract(headers, current_context)
     if grpc_context := state.get('grpc_context'):
-        return extract(_grpc_carrier(grpc_context.invocation_metadata()), base)
+        return extract(
+            _grpc_carrier(grpc_context.invocation_metadata()), current_context
+        )
     return None
 
 
