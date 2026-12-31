@@ -26,6 +26,7 @@ from a2a.types.a2a_pb2 import (
     AuthorizationCodeOAuthFlow,
     HTTPAuthSecurityScheme,
     Message,
+    MutualTlsSecurityScheme,
     OAuth2SecurityScheme,
     OAuthFlows,
     OpenIdConnectSecurityScheme,
@@ -332,3 +333,147 @@ async def test_auth_interceptor_skips_when_scheme_not_in_security_schemes(
 
     await auth_interceptor.before(args)
     assert context.service_parameters is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('requirements', 'credentials', 'expected'),
+    [
+        pytest.param(
+            [['apikey', 'bearer']],
+            {'apikey': 'key', 'bearer': 'token'},
+            {'X-API-Key': 'key', 'Authorization': 'Bearer token'},
+            id='sends-every-scheme-of-a-requirement',
+        ),
+        pytest.param(
+            [['apikey', 'oidc'], ['bearer']],
+            {'apikey': 'key', 'bearer': 'token'},
+            {'Authorization': 'Bearer token'},
+            id='prefers-a-requirement-it-can-meet-in-full',
+        ),
+        pytest.param(
+            [['apikey'], ['bearer']],
+            {'apikey': 'key', 'bearer': 'token'},
+            {'X-API-Key': 'key'},
+            id='uses-only-the-first-alternative',
+        ),
+        pytest.param(
+            [['apikey', 'mtls']],
+            {'apikey': 'key'},
+            {'X-API-Key': 'key'},
+            id='sends-what-it-can-when-none-is-complete',
+        ),
+        pytest.param(
+            [['bearer', 'oidc'], ['apikey']],
+            {'bearer': 'token', 'oidc': 'other-token', 'apikey': 'key'},
+            {'X-API-Key': 'key'},
+            id='two-credentials-cannot-share-a-header',
+        ),
+        pytest.param(
+            [['bearer', 'authkey'], ['apikey']],
+            {'bearer': 'token', 'authkey': 'other-token', 'apikey': 'key'},
+            {'X-API-Key': 'key'},
+            id='header-names-are-case-insensitive',
+        ),
+        pytest.param(
+            [['bearer', 'oidc'], ['apikey']],
+            {'bearer': 'token', 'oidc': 'token', 'apikey': 'key'},
+            {'Authorization': 'Bearer token'},
+            id='one-credential-can-meet-two-schemes',
+        ),
+        pytest.param(
+            [[], ['bearer']],
+            {'bearer': 'token'},
+            {'Authorization': 'Bearer token'},
+            id='uses-credentials-when-auth-is-optional',
+        ),
+        pytest.param(
+            [['apikey', 'bearer']],
+            {},
+            None,
+            id='sends-nothing-without-credentials',
+        ),
+    ],
+)
+async def test_auth_interceptor_combined_requirements(
+    requirements: list[list[str]],
+    credentials: dict[str, str],
+    expected: dict[str, str] | None,
+    store: InMemoryContextCredentialStore,
+) -> None:
+    """Requirements are alternatives; the schemes within one go together."""
+    for scheme_name, credential in credentials.items():
+        await store.set_credentials('session-id', scheme_name, credential)
+    agent_card = AgentCard(
+        security_requirements=[
+            SecurityRequirement(schemes={name: StringList() for name in names})
+            for names in requirements
+        ],
+        security_schemes={
+            'apikey': wrap_security_scheme(
+                APIKeySecurityScheme(name='X-API-Key', location='header')
+            ),
+            'bearer': wrap_security_scheme(
+                HTTPAuthSecurityScheme(scheme='bearer')
+            ),
+            'oidc': wrap_security_scheme(OpenIdConnectSecurityScheme()),
+            'authkey': wrap_security_scheme(
+                APIKeySecurityScheme(name='authorization', location='header')
+            ),
+            'mtls': SecurityScheme(
+                mtls_security_scheme=MutualTlsSecurityScheme()
+            ),
+        },
+    )
+    context = ClientCallContext(state={'sessionId': 'session-id'})
+    args = BeforeArgs(
+        input=SendMessageRequest(message=Message()),
+        method='send_message',
+        agent_card=agent_card,
+        context=context,
+    )
+
+    await AuthInterceptor(credential_service=store).before(args)
+
+    assert context.service_parameters == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('authkey', ['Bearer token', 'other-token'])
+async def test_auth_interceptor_sends_a_shared_header_once(
+    authkey: str, store: InMemoryContextCredentialStore
+) -> None:
+    """Two spellings of one header name do not become two headers."""
+    await store.set_credentials('session-id', 'bearer', 'token')
+    await store.set_credentials('session-id', 'authkey', authkey)
+    context = ClientCallContext(state={'sessionId': 'session-id'})
+    args = BeforeArgs(
+        input=SendMessageRequest(message=Message()),
+        method='send_message',
+        agent_card=AgentCard(
+            security_requirements=[
+                SecurityRequirement(
+                    schemes={'bearer': StringList(), 'authkey': StringList()}
+                )
+            ],
+            security_schemes={
+                'bearer': wrap_security_scheme(
+                    HTTPAuthSecurityScheme(scheme='bearer')
+                ),
+                'authkey': wrap_security_scheme(
+                    APIKeySecurityScheme(
+                        name='authorization', location='header'
+                    )
+                ),
+            },
+        ),
+        context=context,
+    )
+
+    await AuthInterceptor(credential_service=store).before(args)
+
+    # The schemes of a requirement have no order, so either one can be first.
+    assert context.service_parameters is not None
+    [(name, value)] = context.service_parameters.items()
+    assert name.lower() == 'authorization'
+    assert value in {'Bearer token', authkey}

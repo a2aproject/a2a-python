@@ -7,8 +7,35 @@ from a2a.client.interceptors import (
     BeforeArgs,
     ClientCallInterceptor,
 )
+from a2a.types.a2a_pb2 import AgentCard, SecurityRequirement, SecurityScheme
 
 logger = logging.getLogger(__name__)
+
+
+def _get_auth_header(
+    scheme: SecurityScheme, credential: str
+) -> tuple[str, str] | None:
+    """Returns the header that carries a credential for a security scheme.
+
+    API keys in a query or cookie, and HTTP schemes other than Bearer, are not
+    supported and return None.
+    """
+    # OAuth2 and OIDC schemes are implicitly Bearer.
+    if (
+        scheme.HasField('oauth2_security_scheme')
+        or scheme.HasField('open_id_connect_security_scheme')
+        or (
+            scheme.HasField('http_auth_security_scheme')
+            and scheme.http_auth_security_scheme.scheme.lower() == 'bearer'
+        )
+    ):
+        return 'Authorization', f'Bearer {credential}'
+    if (
+        scheme.HasField('api_key_security_scheme')
+        and scheme.api_key_security_scheme.location.lower() == 'header'
+    ):
+        return scheme.api_key_security_scheme.name, credential
+    return None
 
 
 class AuthInterceptor(ClientCallInterceptor):
@@ -21,7 +48,11 @@ class AuthInterceptor(ClientCallInterceptor):
         self._credential_service = credential_service
 
     async def before(self, args: BeforeArgs) -> None:
-        """Applies authentication headers to the request if credentials are available."""
+        """Applies authentication headers to the request if credentials are available.
+
+        The security requirements are alternatives, and all the schemes of one
+        requirement are needed together.
+        """
         agent_card = args.agent_card
 
         # Proto3 repeated fields (security) and maps (security_schemes) do not track presence.
@@ -33,64 +64,66 @@ class AuthInterceptor(ClientCallInterceptor):
         ):
             return
 
+        # If no requirement can be met in full, send what is available: the
+        # rest may be handled elsewhere (e.g. mTLS by the HTTP client).
+        fallback: dict[str, str] = {}
         for requirement in agent_card.security_requirements:
-            for scheme_name in requirement.schemes:
-                credential = await self._credential_service.get_credentials(
-                    scheme_name, args.context
+            headers, is_complete = await self._build_headers(
+                requirement, agent_card, args.context
+            )
+            if headers and is_complete:
+                break
+            fallback = fallback or headers
+        else:
+            headers = fallback
+
+        if not headers:
+            return
+        if args.context is None:
+            args.context = ClientCallContext()
+        if args.context.service_parameters is None:
+            args.context.service_parameters = {}
+        args.context.service_parameters.update(headers)
+
+    async def _build_headers(
+        self,
+        requirement: SecurityRequirement,
+        agent_card: AgentCard,
+        context: ClientCallContext | None,
+    ) -> tuple[dict[str, str], bool]:
+        """Builds the headers for one security requirement.
+
+        Returns:
+            The headers for the schemes that have a credential, and whether
+            they cover every scheme of the requirement.
+        """
+        headers: dict[str, str] = {}
+        is_complete = True
+        for scheme_name in requirement.schemes:
+            credential = await self._credential_service.get_credentials(
+                scheme_name, context
+            )
+            header = None
+            if credential and scheme_name in agent_card.security_schemes:
+                header = _get_auth_header(
+                    agent_card.security_schemes[scheme_name], credential
                 )
-                if credential and scheme_name in agent_card.security_schemes:
-                    scheme = agent_card.security_schemes[scheme_name]
-
-                    if args.context is None:
-                        args.context = ClientCallContext()
-
-                    if args.context.service_parameters is None:
-                        args.context.service_parameters = {}
-
-                    # HTTP Bearer authentication
-                    if (
-                        scheme.HasField('http_auth_security_scheme')
-                        and scheme.http_auth_security_scheme.scheme.lower()
-                        == 'bearer'
-                    ):
-                        args.context.service_parameters['Authorization'] = (
-                            f'Bearer {credential}'
-                        )
-                        logger.debug(
-                            "Added Bearer token for scheme '%s'.",
-                            scheme_name,
-                        )
-                        return
-
-                    # OAuth2 and OIDC schemes are implicitly Bearer
-                    if scheme.HasField(
-                        'oauth2_security_scheme'
-                    ) or scheme.HasField('open_id_connect_security_scheme'):
-                        args.context.service_parameters['Authorization'] = (
-                            f'Bearer {credential}'
-                        )
-                        logger.debug(
-                            "Added Bearer token for scheme '%s'.",
-                            scheme_name,
-                        )
-                        return
-
-                    # API Key in Header
-                    if (
-                        scheme.HasField('api_key_security_scheme')
-                        and scheme.api_key_security_scheme.location.lower()
-                        == 'header'
-                    ):
-                        args.context.service_parameters[
-                            scheme.api_key_security_scheme.name
-                        ] = credential
-                        logger.debug(
-                            "Added API Key Header for scheme '%s'.",
-                            scheme_name,
-                        )
-                        return
-
-                # Note: Other cases like API keys in query/cookie are not handled and will be skipped.
+            if header is None:
+                is_complete = False
+                continue
+            name, value = header
+            # Header names are case-insensitive, and one request cannot carry
+            # two different credentials under the same name.
+            name = next(
+                (key for key in headers if key.lower() == name.lower()), name
+            )
+            if headers.setdefault(name, value) != value:
+                is_complete = False
+                continue
+            logger.debug(
+                "Built '%s' header for scheme '%s'.", name, scheme_name
+            )
+        return headers, is_complete
 
     async def after(self, args: AfterArgs) -> None:
         """Invoked after the method is executed."""
