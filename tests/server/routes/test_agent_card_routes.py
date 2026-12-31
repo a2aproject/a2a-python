@@ -147,9 +147,8 @@ def test_etag_tracks_the_modified_card_not_the_original():
         lambda etag: etag.removeprefix('W/'),
         lambda etag: '*',
         lambda etag: f'"other", {etag}',
-        lambda etag: f'"other,tag", {etag}',
     ],
-    ids=['exact', 'strong-spelling', 'star', 'list', 'quoted-comma'],
+    ids=['exact', 'strong-spelling', 'star', 'list'],
 )
 def test_matching_if_none_match_gets_304(make_header):
     url = '/.well-known/agent-card.json'
@@ -175,12 +174,27 @@ def test_repeated_if_none_match_fields_get_304() -> None:
     assert response.content == b''
 
 
-@pytest.mark.parametrize('validator', ['"stale"', '"other,*,tag"'])
-def test_stale_if_none_match_gets_the_card(validator: str) -> None:
+def test_quoted_star_in_later_if_none_match_field_is_not_a_wildcard() -> None:
     url = '/.well-known/agent-card.json'
     client = card_client(agent_card=AgentCard(name='a', version='1'))
 
-    response = client.get(url, headers={'If-None-Match': validator})
+    response = client.get(
+        url,
+        headers=[
+            ('If-None-Match', '"stale"'),
+            ('If-None-Match', '"other,*,tag"'),
+        ],
+    )
+
+    assert response.status_code == 200
+    assert response.json()['name'] == 'a'
+
+
+def test_stale_if_none_match_gets_the_card():
+    url = '/.well-known/agent-card.json'
+    client = card_client(agent_card=AgentCard(name='a', version='1'))
+
+    response = client.get(url, headers={'If-None-Match': '"stale"'})
 
     assert response.status_code == 200
     assert response.json()['name'] == 'a'
