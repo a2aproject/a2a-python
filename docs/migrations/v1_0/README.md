@@ -317,7 +317,7 @@ The following are now hard errors (each raises `InvalidAgentResponseError`):
 | Enqueue a `Message` after a `Task` (mixing modes) | *Received Message object in task mode...* |
 | Enqueue more than one `Message` | *Multiple Message objects received.* |
 | Enqueue a `Task`/update event after a `Message` | *Received `<Type>` in message mode...* |
-| Enqueue a `TaskStatusUpdateEvent` before the initial `Task` | *Agent should enqueue Task before `<Type>` event* |
+| Enqueue a `TaskStatusUpdateEvent` or `TaskArtifactUpdateEvent` before the initial `Task` | *Agent should enqueue Task before `<Type>` event* |
 
 ### Migration
 
