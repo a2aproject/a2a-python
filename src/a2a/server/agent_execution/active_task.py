@@ -370,7 +370,7 @@ class EventConsumer:
         | PushNotificationEvent,
     ) -> None:
         if (
-            isinstance(event, TaskStatusUpdateEvent)
+            isinstance(event, TaskStatusUpdateEvent | TaskArtifactUpdateEvent)
             and not self.active_task._task_created.is_set()
         ):
             task = await self.active_task._task_manager.get_task()

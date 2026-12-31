@@ -2433,6 +2433,42 @@ class EventAfterTerminalStateAgentExecutor(AgentExecutor):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(2)
+@pytest.mark.parametrize('streaming', [False, True])
+async def test_rejects_artifact_before_initial_task(*, streaming: bool) -> None:
+    async def send_artifact(
+        context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.task_id and context.context_id
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.add_artifact([Part(text='premature result')])
+        await updater.complete()
+
+    executor = AsyncMock(spec=AgentExecutor)
+    executor.execute.side_effect = send_artifact
+    store = InMemoryTaskStore()
+    handler = DefaultRequestHandlerV2(
+        agent_executor=executor,
+        task_store=store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    params = create_hello_request()
+    try:
+        with pytest.raises(
+            InvalidAgentResponseError,
+            match='Agent should enqueue Task before TaskArtifactUpdateEvent',
+        ):
+            if streaming:
+                await anext(handler.on_message_send_stream(params, context))
+            else:
+                await handler.on_message_send(params, context)
+        assert not (await store.list(ListTasksRequest(), context)).tasks
+    finally:
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(1)
 async def test_on_message_send_stream_rejects_multiple_messages():
     """Stream surfaces InvalidAgentResponseError when the agent yields a
