@@ -201,6 +201,49 @@ async def test_send_streaming_message_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['SendMessage', 'SendStreamingMessage'])
+@pytest.mark.parametrize(
+    'part',
+    [
+        pytest.param(a2a_v0_3_pb2.Part(), id='no-content'),
+        pytest.param(
+            a2a_v0_3_pb2.Part(
+                file=a2a_v0_3_pb2.FilePart(file_with_bytes=b'\x89PNG\r\n')
+            ),
+            id='binary-file',
+        ),
+    ],
+)
+async def test_send_message_malformed_part_is_invalid_argument(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+    method: str,
+    part: a2a_v0_3_pb2.Part,
+) -> None:
+    request = a2a_v0_3_pb2.SendMessageRequest(
+        request=a2a_v0_3_pb2.Message(
+            message_id='msg-1',
+            role=a2a_v0_3_pb2.Role.ROLE_USER,
+            content=[part],
+        )
+    )
+
+    if method == 'SendMessage':
+        await handler.SendMessage(request, mock_grpc_context)
+    else:
+        async for _ in handler.SendStreamingMessage(request, mock_grpc_context):
+            pass
+
+    mock_grpc_context.abort.assert_awaited_once()
+    code, details = mock_grpc_context.abort.await_args.args
+    assert code == grpc.StatusCode.INVALID_ARGUMENT
+    assert details.startswith('InvalidParamsError: Invalid message parameters')
+    mock_request_handler.on_message_send.assert_not_called()
+    mock_request_handler.on_message_send_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_get_task_success(
     handler: compat_grpc_handler.CompatGrpcHandler,
     mock_request_handler: AsyncMock,
