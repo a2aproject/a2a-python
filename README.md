@@ -89,14 +89,14 @@ Install the core SDK and any desired extras using your preferred package manager
    ```bash
    git clone https://github.com/a2aproject/a2a-samples.git
    cd a2a-samples/samples/python/agents/helloworld
-   uv run .
+   uv run --no-project --with-requirements requirements.txt .
    ```
 
 2. In another terminal, run the client
 
    ```bash
    cd a2a-samples/samples/python/agents/helloworld
-   uv run test_client.py
+   uv run --no-project --with-requirements requirements.txt test_client.py
    ```
 
 3. You can validate your agent using the agent inspector. Follow the instructions at the [a2a-inspector](https://github.com/a2aproject/a2a-inspector) repo.

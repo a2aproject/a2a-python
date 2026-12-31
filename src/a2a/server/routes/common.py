@@ -3,6 +3,7 @@ from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from google.protobuf.json_format import MessageToDict
+from typing_extensions import override
 
 from a2a.types.a2a_pb2 import ListTasksResponse
 
@@ -11,6 +12,7 @@ if TYPE_CHECKING:
     from sse_starlette.sse import EventSourceResponse
     from starlette.authentication import BaseUser
     from starlette.requests import Request
+    from starlette.types import Receive, Scope, Send
 else:
     try:
         from sse_starlette.sse import EventSourceResponse
@@ -27,6 +29,25 @@ from a2a.extensions.common import (
     get_requested_extensions,
 )
 from a2a.server.context import ServerCallContext
+
+
+if TYPE_CHECKING or EventSourceResponse is not Any:
+
+    class ClosingEventSourceResponse(EventSourceResponse):
+        """Close the body iterator when an ASGI response stops streaming."""
+
+        @override
+        async def __call__(
+            self, scope: 'Scope', receive: 'Receive', send: 'Send'
+        ) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                close = getattr(self.body_iterator, 'aclose', None)
+                if close is not None:
+                    await close()
+else:
+    ClosingEventSourceResponse = Any
 
 
 def serialize_list_tasks_response(
@@ -65,6 +86,8 @@ def serialize_list_tasks_response(
 def create_event_source_response(
     content: Any,
     shutdown_grace_period: float = 0,
+    *,
+    response_class: type['EventSourceResponse'] | None = None,
 ) -> 'EventSourceResponse':
     """Creates an SSE response, preserving support for older sse-starlette.
 
@@ -73,20 +96,21 @@ def create_event_source_response(
     """
     if shutdown_grace_period < 0:
         raise ValueError('shutdown_grace_period must be >= 0')
+    response_type = response_class or EventSourceResponse
     if shutdown_grace_period:
         if (
             'shutdown_grace_period'
-            not in signature(EventSourceResponse.__init__).parameters
+            not in signature(response_type.__init__).parameters
         ):
             raise RuntimeError(
                 'Configuring shutdown_grace_period requires sse-starlette with '
                 'cooperative shutdown support. Upgrade the dependencies for '
                 'a2a-sdk[http-server].'
             )
-        return EventSourceResponse(
+        return response_type(
             content, shutdown_grace_period=shutdown_grace_period
         )
-    return EventSourceResponse(content)
+    return response_type(content)
 
 
 class StarletteUser(User):
