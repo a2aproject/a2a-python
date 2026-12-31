@@ -925,6 +925,7 @@ async def test_evict_on_full_sink_is_evicted_and_dispatch_continues() -> None:
 
     await asyncio.wait_for(default_sink_received_all(), timeout=2.0)
 
+    assert stuck_sink.is_evicted
     # The stuck sink was evicted: closed and detached from the source.
     assert stuck_sink.is_closed()
     assert stuck_sink not in queue._sinks  # noqa: SLF001

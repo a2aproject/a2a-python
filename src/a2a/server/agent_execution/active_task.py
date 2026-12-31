@@ -71,6 +71,7 @@ from a2a.server.events.event_queue import DEFAULT_MAX_QUEUE_SIZE
 from a2a.server.events.event_queue_v2 import (
     AsyncQueue,
     Event,
+    EventQueueSink,
     EventQueueSource,
     QueueShutDown,
     create_async_queue,
@@ -479,6 +480,22 @@ class EventConsumer:
         self._ack_event()
 
 
+def _raise_if_evicted(sink: EventQueueSink) -> None:
+    """Raises if `sink` was closed because its subscriber fell behind.
+
+    Its remaining events were discarded, so the subscriber must not take the
+    shutdown for the normal end of the stream.
+    """
+    if sink.is_evicted:
+        raise InternalError(
+            message=(
+                'Subscriber fell too far behind and was dropped; some events '
+                'were not delivered. Get the task for its current state, or '
+                'subscribe again if it is still running.'
+            )
+        )
+
+
 class ActiveTask:
     """Manages the lifecycle and execution of an active A2A task.
 
@@ -828,12 +845,13 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
         include_initial_task: bool = False,
         replace_status_update_with_task: bool = False,
+        raise_if_evicted: bool = True,
     ) -> AsyncGenerator[Event, None]:
         """Creates a queue tap and yields events as they are produced.
 
@@ -841,6 +859,12 @@ class ActiveTask:
         Uses `_lock` to safely increment and decrement `_reference_count`.
         Safely detaches its queue tap when the client disconnects or the task finishes,
         triggering `_maybe_cleanup()` to potentially garbage collect the ActiveTask.
+
+        A subscriber that falls too far behind is dropped and loses events. Set
+        `raise_if_evicted` to False only if the caller recovers from that itself.
+
+        Raises:
+            InternalError: If the subscriber was dropped for falling behind.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
 
@@ -927,6 +951,8 @@ class ActiveTask:
                     finally:
                         tapped_queue.task_done()
                 except QueueShutDown:
+                    if raise_if_evicted:
+                        _raise_if_evicted(tapped_queue)
                     break
         finally:
             logger.debug('Subscribe[%s]: Unsubscribing', self._task_id)
