@@ -364,6 +364,24 @@ async def test_auth_interceptor_skips_when_scheme_not_in_security_schemes(
             id='sends-what-it-can-when-none-is-complete',
         ),
         pytest.param(
+            [['bearer', 'oidc'], ['apikey']],
+            {'bearer': 'token', 'oidc': 'other-token', 'apikey': 'key'},
+            {'X-API-Key': 'key'},
+            id='two-credentials-cannot-share-a-header',
+        ),
+        pytest.param(
+            [['bearer', 'authkey'], ['apikey']],
+            {'bearer': 'token', 'authkey': 'other-token', 'apikey': 'key'},
+            {'X-API-Key': 'key'},
+            id='header-names-are-case-insensitive',
+        ),
+        pytest.param(
+            [['bearer', 'oidc'], ['apikey']],
+            {'bearer': 'token', 'oidc': 'token', 'apikey': 'key'},
+            {'Authorization': 'Bearer token'},
+            id='one-credential-can-meet-two-schemes',
+        ),
+        pytest.param(
             [[], ['bearer']],
             {'bearer': 'token'},
             {'Authorization': 'Bearer token'},
@@ -399,6 +417,9 @@ async def test_auth_interceptor_combined_requirements(
                 HTTPAuthSecurityScheme(scheme='bearer')
             ),
             'oidc': wrap_security_scheme(OpenIdConnectSecurityScheme()),
+            'authkey': wrap_security_scheme(
+                APIKeySecurityScheme(name='authorization', location='header')
+            ),
             'mtls': SecurityScheme(
                 mtls_security_scheme=MutualTlsSecurityScheme()
             ),
@@ -415,3 +436,44 @@ async def test_auth_interceptor_combined_requirements(
     await AuthInterceptor(credential_service=store).before(args)
 
     assert context.service_parameters == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('authkey', ['Bearer token', 'other-token'])
+async def test_auth_interceptor_sends_a_shared_header_once(
+    authkey: str, store: InMemoryContextCredentialStore
+) -> None:
+    """Two spellings of one header name do not become two headers."""
+    await store.set_credentials('session-id', 'bearer', 'token')
+    await store.set_credentials('session-id', 'authkey', authkey)
+    context = ClientCallContext(state={'sessionId': 'session-id'})
+    args = BeforeArgs(
+        input=SendMessageRequest(message=Message()),
+        method='send_message',
+        agent_card=AgentCard(
+            security_requirements=[
+                SecurityRequirement(
+                    schemes={'bearer': StringList(), 'authkey': StringList()}
+                )
+            ],
+            security_schemes={
+                'bearer': wrap_security_scheme(
+                    HTTPAuthSecurityScheme(scheme='bearer')
+                ),
+                'authkey': wrap_security_scheme(
+                    APIKeySecurityScheme(
+                        name='authorization', location='header'
+                    )
+                ),
+            },
+        ),
+        context=context,
+    )
+
+    await AuthInterceptor(credential_service=store).before(args)
+
+    # The schemes of a requirement have no order, so either one can be first.
+    assert context.service_parameters is not None
+    [(name, value)] = context.service_parameters.items()
+    assert name.lower() == 'authorization'
+    assert value in {'Bearer token', authkey}

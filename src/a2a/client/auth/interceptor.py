@@ -112,7 +112,14 @@ class AuthInterceptor(ClientCallInterceptor):
                 is_complete = False
                 continue
             name, value = header
-            headers[name] = value
+            # Header names are case-insensitive, and one request cannot carry
+            # two different credentials under the same name.
+            name = next(
+                (key for key in headers if key.lower() == name.lower()), name
+            )
+            if headers.setdefault(name, value) != value:
+                is_complete = False
+                continue
             logger.debug(
                 "Built '%s' header for scheme '%s'.", name, scheme_name
             )
