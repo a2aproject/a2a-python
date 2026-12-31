@@ -161,6 +161,35 @@ def test_matching_if_none_match_gets_304(make_header):
     assert response.content == b''
 
 
+def test_repeated_if_none_match_fields_get_304() -> None:
+    url = '/.well-known/agent-card.json'
+    client = card_client(agent_card=AgentCard(name='a', version='1'))
+    etag = client.get(url).headers['etag']
+
+    response = client.get(
+        url, headers=[('If-None-Match', '"stale"'), ('If-None-Match', etag)]
+    )
+
+    assert response.status_code == 304
+    assert response.content == b''
+
+
+def test_quoted_star_in_later_if_none_match_field_is_not_a_wildcard() -> None:
+    url = '/.well-known/agent-card.json'
+    client = card_client(agent_card=AgentCard(name='a', version='1'))
+
+    response = client.get(
+        url,
+        headers=[
+            ('If-None-Match', '"stale"'),
+            ('If-None-Match', '"other,*,tag"'),
+        ],
+    )
+
+    assert response.status_code == 200
+    assert response.json()['name'] == 'a'
+
+
 def test_stale_if_none_match_gets_the_card():
     url = '/.well-known/agent-card.json'
     client = card_client(agent_card=AgentCard(name='a', version='1'))

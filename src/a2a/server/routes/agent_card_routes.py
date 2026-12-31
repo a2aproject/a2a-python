@@ -63,7 +63,7 @@ def _etag_for(card_dict: dict[str, Any]) -> str:
 def _if_none_match_hits(header: str, etag: str) -> bool:
     """Whether an If-None-Match header selects this entity (RFC 9110 8.2.2)."""
     candidates = [candidate.strip() for candidate in header.split(',')]
-    if '*' in candidates:
+    if header.strip() == '*':
         return True
     # If-None-Match uses the weak comparison function, so W/"x" and "x" are
     # the same entity on both sides of the comparison.
@@ -116,7 +116,7 @@ def create_agent_card_routes(
         if cache_control:
             headers['Cache-Control'] = cache_control
 
-        if_none_match = request.headers.get('if-none-match')
+        if_none_match = ', '.join(request.headers.getlist('if-none-match'))
         if if_none_match and _if_none_match_hits(
             if_none_match, headers['ETag']
         ):
