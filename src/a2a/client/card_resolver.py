@@ -43,7 +43,9 @@ def _handle_extended_card_compatibility(
 ) -> None:
     """Map legacy supportsAuthenticatedExtendedCard to capabilities."""
     if agent_card_data.pop('supportsAuthenticatedExtendedCard', None):
-        capabilities = agent_card_data.setdefault('capabilities', {})
+        capabilities = agent_card_data.get('capabilities')
+        if capabilities is None:
+            capabilities = agent_card_data['capabilities'] = {}
         if 'extendedAgentCard' not in capabilities:
             capabilities['extendedAgentCard'] = True
 
@@ -129,7 +131,8 @@ def _handle_security_compatibility(agent_card_data: dict[str, Any]) -> None:
             legacy_security
         )
 
-    for skill in agent_card_data.get('skills', []):
+    # a2a-go writes an empty skills list as null.
+    for skill in agent_card_data.get('skills') or []:
         legacy_skill_sec = skill.pop('security', None)
         if 'securityRequirements' not in skill and legacy_skill_sec is not None:
             skill['securityRequirements'] = _map_legacy_security(
