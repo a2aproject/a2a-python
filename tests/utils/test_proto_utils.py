@@ -189,6 +189,69 @@ class TestDictSerialization:
         assert result['list'] == ['hello', 9999999999999999999, '123']
         assert result['nested']['inner_large_string'] == 9999999999999999999
 
+    def test_normalize_large_integers_preserves_booleans(self):
+        """Booleans must never be converted to strings, even with max_safe_digits <= 0."""
+        data = {'flag_true': True, 'flag_false': False, 'zero': 0, 'one': 1}
+        for max_digits in (0, -1):
+            result = proto_utils.normalize_large_integers_to_strings(
+                data, max_safe_digits=max_digits
+            )
+            assert result['flag_true'] is True
+            assert result['flag_false'] is False
+            assert result['zero'] == ('0' if max_digits < 0 else 0)
+            assert result['one'] == '1'
+
+    def test_parse_string_integers_preserves_non_integer_and_padded_strings(
+        self,
+    ):
+        """Non-integer strings, Unicode digits, leading zeros, and over-limit digit strings stay strings."""
+        over_limit = '9' * 5000
+        test_data = {
+            'multi_hyphen': '---1234567890123456',
+            'double_hyphen_valid_len': '--1234567890123456',
+            'unicode_superscript': '²' * 16,
+            'unicode_arabic_indic': '٢' * 16,
+            'leading_zeros': '00001234567890123',
+            'neg_leading_zeros': '-00001234567890123',
+            'explicit_plus': '+' + '9' * 16,
+            'whitespace_padded': ' 9999999999999999 ',
+            'over_limit_digits': over_limit,
+            'neg_over_limit_digits': '-' + over_limit,
+            'valid_large': '1234567890123456',
+            'valid_neg_large': '-1234567890123456',
+            'nested': ['---1234567890123456', '²' * 16, '00001234567890123'],
+        }
+
+        result = proto_utils.parse_string_integers_in_dict(test_data)
+
+        assert result['multi_hyphen'] == '---1234567890123456'
+        assert result['double_hyphen_valid_len'] == '--1234567890123456'
+        assert result['unicode_superscript'] == '²' * 16
+        assert result['unicode_arabic_indic'] == '٢' * 16
+        assert result['leading_zeros'] == '00001234567890123'
+        assert result['neg_leading_zeros'] == '-00001234567890123'
+        assert result['explicit_plus'] == '+' + '9' * 16
+        assert result['whitespace_padded'] == ' 9999999999999999 '
+        assert result['over_limit_digits'] == over_limit
+        assert result['neg_over_limit_digits'] == '-' + over_limit
+        assert result['valid_large'] == 1234567890123456
+        assert result['valid_neg_large'] == -1234567890123456
+        assert result['nested'] == [
+            '---1234567890123456',
+            '²' * 16,
+            '00001234567890123',
+        ]
+
+    def test_parse_string_integers_zero_boundary(self):
+        """Single zero at max_safe_digits=0 parses cleanly while -0 stays a string."""
+        result = proto_utils.parse_string_integers_in_dict(
+            {'zero': '0', 'neg_zero': '-0', 'padded': '00'},
+            max_safe_digits=0,
+        )
+        assert result['zero'] == 0
+        assert result['neg_zero'] == '-0'
+        assert result['padded'] == '00'
+
 
 class TestFieldIsRepeatedFallback:
     """Test _field_is_repeated handles both old and new protobuf descriptor APIs."""

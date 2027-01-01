@@ -149,7 +149,11 @@ def normalize_large_integers_to_strings(
     max_safe_int = 10**max_safe_digits - 1
 
     def _normalize(item: Any) -> Any:
-        if isinstance(item, int) and abs(item) > max_safe_int:
+        if (
+            isinstance(item, int)
+            and not isinstance(item, bool)
+            and abs(item) > max_safe_int
+        ):
             return str(item)
         if isinstance(item, dict):
             return {k: _normalize(v) for k, v in item.items()}
@@ -158,6 +162,32 @@ def normalize_large_integers_to_strings(
         return item
 
     return _normalize(value)
+
+
+def _try_parse_large_decimal_int(
+    value: str, max_safe_digits: int
+) -> int | None:
+    """Parses a canonical ASCII decimal integer string exceeding `max_safe_digits`.
+
+    Accepts only an optional single leading ``-`` followed by ASCII digits with
+    no redundant leading zeros, matching values produced by
+    ``normalize_large_integers_to_strings``. Returns ``None`` if the string is
+    not a canonical decimal integer or exceeds Python's integer string limit.
+    """
+    negative = value.startswith('-')
+    digits = value[1:] if negative else value
+    if len(digits) <= max_safe_digits or not digits:
+        return None
+    if negative and digits == '0':
+        return None
+    if len(digits) > 1 and digits[0] == '0':
+        return None
+    if not (digits.isascii() and digits.isdigit()):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
 
 
 def parse_string_integers_in_dict(value: Any, max_safe_digits: int = 15) -> Any:
@@ -184,10 +214,9 @@ def parse_string_integers_in_dict(value: Any, max_safe_digits: int = 15) -> Any:
             for item in value
         ]
     if isinstance(value, str):
-        # Handle potential negative numbers.
-        stripped_value = value.lstrip('-')
-        if stripped_value.isdigit() and len(stripped_value) > max_safe_digits:
-            return int(value)
+        parsed = _try_parse_large_decimal_int(value, max_safe_digits)
+        if parsed is not None:
+            return parsed
     return value
 
 
