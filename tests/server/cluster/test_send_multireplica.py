@@ -3,11 +3,17 @@ import asyncio
 import pytest
 
 from a2a.server.cluster import ConcurrentTaskModificationError, TaskVersion
-from a2a.types.a2a_pb2 import Role, Task, TaskState
-from a2a.utils.errors import InternalError
+from a2a.types.a2a_pb2 import (
+    Role,
+    Task,
+    TaskState,
+    TaskStatusUpdateEvent,
+)
+from a2a.utils.errors import InternalError, UnsupportedOperationError
 
 from .conftest import (
     CompletingAgent,
+    ControlledAgent,
     InputRequiredThenCompleteAgent,
     VersionedInMemoryTaskStore,
     build_send_request,
@@ -166,4 +172,44 @@ async def test_follow_up_that_keeps_conflicting_fails_with_a2a_error(
         assert stored.task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
     finally:
         store.contended = False
+        await handler.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_message_queued_behind_the_final_one_is_rejected(
+    shared_store, shared_stream, context
+) -> None:
+    """The agent never sees this message, so its sender must get the error."""
+    agent = ControlledAgent()
+    handler = make_replica(shared_store, shared_stream, agent)
+    try:
+        first = handler.on_message_send_stream(
+            build_send_request('go', message_id='m1'), context
+        )
+        task = await anext(first)
+        await agent.working.wait()
+
+        async def send_second() -> None:
+            async for _ in handler.on_message_send_stream(
+                build_send_request('more', task_id=task.id, message_id='m2'),
+                context,
+            ):
+                pass
+
+        second = asyncio.create_task(send_second())
+        active_task = await handler._active_task_registry.get(task.id)
+        while active_task._request_queue.empty():
+            await asyncio.sleep(0)
+        agent.release.set()
+
+        states = [
+            event.status.state
+            async for event in first
+            if isinstance(event, TaskStatusUpdateEvent)
+        ]
+        assert states[-1] == TaskState.TASK_STATE_COMPLETED
+        with pytest.raises(UnsupportedOperationError):
+            await second
+    finally:
         await handler.aclose()

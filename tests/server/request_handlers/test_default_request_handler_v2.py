@@ -627,6 +627,31 @@ class FailedStatusThenRaisesAgentExecutor(FailedStatusAgentExecutor):
         raise self.exception
 
 
+class EndsTaskThenRaisesAgentExecutor(AgentExecutor):
+    """Ends the task and then fails, as an agent does in its clean-up code."""
+
+    def __init__(self, state: TaskState) -> None:
+        self.state = state
+        self.finish = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        task = new_task_from_user_message(context.message)
+        await event_queue.enqueue_event(task)
+        await self.finish.wait()
+        task_updater = TaskUpdater(event_queue, task.id, task.context_id)
+        await task_updater.update_status(self.state)
+        raise RuntimeError('late producer failure')
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        self.cancelled.set()
+
+
 async def send_message_with_early_failure(
     request_handler: DefaultRequestHandlerV2,
     params: SendMessageRequest,
@@ -2152,6 +2177,216 @@ async def test_on_message_send_returns_agent_declared_failed_task() -> None:
 
     assert isinstance(result, Task)
     assert result.status.state == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'state',
+    [
+        TaskState.TASK_STATE_COMPLETED,
+        TaskState.TASK_STATE_CANCELED,
+        TaskState.TASK_STATE_REJECTED,
+    ],
+)
+async def test_streams_end_with_the_task_result_when_the_agent_raises_later(
+    state: TaskState,
+) -> None:
+    baseline = asyncio.all_tasks()
+    agent_executor = EndsTaskThenRaisesAgentExecutor(state)
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=agent_executor,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_ended_then_raised',
+            parts=[Part(text='Hi')],
+        )
+    )
+
+    stream = request_handler.on_message_send_stream(params, context)
+    task = await anext(stream)
+    assert isinstance(task, Task)
+    subscription = request_handler.on_subscribe_to_task(
+        SubscribeToTaskRequest(id=task.id), context
+    )
+    await anext(subscription)
+    agent_executor.finish.set()
+
+    for events in (stream, subscription):
+        remaining = [event async for event in events]
+        assert [type(event) for event in remaining] == [TaskStatusUpdateEvent]
+        assert remaining[0].status.state == state
+    stored = await request_handler.on_get_task(
+        GetTaskRequest(id=task.id), context
+    )
+    assert stored is not None
+    assert stored.status.state == state
+    assert await _wait_until_released(request_handler, baseline) == set()
+
+
+class _PausedCompletedSaveTaskStore(InMemoryTaskStore):
+    """Waits before it saves the completed task, like a slow database."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.saving = asyncio.Event()
+        self.proceed = asyncio.Event()
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        if task.status.state == TaskState.TASK_STATE_COMPLETED:
+            self.saving.set()
+            await self.proceed.wait()
+        await super().save(task, context)
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_stream_ends_when_a_cancel_meets_a_late_agent_error() -> None:
+    """The cancel stops the producer before it can close the stream."""
+    baseline = asyncio.all_tasks()
+    agent_executor = EndsTaskThenRaisesAgentExecutor(
+        TaskState.TASK_STATE_COMPLETED
+    )
+    task_store = _PausedCompletedSaveTaskStore()
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=agent_executor,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_ended_then_raised_and_cancelled',
+            parts=[Part(text='Hi')],
+        )
+    )
+    stream = request_handler.on_message_send_stream(params, context)
+    task = await anext(stream)
+    assert isinstance(task, Task)
+    agent_executor.finish.set()
+    await task_store.saving.wait()
+    cancel = asyncio.create_task(
+        request_handler.on_cancel_task(CancelTaskRequest(id=task.id), context)
+    )
+    await agent_executor.cancelled.wait()
+    task_store.proceed.set()
+
+    completed = await anext(stream)
+
+    assert isinstance(completed, TaskStatusUpdateEvent)
+    assert completed.status.state == TaskState.TASK_STATE_COMPLETED
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    await cancel
+    assert await _wait_until_released(request_handler, baseline) == set()
+
+
+class _RefusesTheSecondMessageAgentExecutor(AgentExecutor):
+    """Completes the task, and refuses a message that arrives for it later."""
+
+    def __init__(self) -> None:
+        self.finish = asyncio.Event()
+
+    async def execute(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        assert context.message is not None
+        if context.current_task is not None:
+            await event_queue.enqueue_event(context.current_task)
+            raise UnsupportedOperationError(message='The task has ended.')
+        task = new_task_from_user_message(context.message)
+        await event_queue.enqueue_event(task)
+        await self.finish.wait()
+        await TaskUpdater(event_queue, task.id, task.context_id).complete()
+
+    async def cancel(
+        self, context: RequestContext, event_queue: EventQueue
+    ) -> None:
+        pass
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.asyncio
+async def test_error_of_a_message_queued_behind_the_final_one_is_reported() -> (
+    None
+):
+    """Only the request that ended the task has its result."""
+    agent_executor = _RefusesTheSecondMessageAgentExecutor()
+    task_store = _PausedCompletedSaveTaskStore()
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=agent_executor,
+        task_store=task_store,
+        agent_card=create_default_agent_card(),
+    )
+    context = create_server_call_context()
+
+    def send(message_id: str, task_id: str = '') -> AsyncGenerator[Event, None]:
+        return request_handler.on_message_send_stream(
+            SendMessageRequest(
+                message=Message(
+                    role=Role.ROLE_USER,
+                    message_id=message_id,
+                    task_id=task_id,
+                    parts=[Part(text='Hi')],
+                )
+            ),
+            context,
+        )
+
+    async def drain(stream: AsyncGenerator[Event, None]) -> None:
+        async for _ in stream:
+            pass
+
+    first = send('m1')
+    task = await anext(first)
+    assert isinstance(task, Task)
+    active_task = await request_handler._active_task_registry.get(task.id)
+    assert active_task is not None
+    second = asyncio.create_task(drain(send('m2', task.id)))
+    while active_task._request_queue.empty():
+        await asyncio.sleep(0)
+    agent_executor.finish.set()
+    await task_store.saving.wait()
+    # The producer takes the second message while the completed task is saved.
+    while not active_task._request_queue.empty():
+        await asyncio.sleep(0)
+    task_store.proceed.set()
+
+    await drain(first)
+    with pytest.raises(UnsupportedOperationError):
+        await second
+
+
+@pytest.mark.asyncio
+async def test_on_message_send_stream_failed_task_does_not_hide_producer_exception() -> (
+    None
+):
+    agent_executor = FailedStatusThenRaisesAgentExecutor()
+    request_handler = DefaultRequestHandlerV2(
+        agent_executor=agent_executor,
+        task_store=InMemoryTaskStore(),
+        agent_card=create_default_agent_card(),
+    )
+    params = SendMessageRequest(
+        message=Message(
+            role=Role.ROLE_USER,
+            message_id='msg_failed_then_raised_stream',
+            parts=[Part(text='Hi')],
+        )
+    )
+
+    with pytest.raises(RuntimeError, match='late producer failure') as exc_info:
+        async for _ in request_handler.on_message_send_stream(
+            params, create_server_call_context()
+        ):
+            pass
+    assert exc_info.value is agent_executor.exception
 
 
 @pytest.mark.asyncio
