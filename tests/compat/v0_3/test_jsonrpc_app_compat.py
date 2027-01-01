@@ -348,10 +348,15 @@ def test_message_stream_invalid_file_bytes_v03_compat(
     mock_handler.on_message_send_stream.assert_not_called()
 
 
+class _OrderNotFoundError(TaskNotFoundError):
+    message = 'Order not found'
+
+
 @pytest.mark.parametrize(
     ('error', 'expected_code'),
     [
         (TaskNotFoundError(), -32001),
+        (_OrderNotFoundError(), -32001),
         (TaskNotCancelableError(), -32002),
         (UnsupportedOperationError(), -32004),
     ],

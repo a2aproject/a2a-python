@@ -20,6 +20,7 @@ from a2a.utils.error_handlers import (
 from a2a.utils.errors import (
     InvalidParamsError,
     InvalidRequestError,
+    TaskNotFoundError,
 )
 
 
@@ -322,3 +323,17 @@ async def test_rest_stream_error_handler_event_source_disconnect_closes_inner_ge
     assert task.cancelled()
     assert closed
     assert 'Unknown streaming error occurred' not in caplog.text
+
+
+def test_build_rest_error_payload_maps_error_subclass() -> None:
+    """A subclass of an SDK error keeps that error's status and reason."""
+
+    class OrderNotFoundError(TaskNotFoundError):
+        message = 'Order not found'
+
+    error = build_rest_error_payload(OrderNotFoundError())['error']
+
+    assert error['code'] == 404
+    assert error['status'] == 'NOT_FOUND'
+    assert error['message'] == 'Order not found'
+    assert error['details'][0]['reason'] == 'TASK_NOT_FOUND'

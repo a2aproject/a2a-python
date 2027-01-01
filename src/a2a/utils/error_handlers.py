@@ -26,6 +26,7 @@ from a2a.utils.errors import (
     ErrorMapping,
     InternalError,
     InvalidParamsError,
+    mapped_error_type,
 )
 from a2a.utils.proto_utils import validation_errors_to_bad_request
 
@@ -60,7 +61,7 @@ def build_error_details(error: A2AError) -> list[dict[str, Any]]:
     a ``google.rpc.BadRequest`` so all transports surface field-level
     violations identically.
     """
-    reason = A2A_ERROR_REASONS.get(type(error), 'UNKNOWN_ERROR')
+    reason = A2A_ERROR_REASONS.get(mapped_error_type(error), 'UNKNOWN_ERROR')
     metadata = error.data if isinstance(error.data, dict) else {}
     details: list[dict[str, Any]] = [_error_info(reason, metadata)]
 
@@ -108,7 +109,8 @@ def build_rest_error_payload(error: Exception) -> dict[str, Any]:
     """
     if isinstance(error, A2AError):
         mapping = A2A_ERROR_MAPPING.get(
-            type(error), ErrorMapping(500, 'INTERNAL', 'INTERNAL_ERROR')
+            mapped_error_type(error),
+            ErrorMapping(500, 'INTERNAL', 'INTERNAL_ERROR'),
         )
         # SECURITY WARNING: Data attached to A2AError.data is serialized
         # unaltered and exposed publicly to the client in the REST API

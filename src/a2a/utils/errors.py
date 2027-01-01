@@ -215,3 +215,24 @@ A2A_ERROR_REASONS = {
 A2A_REASON_TO_ERROR = {
     mapping.reason: cls for cls, mapping in A2A_ERROR_MAPPING.items()
 }
+
+
+def mapped_error_type(error: A2AError) -> type[A2AError]:
+    """Returns the error type to use when looking up a protocol mapping.
+
+    Agents may raise their own subclass of an SDK error. Clients only know the
+    SDK errors, so a subclass is reported as its closest mapped base class.
+
+    Args:
+        error: The error being reported to the client.
+
+    Returns:
+        The first class in the MRO of `error` that has a mapping, or its own
+        type if there is none.
+    """
+    for cls in type(error).__mro__:
+        if issubclass(cls, A2AError) and (
+            cls in JSON_RPC_ERROR_CODE_MAP or cls in A2A_ERROR_MAPPING
+        ):
+            return cls
+    return type(error)

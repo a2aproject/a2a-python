@@ -45,7 +45,11 @@ from a2a.server.routes.common import (
     create_event_source_response,
 )
 from a2a.utils import constants
-from a2a.utils.errors import JSON_RPC_ERROR_CODE_MAP, A2AError
+from a2a.utils.errors import (
+    JSON_RPC_ERROR_CODE_MAP,
+    A2AError,
+    mapped_error_type,
+)
 from a2a.utils.version_validator import validate_version
 
 
@@ -326,7 +330,7 @@ def _to_v03_jsonrpc_error(error: A2AError) -> types_v03.JSONRPCError:
 
     Errors without a v0.3 equivalent are reported as InternalError (-32603).
     """
-    code = JSON_RPC_ERROR_CODE_MAP.get(type(error), -32603)
+    code = JSON_RPC_ERROR_CODE_MAP.get(mapped_error_type(error), -32603)
     if code not in _V03_ERROR_CODES:
         code = -32603
     return types_v03.JSONRPCError(
