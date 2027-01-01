@@ -41,11 +41,13 @@ class AuthInterceptor(ClientCallInterceptor):
                 if credential and scheme_name in agent_card.security_schemes:
                     scheme = agent_card.security_schemes[scheme_name]
 
-                    if args.context is None:
-                        args.context = ClientCallContext()
-
-                    if args.context.service_parameters is None:
-                        args.context.service_parameters = {}
+                    # Headers go on a copy: the caller may reuse its context
+                    # for another agent, which must not get this credential.
+                    context = args.context or ClientCallContext()
+                    service_parameters = dict(context.service_parameters or {})
+                    args.context = context.model_copy(
+                        update={'service_parameters': service_parameters}
+                    )
 
                     # HTTP Bearer authentication
                     if (
@@ -53,7 +55,7 @@ class AuthInterceptor(ClientCallInterceptor):
                         and scheme.http_auth_security_scheme.scheme.lower()
                         == 'bearer'
                     ):
-                        args.context.service_parameters['Authorization'] = (
+                        service_parameters['Authorization'] = (
                             f'Bearer {credential}'
                         )
                         logger.debug(
@@ -66,7 +68,7 @@ class AuthInterceptor(ClientCallInterceptor):
                     if scheme.HasField(
                         'oauth2_security_scheme'
                     ) or scheme.HasField('open_id_connect_security_scheme'):
-                        args.context.service_parameters['Authorization'] = (
+                        service_parameters['Authorization'] = (
                             f'Bearer {credential}'
                         )
                         logger.debug(
@@ -81,7 +83,7 @@ class AuthInterceptor(ClientCallInterceptor):
                         and scheme.api_key_security_scheme.location.lower()
                         == 'header'
                     ):
-                        args.context.service_parameters[
+                        service_parameters[
                             scheme.api_key_security_scheme.name
                         ] = credential
                         logger.debug(

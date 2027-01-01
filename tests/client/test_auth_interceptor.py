@@ -332,3 +332,58 @@ async def test_auth_interceptor_skips_when_scheme_not_in_security_schemes(
 
     await auth_interceptor.before(args)
     assert context.service_parameters is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_auth_interceptor_does_not_leak_credentials_via_reused_context(
+    store: InMemoryContextCredentialStore,
+) -> None:
+    """A context reused for a second agent must not carry the first one's token."""
+    scheme_name = 'bearer'
+    session_id = 'session-id'
+    await store.set_credentials(session_id, scheme_name, 'secret-for-a')
+
+    def create_client(url: str, *, secured: bool) -> Client:
+        card = AgentCard(
+            name='agent',
+            supported_interfaces=[
+                AgentInterface(
+                    url=url, protocol_binding=TransportProtocol.JSONRPC
+                )
+            ],
+        )
+        if secured:
+            card.security_schemes[scheme_name].CopyFrom(
+                wrap_security_scheme(HTTPAuthSecurityScheme(scheme='bearer'))
+            )
+            card.security_requirements.append(
+                SecurityRequirement(schemes={scheme_name: StringList()})
+            )
+        return ClientFactory(ClientConfig(httpx_client=httpx_client)).create(
+            card, interceptors=[AuthInterceptor(credential_service=store)]
+        )
+
+    context = ClientCallContext(
+        state={'sessionId': session_id},
+        service_parameters={'X-Custom': 'value'},
+    )
+    requests: list[httpx.Request] = []
+    async with httpx.AsyncClient() as httpx_client:
+        for url, secured in (
+            ('http://agent-a.com/rpc', True),
+            ('http://agent-b.com/rpc', False),
+        ):
+            respx.post(url).mock(side_effect=build_success_response)
+            async for _ in create_client(url, secured=secured).send_message(
+                SendMessageRequest(message=build_message()), context=context
+            ):
+                pass
+            requests.append(respx.calls.last.request)
+
+    to_a, to_b = requests
+    assert to_a.headers['Authorization'] == 'Bearer secret-for-a'
+    assert to_a.headers['X-Custom'] == 'value'
+    assert 'Authorization' not in to_b.headers
+    assert to_b.headers['X-Custom'] == 'value'
+    assert context.service_parameters == {'X-Custom': 'value'}
