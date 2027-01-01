@@ -21,6 +21,7 @@ from a2a.server.jsonrpc_models import (
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.routes.common import (
+    ClosingEventSourceResponse,
     DefaultServerCallContextBuilder,
     ServerCallContextBuilder,
     create_event_source_response,
@@ -55,6 +56,13 @@ from a2a.utils.version_validator import validate_version
 INTERNAL_ERROR_CODE = -32603
 
 logger = logging.getLogger(__name__)
+
+
+async def _aclose_stream(stream: Any) -> None:
+    close = getattr(stream, 'aclose', None)
+    if close is not None:
+        await close()
+
 
 if TYPE_CHECKING:
     from sse_starlette.sse import EventSourceResponse
@@ -402,7 +410,11 @@ class JsonRpcDispatcher:
         try:
             first_event = await anext(stream)
         except StopAsyncIteration:
+            await _aclose_stream(stream)
             first_event = None
+        except BaseException:
+            await _aclose_stream(stream)
+            raise
 
         async def _wrap_stream(
             st: AsyncGenerator, first_evt: Event | None
@@ -422,6 +434,8 @@ class JsonRpcDispatcher:
                     yield _map_event(event)
             except A2AError as e:
                 yield build_error_response(request_id, e)
+            finally:
+                await _aclose_stream(st)
 
         return _wrap_stream(stream, first_event)
 
@@ -618,11 +632,14 @@ class JsonRpcDispatcher:
                         'event': 'error',
                         'data': json_utils.dumps(error_response),
                     }
+                finally:
+                    await _aclose_stream(stream)
 
             stream = cast('AsyncGenerator[dict[str, Any]]', handler_result)
             return create_event_source_response(
                 event_generator(stream),
                 shutdown_grace_period=self._shutdown_grace_period,
+                response_class=ClosingEventSourceResponse,
             )
 
         # handler_result is a dict (JSON-RPC response)

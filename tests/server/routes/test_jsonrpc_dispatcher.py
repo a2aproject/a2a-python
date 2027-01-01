@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -6,8 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.testclient import TestClient
+from starlette.types import Message as ASGIMessage, Scope
 
 
 try:
@@ -31,12 +34,14 @@ from a2a.types.a2a_pb2 import (
     Message,
     Part,
     Role,
+    SendMessageRequest,
     Task,
     TaskArtifactUpdateEvent,
     TaskPushNotificationConfig,
     TaskState,
     TaskStatus,
 )
+from a2a.utils.errors import TaskNotFoundError
 
 
 pytestmark = pytest.mark.httpx2
@@ -900,6 +905,264 @@ class TestJsonRpcDispatcherMethodRouting:
 
         assert non_ascii_text.encode('utf-8') in content
         assert b'\\u4f60\\u597d' not in content
+
+
+class _NonClosingAsyncIterator:
+    """Async iterator with an explicit aclose() hook for cleanup assertions."""
+
+    def __init__(self, items: list[Any], error: BaseException | None = None):
+        self._items = iter(items)
+        self._error = error
+        self.closed = False
+
+    def __aiter__(self) -> '_NonClosingAsyncIterator':
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            return next(self._items)
+        except StopIteration:
+            if self._error is not None:
+                raise self._error from None
+            raise StopAsyncIteration from None
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _make_jsonrpc_stream_request(method: str) -> Request:
+    payload = _make_jsonrpc_request(
+        method,
+        {
+            'message': {
+                'messageId': '1',
+                'role': 'ROLE_USER',
+                'parts': [{'text': 'hello'}],
+            }
+        }
+        if method == 'SendStreamingMessage'
+        else {'id': 'task-1'},
+    )
+    body = json.dumps(payload).encode('utf-8')
+    delivered = False
+
+    async def receive() -> ASGIMessage:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {'type': 'http.request', 'body': body, 'more_body': False}
+        return {'type': 'http.disconnect'}
+
+    return Request(
+        {
+            'type': 'http',
+            'method': 'POST',
+            'path': '/',
+            'headers': [
+                (b'a2a-version', b'1.0'),
+                (b'content-type', b'application/json'),
+            ],
+        },
+        receive=receive,
+    )
+
+
+class TestJsonRpcStreamProducerCleanup:
+    """JSON-RPC streaming responses close their owned producer at every exit."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'method', ['SendStreamingMessage', 'SubscribeToTask']
+    )
+    @pytest.mark.parametrize('disconnect', ['aclose', 'asgi', 'send-error'])
+    async def test_jsonrpc_stream_closes_handler_on_disconnect(
+        self, method: str, disconnect: str
+    ) -> None:
+        closed = asyncio.Event()
+
+        async def events() -> AsyncGenerator[Task, None]:
+            try:
+                yield Task(id='first')
+                yield Task(id='second')
+            finally:
+                closed.set()
+
+        # Retain the producer so garbage collection cannot satisfy the assertion.
+        stream = events()
+        handler = MagicMock(spec=RequestHandler)
+        handler.on_message_send_stream.return_value = stream
+        handler.on_subscribe_to_task.return_value = stream
+        dispatcher = JsonRpcDispatcher(handler)
+        response = await dispatcher.handle_requests(
+            _make_jsonrpc_stream_request(method)
+        )
+
+        if disconnect == 'aclose':
+            await anext(response.body_iterator)
+            assert not closed.is_set()
+            await response.body_iterator.aclose()
+        else:
+            frame_sent = asyncio.Event()
+
+            async def receive() -> ASGIMessage:
+                await frame_sent.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message: ASGIMessage) -> None:
+                if message['type'] == 'http.response.body' and message.get(
+                    'body'
+                ):
+                    if disconnect == 'send-error':
+                        raise ConnectionError('Disconnected during send')
+                    frame_sent.set()
+                    await asyncio.Event().wait()
+
+            scope: Scope = {'type': 'http', 'method': 'POST', 'path': '/'}
+            if disconnect == 'send-error':
+                with pytest.raises(ConnectionError):
+                    await asyncio.wait_for(
+                        response(scope, receive, send), timeout=1
+                    )
+            else:
+                await asyncio.wait_for(
+                    response(scope, receive, send), timeout=1
+                )
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_stream_closes_handler_on_midstream_a2a_error(
+        self,
+    ) -> None:
+        closed = asyncio.Event()
+
+        async def events() -> AsyncGenerator[Task, None]:
+            try:
+                yield Task(id='first')
+                raise TaskNotFoundError('Task vanished')
+            finally:
+                closed.set()
+
+        stream = events()
+        handler = MagicMock(spec=RequestHandler)
+        handler.on_message_send_stream.return_value = stream
+        dispatcher = JsonRpcDispatcher(handler)
+        response = await dispatcher.handle_requests(
+            _make_jsonrpc_stream_request('SendStreamingMessage')
+        )
+
+        first = await anext(response.body_iterator)
+        assert 'first' in first['data']
+        error = await anext(response.body_iterator)
+        assert error['event'] == 'error'
+        assert '-32001' in error['data']
+        with pytest.raises(StopAsyncIteration):
+            await anext(response.body_iterator)
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_stream_closes_handler_on_serialization_error(
+        self,
+    ) -> None:
+        closed = asyncio.Event()
+
+        async def events() -> AsyncGenerator[Task, None]:
+            try:
+                yield Task(id='first')
+                yield Task(id='second')
+                yield Task(id='unreachable')
+            finally:
+                closed.set()
+
+        stream = events()
+        handler = MagicMock(spec=RequestHandler)
+        handler.on_message_send_stream.return_value = stream
+        dispatcher = JsonRpcDispatcher(handler)
+        response = await dispatcher.handle_requests(
+            _make_jsonrpc_stream_request('SendStreamingMessage')
+        )
+
+        real_dumps = jsonrpc_dispatcher.json_utils.dumps
+        calls = 0
+
+        def failing_dumps(obj: Any) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise TypeError('Unserializable payload')
+            return real_dumps(obj)
+
+        with patch.object(
+            jsonrpc_dispatcher.json_utils, 'dumps', side_effect=failing_dumps
+        ):
+            first = await anext(response.body_iterator)
+            assert 'first' in first['data']
+            error = await anext(response.body_iterator)
+            assert error['event'] == 'error'
+            await response.body_iterator.aclose()
+
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_stream_closes_handler_on_empty_or_failed_prefetch(
+        self,
+    ) -> None:
+        empty_stream = _NonClosingAsyncIterator([])
+        failing_stream = _NonClosingAsyncIterator(
+            [], error=RuntimeError('boom')
+        )
+
+        handler = MagicMock(spec=RequestHandler)
+        handler.on_message_send_stream.return_value = empty_stream
+        dispatcher = JsonRpcDispatcher(handler)
+        response = await dispatcher.handle_requests(
+            _make_jsonrpc_stream_request('SendStreamingMessage')
+        )
+        with pytest.raises(StopAsyncIteration):
+            await anext(response.body_iterator)
+        assert empty_stream.closed
+
+        handler.on_message_send_stream.return_value = failing_stream
+        error_response = await dispatcher.handle_requests(
+            _make_jsonrpc_stream_request('SendStreamingMessage')
+        )
+        assert isinstance(error_response, JSONResponse)
+        assert error_response.body is not None
+        assert b'-32603' in error_response.body
+        assert failing_stream.closed
+
+    @pytest.mark.asyncio
+    async def test_wrap_stream_closes_handler_when_closed_after_first_event(
+        self,
+    ) -> None:
+        closed = asyncio.Event()
+
+        async def events() -> AsyncGenerator[Task, None]:
+            try:
+                yield Task(id='first')
+                yield Task(id='second')
+            finally:
+                closed.set()
+
+        stream = events()
+        handler = MagicMock(spec=RequestHandler)
+        handler.on_message_send_stream.return_value = stream
+        dispatcher = JsonRpcDispatcher(handler)
+        context = ServerCallContext(
+            state={
+                'headers': {'a2a-version': '1.0'},
+                'method': 'SendStreamingMessage',
+            }
+        )
+
+        wrapped = await dispatcher._process_streaming_request(
+            'req-1', SendMessageRequest(), context
+        )
+        first = await anext(wrapped)
+        assert first['result']['task']['id'] == 'first'
+        assert not closed.is_set()
+        await wrapped.aclose()
+        assert closed.is_set()
 
 
 if __name__ == '__main__':
