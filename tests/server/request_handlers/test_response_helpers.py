@@ -234,6 +234,18 @@ class TestResponseHelpers(unittest.TestCase):
         self.assertEqual(response['error']['code'], -32001)
         self.assertEqual(response['error']['message'], specific_error.message)
 
+    def test_build_error_response_with_a2a_error_subclass(self) -> None:
+        class OrderNotFoundError(TaskNotFoundError):
+            message = 'Order not found'
+
+        response = build_error_response('req1', OrderNotFoundError())
+
+        self.assertEqual(response['error']['code'], -32001)
+        self.assertEqual(response['error']['message'], 'Order not found')
+        self.assertEqual(
+            response['error']['data'][0]['reason'], 'TASK_NOT_FOUND'
+        )
+
     def test_build_error_response_with_jsonrpc_error(self) -> None:
         request_id = 123
         json_rpc_error = InvalidParamsError(message='Custom invalid params')

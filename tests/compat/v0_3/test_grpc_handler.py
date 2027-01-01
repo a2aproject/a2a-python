@@ -10,7 +10,7 @@ from a2a.compat.v0_3 import (
 )
 from a2a.server.request_handlers import RequestHandler
 from a2a.types import a2a_pb2
-from a2a.utils.errors import InvalidParamsError
+from a2a.utils.errors import InvalidParamsError, TaskNotFoundError
 
 
 @pytest.fixture
@@ -593,4 +593,26 @@ async def test_get_agent_card_with_device_code_oauth_flow(
             description='Device code',
             flows=a2a_v0_3_pb2.OAuthFlows(),
         )
+    )
+
+
+@pytest.mark.asyncio
+async def test_abort_context_maps_error_subclass(
+    handler: compat_grpc_handler.CompatGrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    """v0.3 clients rebuild the error from its name, so send the SDK one."""
+
+    class OrderNotFoundError(TaskNotFoundError):
+        message = 'Order not found'
+
+    mock_request_handler.on_get_task.side_effect = OrderNotFoundError()
+
+    await handler.GetTask(
+        a2a_v0_3_pb2.GetTaskRequest(name='tasks/task-1'), mock_grpc_context
+    )
+
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.NOT_FOUND, 'TaskNotFoundError: Order not found'
     )

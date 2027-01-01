@@ -31,7 +31,12 @@ from a2a.server.context import ServerCallContext, apply_request_tenant
 from a2a.server.request_handlers.request_handler import RequestHandler
 from a2a.types import a2a_pb2
 from a2a.utils import proto_utils
-from a2a.utils.errors import A2A_ERROR_REASONS, A2AError, TaskNotFoundError
+from a2a.utils.errors import (
+    A2A_ERROR_REASONS,
+    A2AError,
+    TaskNotFoundError,
+    mapped_error_type,
+)
 from a2a.utils.grpc_status import status_to_grpc
 from a2a.utils.proto_utils import validation_errors_to_bad_request
 
@@ -367,10 +372,11 @@ class GrpcHandler(a2a_grpc.A2AServiceServicer):
         self, error: A2AError, context: grpc.aio.ServicerContext
     ) -> None:
         """Sets the grpc errors appropriately in the context."""
-        code = _ERROR_CODE_MAP.get(type(error))
+        error_type = mapped_error_type(error)
+        code = _ERROR_CODE_MAP.get(error_type)
 
         if code:
-            reason = A2A_ERROR_REASONS.get(type(error), 'UNKNOWN_ERROR')
+            reason = A2A_ERROR_REASONS.get(error_type, 'UNKNOWN_ERROR')
             error_info = error_details_pb2.ErrorInfo(
                 reason=reason,
                 domain='a2a-protocol.org',

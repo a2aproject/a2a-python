@@ -823,3 +823,30 @@ class TestContextBuilderTenant:
             grpc.StatusCode.INVALID_ARGUMENT,
             'The tenant in the request does not match the caller.',
         )
+
+
+@pytest.mark.asyncio
+async def test_abort_context_maps_error_subclass(
+    grpc_handler: GrpcHandler,
+    mock_request_handler: AsyncMock,
+    mock_grpc_context: AsyncMock,
+) -> None:
+    """A subclass of an SDK error is reported as that SDK error."""
+
+    class OrderNotFoundError(types.TaskNotFoundError):
+        message = 'Order not found'
+
+    mock_request_handler.on_get_task.side_effect = OrderNotFoundError()
+
+    await grpc_handler.GetTask(
+        a2a_pb2.GetTaskRequest(id='any'), mock_grpc_context
+    )
+
+    mock_grpc_context.abort.assert_awaited_once_with(
+        grpc.StatusCode.NOT_FOUND, 'Order not found'
+    )
+    metadata = dict(mock_grpc_context.set_trailing_metadata.call_args.args[0])
+    status = status_pb2.Status.FromString(metadata['grpc-status-details-bin'])
+    error_info = error_details_pb2.ErrorInfo()
+    status.details[0].Unpack(error_info)
+    assert error_info.reason == 'TASK_NOT_FOUND'

@@ -26,7 +26,11 @@ from a2a.server.request_handlers.grpc_handler import (
     GrpcServerCallContextBuilder,
 )
 from a2a.server.request_handlers.request_handler import RequestHandler
-from a2a.utils.errors import A2AError, InvalidParamsError
+from a2a.utils.errors import (
+    A2AError,
+    InvalidParamsError,
+    mapped_error_type,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -106,11 +110,12 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
         self, error: A2AError, context: grpc.aio.ServicerContext
     ) -> None:
         """Sets the grpc errors appropriately in the context."""
-        code = _ERROR_CODE_MAP.get(type(error))
+        error_type = mapped_error_type(error)
+        code = _ERROR_CODE_MAP.get(error_type)
         if code:
             await context.abort(
                 code,
-                f'{type(error).__name__}: {error.message}',
+                f'{error_type.__name__}: {error.message}',
             )
         else:
             await context.abort(

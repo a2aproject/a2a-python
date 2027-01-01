@@ -43,6 +43,7 @@ from a2a.utils.errors import (
     TaskNotFoundError,
     UnsupportedOperationError,
     VersionNotSupportedError,
+    mapped_error_type,
 )
 from a2a.utils.proto_utils import warn_on_missing_required_fields
 
@@ -134,7 +135,7 @@ def build_error_response(
     if isinstance(error, JSONRPCError):
         jsonrpc_error = error
     elif isinstance(error, A2AError):
-        error_type = type(error)
+        error_type = mapped_error_type(error)
         model_class = EXCEPTION_MAP.get(error_type, JSONRPCInternalError)
         code = JSON_RPC_ERROR_CODE_MAP.get(error_type, -32603)
         jsonrpc_error = model_class(
