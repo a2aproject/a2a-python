@@ -1,5 +1,8 @@
 """Tests for GRPC transport selection in ClientFactory."""
 
+import subprocess
+import sys
+
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -51,10 +54,12 @@ def test_grpc_priority_1_0(grpc_agent_card):
         grpc_channel_factory=MagicMock(),
     )
 
-    # We patch GrpcTransport and CompatGrpcTransport in the client_factory module
+    # Patch each transport where the factory looks it up.
     with (
         patch('a2a.client.client_factory.GrpcTransport') as mock_grpc,
-        patch('a2a.client.client_factory.CompatGrpcTransport') as mock_compat,
+        patch(
+            'a2a.compat.v0_3.grpc_transport.CompatGrpcTransport'
+        ) as mock_compat,
     ):
         factory = ClientFactory(config)
         factory.create(grpc_agent_card)
@@ -95,7 +100,9 @@ def test_grpc_priority_gt_1_0(grpc_agent_card):
 
     with (
         patch('a2a.client.client_factory.GrpcTransport') as mock_grpc,
-        patch('a2a.client.client_factory.CompatGrpcTransport') as mock_compat,
+        patch(
+            'a2a.compat.v0_3.grpc_transport.CompatGrpcTransport'
+        ) as mock_compat,
     ):
         factory = ClientFactory(config)
         factory.create(grpc_agent_card)
@@ -174,3 +181,55 @@ def test_grpc_unspecified_version_uses_grpc_transport(grpc_agent_card):
         mock_grpc.create.assert_called_once_with(
             grpc_agent_card, 'url_no_version', config
         )
+
+
+_CREATE_V03_GRPC_CLIENT = """
+import {first_import}
+
+from unittest.mock import MagicMock
+
+from a2a.client import ClientConfig, ClientFactory
+from a2a.types import AgentCard, AgentInterface
+
+card = AgentCard(
+    supported_interfaces=[
+        AgentInterface(
+            protocol_binding='GRPC', url='url03', protocol_version='0.3'
+        )
+    ]
+)
+config = ClientConfig(
+    supported_protocol_bindings=['GRPC'], grpc_channel_factory=MagicMock()
+)
+print(type(ClientFactory(config).create(card)._transport).__name__)
+"""
+
+
+@pytest.mark.parametrize(
+    'first_import',
+    [
+        'a2a.client',
+        'a2a.server.routes',
+        'a2a.compat.v0_3.grpc_handler',
+        'a2a.compat.v0_3.grpc_transport',
+    ],
+)
+def test_grpc_0_3_uses_compat_transport_for_any_import_order(
+    first_import: str,
+) -> None:
+    """A v0.3 card gets the v0.3 transport whatever part of a2a loads first.
+
+    Runs in a fresh interpreter because import order is what is under test.
+    """
+    result = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            _CREATE_V03_GRPC_CLIENT.format(first_import=first_import),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'CompatGrpcTransport'

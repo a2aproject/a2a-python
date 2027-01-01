@@ -42,11 +42,6 @@ except ImportError:
     GrpcTransport = None  # type: ignore # pyright: ignore
 
 
-try:
-    from a2a.compat.v0_3.grpc_transport import CompatGrpcTransport
-except ImportError:
-    CompatGrpcTransport = None  # type: ignore # pyright: ignore
-
 logger = logging.getLogger(__name__)
 
 
@@ -223,10 +218,11 @@ class ClientFactory:
                     else PROTOCOL_VERSION_CURRENT
                 )
 
-                if (
-                    is_legacy_version(version)
-                    and CompatGrpcTransport is not None
-                ):
+                if is_legacy_version(version):
+                    from a2a.compat.v0_3.grpc_transport import (  # noqa: PLC0415
+                        CompatGrpcTransport,
+                    )
+
                     return CompatGrpcTransport.create(card, url, config)
 
                 return _grpc_transport.create(card, url, config)
