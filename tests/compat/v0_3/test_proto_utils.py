@@ -530,6 +530,35 @@ class TestProtoUtils:
         assert result['nested']['inner_large_string'] == 9999999999999999999
         assert result['nested']['inner_regular'] == 'value'
 
+    def test_parse_string_integers_preserves_non_integer_and_padded_strings(
+        self,
+    ):
+        """Compat parse_string_integers_in_dict handles non-integer strings safely."""
+        over_limit = '9' * 5000
+        test_data = {
+            'multi_hyphen': '---1234567890123456',
+            'unicode_superscript': '²' * 16,
+            'leading_zeros': '00001234567890123',
+            'over_limit_digits': over_limit,
+            'valid_large': '1234567890123456',
+        }
+
+        result = proto_utils.parse_string_integers_in_dict(test_data)
+
+        assert result['multi_hyphen'] == '---1234567890123456'
+        assert result['unicode_superscript'] == '²' * 16
+        assert result['leading_zeros'] == '00001234567890123'
+        assert result['over_limit_digits'] == over_limit
+        assert result['valid_large'] == 1234567890123456
+
+    def test_normalize_large_integers_preserves_booleans(self):
+        """Compat normalize_large_integers_to_strings preserves booleans."""
+        result = proto_utils.normalize_large_integers_to_strings(
+            {'flag': True, 'zero': 0}, max_safe_digits=0
+        )
+        assert result['flag'] is True
+        assert result['zero'] == 0
+
     def test_large_integer_roundtrip_with_utilities(self):
         """Test large integer handling with preprocessing and post-processing utilities."""
 
