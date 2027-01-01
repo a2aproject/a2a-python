@@ -44,6 +44,7 @@ import contextlib
 import contextvars
 import logging
 import uuid
+import weakref
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -108,8 +109,9 @@ class _RequestStarted:
 
 
 class _RequestCompleted:
-    def __init__(self, request_id: uuid.UUID):
+    def __init__(self, request_id: uuid.UUID, request_context: RequestContext):
         self.request_id = request_id
+        self.request_context = request_context
 
 
 class EventConsumer:
@@ -261,6 +263,9 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
+            # Before subscribers hear of it, so that a subscriber that taps in
+            # either sees the request as completed or receives this event.
+            self.active_task._completed_requests.add(event.request_context)
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -570,6 +575,11 @@ class ActiveTask:
         # Protected by `_lock`.
         self._reference_count = 0
 
+        # Requests whose events have all been applied.
+        self._completed_requests: weakref.WeakSet[RequestContext] = (
+            weakref.WeakSet()
+        )
+
         # Queue for incoming requests
         self._request_queue: AsyncQueue[
             tuple[RequestContext, uuid.UUID, contextvars.Context]
@@ -584,6 +594,10 @@ class ActiveTask:
     def is_finished(self) -> bool:
         """Whether the task's active lifecycle has ended."""
         return self._is_finished.is_set()
+
+    def is_request_open(self, request: RequestContext) -> bool:
+        """Whether a request sent to this task may still produce events."""
+        return not self.is_finished and request not in self._completed_requests
 
     async def enqueue_request(
         self, request_context: RequestContext
@@ -741,7 +755,10 @@ class ActiveTask:
                         self._task_id,
                     )
                     await self._event_queue_agent.enqueue_event(
-                        cast('Event', _RequestCompleted(request_id))
+                        cast(
+                            'Event',
+                            _RequestCompleted(request_id, request_context),
+                        )
                     )
                 finally:
                     self._request_queue.task_done()
@@ -828,10 +845,11 @@ class ActiveTask:
             logger.debug('Consumer[%s]: Finishing', self._task_id)
             await self._maybe_cleanup()
 
-    async def subscribe(  # noqa: PLR0915
+    async def subscribe(  # noqa: PLR0912, PLR0915
         self,
         *,
         request: RequestContext | None = None,
+        follow: RequestContext | None = None,
         include_initial_task: bool = False,
         replace_status_update_with_task: bool = False,
     ) -> AsyncGenerator[Event, None]:
@@ -841,6 +859,15 @@ class ActiveTask:
         Uses `_lock` to safely increment and decrement `_reference_count`.
         Safely detaches its queue tap when the client disconnects or the task finishes,
         triggering `_maybe_cleanup()` to potentially garbage collect the ActiveTask.
+
+        Args:
+            request: A request to enqueue; the events end when it completes.
+            follow: A request that was sent to this task before; the events
+                end when it completes. The initial task is left out if the
+                request has not created one yet.
+            include_initial_task: Whether to yield the current task first.
+            replace_status_update_with_task: Whether to yield the updated task
+                in place of each status update.
         """
         logger.debug('Subscribe[%s]: New subscriber', self._task_id)
 
@@ -865,13 +892,16 @@ class ActiveTask:
         request_id = await self.enqueue_request(request) if request else None
 
         try:
-            if include_initial_task:
+            if include_initial_task and (follow is None or self.task_created):
                 logger.debug(
                     'Subscribe[%s]: Including initial task',
                     self._task_id,
                 )
                 task = await self.get_task()
                 yield task
+
+            if follow is not None and follow in self._completed_requests:
+                return
 
             while True:
                 try:
@@ -909,6 +939,9 @@ class ActiveTask:
                         if (
                             request_id is not None
                             and event.request_id == request_id
+                        ) or (
+                            follow is not None
+                            and event.request_context is follow
                         ):
                             logger.debug(
                                 'Subscriber[%s]: Request completed',

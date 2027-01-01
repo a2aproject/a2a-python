@@ -17,7 +17,11 @@ from a2a.server.request_handlers import (
     DefaultRequestHandlerV2,
 )
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
-from a2a.types import InvalidParamsError, TaskNotFoundError
+from a2a.types import (
+    InvalidAgentResponseError,
+    InvalidParamsError,
+    TaskNotFoundError,
+)
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
     AgentCard,
@@ -58,6 +62,8 @@ class _CountingAgent(AgentExecutor):
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
         self.runs += 1
+        if self.reply == 'silent':
+            return
         if self.reply == 'message':
             await event_queue.enqueue_event(
                 Message(
@@ -75,6 +81,8 @@ class _CountingAgent(AgentExecutor):
         await updater.start_work()
         self.working.set()
         await self.gate.wait()
+        if self.reply == 'unsettled':
+            return
         if self.reply == 'error':
             raise RuntimeError('agent failed')
         if self.reply == 'input':
@@ -171,8 +179,8 @@ async def test_repeat_after_the_first_caller_disconnects():
     second = asyncio.create_task(
         handler.on_message_send(_request(), _context())
     )
-    immediate = await handler.on_message_send(
-        _request(immediately=True), _context()
+    immediate = await asyncio.wait_for(
+        handler.on_message_send(_request(immediately=True), _context()), 5
     )
     assert immediate.status.state != TaskState.TASK_STATE_COMPLETED
     agent.gate.set()
@@ -256,13 +264,235 @@ async def test_send_rejected_before_the_agent_can_be_retried():
 
 
 @pytest.mark.asyncio
-async def test_repeat_of_a_failed_run_does_not_run_again():
+async def test_repeat_of_a_failed_run_returns_the_failed_task():
     agent = _CountingAgent('error')
     handler = _handler(agent)
+    with pytest.raises(RuntimeError, match='agent failed'):
+        await handler.on_message_send(_request(), _context())
+    result = await handler.on_message_send(_request(), _context())
+    assert agent.runs == 1
+    assert result.status.state == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_repeat_of_a_silent_run_gets_the_same_error():
+    agent = _CountingAgent('silent')
+    handler = _handler(agent)
     for _ in range(2):
-        with pytest.raises(RuntimeError, match='agent failed'):
+        with pytest.raises(InvalidAgentResponseError, match='no events'):
             await handler.on_message_send(_request(), _context())
     assert agent.runs == 1
+
+
+@pytest.mark.asyncio
+async def test_repeat_while_the_first_send_fails_gets_the_failed_task():
+    agent = _CountingAgent('error')
+    agent.gate.clear()
+    handler = _handler(agent)
+    first = asyncio.create_task(handler.on_message_send(_request(), _context()))
+    await asyncio.wait_for(agent.working.wait(), 5)
+    second = asyncio.create_task(
+        handler.on_message_send(_request(), _context())
+    )
+    await asyncio.sleep(0.01)
+    agent.gate.set()
+    with pytest.raises(RuntimeError, match='agent failed'):
+        await asyncio.wait_for(first, 5)
+    result = await asyncio.wait_for(second, 5)
+    assert result.status.state == TaskState.TASK_STATE_FAILED
+
+
+@pytest.mark.asyncio
+async def test_agent_that_ends_without_settling_does_not_block_repeats():
+    agent = _CountingAgent('unsettled')
+    handler = _handler(agent)
+    await handler.on_message_send(_request(immediately=True), _context())
+    result = await asyncio.wait_for(
+        handler.on_message_send(_request(), _context()), 5
+    )
+    events = await asyncio.wait_for(_stream(handler, _request()), 5)
+    assert agent.runs == 1
+    assert result.status.state == TaskState.TASK_STATE_WORKING
+    assert [event.status.state for event in events] == [
+        TaskState.TASK_STATE_WORKING
+    ]
+
+
+async def _stream(handler, request, context=None) -> list:
+    return [
+        event
+        async for event in handler.on_message_send_stream(
+            request, context or _context()
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_streams', [True, False])
+@pytest.mark.parametrize('repeat_streams', [True, False])
+async def test_repeat_may_use_the_other_send_operation(
+    first_streams, repeat_streams
+):
+    agent = _CountingAgent()
+    handler = _handler(agent)
+    results = []
+    for streams in (first_streams, repeat_streams):
+        if streams:
+            results.append((await _stream(handler, _request()))[0])
+        else:
+            results.append(
+                await handler.on_message_send(_request(), _context())
+            )
+    assert agent.runs == 1
+    assert results[0].id == results[1].id
+    assert results[1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_first_stream_is_unchanged():
+    default = DefaultRequestHandlerV2(
+        _CountingAgent(), InMemoryTaskStore(), _card()
+    )
+    dedup = _handler(_CountingAgent())
+    expected = await _stream(default, _request())
+    actual = await _stream(dedup, _request())
+    assert [type(event) for event in actual] == [
+        type(event) for event in expected
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_repeat_of_a_direct_message():
+    agent = _CountingAgent('message')
+    handler = _handler(agent)
+    first = await _stream(handler, _request())
+    assert await _stream(handler, _request()) == first
+    assert agent.runs == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_repeat_follows_a_send_whose_client_left():
+    agent = _CountingAgent()
+    agent.gate.clear()
+    handler = _handler(agent)
+    first = handler.on_message_send_stream(_request(), _context())
+    task = await asyncio.wait_for(anext(first), 5)
+    await first.aclose()
+
+    repeat = asyncio.create_task(_stream(handler, _request()))
+    await asyncio.sleep(0.01)
+    agent.gate.set()
+    events = await asyncio.wait_for(repeat, 5)
+    assert agent.runs == 1
+    assert isinstance(events[0], Task)
+    assert events[0].id == task.id
+    assert events[-1].status.state == TaskState.TASK_STATE_COMPLETED
+    await asyncio.wait_for(handler.aclose(), 5)
+
+
+@pytest.mark.asyncio
+async def test_stream_errors_reach_the_first_caller_only():
+    agent = _CountingAgent('error')
+    handler = _handler(agent)
+    with pytest.raises(RuntimeError, match='agent failed'):
+        await _stream(handler, _request())
+    events = await _stream(handler, _request())
+    assert agent.runs == 1
+    assert [event.status.state for event in events] == [
+        TaskState.TASK_STATE_FAILED
+    ]
+
+
+@pytest.mark.asyncio
+async def test_aclose_does_not_wait_for_a_client_that_stopped_reading(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        'a2a.server.request_handlers.dedup_request_handler._CLOSE_TIMEOUT',
+        0.01,
+    )
+    handler = _handler(_CountingAgent())
+    stream = handler.on_message_send_stream(_request(), _context())
+    await anext(stream)
+    await asyncio.sleep(0.01)
+    await asyncio.wait_for(handler.aclose(), 5)
+    assert not handler._sends
+
+
+@pytest.mark.asyncio
+async def test_immediate_repeat_of_a_follow_up_waits_for_its_turn():
+    agent = _CountingAgent('input')
+    handler = _handler(agent)
+    opened = _request()
+    opened.message.message_id = 'm0'
+    task = await handler.on_message_send(opened, _context())
+    agent.gate.clear()
+    agent.working.clear()
+    follow_up = _request(task_id=task.id, immediately=True)
+    first, repeat = await asyncio.wait_for(
+        asyncio.gather(
+            handler.on_message_send(follow_up, _context()),
+            handler.on_message_send(follow_up, _context()),
+        ),
+        5,
+    )
+    agent.gate.set()
+    assert agent.runs == 2
+    assert first.status.state == TaskState.TASK_STATE_WORKING
+    assert repeat.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_callers_are_not_deduplicated():
+    agent = _CountingAgent()
+    handler = _handler(agent)
+    await handler.on_message_send(_request('a'), ServerCallContext())
+    await handler.on_message_send(_request('b'), ServerCallContext())
+    await _stream(handler, _request('c'), ServerCallContext())
+    assert agent.runs == 3
+    assert not handler._records
+
+
+@pytest.mark.asyncio
+async def test_owner_resolver_tells_callers_apart():
+    def resolve(context: ServerCallContext) -> str:
+        return context.state['org']
+
+    agent = _CountingAgent()
+    handler = DedupRequestHandler(
+        agent,
+        InMemoryTaskStore(owner_resolver=resolve),
+        _card(),
+        owner_resolver=resolve,
+    )
+    ids = [
+        (
+            await handler.on_message_send(
+                _request(),
+                ServerCallContext(user=_User('alice'), state={'org': org}),
+            )
+        ).id
+        for org in ('org1', 'org2', 'org1')
+    ]
+    assert agent.runs == 2
+    assert ids[0] == ids[2] != ids[1]
+
+
+@pytest.mark.asyncio
+async def test_running_message_is_remembered_past_the_window():
+    agent = _CountingAgent()
+    agent.gate.clear()
+    handler = _handler(agent, dedup_window=0.01)
+    first = await handler.on_message_send(
+        _request(immediately=True), _context()
+    )
+    await asyncio.sleep(0.02)
+    repeat = await handler.on_message_send(
+        _request(immediately=True), _context()
+    )
+    agent.gate.set()
+    assert agent.runs == 1
+    assert repeat.id == first.id
 
 
 @pytest.mark.asyncio
