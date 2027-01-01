@@ -25,6 +25,8 @@ Data Flow and Event Handling:
    - Exception Handling: Re-raises exceptions dequeued from the agent queue, or raises its own validation
      errors (e.g., 'Received Message object in task mode.'). In case of failure, it updates the task
      state to failed and propagates the exception to `ActiveTask._event_queue_subscribers`.
+     An exception the agent raises after completing, canceling or rejecting the task is only logged:
+     the task keeps its state and the subscribers already have the result.
 
 3. Subscribers (`ActiveTask.subscribe`):
    - `ActiveTask._event_queue_subscribers` is not consumed directly. Instead, it is consumed by tapped
@@ -122,6 +124,10 @@ class EventConsumer:
         # Set when the producer failed, so a request that failed before any
         # task was created still leaves a FAILED task behind.
         self.producer_failed = False
+        # True from the event that ends the task, in any state but FAILED, until
+        # its request completes. Callers have their result by then, so an error
+        # the executor raises in between must not replace it.
+        self.result_is_final = False
         # True while a dequeued event still owes its task_done().
         self._ack_pending = False
 
@@ -162,6 +168,14 @@ class EventConsumer:
                 self.active_task._task_id,
             )
         except Exception as e:
+            if self.producer_failed and self.result_is_final:
+                # The producer has logged the error. Close the streams here, as
+                # a CancelTask can stop the producer before it closes them.
+                self._ack_event()
+                await self.active_task._event_queue_subscribers.close(
+                    immediate=False
+                )
+                return
             logger.exception('Consumer[%s]: Failed', self.active_task._task_id)
 
             error: Exception = e
@@ -261,6 +275,8 @@ class EventConsumer:
             logger.debug(
                 'Consumer[%s]: Request completed', self.active_task._task_id
             )
+            # An error from here on belongs to the next request.
+            self.result_is_final = False
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -437,6 +453,11 @@ class EventConsumer:
             self.active_task._task_id,
             updated_task.status.state,
         )
+        # An error raised after FAILED is the reason for it, so it is reported.
+        if not self.active_task._is_finished.is_set():
+            self.result_is_final = (
+                updated_task.status.state != TaskState.TASK_STATE_FAILED
+            )
         self.active_task._is_finished.set()
         self.active_task._request_queue.shutdown(immediate=True)
 
