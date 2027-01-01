@@ -3,6 +3,7 @@ import difflib
 import json
 import logging
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -397,11 +398,6 @@ class TestGetAgentCard:
         ('response_body', 'original_error'),
         [
             pytest.param(
-                '{"supportsAuthenticatedExtendedCard":true,"capabilities":null}',
-                TypeError,
-                id='null-capabilities',
-            ),
-            pytest.param(
                 '{"supportsAuthenticatedExtendedCard":true,"capabilities":[]}',
                 TypeError,
                 id='list-capabilities',
@@ -411,7 +407,6 @@ class TestGetAgentCard:
                 AttributeError,
                 id='null-interface',
             ),
-            pytest.param('{"skills":null}', TypeError, id='null-skills'),
             pytest.param('{"skills":[null]}', AttributeError, id='null-skill'),
             pytest.param(
                 '{"security":"invalid"}', AttributeError, id='string-security'
@@ -604,6 +599,59 @@ class TestParseAgentCard:
         card = parse_agent_card(data)
         assert card.name == 'No Support Agent'
         assert card.capabilities.extended_agent_card is False
+
+    def test_parse_agent_card_legacy_support_with_null_capabilities(
+        self,
+    ) -> None:
+        card = parse_agent_card(
+            {'supportsAuthenticatedExtendedCard': True, 'capabilities': None}
+        )
+        assert card.capabilities.extended_agent_card is True
+
+    @pytest.mark.parametrize(
+        'connection',
+        [
+            pytest.param(
+                {
+                    'url': 'http://example.com/rpc',
+                    'preferredTransport': 'JSONRPC',
+                    'protocolVersion': '0.3.0',
+                },
+                id='0.3',
+            ),
+            pytest.param(
+                {
+                    'supportedInterfaces': [
+                        {
+                            'url': 'http://example.com/rpc',
+                            'protocolBinding': 'JSONRPC',
+                            'protocolVersion': '1.0',
+                        }
+                    ]
+                },
+                id='1.0',
+            ),
+        ],
+    )
+    def test_parse_agent_card_with_null_skills(
+        self, connection: dict[str, Any]
+    ) -> None:
+        """a2a-go serves `"skills": null` for an agent without skills."""
+        card = parse_agent_card(
+            {
+                'name': 'Go Agent',
+                'description': 'No skills',
+                'version': '1',
+                'capabilities': {},
+                'defaultInputModes': ['text/plain'],
+                'defaultOutputModes': ['text/plain'],
+                'skills': None,
+                **connection,
+            }
+        )
+        assert card.name == 'Go Agent'
+        assert list(card.skills) == []
+        assert card.supported_interfaces[0].url == 'http://example.com/rpc'
 
     def test_parse_agent_card_both_legacy_and_new(self) -> None:
         data = {
