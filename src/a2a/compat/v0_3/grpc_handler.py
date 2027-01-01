@@ -34,6 +34,21 @@ logger = logging.getLogger(__name__)
 TResponse = TypeVar('TResponse')
 
 
+def _to_send_message_request(
+    request: a2a_v0_3_pb2.SendMessageRequest,
+) -> types_v03.SendMessageRequest:
+    """Converts a v0.3 gRPC SendMessage request to a compat request model."""
+    try:
+        params = proto_utils.FromProto.message_send_params(request)
+    except ValueError as e:
+        # Raised for a part with no content, and for file bytes that are not
+        # valid UTF-8 (the field is expected to hold base64 text).
+        raise InvalidParamsError(
+            message=f'Invalid message parameters: {e}'
+        ) from e
+    return types_v03.SendMessageRequest(id=0, params=params)
+
+
 class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
     """Backward compatible gRPC handler for A2A v0.3."""
 
@@ -128,9 +143,7 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
         async def _handler(
             server_context: ServerCallContext,
         ) -> a2a_v0_3_pb2.SendMessageResponse:
-            req_v03 = types_v03.SendMessageRequest(
-                id=0, params=proto_utils.FromProto.message_send_params(request)
-            )
+            req_v03 = _to_send_message_request(request)
             result = await self.handler03.on_message_send(
                 req_v03, server_context
             )
@@ -156,9 +169,7 @@ class CompatGrpcHandler(a2a_v0_3_pb2_grpc.A2AServiceServicer):
         async def _handler(
             server_context: ServerCallContext,
         ) -> AsyncIterable[a2a_v0_3_pb2.StreamResponse]:
-            req_v03 = types_v03.SendMessageRequest(
-                id=0, params=proto_utils.FromProto.message_send_params(request)
-            )
+            req_v03 = _to_send_message_request(request)
             async for v03_stream_resp in self.handler03.on_message_send_stream(
                 req_v03, server_context
             ):
