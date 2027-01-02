@@ -1695,3 +1695,33 @@ async def test_active_task_teardown_cancel_during_store_save_does_not_hang(
     for task in pending:
         task.cancel()
     assert not pending
+
+
+@pytest.mark.asyncio
+async def test_has_request_in_flight() -> None:
+    """Tracks queued/running requests and clears once the task is finished."""
+    active_task = ActiveTask(
+        agent_executor=Mock(),
+        task_id='task-id',
+        task_manager=Mock(),
+    )
+    try:
+        assert not active_task.has_request_in_flight
+
+        await active_task.enqueue_request(Mock(spec=RequestContext))
+        assert active_task.has_request_in_flight
+
+        await active_task._request_queue.get()
+        active_task._request_queue.task_done()
+        assert not active_task.has_request_in_flight
+
+        await active_task._request_lock.acquire()
+        try:
+            assert active_task.has_request_in_flight
+
+            active_task._is_finished.set()
+            assert not active_task.has_request_in_flight
+        finally:
+            active_task._request_lock.release()
+    finally:
+        await active_task.aclose()

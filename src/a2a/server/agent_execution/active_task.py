@@ -585,6 +585,13 @@ class ActiveTask:
         """Whether the task's active lifecycle has ended."""
         return self._is_finished.is_set()
 
+    @property
+    def has_request_in_flight(self) -> bool:
+        """Whether this replica is executing or has queued a request."""
+        return not self._is_finished.is_set() and (
+            self._request_lock.locked() or not self._request_queue.empty()
+        )
+
     async def enqueue_request(
         self, request_context: RequestContext
     ) -> uuid.UUID:
