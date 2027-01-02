@@ -2,6 +2,9 @@
 
 import logging
 
+from a2a.server.request_handlers.dedup_request_handler import (
+    DedupRequestHandler,
+)
 from a2a.server.request_handlers.default_request_handler import (
     LegacyRequestHandler,
 )
@@ -46,6 +49,7 @@ except ImportError as e:
 DefaultRequestHandler = DefaultRequestHandlerV2
 
 __all__ = [
+    'DedupRequestHandler',
     'DefaultGrpcServerCallContextBuilder',
     'DefaultRequestHandler',
     'DefaultRequestHandlerV2',
