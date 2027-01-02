@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from a2a.server.events.event_queue import DEFAULT_MAX_QUEUE_SIZE
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.request_handlers._plugin_hooks import server_plugin_hooks
 from a2a.server.request_handlers.default_request_handler_v2 import (
@@ -105,10 +106,10 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
 
     While the agent works on a message and for ``dedup_window`` seconds after
     that, a repeat of the message (same owner, tenant and ``messageId``) gets
-    the original task or message instead of running the agent again. This
-    covers ``SendMessage`` and ``SendStreamingMessage``, also when the repeat
-    uses the other one. Reusing the ``messageId`` for different content is
-    rejected with `InvalidParamsError`.
+    the original message or task, in its current state, instead of running the
+    agent again. This covers ``SendMessage`` and ``SendStreamingMessage``, also
+    when the repeat uses the other one. Reusing the ``messageId`` for different
+    content is rejected with `InvalidParamsError`.
 
     ``owner_resolver`` tells callers apart and must match the one of the task
     store. Callers it maps to an empty owner, which by default are the
@@ -140,7 +141,7 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
     async def aclose(self) -> None:  # noqa: D102
         await super().aclose()
         if self._sends:
-            # A stream whose client stopped reading would never end.
+            # Bounded, as a plugin hook may hang.
             _, pending = await asyncio.wait(self._sends, timeout=_CLOSE_TIMEOUT)
             for send in pending:
                 send.cancel()
@@ -181,40 +182,39 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
         params: SendMessageRequest,
         context: ServerCallContext,
     ) -> AsyncGenerator[Event, None]:
-        # One event at a time, so a slow client still holds its stream back.
-        queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=1)
-        client_left = False
+        # Never blocks the send, or repeats would wait for this client to read.
+        queue: asyncio.Queue[Event | None] = asyncio.Queue()
+        client_reads = True
         source = super().on_message_send_stream(params, context)
 
         async def pump() -> Message | None:
+            nonlocal client_reads
             message = None
             async with aclosing(source):
                 async for event in source:
                     if isinstance(event, Message):
                         message = event
-                    if not client_left:
-                        await queue.put(event)
+                    if not client_reads:
+                        continue
+                    if queue.qsize() < DEFAULT_MAX_QUEUE_SIZE:
+                        queue.put_nowait(event)
+                    else:
+                        # As for any subscriber, its stream ends early.
+                        logger.warning('Client is too slow, ending its stream')
+                        client_reads = False
+                        queue.put_nowait(None)
             return message
 
         send = self._start_first_send(key, params, context, pump())
+        send.add_done_callback(lambda _: queue.put_nowait(None))
         try:
-            while not send.done():
-                getter = asyncio.ensure_future(queue.get())
-                try:
-                    await asyncio.wait(
-                        {getter, send}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    # No effect if it got an event; else the event stays queued.
-                    getter.cancel()
-                if getter.done():
-                    yield getter.result()
-            if not queue.empty():
-                yield queue.get_nowait()
-            await send
+            while (event := await queue.get()) is not None:
+                yield event
+            if send.done():
+                await send
         finally:
-            client_left = True
-            if not queue.empty():
+            client_reads = False
+            while not queue.empty():
                 queue.get_nowait()
 
     def _start_first_send(
@@ -265,15 +265,14 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
         try:
             result = await send
         except BaseException as e:
-            # A new error, as the traceback of `e` keeps the message alive.
-            record.error = (
-                type(e)(e.message)
-                if isinstance(e, A2AError)
-                else InternalError(message='The first send failed')
-            )
             if record.task_id is None:
                 # It never reached the agent, so it can be sent again.
                 self._records.pop(key, None)
+            record.error = (
+                _copy_error(e)
+                if isinstance(e, A2AError)
+                else InternalError(message='The first send failed')
+            )
             raise
         else:
             if isinstance(result, Message):
@@ -412,7 +411,7 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
             stored = await self._versioned_store.get(record.task_id, context)
             if stored is not None:
                 return stored.task
-        raise record.error or TaskNotFoundError()
+        raise _copy_error(record.error or TaskNotFoundError())
 
     def _key(
         self, params: SendMessageRequest, context: ServerCallContext
@@ -440,6 +439,14 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
 async def _wait_for_any(*futures: asyncio.Future[None]) -> None:
     # Unlike awaiting a future, this does not cancel it with the caller.
     await asyncio.wait(futures, return_when=asyncio.FIRST_COMPLETED)
+
+
+def _copy_error(error: A2AError) -> A2AError:
+    """Copies an error without its traceback, which keeps the message alive."""
+    # Not by calling the class, as a subclass may take other arguments.
+    copied = type(error).__new__(type(error), *error.args)
+    copied.__dict__.update(error.__dict__)
+    return copied
 
 
 def _has_taken_up(task: Task, message: Message) -> bool:

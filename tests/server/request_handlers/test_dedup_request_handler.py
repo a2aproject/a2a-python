@@ -33,6 +33,7 @@ from a2a.types.a2a_pb2 import (
     Task,
     TaskState,
 )
+from a2a.utils.errors import A2AError
 
 
 class _User(User):
@@ -78,6 +79,7 @@ class _CountingAgent(AgentExecutor):
                 new_task_from_user_message(context.message)
             )
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        self.updater = updater
         await updater.start_work()
         self.working.set()
         await self.gate.wait()
@@ -263,6 +265,42 @@ async def test_send_rejected_before_the_agent_can_be_retried():
     assert not handler._records
 
 
+class _QuotaError(A2AError):
+    def __init__(self, used: int, limit: int) -> None:
+        super().__init__(f'{used}/{limit}', data={'limit': limit})
+
+
+@pytest.mark.asyncio
+async def test_error_with_other_arguments_is_kept():
+    gate = asyncio.Event()
+
+    class _Quota(ServerPlugin):
+        name = 'quota'
+        exceeded = True
+
+        async def before_handler_run(self, request):
+            await gate.wait()
+            if self.exceeded:
+                raise _QuotaError(5, 5)
+
+    quota = _Quota()
+    agent = _CountingAgent()
+    handler = _handler(agent, plugins=sequential(quota))
+    first = asyncio.create_task(handler.on_message_send(_request(), _context()))
+    await asyncio.sleep(0)
+    record = next(iter(handler._records.values()))
+    gate.set()
+    with pytest.raises(_QuotaError, match='5/5'):
+        await first
+    with pytest.raises(_QuotaError, match='5/5') as repeated:
+        await handler._first_result(_context(), record)
+    assert repeated.value.data == {'limit': 5}
+
+    quota.exceeded = False
+    await handler.on_message_send(_request(), _context())
+    assert agent.runs == 1
+
+
 @pytest.mark.asyncio
 async def test_repeat_of_a_failed_run_returns_the_failed_task():
     agent = _CountingAgent('error')
@@ -417,6 +455,62 @@ async def test_aclose_does_not_wait_for_a_client_that_stopped_reading(
     await asyncio.sleep(0.01)
     await asyncio.wait_for(handler.aclose(), 5)
     assert not handler._sends
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('repeat_streams', [True, False])
+async def test_repeat_does_not_wait_for_a_client_that_stopped_reading(
+    repeat_streams,
+):
+    agent = _CountingAgent()
+    handler = _handler(agent)
+    stalled = handler.on_message_send_stream(_request(), _context())
+    await anext(stalled)
+    if repeat_streams:
+        events = await asyncio.wait_for(_stream(handler, _request()), 5)
+        result = events[-1]
+    else:
+        result = await asyncio.wait_for(
+            handler.on_message_send(_request(), _context()), 5
+        )
+    assert agent.runs == 1
+    assert result.status.state == TaskState.TASK_STATE_COMPLETED
+    # The first client still gets the rest once it reads on.
+    rest = [event async for event in stalled]
+    assert rest[-1].status.state == TaskState.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_stream_of_a_client_that_is_too_slow_ends_early(monkeypatch):
+    monkeypatch.setattr(
+        'a2a.server.request_handlers.dedup_request_handler'
+        '.DEFAULT_MAX_QUEUE_SIZE',
+        1,
+    )
+    agent = _CountingAgent()
+    handler = _handler(agent)
+    agent.gate.clear()
+    slow = handler.on_message_send_stream(_request(), _context())
+    await anext(slow)
+    await asyncio.wait_for(agent.working.wait(), 5)
+    await asyncio.sleep(0.01)
+    await agent.updater.add_artifact([Part(text='missed')])
+    await asyncio.sleep(0.01)
+
+    async def read_on() -> list:
+        return [event async for event in slow]
+
+    # The agent is still working.
+    rest = await asyncio.wait_for(read_on(), 5)
+    assert [event.status.state for event in rest] == [
+        TaskState.TASK_STATE_WORKING
+    ]
+    agent.gate.set()
+    repeat = await asyncio.wait_for(
+        handler.on_message_send(_request(), _context()), 5
+    )
+    assert agent.runs == 1
+    assert repeat.status.state == TaskState.TASK_STATE_COMPLETED
 
 
 @pytest.mark.asyncio
