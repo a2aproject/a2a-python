@@ -657,6 +657,66 @@ class TestPushNotificationDispatchAcrossOwners(
             headers={'X-A2A-Notification-Token': 'alice-token'},
         )
 
+    async def test_dispatch_index_shared_config_id_isolation_and_cleanup(
+        self,
+    ) -> None:
+        """Owners sharing the default config_id (=task_id) stay isolated across updates and deletes."""
+        alice_ctx = ServerCallContext(user=SampleUser(user_name='alice'))
+        bob_ctx = ServerCallContext(user=SampleUser(user_name='bob'))
+
+        # Both omit id -> both normalize to id == 'shared-task'.
+        await self.config_store.set_info(
+            'shared-task',
+            TaskPushNotificationConfig(url='http://alice.example.com/v1'),
+            alice_ctx,
+        )
+        await self.config_store.set_info(
+            'shared-task',
+            TaskPushNotificationConfig(url='http://bob.example.com/v1'),
+            bob_ctx,
+        )
+
+        dispatched = await self.config_store.get_info_for_dispatch(
+            'shared-task'
+        )
+        self.assertEqual(
+            {c.url for c in dispatched},
+            {'http://alice.example.com/v1', 'http://bob.example.com/v1'},
+        )
+
+        # Bob updates his config; Alice's config remains intact.
+        await self.config_store.set_info(
+            'shared-task',
+            TaskPushNotificationConfig(url='http://bob.example.com/v2'),
+            bob_ctx,
+        )
+        dispatched = await self.config_store.get_info_for_dispatch(
+            'shared-task'
+        )
+        self.assertEqual(
+            {c.url for c in dispatched},
+            {'http://alice.example.com/v1', 'http://bob.example.com/v2'},
+        )
+
+        # Bob deletes by config_id='shared-task'; Alice's config still dispatches.
+        await self.config_store.delete_info(
+            'shared-task', context=bob_ctx, config_id='shared-task'
+        )
+        dispatched = await self.config_store.get_info_for_dispatch(
+            'shared-task'
+        )
+        self.assertEqual(
+            [c.url for c in dispatched], ['http://alice.example.com/v1']
+        )
+
+        # Alice deletes all configs; both internal maps drain cleanly.
+        await self.config_store.delete_info('shared-task', context=alice_ctx)
+        self.assertEqual(
+            await self.config_store.get_info_for_dispatch('shared-task'), []
+        )
+        self.assertEqual(self.config_store._push_notification_infos, {})
+        self.assertEqual(self.config_store._configs_by_task_id, {})
+
     async def test_cross_user_dispatch_alice_registers_bob_triggers(
         self,
     ) -> None:
