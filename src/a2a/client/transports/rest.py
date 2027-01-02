@@ -7,11 +7,19 @@ from urllib.parse import quote
 
 import httpx
 
-from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
+from google.protobuf.json_format import ParseDict, ParseError
 from google.rpc import error_details_pb2
 
 from a2a.client.client import ClientCallContext
 from a2a.client.errors import A2AClientError
+from a2a.client.transports._rest_serializers import (
+    serialize_cancel_task_request,
+    serialize_get_task_params,
+    serialize_list_push_notification_configs_params,
+    serialize_list_tasks_params,
+    serialize_push_notification_config,
+    serialize_send_message_request,
+)
 from a2a.client.transports.base import ClientTransport
 from a2a.client.transports.http_helpers import (
     get_http_args,
@@ -153,7 +161,7 @@ class RestTransport(ClientTransport):
             '/message:send',
             request.tenant,
             context=context,
-            json=MessageToDict(request),
+            json=serialize_send_message_request(request),
         )
         response: SendMessageResponse = parse_lenient(
             response_data, SendMessageResponse()
@@ -167,7 +175,7 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> AsyncGenerator[StreamResponse]:
         """Sends a streaming message request to the agent and yields responses as they arrive."""
-        payload = MessageToDict(request)
+        payload = serialize_send_message_request(request)
 
         async for event in self._send_stream_request(
             'POST',
@@ -185,18 +193,12 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> Task:
         """Retrieves the current state and history of a specific task."""
-        params = MessageToDict(request)
-        if 'id' in params:
-            del params['id']  # id is part of the URL path
-        if 'tenant' in params:
-            del params['tenant']
-
         response_data = await self._execute_request(
             'GET',
             f'/tasks/{_quote_id(request.id)}',
             request.tenant,
             context=context,
-            params=params,
+            params=serialize_get_task_params(request),
         )
         response: Task = parse_lenient(response_data, Task())
         return response
@@ -208,16 +210,12 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> ListTasksResponse:
         """Retrieves tasks for an agent."""
-        params = MessageToDict(request)
-        if 'tenant' in params:
-            del params['tenant']
-
         response_data = await self._execute_request(
             'GET',
             '/tasks',
             request.tenant,
             context=context,
-            params=params,
+            params=serialize_list_tasks_params(request),
         )
         response: ListTasksResponse = parse_lenient(
             response_data, ListTasksResponse()
@@ -236,7 +234,7 @@ class RestTransport(ClientTransport):
             f'/tasks/{_quote_id(request.id)}:cancel',
             request.tenant,
             context=context,
-            json=MessageToDict(request),
+            json=serialize_cancel_task_request(request),
         )
         response: Task = parse_lenient(response_data, Task())
         return response
@@ -253,7 +251,7 @@ class RestTransport(ClientTransport):
             f'/tasks/{_quote_id(request.task_id)}/pushNotificationConfigs',
             request.tenant,
             context=context,
-            json=MessageToDict(request),
+            json=serialize_push_notification_config(request),
         )
         response: TaskPushNotificationConfig = parse_lenient(
             response_data, TaskPushNotificationConfig()
@@ -267,21 +265,12 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> TaskPushNotificationConfig:
         """Retrieves the push notification configuration for a specific task."""
-        params = MessageToDict(request)
-        if 'id' in params:
-            del params['id']
-        if 'taskId' in params:
-            del params['taskId']
-        if 'tenant' in params:
-            del params['tenant']
-
         response_data = await self._execute_request(
             'GET',
             f'/tasks/{_quote_id(request.task_id)}'
             f'/pushNotificationConfigs/{_quote_id(request.id)}',
             request.tenant,
             context=context,
-            params=params,
         )
         response: TaskPushNotificationConfig = parse_lenient(
             response_data, TaskPushNotificationConfig()
@@ -295,18 +284,12 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> ListTaskPushNotificationConfigsResponse:
         """Lists push notification configurations for a specific task."""
-        params = MessageToDict(request)
-        if 'taskId' in params:
-            del params['taskId']
-        if 'tenant' in params:
-            del params['tenant']
-
         response_data = await self._execute_request(
             'GET',
             f'/tasks/{_quote_id(request.task_id)}/pushNotificationConfigs',
             request.tenant,
             context=context,
-            params=params,
+            params=serialize_list_push_notification_configs_params(request),
         )
         response: ListTaskPushNotificationConfigsResponse = parse_lenient(
             response_data, ListTaskPushNotificationConfigsResponse()
@@ -320,14 +303,6 @@ class RestTransport(ClientTransport):
         context: ClientCallContext | None = None,
     ) -> None:
         """Deletes the push notification configuration for a specific task."""
-        params = MessageToDict(request)
-        if 'id' in params:
-            del params['id']
-        if 'taskId' in params:
-            del params['taskId']
-        if 'tenant' in params:
-            del params['tenant']
-
         path = self._get_path(
             f'/tasks/{_quote_id(request.task_id)}'
             f'/pushNotificationConfigs/{_quote_id(request.id)}',
@@ -336,7 +311,6 @@ class RestTransport(ClientTransport):
         http_request: Request = self.httpx_client.build_request(
             'DELETE',
             f'{self.url}{path}',
-            params=params,
             **get_http_args(context),
         )
         if self.httpx_client.is_closed:
