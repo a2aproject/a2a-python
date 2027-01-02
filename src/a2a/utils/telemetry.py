@@ -154,6 +154,10 @@ if not otel_installed or not otel_enabled:
     _SpanKind = _NoOp()  # type: ignore
     StatusCode = _NoOp()  # type: ignore
 
+_ORIG_GET_TRACER = trace.get_tracer
+_ORIG_GET_TRACER_PROVIDER = getattr(trace, 'get_tracer_provider', None)
+_TRACER_CACHE: list[Any] = []
+
 SpanKind = _SpanKind
 __all__ = ['SpanKind']
 
@@ -164,10 +168,57 @@ def disable_tracing() -> None:
     otel_enabled = False
 
 
+def _get_tracer() -> Any:
+    """Returns the module tracer for the currently active TracerProvider.
+
+    OpenTelemetry tracers are intended to be reused per active provider rather
+    than resolved through ``trace.get_tracer`` on every call. Checking the
+    active provider identity preserves runtime ``set_tracer_provider`` updates
+    and test monkeypatches of ``opentelemetry.trace.get_tracer``.
+    """
+    if (
+        trace.get_tracer is _ORIG_GET_TRACER
+        and _ORIG_GET_TRACER_PROVIDER is not None
+        and trace.get_tracer_provider is _ORIG_GET_TRACER_PROVIDER
+    ):
+        provider = _ORIG_GET_TRACER_PROVIDER()
+        cache = _TRACER_CACHE
+        if cache and cache[0] is provider:
+            return cache[1]
+        tracer = _ORIG_GET_TRACER(
+            INSTRUMENTING_MODULE_NAME, INSTRUMENTING_MODULE_VERSION
+        )
+        _TRACER_CACHE[:] = (provider, tracer)
+        return tracer
+    return trace.get_tracer(
+        INSTRUMENTING_MODULE_NAME, INSTRUMENTING_MODULE_VERSION
+    )
+
+
 _NON_ERROR_EXCEPTIONS: tuple[type[BaseException], ...] = (
     asyncio.CancelledError,
     QueueShutDown,
 )
+
+
+def _apply_static_attributes(
+    span: Any, static_attrs: tuple[tuple[str, Any], ...] | None, recording: bool
+) -> None:
+    if static_attrs and recording:
+        for k, v in static_attrs:
+            span.set_attribute(k, v)
+
+
+def _record_non_error(
+    span: Any,
+    exc: BaseException,
+    actual_span_name: str,
+    recording: bool,
+) -> None:
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug('%s in span %s', type(exc).__name__, actual_span_name)
+    if recording:
+        span.record_exception(exc)
 
 
 def trace_function(  # noqa: PLR0915
@@ -230,9 +281,12 @@ def trace_function(  # noqa: PLR0915
             attribute_extractor=attribute_extractor,
         )
 
-    actual_span_name = span_name or f'{func.__module__}.{func.__name__}'  # ty:ignore[unresolved-attribute]
+    if not otel_installed:
+        return func
 
+    actual_span_name = span_name or f'{func.__module__}.{func.__name__}'  # ty:ignore[unresolved-attribute]
     is_async_func = inspect.iscoroutinefunction(func)
+    static_attrs = tuple(attributes.items()) if attributes else None
 
     logger.debug(
         'Start tracing for %s, is_async_func %s',
@@ -240,68 +294,66 @@ def trace_function(  # noqa: PLR0915
         is_async_func,
     )
 
-    @functools.wraps(func)
-    async def async_wrapper(*args, **kwargs) -> Any:
-        """Async Wrapper for the decorator."""
-        if not otel_enabled:
-            return await func(*args, **kwargs)
-        logger.debug('Start async tracer')
-        tracer = trace.get_tracer(
-            INSTRUMENTING_MODULE_NAME, INSTRUMENTING_MODULE_VERSION
-        )
-        # The wrapper records exceptions and sets the span status itself, so
-        # OTel must not do it again: it would mark non-error exceptions
-        # (e.g. `QueueShutDown`) as ERROR and record every exception twice.
-        with tracer.start_as_current_span(
-            actual_span_name,
-            kind=kind,
-            record_exception=False,
-            set_status_on_exception=False,
-        ) as span:
-            if attributes:
-                for k, v in attributes.items():
-                    span.set_attribute(k, v)
+    if is_async_func:
 
-            result = None
-            exception = None
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            """Async Wrapper for the decorator."""
+            if not otel_enabled:
+                return await func(*args, **kwargs)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug('Start async tracer')
+            tracer = _get_tracer()
+            # The wrapper records exceptions and sets the span status itself, so
+            # OTel must not do it again: it would mark non-error exceptions
+            # (e.g. `QueueShutDown`) as ERROR and record every exception twice.
+            with tracer.start_as_current_span(
+                actual_span_name,
+                kind=kind,
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as span:
+                recording = span.is_recording()
+                _apply_static_attributes(span, static_attrs, recording)
 
-            try:
-                # Async wrapper, await for the function call to complete.
-                result = await func(*args, **kwargs)
-                span.set_status(StatusCode.OK)
-            except _NON_ERROR_EXCEPTIONS as ge:
+                result = None
                 exception = None
-                logger.debug(
-                    '%s in span %s',
-                    type(ge).__name__,
-                    actual_span_name,
-                )
-                span.record_exception(ge)
-                raise
-            except Exception as e:
-                exception = e
-                span.record_exception(e)
-                span.set_status(StatusCode.ERROR, description=str(e))
-                raise
-            finally:
-                if attribute_extractor:
-                    try:
-                        attribute_extractor(
-                            span, args, kwargs, result, exception
-                        )
-                    except Exception:
-                        logger.exception(
-                            'attribute_extractor error in span %s',
-                            actual_span_name,
-                        )
-            return result
+
+                try:
+                    result = await func(*args, **kwargs)
+                    if recording:
+                        span.set_status(StatusCode.OK)
+                except _NON_ERROR_EXCEPTIONS as ge:
+                    exception = None
+                    _record_non_error(span, ge, actual_span_name, recording)
+                    raise
+                except Exception as e:
+                    exception = e
+                    if recording:
+                        span.record_exception(e)
+                        span.set_status(StatusCode.ERROR, description=str(e))
+                    raise
+                finally:
+                    if attribute_extractor:
+                        try:
+                            attribute_extractor(
+                                span, args, kwargs, result, exception
+                            )
+                        except Exception:
+                            logger.exception(
+                                'attribute_extractor error in span %s',
+                                actual_span_name,
+                            )
+                return result
+
+        return async_wrapper
 
     @functools.wraps(func)
-    def sync_wrapper(*args, **kwargs) -> Any:
+    def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
         """Sync Wrapper for the decorator."""
         if not otel_enabled:
             return func(*args, **kwargs)
-        tracer = trace.get_tracer(INSTRUMENTING_MODULE_NAME)
+        tracer = _get_tracer()
         # The wrapper records exceptions and sets the span status itself;
         # letting OTel do it too would record every exception twice.
         with tracer.start_as_current_span(
@@ -310,22 +362,21 @@ def trace_function(  # noqa: PLR0915
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
-            if attributes:
-                for k, v in attributes.items():
-                    span.set_attribute(k, v)
+            recording = span.is_recording()
+            _apply_static_attributes(span, static_attrs, recording)
 
             result = None
             exception = None
 
             try:
-                # Sync wrapper, execute the function call.
                 result = func(*args, **kwargs)
-                span.set_status(StatusCode.OK)
-
+                if recording:
+                    span.set_status(StatusCode.OK)
             except Exception as e:
                 exception = e
-                span.record_exception(e)
-                span.set_status(StatusCode.ERROR, description=str(e))
+                if recording:
+                    span.record_exception(e)
+                    span.set_status(StatusCode.ERROR, description=str(e))
                 raise
             finally:
                 if attribute_extractor:
@@ -340,7 +391,7 @@ def trace_function(  # noqa: PLR0915
                         )
             return result
 
-    return async_wrapper if is_async_func else sync_wrapper
+    return sync_wrapper
 
 
 def trace_class(
@@ -413,7 +464,7 @@ def trace_class(
             setattr(
                 cls,
                 name,
-                trace_function(span_name=span_name, kind=kind)(method),
+                trace_function(method, span_name=span_name, kind=kind),
             )
         return cls
 

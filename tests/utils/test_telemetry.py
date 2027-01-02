@@ -376,3 +376,94 @@ async def test_span_status_with_real_otel_sdk(
     (span,) = exporter.get_finished_spans()
     assert (span.status.status_code is StatusCode.ERROR) is is_error
     assert [event.name for event in span.events] == ['exception']
+
+
+def test_sync_and_async_pass_instrumenting_version(
+    monkeypatch: pytest.MonkeyPatch, mock_tracer: mock.MagicMock
+) -> None:
+    """Both sync and async wrappers pass module name and version to get_tracer."""
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def fake_get_tracer(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        return mock_tracer
+
+    monkeypatch.setattr('opentelemetry.trace.get_tracer', fake_get_tracer)
+
+    @trace_function
+    def sync_fn(x: int) -> int:
+        return x + 1
+
+    @trace_function
+    async def async_fn(x: int) -> int:
+        return x + 2
+
+    assert sync_fn(1) == 2
+    assert asyncio.run(async_fn(1)) == 3
+    assert calls == [
+        (
+            (
+                telemetry.INSTRUMENTING_MODULE_NAME,
+                telemetry.INSTRUMENTING_MODULE_VERSION,
+            ),
+            {},
+        ),
+        (
+            (
+                telemetry.INSTRUMENTING_MODULE_NAME,
+                telemetry.INSTRUMENTING_MODULE_VERSION,
+            ),
+            {},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tracer_tracks_runtime_provider_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decorated functions pick up a TracerProvider configured after import."""
+    import opentelemetry.trace as otel_trace
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    @trace_function(attributes={'component': 'test'})
+    async def work(val: int) -> int:
+        return val * 3
+
+    # Bypass the autouse mock_tracer fixture to exercise real provider-keyed tracer lookup.
+    monkeypatch.setattr(
+        'opentelemetry.trace.get_tracer', telemetry._ORIG_GET_TRACER
+    )
+
+    # Before a real provider is attached, ProxyTracerProvider resolves NoOpTracer.
+    assert await work(2) == 6
+    assert await work(3) == 9
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, '_TRACER_PROVIDER', provider)
+
+    assert await work(4) == 12
+    assert await work(5) == 15
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 2
+    assert spans[0].name == f'{work.__module__}.work'
+    assert spans[0].attributes == {'component': 'test'}
+
+
+def test_trace_function_unwrapped_when_otel_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When OpenTelemetry is not installed, trace_function returns func as-is."""
+    monkeypatch.setattr(telemetry, 'otel_installed', False)
+
+    def plain(x: int) -> int:
+        return x + 1
+
+    assert trace_function(plain) is plain
