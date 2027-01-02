@@ -20,6 +20,7 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils.errors import InvalidAgentResponseError, InvalidParamsError
+from google.protobuf.json_format import MessageToDict
 
 
 class SampleUser(User):
@@ -538,3 +539,192 @@ def test_append_artifact_to_task():
         match='append=True for nonexistent artifact_id',
     ):
         append_artifact_to_task(task, append_event_5)
+
+
+def test_append_artifact_metadata_merge_and_presence() -> None:
+    task = create_minimal_task()
+    initial = Artifact(
+        artifact_id='art-meta',
+        parts=[Part(text='chunk-0')],
+        metadata={'k1': 'v1', 'nested': {'a': 1, 'b': 2}},
+    )
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=initial,
+            append=False,
+        ),
+    )
+
+    # Chunk without metadata must not alter existing metadata.
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(artifact_id='art-meta', parts=[Part(text='c1')]),
+            append=True,
+        ),
+    )
+    assert task.artifacts[0].HasField('metadata')
+    assert MessageToDict(task.artifacts[0].metadata) == {
+        'k1': 'v1',
+        'nested': {'a': 1.0, 'b': 2.0},
+    }
+
+    # Chunk with metadata merges new keys and shallow-replaces matching keys.
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='art-meta',
+                parts=[Part(text='c2')],
+                metadata={
+                    'k1': 'updated',
+                    'k2': None,
+                    'flag': False,
+                    'nested': {'a': 99},
+                },
+            ),
+            append=True,
+        ),
+    )
+    assert MessageToDict(task.artifacts[0].metadata) == {
+        'k1': 'updated',
+        'k2': None,
+        'flag': False,
+        'nested': {'a': 99.0},
+    }
+
+    # Artifact that starts without metadata keeps HasField('metadata') False
+    # when appended with chunks carrying no metadata or empty metadata.
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(artifact_id='art-plain', parts=[Part(text='0')]),
+            append=False,
+        ),
+    )
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(artifact_id='art-plain', parts=[Part(text='1')]),
+            append=True,
+        ),
+    )
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='art-plain',
+                parts=[Part(text='2')],
+                metadata={},
+            ),
+            append=True,
+        ),
+    )
+    assert not task.artifacts[1].HasField('metadata')
+    assert [p.text for p in task.artifacts[1].parts] == ['0', '1', '2']
+
+
+def test_append_artifact_large_extension_deduplication_preserves_order() -> (
+    None
+):
+    task = create_minimal_task()
+    initial_extensions = [f'https://ext.example/{i}' for i in range(25)]
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='art-ext',
+                parts=[Part(text='init')],
+                extensions=initial_extensions,
+            ),
+            append=False,
+        ),
+    )
+
+    batch = [
+        'https://ext.example/0',
+        'https://ext.example/new-a',
+        'https://ext.example/24',
+        'https://ext.example/new-b',
+        'https://ext.example/new-a',
+    ]
+    append_artifact_to_task(
+        task,
+        TaskArtifactUpdateEvent(
+            task_id=task.id,
+            context_id=task.context_id,
+            artifact=Artifact(
+                artifact_id='art-ext',
+                parts=[Part(text='more')],
+                extensions=batch,
+            ),
+            append=True,
+        ),
+    )
+
+    assert list(task.artifacts[0].extensions) == [
+        *initial_extensions,
+        'https://ext.example/new-a',
+        'https://ext.example/new-b',
+    ]
+
+
+def test_append_artifact_multi_artifact_replace_and_append(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    task = create_minimal_task()
+    for art_id in ('a0', 'a1', 'a2'):
+        append_artifact_to_task(
+            task,
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(artifact_id=art_id, parts=[Part(text='v1')]),
+                append=False,
+            ),
+        )
+
+    with caplog.at_level('DEBUG', logger='a2a.server.tasks.task_manager'):
+        append_artifact_to_task(
+            task,
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(
+                    artifact_id='a1', parts=[Part(text='v2-chunk')]
+                ),
+                append=True,
+            ),
+        )
+        append_artifact_to_task(
+            task,
+            TaskArtifactUpdateEvent(
+                task_id=task.id,
+                context_id=task.context_id,
+                artifact=Artifact(
+                    artifact_id='a0', parts=[Part(text='replaced')]
+                ),
+                append=False,
+            ),
+        )
+
+    assert [p.text for p in task.artifacts[0].parts] == ['replaced']
+    assert [p.text for p in task.artifacts[1].parts] == ['v1', 'v2-chunk']
+    assert [p.text for p in task.artifacts[2].parts] == ['v1']
+    assert 'Appending parts to artifact id a1' in caplog.text
+    assert 'Replacing artifact at id a0' in caplog.text
