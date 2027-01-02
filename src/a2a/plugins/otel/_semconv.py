@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from urllib.parse import urlparse
 
 from a2a.types import a2a_pb2
@@ -29,31 +31,52 @@ _SDK_ALIASES = {
     'subscribe': 'SubscribeToTask',
 }
 
-_RPC_NAMES = frozenset(
-    method.name
+_CAMEL_BOUNDARY_1 = re.compile(r'([A-Z]+)([A-Z][a-z])')
+_CAMEL_BOUNDARY_2 = re.compile(r'([a-z0-9])([A-Z])')
+
+
+def _pascal_to_snake(name: str) -> str:
+    return _CAMEL_BOUNDARY_2.sub(
+        r'\1_\2', _CAMEL_BOUNDARY_1.sub(r'\1_\2', name)
+    ).lower()
+
+
+_SDK_TO_RPC_METHODS: dict[str, str] = {
+    _pascal_to_snake(method.name): method.name
     for method in a2a_pb2.DESCRIPTOR.services_by_name['A2AService'].methods
+}
+_SDK_TO_RPC_METHODS.update(_SDK_ALIASES)
+
+_TASK_STATE_NAMES: dict[int, str] = {
+    value.number: value.name
+    for value in reversed(TaskState.DESCRIPTOR.values)
+    if value.number != TaskState.TASK_STATE_UNSPECIFIED
+}
+
+_MAX_PORT = 65535
+
+_SCHEME_AUTHORITY_RE = re.compile(
+    r'^[A-Za-z][A-Za-z0-9+.-]*://'
+    r'([A-Za-z0-9._-]+)'
+    r'(?::([0-9]{0,6}))?'
+    r'(?:[/?#]|\Z)'
+)
+
+_HOST_PORT_RE = re.compile(
+    r'^([A-Za-z0-9._-]+)'
+    r'(?::([0-9]{0,6}))?'
+    r'(?:[/?#]|\Z)'
 )
 
 
 def get_method_name(sdk_method: str) -> str:
     """Returns the semconv name of an SDK method, or the SDK name if unknown."""
-    if sdk_method in _SDK_ALIASES:
-        return _SDK_ALIASES[sdk_method]
-    pascal = sdk_method.title().replace('_', '')
-    if pascal in _RPC_NAMES:
-        return pascal
-    return sdk_method  ## Unknown methods should keep the name as-is
+    return _SDK_TO_RPC_METHODS.get(sdk_method, sdk_method)
 
 
 def task_state_name(state: int) -> str | None:
     """Returns the conventions' name for a `TaskState`, or None if unset or unknown."""
-    if state == TaskState.TASK_STATE_UNSPECIFIED:
-        return None
-    try:
-        return TaskState.Name(state)
-    except ValueError:
-        # A newer peer may send a numeric enum value this SDK cannot name.
-        return None
+    return _TASK_STATE_NAMES.get(state)
 
 
 def error_type(error: BaseException) -> str:
@@ -66,13 +89,27 @@ def error_type(error: BaseException) -> str:
         reason := A2A_ERROR_REASONS.get(type(error))
     ):
         return reason
-    return f'{type(error).__module__}.{type(error).__qualname__}'
+    error_cls = type(error)
+    return f'{error_cls.__module__}.{error_cls.__qualname__}'
 
 
 def host_port(url: str) -> tuple[str | None, int | None]:
     """Splits an interface URL into its `server.address` and `server.port`."""
     if not url:
         return None, None
+    match = (
+        _SCHEME_AUTHORITY_RE.match(url)
+        if '//' in url
+        else _HOST_PORT_RE.match(url)
+    )
+    if match is not None:
+        host = match.group(1).lower()
+        port_str = match.group(2)
+        if not port_str:
+            return host, None
+        port = int(port_str)
+        if port <= _MAX_PORT:
+            return host, port
     try:
         parsed = urlparse(url if '//' in url else f'//{url}')
         port = parsed.port

@@ -6,7 +6,7 @@ import logging
 import os
 
 from asyncio import CancelledError
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +19,7 @@ from a2a.utils.experimental import experimental
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from opentelemetry.context import Context
@@ -37,9 +37,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 try:
+    from opentelemetry import context as otel_context
     from opentelemetry import trace
     from opentelemetry.propagate import extract, inject
-    from opentelemetry.trace import SpanKind, StatusCode
+    from opentelemetry.propagators.textmap import Getter
+    from opentelemetry.trace import SpanKind, StatusCode, set_span_in_context
 
     _otel_installed = True
 except ImportError:
@@ -62,6 +64,11 @@ _SKIP_TASK_ATTRIBUTES = frozenset({'list_tasks'})
 # else: f.e config's ID
 _ID_IS_TASK_ID = frozenset({'get_task', 'cancel_task', 'subscribe'})
 
+_VERSION_HEADER_LOWER = VERSION_HEADER.lower()
+
+_UNSET = object()
+_AMBIGUOUS = object()
+
 
 def _current(span: Span) -> AbstractContextManager[Span]:
     """Makes the span current without letting OTel set its status or events."""
@@ -77,7 +84,7 @@ def _env_enabled() -> bool:
     return os.getenv(ENABLED_ENV_VAR, 'true').lower() == 'true'
 
 
-@dataclass
+@dataclass(slots=True)
 class _UniqueValue:
     """Tracks whether a call carried exactly one distinct value."""
 
@@ -98,15 +105,34 @@ class _UniqueValue:
         return self.value if self.is_unique else None
 
 
-@dataclass
+def _merge_unique(current: Any, value: Any) -> Any:
+    """Updates a tracked slot with a non-empty value, marking conflicts."""
+    if not value:
+        return current
+    if current is _UNSET:
+        return value
+    if current is not _AMBIGUOUS and current != value:
+        return _AMBIGUOUS
+    return current
+
+
 class _CallState:
     """A call's span and the attributes the conventions omit when ambiguous."""
 
-    span: Span
-    is_owned: bool = True
-    task_id: _UniqueValue = field(default_factory=_UniqueValue)
-    context_id: _UniqueValue = field(default_factory=_UniqueValue)
-    task_state: _UniqueValue = field(default_factory=_UniqueValue)
+    __slots__ = (
+        'context_id',
+        'is_owned',
+        'span',
+        'task_id',
+        'task_state',
+    )
+
+    def __init__(self, span: Span, is_owned: bool = True) -> None:
+        self.span = span
+        self.is_owned = is_owned
+        self.task_id: Any = _UNSET
+        self.context_id: Any = _UNSET
+        self.task_state: Any = _UNSET
 
     def set(self, key: str, value: Any) -> None:
         """Sets an attribute, unless the span has already ended."""
@@ -115,15 +141,22 @@ class _CallState:
 
     def end(self) -> None:
         """Sets the attributes left with a single value, then ends the span."""
-        for key, tracked in (
-            (_semconv.A2A_TASK_ID, self.task_id),
-            (_semconv.GEN_AI_CONVERSATION_ID, self.context_id),
-            (_semconv.A2A_TASK_STATE, self.task_state),
-        ):
-            if (value := tracked.get()) is not None:
-                self.set(key, value)
+        span = self.span
+        if span.is_recording():
+            if (
+                value := self.task_id
+            ) is not _UNSET and value is not _AMBIGUOUS:
+                span.set_attribute(_semconv.A2A_TASK_ID, value)
+            if (
+                value := self.context_id
+            ) is not _UNSET and value is not _AMBIGUOUS:
+                span.set_attribute(_semconv.GEN_AI_CONVERSATION_ID, value)
+            if (
+                value := self.task_state
+            ) is not _UNSET and value is not _AMBIGUOUS:
+                span.set_attribute(_semconv.A2A_TASK_STATE, value)
         if self.is_owned:  ## Can't close the span that server doesn't own
-            self.span.end()
+            span.end()
 
 
 @experimental
@@ -193,12 +226,16 @@ class OpenTelemetryPlugin(CompletePlugin):
         span = self._tracer.start_span(method, kind=SpanKind.CLIENT)
         state = _CallState(span)
 
-        state.set(_semconv.A2A_METHOD_NAME, method)
-        _set_client_request_attributes(state, request)
+        if span.is_recording():
+            span.set_attribute(_semconv.A2A_METHOD_NAME, method)
+            _set_client_request_attributes(state, request)
 
         carrier = dict(request.context.service_parameters or {})
-        with _current(span):
+        token = otel_context.attach(set_span_in_context(span))
+        try:
             inject(carrier)
+        finally:
+            otel_context.detach(token)
         # A copy, so concurrent calls sharing one context don't clash.
         request.context = request.context.model_copy(
             update={
@@ -214,8 +251,11 @@ class OpenTelemetryPlugin(CompletePlugin):
         state = request.context.state.get(_SPAN_KEY)
         if state is None:
             return await call()
-        with _current(state.span):
+        token = otel_context.attach(set_span_in_context(state.span))
+        try:
             return await call()
+        finally:
+            otel_context.detach(token)
 
     async def after_client_request(self, response: ClientResponse) -> None:
         """Records what the response carries, and ends the span when final."""
@@ -240,22 +280,28 @@ class OpenTelemetryPlugin(CompletePlugin):
 
         method = _semconv.get_method_name(request.method)
         current = trace.get_current_span()
+        grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None
         if transport := _transport_kind(current):  # Enriching existing span
             state = _CallState(current, is_owned=False)
             if transport == 'http':
                 current.update_name(method)
         else:  # Standalone (creating new span)
+            parent_context, grpc_metadata = _parent_context_and_grpc_metadata(
+                request
+            )
             state = _CallState(
                 self._tracer.start_span(
                     method,
                     kind=SpanKind.SERVER,
-                    context=_parent_context(request),
+                    context=parent_context,
                 )
             )
         request.context.state[_SPAN_KEY] = state
 
-        state.set(_semconv.A2A_METHOD_NAME, method)
-        _set_server_request_attributes(state, request)
+        span = state.span
+        if span.is_recording():
+            span.set_attribute(_semconv.A2A_METHOD_NAME, method)
+            _set_server_request_attributes(state, request, grpc_metadata)
 
     async def wrap_server_call(
         self, request: ServerRequest, call: Callable[[], Awaitable[Any]]
@@ -264,8 +310,11 @@ class OpenTelemetryPlugin(CompletePlugin):
         state = request.context.state.get(_SPAN_KEY)
         if state is None or not state.is_owned:
             return await call()
-        with _current(state.span):
+        token = otel_context.attach(set_span_in_context(state.span))
+        try:
             return await call()
+        finally:
+            otel_context.detach(token)
 
     async def after_handler_run(self, response: ServerResponse) -> None:
         """Records what the handler returned, and ends the span when final."""
@@ -286,11 +335,15 @@ class OpenTelemetryPlugin(CompletePlugin):
 
 def _finish(state: _CallState, error: BaseException | None) -> None:
     """Records the error, if any, and ends the call's span."""
+    span = state.span
     # A cancelled call (f.e. a timeout) was stopped, it didn't fail.
-    if error is not None and not isinstance(error, CancelledError):
-        if state.span.is_recording():
-            state.span.set_status(StatusCode.ERROR, str(error))
-        state.set(_semconv.ERROR_TYPE, _semconv.error_type(error))
+    if (
+        error is not None
+        and not isinstance(error, CancelledError)
+        and span.is_recording()
+    ):
+        span.set_status(StatusCode.ERROR, str(error))
+        span.set_attribute(_semconv.ERROR_TYPE, _semconv.error_type(error))
     state.end()
 
 
@@ -300,10 +353,12 @@ def _transport_kind(span: Span) -> str | None:
         SpanKind.SERVER
     ):
         return None
-    attributes = getattr(span, 'attributes', None) or {}
+    attributes = getattr(span, 'attributes', None)
+    if not attributes:
+        return None
     if (
-        attributes.get('rpc.system.name', attributes.get('rpc.system'))
-        == 'grpc'
+        attributes.get('rpc.system.name') == 'grpc'
+        or attributes.get('rpc.system') == 'grpc'
     ):
         return 'grpc'
     if 'http.request.method' in attributes or 'http.method' in attributes:
@@ -311,54 +366,104 @@ def _transport_kind(span: Span) -> str | None:
     return None
 
 
-def _parent_context(request: ServerRequest) -> Context | None:
-    """Returns the caller's trace context, read from the incoming request.
-
-    Returns None when a span is already current, so the new span nests under
-    it, or when the request carries no trace context.
-    """
-    if trace.get_current_span().get_span_context().is_valid:
-        return None
-    state = request.context.state
-    if headers := state.get('headers'):
-        return extract(headers)
-    if grpc_context := state.get('grpc_context'):
-        return extract(_grpc_carrier(grpc_context.invocation_metadata()))
-    return None
-
-
-def _grpc_carrier(
-    metadata: Iterable[tuple[str, str | bytes]] | None,
-) -> dict[str, str]:
-    """Returns gRPC metadata as a string carrier the propagator can read.
+def _grpc_metadata_get(
+    metadata: Sequence[tuple[str, str | bytes]], key: str
+) -> str | None:
+    """Returns the last valid UTF-8 value for a case-insensitive gRPC key.
 
     Metadata may be missing, and binary values may not be UTF-8, so those are
-    skipped rather than raised on
+    skipped rather than raised on.
     """
-    carrier: dict[str, str] = {}
-    for key, raw in metadata or ():
-        if isinstance(raw, bytes):
-            try:
-                value = raw.decode('utf-8')
-            except UnicodeDecodeError:
-                continue
-        else:
-            value = raw
-        carrier[key.lower()] = value
-    return carrier
+    target = key.lower()
+    value: str | None = None
+    for meta_key, raw in metadata:
+        if meta_key == target or (
+            not meta_key.islower() and meta_key.lower() == target
+        ):
+            if isinstance(raw, bytes):
+                try:
+                    decoded = raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    continue
+                value = decoded
+            else:
+                value = raw
+    return value
+
+
+if TYPE_CHECKING:
+
+    class _GrpcMetadataGetter(Getter[Sequence[tuple[str, str | bytes]]]):
+        def get(
+            self,
+            carrier: Sequence[tuple[str, str | bytes]],
+            key: str,
+        ) -> list[str] | None: ...
+
+        def keys(
+            self, carrier: Sequence[tuple[str, str | bytes]]
+        ) -> list[str]: ...
+
+else:
+
+    class _GrpcMetadataGetter(Getter):
+        """Reads requested gRPC metadata keys without decoding all entries."""
+
+        __slots__ = ()
+
+        def get(
+            self,
+            carrier: Sequence[tuple[str, str | bytes]],
+            key: str,
+        ) -> list[str] | None:
+            value = _grpc_metadata_get(carrier, key)
+            return [value] if value is not None else None
+
+        def keys(self, carrier: Sequence[tuple[str, str | bytes]]) -> list[str]:
+            return [key.lower() for key, _ in carrier]
+
+
+_GRPC_GETTER = _GrpcMetadataGetter()
+
+
+def _parent_context_and_grpc_metadata(
+    request: ServerRequest,
+) -> tuple[Context | None, Sequence[tuple[str, str | bytes]] | None]:
+    """Returns the caller's trace context and any gRPC metadata already read.
+
+    Returns (None, None) when a span is already current, so the new span nests
+    under it, or when the request carries no trace context.
+    """
+    if trace.get_current_span().get_span_context().is_valid:
+        return None, None
+    state = request.context.state
+    if headers := state.get('headers'):
+        return extract(headers), None
+    if grpc_context := state.get('grpc_context'):
+        raw_metadata = grpc_context.invocation_metadata()
+        if not raw_metadata:
+            return None, None
+        metadata = (
+            raw_metadata
+            if isinstance(raw_metadata, (tuple, list))
+            else tuple(raw_metadata)
+        )
+        return extract(metadata, getter=_GRPC_GETTER), metadata
+    return None, None
 
 
 def _set_request_attributes(
     state: _CallState, request: ClientRequest | ServerRequest
 ) -> None:
     """Sets the attributes both sides read from a request."""
+    span = state.span
     if request.agent_card is not None:
-        _set_agent_attributes(state, request.agent_card)
+        _set_agent_attributes(span, request.agent_card)
 
     payload = request.payload
     message = getattr(payload, 'message', None)
     if message is not None:
-        _set_message_attributes(state, message)
+        _set_message_attributes(span, message)
 
     if request.method not in _SKIP_TASK_ATTRIBUTES:
         _collect_ids(state, payload, request.method)
@@ -370,71 +475,86 @@ def _set_client_request_attributes(
     state: _CallState, request: ClientRequest
 ) -> None:
     """Sets the attributes of an outgoing request."""
+    span = state.span
     _set_request_attributes(state, request)
     interface = request.interface
     tenant = getattr(request.payload, 'tenant', '') or (
         interface.tenant if interface else ''
     )
     if tenant:
-        state.set(_semconv.A2A_TENANT, tenant)
+        span.set_attribute(_semconv.A2A_TENANT, tenant)
     if interface is not None:
-        _set_interface_attributes(state, interface)
+        _set_interface_attributes(span, interface)
 
 
 def _set_server_request_attributes(
-    state: _CallState, request: ServerRequest
+    state: _CallState,
+    request: ServerRequest,
+    grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None,
 ) -> None:
     """Sets the attributes of an incoming request."""
+    span = state.span
     _set_request_attributes(state, request)
     if request.context.tenant:
-        state.set(_semconv.A2A_TENANT, request.context.tenant)
-    if version := _requested_version(request.context.state):
-        state.set(_semconv.A2A_PROTOCOL_VERSION, version)
+        span.set_attribute(_semconv.A2A_TENANT, request.context.tenant)
+    if version := _requested_version(request.context.state, grpc_metadata):
+        span.set_attribute(_semconv.A2A_PROTOCOL_VERSION, version)
 
 
-def _requested_version(state: Mapping[str, Any]) -> str | None:
+def _requested_version(
+    state: Mapping[str, Any],
+    grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None,
+) -> str | None:
     """Returns the protocol version the caller sent."""
-    key = VERSION_HEADER.lower()
     if headers := state.get('headers'):
-        return headers.get(key) or headers.get(VERSION_HEADER)
+        return headers.get(_VERSION_HEADER_LOWER) or headers.get(VERSION_HEADER)
     if grpc_context := state.get('grpc_context'):
-        return _grpc_carrier(grpc_context.invocation_metadata()).get(key)
+        if grpc_metadata is None:
+            raw_metadata = grpc_context.invocation_metadata()
+            if not raw_metadata:
+                return None
+            grpc_metadata = (
+                raw_metadata
+                if isinstance(raw_metadata, (tuple, list))
+                else tuple(raw_metadata)
+            )
+        return _grpc_metadata_get(grpc_metadata, VERSION_HEADER)
     return None
 
 
-def _set_agent_attributes(state: _CallState, card: AgentCard) -> None:
+def _set_agent_attributes(span: Span, card: AgentCard) -> None:
     """Sets the attributes taken from the agent card."""
     if card.name:
-        state.set(_semconv.GEN_AI_AGENT_NAME, card.name)
+        span.set_attribute(_semconv.GEN_AI_AGENT_NAME, card.name)
     if card.description:
-        state.set(_semconv.GEN_AI_AGENT_DESCRIPTION, card.description)
+        span.set_attribute(_semconv.GEN_AI_AGENT_DESCRIPTION, card.description)
     if card.version:
-        state.set(_semconv.GEN_AI_AGENT_VERSION, card.version)
+        span.set_attribute(_semconv.GEN_AI_AGENT_VERSION, card.version)
 
 
-def _set_message_attributes(state: _CallState, message: Message) -> None:
+def _set_message_attributes(span: Span, message: Message) -> None:
     """Sets the attributes taken from the request message."""
     if not message.message_id:
         return
-    state.set(_semconv.A2A_MESSAGE_ID, message.message_id)
+    span.set_attribute(_semconv.A2A_MESSAGE_ID, message.message_id)
     if message.reference_task_ids:
-        state.set(
+        span.set_attribute(
             _semconv.A2A_MESSAGE_REFERENCE_TASK_IDS,
             list(message.reference_task_ids),
         )
 
 
-def _set_interface_attributes(
-    state: _CallState, interface: AgentInterface
-) -> None:
+def _set_interface_attributes(span: Span, interface: AgentInterface) -> None:
     """Sets the attributes taken from the selected Agent Card interface."""
     if interface.protocol_version:
-        state.set(_semconv.A2A_PROTOCOL_VERSION, interface.protocol_version)
+        span.set_attribute(
+            _semconv.A2A_PROTOCOL_VERSION, interface.protocol_version
+        )
     address, port = _semconv.host_port(interface.url)
     if address:
-        state.set(_semconv.SERVER_ADDRESS, address)
+        span.set_attribute(_semconv.SERVER_ADDRESS, address)
     if port is not None:
-        state.set(_semconv.SERVER_PORT, port)
+        span.set_attribute(_semconv.SERVER_PORT, port)
 
 
 def _collect_response(
@@ -445,7 +565,11 @@ def _collect_response(
     The task state is recorded for unary calls only: a stream moves through
     several states, which no single value describes.
     """
-    if response.payload is None or response.method in _SKIP_TASK_ATTRIBUTES:
+    if (
+        response.payload is None
+        or response.method in _SKIP_TASK_ATTRIBUTES
+        or not state.span.is_recording()
+    ):
         return
     payload = _unwrap(response.payload)
     _collect_ids(state, payload, response.method)
@@ -453,7 +577,9 @@ def _collect_response(
         return
     status = getattr(payload, 'status', None)
     if status is not None:
-        state.task_state.add(_semconv.task_state_name(status.state))
+        state.task_state = _merge_unique(
+            state.task_state, _semconv.task_state_name(status.state)
+        )
 
 
 def _unwrap(payload: Any) -> Any:
@@ -466,8 +592,14 @@ def _unwrap(payload: Any) -> Any:
 
 def _collect_ids(state: _CallState, payload: Any, method: str) -> None:
     """Records the task and context IDs a payload carries."""
-    state.task_id.add(_task_id(payload, method))
-    state.context_id.add(getattr(payload, 'context_id', ''))
+    if isinstance(payload, Task):
+        task_id = payload.id
+        context_id = payload.context_id
+    else:
+        task_id = _task_id(payload, method)
+        context_id = getattr(payload, 'context_id', '')
+    state.task_id = _merge_unique(state.task_id, task_id)
+    state.context_id = _merge_unique(state.context_id, context_id)
 
 
 def _task_id(payload: Any, method: str) -> str:
@@ -478,6 +610,6 @@ def _task_id(payload: Any, method: str) -> str:
     """
     if task_id := getattr(payload, 'task_id', ''):
         return task_id
-    if isinstance(payload, Task) or method in _ID_IS_TASK_ID:
+    if method in _ID_IS_TASK_ID:
         return getattr(payload, 'id', '')
     return ''
