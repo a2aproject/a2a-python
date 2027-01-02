@@ -2198,3 +2198,200 @@ def test_to_compat_agent_card_unsupported_version():
         match='AgentCard must have at least one interface with compatible protocol version.',
     ):
         to_compat_agent_card(card)
+
+
+def test_metadata_and_data_value_parity_with_protobuf_json_format() -> None:
+    """Direct Struct/Value conversion matches ParseDict and MessageToDict."""
+    from collections import OrderedDict  # noqa: PLC0415
+
+    from a2a.compat.v0_3.conversions import _struct_to_dict  # noqa: PLC0415
+    from google.protobuf.json_format import (  # noqa: PLC0415
+        MessageToDict,
+        ParseDict,
+    )
+    from google.protobuf.struct_pb2 import Struct  # noqa: PLC0415
+
+    payloads: list[dict[str, object]] = [
+        {},
+        {'empty_dict': {}, 'empty_list': [], 'empty_tuple': ()},
+        {
+            'none': None,
+            'bool_t': True,
+            'bool_f': False,
+            'int_zero': 0,
+            'int_neg': -42,
+            'float_val': 3.14,
+            'neg_zero': -0.0,
+            'str_val': 'hello',
+            'nested': {'list': [1, 'two', None, False, {'deep': [True]}]},
+        },
+        OrderedDict([('first', 1), ('second', ['a', 'b'])]),
+    ]
+
+    for payload in payloads:
+        msg = types_v03.Message(
+            message_id='m-parity',
+            role=types_v03.Role.agent,
+            metadata=payload,
+            parts=[
+                types_v03.Part(
+                    root=types_v03.TextPart(text='hi', metadata=payload)
+                ),
+                types_v03.Part(
+                    root=types_v03.DataPart(
+                        data=payload, metadata={'tag': 'obj'}
+                    )
+                ),
+                types_v03.Part(
+                    root=types_v03.DataPart(
+                        data={'value': [1, None, True, 'x']},
+                        metadata={'data_part_compat': True, 'extra': 1},
+                    )
+                ),
+            ],
+        )
+        core_msg = to_core_message(msg)
+        expected_struct = Struct()
+        ParseDict(payload, expected_struct)
+        assert core_msg.HasField('metadata') is bool(payload)
+        assert core_msg.metadata == expected_struct
+        assert _struct_to_dict(core_msg.metadata) == MessageToDict(
+            expected_struct
+        )
+
+        compat_msg = to_compat_message(core_msg)
+        assert compat_msg.metadata == (
+            MessageToDict(expected_struct) if payload else None
+        )
+
+
+def test_metadata_and_data_value_error_parity() -> None:
+    """Invalid metadata and data values match ParseDict/MessageToDict errors."""
+    import math  # noqa: PLC0415
+
+    from a2a.compat.v0_3.conversions import (  # noqa: PLC0415
+        _populate_struct_fields,
+        _struct_to_dict,
+    )
+    from google.protobuf.json_format import (  # noqa: PLC0415
+        MessageToDict,
+        ParseDict,
+        ParseError,
+    )
+    from google.protobuf.struct_pb2 import Struct, Value  # noqa: PLC0415
+
+    bad_inputs: list[tuple[dict[object, object], type[Exception]]] = [
+        ({1: 'a'}, TypeError),
+        ({None: 'a'}, TypeError),
+        ({True: 'a'}, TypeError),
+        ({'x': b'bytes'}, ParseError),
+        ({'x': {1, 2}}, ParseError),
+        ({'x': 10**400}, OverflowError),
+    ]
+    for bad, exc_type in bad_inputs:
+        with pytest.raises(exc_type):
+            ParseDict(bad, Struct())  # type: ignore[arg-type]
+        with pytest.raises(exc_type):
+            _populate_struct_fields(Struct(), bad)
+
+    pydantic_bad_inputs: list[tuple[dict[str, object], type[Exception]]] = [
+        ({'x': b'bytes'}, ParseError),
+        ({'x': {1, 2}}, ParseError),
+        ({'x': 10**400}, OverflowError),
+    ]
+    for bad, exc_type in pydantic_bad_inputs:
+        with pytest.raises(exc_type):
+            to_core_message(
+                types_v03.Message(
+                    message_id='bad',
+                    role=types_v03.Role.user,
+                    metadata=bad,
+                    parts=[types_v03.Part(root=types_v03.TextPart(text='a'))],
+                )
+            )
+
+    # Non-finite floats store identically to ParseDict and raise ValueError on read,
+    # matching MessageToDict.
+    for num in (float('nan'), float('inf'), float('-inf')):
+        expected_struct = Struct()
+        ParseDict({'num': num}, expected_struct)
+        core_msg = to_core_message(
+            types_v03.Message(
+                message_id='nonfinite',
+                role=types_v03.Role.user,
+                metadata={'num': num},
+                parts=[types_v03.Part(root=types_v03.TextPart(text='a'))],
+            )
+        )
+        assert core_msg.metadata == expected_struct
+
+        val = Value(number_value=num)
+        with pytest.raises(ValueError, match='Fail to serialize'):
+            MessageToDict(val)
+        with pytest.raises(ValueError, match='Fail to serialize'):
+            to_compat_message(core_msg)
+        with pytest.raises(ValueError, match='Fail to serialize'):
+            _struct_to_dict(core_msg.metadata)
+        assert not math.isfinite(num)
+
+
+def test_metadata_nesting_depth_limit_and_empty_struct_presence() -> None:
+    """Enforce nesting depth limit and preserve empty-Struct presence semantics."""
+    from google.protobuf.json_format import ParseError
+
+    def nested_dict(depth: int) -> dict[str, object]:
+        root: dict[str, object] = {}
+        cur = root
+        for _ in range(depth):
+            nxt: dict[str, object] = {}
+            cur['a'] = nxt
+            cur = nxt
+        cur['leaf'] = 1
+        return root
+
+    ok_msg = types_v03.Message(
+        message_id='d49',
+        role=types_v03.Role.user,
+        metadata=nested_dict(49),
+        parts=[types_v03.Part(root=types_v03.TextPart(text='ok'))],
+    )
+    assert to_core_message(ok_msg).HasField('metadata')
+
+    too_deep = types_v03.Message(
+        message_id='d50',
+        role=types_v03.Role.user,
+        metadata=nested_dict(50),
+        parts=[types_v03.Part(root=types_v03.TextPart(text='fail'))],
+    )
+    with pytest.raises(ParseError, match='Max recursion depth'):
+        to_core_message(too_deep)
+
+    def nested_list(depth: int) -> object:
+        val: object = 1
+        for _ in range(depth):
+            val = [val]
+        return val
+
+    ok_list_msg = types_v03.Message(
+        message_id='l49',
+        role=types_v03.Role.user,
+        metadata={'items': nested_list(49)},
+        parts=[types_v03.Part(root=types_v03.TextPart(text='ok'))],
+    )
+    assert to_core_message(ok_list_msg).HasField('metadata')
+
+    too_deep_list_msg = types_v03.Message(
+        message_id='l50',
+        role=types_v03.Role.user,
+        metadata={'items': nested_list(50)},
+        parts=[types_v03.Part(root=types_v03.TextPart(text='fail'))],
+    )
+    with pytest.raises(ParseError, match='Max recursion depth'):
+        to_core_message(too_deep_list_msg)
+
+    # Empty Struct metadata on core Message maps to None in to_compat_message.
+    core_msg = pb2_v10.Message(
+        message_id='empty-meta', role=pb2_v10.Role.ROLE_USER
+    )
+    core_msg.metadata.SetInParent()
+    assert to_compat_message(core_msg).metadata is None
