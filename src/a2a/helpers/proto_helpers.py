@@ -1,12 +1,13 @@
 """Unified helper functions for creating and handling A2A types."""
 
+import math
 import uuid
 
 from collections.abc import Sequence
 from typing import Any
 
 from google.protobuf import struct_pb2
-from google.protobuf.json_format import MessageToDict, ParseDict
+from google.protobuf.json_format import ParseError
 
 from a2a.types.a2a_pb2 import (
     Artifact,
@@ -316,6 +317,135 @@ def new_task(
 
 # --- Part Helpers ---
 
+_MAX_VALUE_RECURSION_DEPTH = 100
+_NULL_VALUE = struct_pb2.NULL_VALUE
+_isfinite = math.isfinite
+_isnan = math.isnan
+
+
+def _check_container_depth(depth: int, is_non_empty: bool) -> int:
+    """Validates nesting depth before populating a Struct or ListValue."""
+    next_depth = depth + 2
+    if depth >= _MAX_VALUE_RECURSION_DEPTH or (
+        is_non_empty and next_depth > _MAX_VALUE_RECURSION_DEPTH
+    ):
+        raise ParseError(
+            'Message too deep. '
+            f'Max recursion depth is {_MAX_VALUE_RECURSION_DEPTH}'
+        )
+    return next_depth
+
+
+def _populate_struct(
+    data: dict[Any, Any],
+    target: struct_pb2.Value,
+    depth: int,
+) -> None:
+    next_depth = _check_container_depth(depth, bool(data))
+    struct_msg = target.struct_value
+    struct_msg.SetInParent()
+    fields = struct_msg.fields
+    for key, item in data.items():
+        _populate_value(item, fields.get_or_create(key), next_depth)
+
+
+def _populate_list(
+    data: list[Any] | tuple[Any, ...],
+    target: struct_pb2.Value,
+    depth: int,
+) -> None:
+    next_depth = _check_container_depth(depth, bool(data))
+    list_msg = target.list_value
+    list_msg.SetInParent()
+    values = list_msg.values
+    for item in data:
+        _populate_value(item, values.add(), next_depth)
+
+
+def _populate_value_slow(
+    data: Any,
+    target: struct_pb2.Value,
+    depth: int,
+) -> None:
+    if data is None:
+        target.null_value = _NULL_VALUE
+    elif isinstance(data, dict):
+        next_depth = _check_container_depth(depth, bool(data))
+        struct_msg = target.struct_value
+        struct_msg.SetInParent()
+        fields = struct_msg.fields
+        for key in data:
+            _populate_value(data[key], fields.get_or_create(key), next_depth)
+    elif isinstance(data, (list, tuple)):
+        _populate_list(data, target, depth)
+    elif isinstance(data, bool):
+        target.bool_value = data
+    elif isinstance(data, str):
+        target.string_value = data
+    elif isinstance(data, (int, float)):
+        target.number_value = data
+    else:
+        raise ParseError(
+            f'Value {data} has unexpected type {type(data)} at Value'
+        )
+
+
+def _populate_value(
+    data: Any,
+    target: struct_pb2.Value,
+    depth: int,
+) -> None:
+    """Populates a ``google.protobuf.Value`` directly from a Python JSON value."""
+    if depth > _MAX_VALUE_RECURSION_DEPTH:
+        raise ParseError(
+            'Message too deep. '
+            f'Max recursion depth is {_MAX_VALUE_RECURSION_DEPTH}'
+        )
+    value_type = type(data)
+    if value_type is str:
+        target.string_value = data
+        return
+    if value_type is int or value_type is float:
+        target.number_value = data
+        return
+    if value_type is bool:
+        target.bool_value = data
+        return
+    if value_type is dict:
+        _populate_struct(data, target, depth)
+        return
+    if value_type is list or value_type is tuple:
+        _populate_list(data, target, depth)
+        return
+    if data is None:
+        target.null_value = _NULL_VALUE
+        return
+    _populate_value_slow(data, target, depth)
+
+
+def _value_to_python(value: struct_pb2.Value) -> Any:
+    """Converts a ``google.protobuf.Value`` directly to a Python JSON value."""
+    which = value.WhichOneof('kind')
+    if which == 'string_value':
+        return value.string_value
+    if which == 'number_value':
+        number = value.number_value
+        if not _isfinite(number):
+            kind = 'NaN' if _isnan(number) else 'Infinity'
+            raise ValueError(
+                f'Fail to serialize {kind} for Value.number_value, '
+                'which would parse as string_value'
+            )
+        return number
+    if which == 'bool_value':
+        return value.bool_value
+    if which == 'struct_value':
+        fields = value.struct_value.fields
+        return {key: _value_to_python(fields[key]) for key in fields}
+    if which == 'list_value':
+        return [_value_to_python(item) for item in value.list_value.values]
+    return None
+
 
 def new_text_part(
     text: str,
@@ -351,10 +481,9 @@ def new_data_part(
     Returns:
         A Part with the data field set.
     """
-    return Part(
-        data=ParseDict(data, struct_pb2.Value()),
-        media_type=media_type or '',
-    )
+    part = Part(media_type=media_type or '')
+    _populate_value(data, part.data, 1)
+    return part
 
 
 def new_raw_part(
@@ -410,7 +539,7 @@ def get_data_parts(parts: Sequence[Part]) -> list[Any]:
     """Extracts structured data from all data Parts.
 
     Each returned element is the Python object obtained by converting
-    the ``google.protobuf.Value`` back via ``MessageToDict``.
+    the ``google.protobuf.Value`` to its ProtoJSON Python value.
 
     Note:
         Whole numbers come back as floats (``4326`` becomes ``4326.0``)
@@ -423,7 +552,9 @@ def get_data_parts(parts: Sequence[Part]) -> list[Any]:
     Returns:
         A list of deserialized Python objects from any data Parts found.
     """
-    return [MessageToDict(part.data) for part in parts if part.HasField('data')]
+    return [
+        _value_to_python(part.data) for part in parts if part.HasField('data')
+    ]
 
 
 def get_raw_parts(parts: Sequence[Part]) -> list[bytes]:
