@@ -1,6 +1,8 @@
 import logging
 import threading
 
+from collections.abc import Iterable
+
 from a2a.server.context import ServerCallContext
 from a2a.server.owner_resolver import OwnerResolver, resolve_user_scope
 from a2a.server.tasks.push_notification_config_store import (
@@ -29,6 +31,12 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
         self._push_notification_infos: dict[
             str, dict[str, list[TaskPushNotificationConfig]]
         ] = {}
+        # Cross-owner secondary index keyed by task_id -> {(owner, config_id): config}
+        # so push dispatch lookup is O(1) for tasks without configs and O(K_task)
+        # rather than O(num_owners) on every streaming event.
+        self._configs_by_task_id: dict[
+            str, dict[tuple[str, str], TaskPushNotificationConfig]
+        ] = {}
         self.owner_resolver = owner_resolver
 
     def _get_owner_push_notification_infos(
@@ -50,16 +58,26 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
 
         with self.lock:
             owner_infos = self._push_notification_infos.setdefault(owner, {})
-            if task_id not in owner_infos:
-                owner_infos[task_id] = []
+            configurations = owner_infos.get(task_id)
+            if configurations is None:
+                configurations = []
+                owner_infos[task_id] = configurations
 
-            # Remove existing config with the same ID
-            for config in owner_infos[task_id]:
-                if config.id == stored.id:
-                    owner_infos[task_id].remove(config)
+            # Update existing config with the same ID in place without mutating
+            # the list while iterating.
+            for idx, existing in enumerate(configurations):
+                if existing.id == stored.id:
+                    configurations[idx] = stored
                     break
+            else:
+                configurations.append(stored)
 
-            owner_infos[task_id].append(stored)
+            task_bucket = self._configs_by_task_id.get(task_id)
+            if task_bucket is None:
+                self._configs_by_task_id[task_id] = {(owner, stored.id): stored}
+            else:
+                task_bucket[(owner, stored.id)] = stored
+
             logger.debug(
                 'Push notification config for task %s with config id %s for owner %s saved/updated.',
                 task_id,
@@ -94,10 +112,19 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
         Used by the push-notification dispatch path.
         """
         with self.lock:
-            results: list[TaskPushNotificationConfig] = []
-            for all_configs in self._push_notification_infos.values():
-                results.extend(all_configs.get(task_id, []))
-            return results
+            task_bucket = self._configs_by_task_id.get(task_id)
+            return list(task_bucket.values()) if task_bucket else []
+
+    def _remove_from_dispatch_index(
+        self, task_id: str, owner: str, config_ids: Iterable[str]
+    ) -> None:
+        task_bucket = self._configs_by_task_id.get(task_id)
+        if task_bucket is None:
+            return
+        for cid in config_ids:
+            task_bucket.pop((owner, cid), None)
+        if not task_bucket:
+            del self._configs_by_task_id[task_id]
 
     async def delete_info(
         self,
@@ -113,7 +140,8 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
         owner = self.owner_resolver(context)
         with self.lock:
             owner_infos = self._get_owner_push_notification_infos(owner)
-            if task_id not in owner_infos:
+            configurations = owner_infos.get(task_id)
+            if configurations is None:
                 logger.warning(
                     'Attempted to delete push notification config for task %s, owner %s that does not exist.',
                     task_id,
@@ -122,28 +150,33 @@ class InMemoryPushNotificationConfigStore(PushNotificationConfigStore):
                 return
 
             if config_id is None:
-                del owner_infos[task_id]
+                removed = owner_infos.pop(task_id)
+                self._remove_from_dispatch_index(
+                    task_id, owner, (cfg.id for cfg in removed)
+                )
                 logger.info(
                     'Deleted all push notification configs for task %s, owner %s.',
                     task_id,
                     owner,
                 )
             else:
-                configurations = owner_infos[task_id]
-                found = False
-                for config in configurations:
+                removed_id: str | None = None
+                for idx, config in enumerate(configurations):
                     if config.id == config_id:
-                        configurations.remove(config)
-                        found = True
+                        del configurations[idx]
+                        removed_id = config_id
                         break
-                if found:
+                if removed_id is not None:
+                    self._remove_from_dispatch_index(
+                        task_id, owner, (removed_id,)
+                    )
                     logger.info(
                         'Deleted push notification config %s for task %s, owner %s.',
                         config_id,
                         task_id,
                         owner,
                     )
-                    if len(configurations) == 0:
+                    if not configurations:
                         del owner_infos[task_id]
                 else:
                     logger.warning(
