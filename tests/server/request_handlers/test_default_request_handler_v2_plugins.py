@@ -722,19 +722,22 @@ async def test_push_skip_and_rejection():
         async def before_push_send(self, request):
             raise RuntimeError('no')
 
-    seen: list[PushResult] = []
+    def make_seen() -> tuple[list[PushResult], PushPlugin]:
+        results: list[PushResult] = []
 
-    class Seen(PushPlugin):
-        async def on_push_sent(self, result):
-            seen.append(result)
+        class Seen(PushPlugin):
+            async def on_push_sent(self, result):
+                results.append(result)
+
+        return results, Seen()
 
     for plugin, check in (
         (SkipAll(), lambda r: r.skipped and r.error is None),
         (Fail(), lambda r: isinstance(r.error, RuntimeError)),
     ):
-        seen.clear()
+        seen, seen_plugin = make_seen()
         config_store, sender, received = push_setup(
-            {}, plugins.sequential(plugin, Seen())
+            {}, plugins.sequential(plugin, seen_plugin)
         )
         handler = DefaultRequestHandlerV2(
             agent_executor=TaskAgent(),

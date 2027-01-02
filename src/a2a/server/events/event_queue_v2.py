@@ -3,6 +3,7 @@ import contextlib
 import logging
 
 from types import TracebackType
+from typing import Any
 
 from typing_extensions import Self
 
@@ -114,27 +115,19 @@ class EventQueueSource(EventQueue):
     async def _dispatch_loop(self) -> None:
         try:
             while True:
-                event = await self._incoming_queue.get()
+                incoming = self._incoming_queue
+                if incoming.empty():
+                    event = await incoming.get()
+                else:
+                    try:
+                        event = incoming.get_nowait()
+                    except asyncio.QueueEmpty:
+                        continue
+                    except QueueShutDown:
+                        return
 
-                async with self._lock:
-                    active_sinks = list(self._sinks)
-
-                if active_sinks:
-                    results = await asyncio.gather(
-                        *(
-                            self._deliver_to_sink(sink, event)
-                            for sink in active_sinks
-                        ),
-                        return_exceptions=True,
-                    )
-                    for result in results:
-                        if isinstance(result, Exception):
-                            logger.error(
-                                'Error dispatching event to sink',
-                                exc_info=result,
-                            )
-
-                self._incoming_queue.task_done()
+                if not await _dispatch_buffered(self, incoming, event):
+                    return
         except asyncio.CancelledError:
             logger.debug(
                 'EventQueueSource._dispatch_loop() for %s was cancelled',
@@ -247,17 +240,41 @@ class EventQueueSource(EventQueue):
 
     async def enqueue_event(self, event: Event) -> None:
         """Enqueues an event to this queue and all its children."""
+        incoming = self._incoming_queue
+        if type(incoming) in _FAST_QUEUE_TYPES:
+            try:
+                incoming.put_nowait(event)
+            except asyncio.QueueFull:
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug('Enqueuing event of type: %s', type(event))
+                try:
+                    await incoming.put(event)
+                except QueueShutDown:
+                    logger.warning(
+                        'Queue was closed during enqueuing. Event dropped.'
+                    )
+            except QueueShutDown:
+                logger.warning(
+                    'Queue was closed during enqueuing. Event dropped.'
+                )
+            return
+
         logger.debug('Enqueuing event of type: %s', type(event))
         try:
-            await self._incoming_queue.put(event)
+            await incoming.put(event)
         except QueueShutDown:
             logger.warning('Queue was closed during enqueuing. Event dropped.')
-            return
 
     async def dequeue_event(self) -> Event:
         """Pulls an event from the default internal sink queue."""
         if self._default_sink is None:
             raise ValueError('No default sink available.')
+        queue = self._default_sink._queue  # noqa: SLF001
+        if type(queue) in _FAST_QUEUE_TYPES:
+            try:
+                return queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
         return await self._default_sink.dequeue_event()
 
     def task_done(self) -> None:
@@ -401,8 +418,18 @@ class EventQueueSink(EventQueue):
         return self._queue
 
     async def _put_internal(self, event: Event) -> None:
+        queue = self._queue
+        if type(queue) in _FAST_QUEUE_TYPES:
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                with contextlib.suppress(QueueShutDown):
+                    await queue.put(event)
+            except QueueShutDown:
+                pass
+            return
         with contextlib.suppress(QueueShutDown):
-            await self._queue.put(event)
+            await queue.put(event)
 
     async def enqueue_event(self, event: Event) -> None:
         """Sinks are read-only and cannot have events directly enqueued to them."""
@@ -410,8 +437,14 @@ class EventQueueSink(EventQueue):
 
     async def dequeue_event(self) -> Event:
         """Pulls an event from the sink queue."""
+        queue = self._queue
+        if type(queue) in _FAST_QUEUE_TYPES:
+            try:
+                return queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
         logger.debug('Attempting to dequeue event (waiting).')
-        event = await self._queue.get()
+        event = await queue.get()
         logger.debug('Dequeued event: %s', event)
         return event
 
@@ -483,3 +516,116 @@ class EventQueueSink(EventQueue):
         `__aexit__` will deadlock waiting for `task_done()` to be called on those events.
         """
         await self.close()
+
+
+_DEFAULT_QUEUE_TYPE = type(create_async_queue())
+_FAST_QUEUE_TYPES: tuple[type[Any], ...] = (
+    (_DEFAULT_QUEUE_TYPE, asyncio.Queue)
+    if _DEFAULT_QUEUE_TYPE is not asyncio.Queue
+    else (asyncio.Queue,)
+)
+_DEFAULT_PUT_INTERNAL = EventQueueSink._put_internal  # noqa: SLF001
+
+
+def _try_fast_put(sink: EventQueueSink, event: Event) -> bool:
+    """Deliver ``event`` synchronously to a standard open sink when possible.
+
+    Returns True if the sink is closed, accepted the event via ``put_nowait``,
+    or logged an error; returns False when async delivery is required.
+    """
+    if sink._is_closed:  # noqa: SLF001
+        return True
+    queue = sink._queue  # noqa: SLF001
+    if (
+        '_put_internal' in sink.__dict__
+        or type(sink)._put_internal is not _DEFAULT_PUT_INTERNAL  # noqa: SLF001
+        or type(queue) not in _FAST_QUEUE_TYPES
+    ):
+        return False
+    try:
+        queue.put_nowait(event)
+    except asyncio.QueueFull:
+        return False
+    except QueueShutDown:
+        return True
+    except Exception:
+        logger.exception('Error dispatching event to sink')
+        return True
+    return True
+
+
+async def _deliver_to_sinks_slow(
+    source: EventQueueSource,
+    sinks: list[EventQueueSink],
+    event: Event,
+) -> None:
+    """Deliver ``event`` asynchronously to sinks that could not accept it immediately."""
+    if len(sinks) == 1:
+        try:
+            await source._deliver_to_sink(sinks[0], event)  # noqa: SLF001
+        except Exception:
+            logger.exception('Error dispatching event to sink')
+        return
+
+    results = await asyncio.gather(
+        *(source._deliver_to_sink(sink, event) for sink in sinks),  # noqa: SLF001
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, Exception):
+            logger.error(
+                'Error dispatching event to sink',
+                exc_info=result,
+            )
+
+
+async def _dispatch_buffered(
+    source: EventQueueSource,
+    incoming: AsyncQueue[Event],
+    first_event: Event,
+) -> bool:
+    """Dispatch ``first_event`` and any buffered incoming events.
+
+    Yields between buffered events so woken consumers can drain downstream
+    queues before a producer burst fills bounded sinks. Returns False if
+    ``incoming`` shut down while draining.
+    """
+    event: Event = first_event
+    while True:
+        await _dispatch_event(source, event)
+        incoming.task_done()
+        if incoming.empty():
+            return True
+        await asyncio.sleep(0)
+        try:
+            event = incoming.get_nowait()
+        except asyncio.QueueEmpty:
+            return True
+        except QueueShutDown:
+            return False
+
+
+async def _dispatch_event(source: EventQueueSource, event: Event) -> None:
+    """Dispatch a single event from ``source`` to all active sinks."""
+    if source._lock.locked():  # noqa: SLF001
+        async with source._lock:  # noqa: SLF001
+            active_sinks = list(source._sinks)  # noqa: SLF001
+        if active_sinks:
+            await _deliver_to_sinks_slow(source, active_sinks, event)
+        return
+
+    sinks = source._sinks  # noqa: SLF001
+    if not sinks:
+        return
+
+    slow_sinks: list[EventQueueSink] | None = None
+    for sink in sinks:
+        if _try_fast_put(sink, event):
+            continue
+        if slow_sinks is None:
+            slow_sinks = [sink]
+        else:
+            slow_sinks.append(sink)
+
+    if slow_sinks is not None:
+        await _deliver_to_sinks_slow(source, slow_sinks, event)
