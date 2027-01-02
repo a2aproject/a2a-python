@@ -514,6 +514,86 @@ async def test_stream_of_a_client_that_is_too_slow_ends_early(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('immediately', [False, True])
+async def test_repeat_of_a_follow_up_does_not_get_the_status_before_it(
+    immediately,
+):
+    class _PausingStore(InMemoryTaskStore):
+        """Pauses after it saved the follow-up, before the new status."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.saved_follow_up = asyncio.Event()
+            self.resume = asyncio.Event()
+
+        async def save(self, task, context) -> None:
+            await super().save(task, context)
+            if any(message.message_id == 'm1' for message in task.history):
+                self.saved_follow_up.set()
+                await self.resume.wait()
+
+    store = _PausingStore()
+    agent = _CountingAgent('input')
+    handler = DedupRequestHandler(agent, store, _card())
+    opened = _request()
+    opened.message.message_id = 'm0'
+    task = await handler.on_message_send(opened, _context())
+    agent.reply = 'task'
+    first = asyncio.create_task(
+        handler.on_message_send(_request(task_id=task.id), _context())
+    )
+    await asyncio.wait_for(store.saved_follow_up.wait(), 5)
+    repeat = asyncio.create_task(
+        handler.on_message_send(
+            _request(task_id=task.id, immediately=immediately), _context()
+        )
+    )
+    await asyncio.sleep(0.01)
+    assert not repeat.done()
+    store.resume.set()
+    assert (await asyncio.wait_for(first, 5)).status.state == (
+        TaskState.TASK_STATE_COMPLETED
+    )
+    assert (await asyncio.wait_for(repeat, 5)).status.state == (
+        TaskState.TASK_STATE_WORKING
+        if immediately
+        else TaskState.TASK_STATE_COMPLETED
+    )
+    assert agent.runs == 2
+
+
+@pytest.mark.asyncio
+async def test_repeat_gets_an_interrupted_task_while_the_agent_still_runs():
+    class _AuthAgent(_CountingAgent):
+        async def execute(self, context, event_queue) -> None:
+            if context.current_task is None:
+                await super().execute(context, event_queue)
+                return
+            self.runs += 1
+            updater = TaskUpdater(
+                event_queue, context.task_id, context.context_id
+            )
+            await updater.requires_auth()
+            await self.gate.wait()
+            await updater.complete()
+
+    agent = _AuthAgent('input')
+    handler = _handler(agent)
+    opened = _request()
+    opened.message.message_id = 'm0'
+    task = await handler.on_message_send(opened, _context())
+    agent.gate.clear()
+    for _ in range(2):
+        result = await asyncio.wait_for(
+            handler.on_message_send(_request(task_id=task.id), _context()), 5
+        )
+        assert result.status.state == TaskState.TASK_STATE_AUTH_REQUIRED
+    assert agent.runs == 2
+    agent.gate.set()
+    await asyncio.wait_for(handler.aclose(), 5)
+
+
+@pytest.mark.asyncio
 async def test_immediate_repeat_of_a_follow_up_waits_for_its_turn():
     agent = _CountingAgent('input')
     handler = _handler(agent)

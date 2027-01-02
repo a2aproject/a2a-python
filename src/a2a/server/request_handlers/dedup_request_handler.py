@@ -109,7 +109,8 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
     the original message or task, in its current state, instead of running the
     agent again. This covers ``SendMessage`` and ``SendStreamingMessage``, also
     when the repeat uses the other one. Reusing the ``messageId`` for different
-    content is rejected with `InvalidParamsError`.
+    content is rejected with `InvalidParamsError`. A push notification config
+    is only taken from the first send.
 
     ``owner_resolver`` tells callers apart and must match the one of the task
     store. Callers it maps to an empty owner, which by default are the
@@ -388,7 +389,7 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
                         return event
                     if (
                         isinstance(event, Task)
-                        and _has_taken_up(event, params.message)
+                        and _has_taken_up(event, params.message, request)
                         and (
                             params.configuration.return_immediately
                             or event.status.state in _SETTLED_TASK_STATES
@@ -449,10 +450,23 @@ def _copy_error(error: A2AError) -> A2AError:
     return copied
 
 
-def _has_taken_up(task: Task, message: Message) -> bool:
-    """Whether the state of a task is from after the message arrived."""
-    return not message.task_id or any(
-        saved.message_id == message.message_id for saved in task.history
+def _has_taken_up(
+    task: Task, message: Message, request: RequestContext
+) -> bool:
+    """Whether the status of a task is from after the message arrived.
+
+    A follow-up is saved to the history before the status that answers it, so
+    until the status changes it is still the one the follow-up responds to.
+    """
+    if not message.task_id:
+        return True
+    before = request.current_task
+    return (
+        before is not None
+        and task.status != before.status
+        and any(
+            saved.message_id == message.message_id for saved in task.history
+        )
     )
 
 
