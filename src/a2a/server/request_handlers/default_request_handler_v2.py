@@ -698,7 +698,7 @@ class DefaultRequestHandlerV2(RequestHandler):
         # Shared-stream mode. Fast path: this replica runs the agent -> tap it.
         stream = self._event_stream
         local = await self._active_task_registry.get(task_id)
-        if local is not None:
+        if local is not None and local.has_request_in_flight:
             async with aclosing(
                 local.subscribe(include_initial_task=True)
             ) as events:
