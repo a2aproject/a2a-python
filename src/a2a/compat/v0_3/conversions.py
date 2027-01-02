@@ -1,9 +1,11 @@
 import base64
 import logging
+import math
 
 from typing import Any
 
-from google.protobuf.json_format import MessageToDict, ParseDict
+from google.protobuf import struct_pb2
+from google.protobuf.json_format import ParseDict, ParseError
 
 from a2a.compat.v0_3 import types as types_v03
 from a2a.compat.v0_3.versions import is_legacy_version
@@ -12,6 +14,13 @@ from a2a.utils import constants, errors
 
 
 logger = logging.getLogger(__name__)
+
+_isfinite = math.isfinite
+_b64decode = base64.b64decode
+_b64encode = base64.b64encode
+# Match ParseDict's default max_recursion_depth=100 (2 frames per Struct/Value
+# or ListValue/Value nesting level).
+_MAX_STRUCT_DEPTH = 50
 
 
 _COMPAT_TO_CORE_TASK_STATE: dict[types_v03.TaskState, Any] = {
@@ -29,6 +38,161 @@ _COMPAT_TO_CORE_TASK_STATE: dict[types_v03.TaskState, Any] = {
 _CORE_TO_COMPAT_TASK_STATE: dict[Any, types_v03.TaskState] = {
     v: k for k, v in _COMPAT_TO_CORE_TASK_STATE.items()
 }
+
+
+def _populate_value_slow(dst: struct_pb2.Value, value: Any, depth: int) -> None:
+    """Populate a protobuf Value for built-in and subclassed types."""
+    if depth >= _MAX_STRUCT_DEPTH:
+        raise ParseError('Message too deep. Max recursion depth is 100')
+    if isinstance(value, str):
+        dst.string_value = value
+    elif isinstance(value, bool):
+        dst.bool_value = value
+    elif isinstance(value, (int, float)):
+        dst.number_value = value
+    elif value is None:
+        dst.null_value = struct_pb2.NULL_VALUE
+    elif isinstance(value, dict):
+        _populate_struct_fields(dst.struct_value, value, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        list_value = dst.list_value
+        if not value:
+            list_value.SetInParent()
+        else:
+            values = list_value.values
+            next_depth = depth + 1
+            for item in value:
+                _populate_value(values.add(), item, next_depth)
+    else:
+        raise ParseError(f'Value {value!r} has unexpected type {type(value)}.')
+
+
+def _populate_value(dst: struct_pb2.Value, value: Any, depth: int = 0) -> None:
+    """Populate a protobuf Value directly without json_format reflection."""
+    if depth >= _MAX_STRUCT_DEPTH:
+        raise ParseError('Message too deep. Max recursion depth is 100')
+    t = type(value)
+    if t is str:
+        dst.string_value = value
+    elif t is int or t is float:
+        dst.number_value = value
+    elif t is dict:
+        _populate_struct_fields(dst.struct_value, value, depth + 1)
+    elif t is list:
+        list_value = dst.list_value
+        if not value:
+            list_value.SetInParent()
+        else:
+            values = list_value.values
+            next_depth = depth + 1
+            for item in value:
+                _populate_value(values.add(), item, next_depth)
+    elif t is bool:
+        dst.bool_value = value
+    elif value is None:
+        dst.null_value = struct_pb2.NULL_VALUE
+    else:
+        _populate_value_slow(dst, value, depth)
+
+
+def _populate_struct_fields(
+    dst: struct_pb2.Struct, value: Any, depth: int = 0
+) -> None:
+    """Populate a protobuf Struct directly from a Python dict."""
+    if depth >= _MAX_STRUCT_DEPTH:
+        raise ParseError('Message too deep. Max recursion depth is 100')
+    if type(value) is not dict and not isinstance(value, dict):
+        raise ParseError(f'Struct must be in a dict which is {value!r}.')
+    fields = dst.fields
+    if not value:
+        dst.Clear()
+        return
+    for key, item in value.items():
+        if type(key) is not str and not isinstance(key, str):
+            raise TypeError('bad argument type for built-in operation')
+        _populate_value(fields.get_or_create(key), item, depth)
+
+
+def _value_to_py(val: struct_pb2.Value) -> Any:
+    """Convert a protobuf Value directly to a Python JSON-compatible value."""
+    kind = val.WhichOneof('kind')
+    if kind == 'string_value':
+        return val.string_value
+    if kind == 'number_value':
+        num = val.number_value
+        if not _isfinite(num):
+            if math.isnan(num):
+                raise ValueError(
+                    'Fail to serialize NaN for Value.number_value, '
+                    'which would parse as string_value'
+                )
+            raise ValueError(
+                'Fail to serialize Infinity for Value.number_value, '
+                'which would parse as string_value'
+            )
+        return num
+    if kind == 'struct_value':
+        return _struct_to_dict(val.struct_value)
+    if kind == 'list_value':
+        return [_value_to_py(item) for item in val.list_value.values]
+    if kind == 'bool_value':
+        return val.bool_value
+    return None
+
+
+def _struct_to_dict(struct_msg: struct_pb2.Struct) -> dict[str, Any]:
+    """Convert a protobuf Struct directly to a Python dict."""
+    fields = struct_msg.fields
+    if not fields:
+        return {}
+    return {key: _value_to_py(fields[key]) for key in fields}
+
+
+def _populate_core_file_part(
+    core_part: pb2_v10.Part, file_part: types_v03.FilePart
+) -> None:
+    """Populate a v1.0 Part protobuf from a v0.3 FilePart."""
+    file_obj = file_part.file
+    if isinstance(file_obj, types_v03.FileWithBytes):
+        core_part.raw = _b64decode(file_obj.bytes)
+        if file_obj.mime_type:
+            core_part.media_type = file_obj.mime_type
+        if file_obj.name:
+            core_part.filename = file_obj.name
+    elif isinstance(file_obj, types_v03.FileWithUri):
+        core_part.url = file_obj.uri
+        if file_obj.mime_type:
+            core_part.media_type = file_obj.mime_type
+        if file_obj.name:
+            core_part.filename = file_obj.name
+
+    if file_part.metadata is not None:
+        _populate_struct_fields(core_part.metadata, file_part.metadata)
+
+
+def _populate_core_part_from_root(core_part: pb2_v10.Part, root: Any) -> None:
+    """Populate an existing v1.0 Part protobuf from a v0.3 Part root model."""
+    if isinstance(root, types_v03.TextPart):
+        core_part.text = root.text
+        if root.metadata is not None:
+            _populate_struct_fields(core_part.metadata, root.metadata)
+
+    elif isinstance(root, types_v03.DataPart):
+        if root.metadata is None:
+            data_part_compat = False
+        else:
+            meta = dict(root.metadata)
+            data_part_compat = meta.pop('data_part_compat', False)
+            if meta:
+                _populate_struct_fields(core_part.metadata, meta)
+
+        if data_part_compat:
+            _populate_value(core_part.data, root.data['value'])
+        else:
+            _populate_struct_fields(core_part.data.struct_value, root.data)
+
+    elif isinstance(root, types_v03.FilePart):
+        _populate_core_file_part(core_part, root)
 
 
 def to_core_part(compat_part: types_v03.Part) -> pb2_v10.Part:  # noqa: PLR0912
@@ -80,7 +244,7 @@ def to_compat_part(core_part: pb2_v10.Part) -> types_v03.Part:
     """Converts a v1.0 core Part (Protobuf object) to a v0.3 Part (Pydantic model)."""
     which = core_part.WhichOneof('content')
     metadata = (
-        MessageToDict(core_part.metadata)
+        _struct_to_dict(core_part.metadata)
         if core_part.HasField('metadata')
         else None
     )
@@ -92,7 +256,7 @@ def to_compat_part(core_part: pb2_v10.Part) -> types_v03.Part:
 
     if which == 'data':
         # core_part.data is a google.protobuf.Value. It can be converted to dict.
-        data_dict = MessageToDict(core_part.data)
+        data_dict = _value_to_py(core_part.data)
         if not isinstance(data_dict, dict):
             data_dict = {'value': data_dict}
             metadata = metadata or {}
@@ -107,7 +271,7 @@ def to_compat_part(core_part: pb2_v10.Part) -> types_v03.Part:
         filename = core_part.filename if core_part.filename else None
 
         if which == 'raw':
-            b64 = base64.b64encode(core_part.raw).decode('utf-8')
+            b64 = _b64encode(core_part.raw).decode('utf-8')
             file_obj_bytes = types_v03.FileWithBytes(
                 bytes=b64, mime_type=media_type, name=filename
             )
@@ -124,29 +288,39 @@ def to_compat_part(core_part: pb2_v10.Part) -> types_v03.Part:
     raise ValueError(f'Unknown part content type: {which}')
 
 
-def to_core_message(compat_msg: types_v03.Message) -> pb2_v10.Message:
-    """Convert message to v1.0 core type."""
-    core_msg = pb2_v10.Message(
-        message_id=compat_msg.message_id,
-        context_id=compat_msg.context_id or '',
-        task_id=compat_msg.task_id or '',
-    )
+def _populate_core_message(
+    core_msg: pb2_v10.Message, compat_msg: types_v03.Message
+) -> None:
+    """Populate a v1.0 core Message protobuf in place."""
+    core_msg.message_id = compat_msg.message_id
+    if compat_msg.context_id:
+        core_msg.context_id = compat_msg.context_id
+    if compat_msg.task_id:
+        core_msg.task_id = compat_msg.task_id
     if compat_msg.reference_task_ids:
         core_msg.reference_task_ids.extend(compat_msg.reference_task_ids)
 
-    if compat_msg.role == types_v03.Role.user:
+    role = compat_msg.role
+    if role == types_v03.Role.user:
         core_msg.role = pb2_v10.Role.ROLE_USER
-    elif compat_msg.role == types_v03.Role.agent:
+    elif role == types_v03.Role.agent:
         core_msg.role = pb2_v10.Role.ROLE_AGENT
 
     if compat_msg.metadata:
-        ParseDict(compat_msg.metadata, core_msg.metadata)
+        _populate_struct_fields(core_msg.metadata, compat_msg.metadata)
 
     if compat_msg.extensions:
         core_msg.extensions.extend(compat_msg.extensions)
 
+    parts = core_msg.parts
     for p in compat_msg.parts:
-        core_msg.parts.append(to_core_part(p))
+        _populate_core_part_from_root(parts.add(), p.root)
+
+
+def to_core_message(compat_msg: types_v03.Message) -> pb2_v10.Message:
+    """Convert message to v1.0 core type."""
+    core_msg = pb2_v10.Message()
+    _populate_core_message(core_msg, compat_msg)
     return core_msg
 
 
@@ -165,7 +339,7 @@ def to_compat_message(core_msg: pb2_v10.Message) -> types_v03.Message:
         reference_task_ids=list(core_msg.reference_task_ids)
         if core_msg.reference_task_ids
         else None,
-        metadata=MessageToDict(core_msg.metadata)
+        metadata=_struct_to_dict(core_msg.metadata)
         if core_msg.metadata
         else None,
         extensions=list(core_msg.extensions) if core_msg.extensions else None,
@@ -173,22 +347,29 @@ def to_compat_message(core_msg: pb2_v10.Message) -> types_v03.Message:
     )
 
 
-def to_core_task_status(
-    compat_status: types_v03.TaskStatus,
-) -> pb2_v10.TaskStatus:
-    """Convert task status to v1.0 core type."""
-    core_status = pb2_v10.TaskStatus()
+def _populate_core_task_status(
+    core_status: pb2_v10.TaskStatus, compat_status: types_v03.TaskStatus
+) -> None:
+    """Populate a v1.0 core TaskStatus protobuf in place."""
     if compat_status.state:
         core_status.state = _COMPAT_TO_CORE_TASK_STATE.get(
             compat_status.state, pb2_v10.TaskState.TASK_STATE_UNSPECIFIED
         )
 
     if compat_status.message:
-        core_status.message.CopyFrom(to_core_message(compat_status.message))
+        _populate_core_message(core_status.message, compat_status.message)
     if compat_status.timestamp:
         core_status.timestamp.FromJsonString(
             str(compat_status.timestamp).replace('+00:00', 'Z')
         )
+
+
+def to_core_task_status(
+    compat_status: types_v03.TaskStatus,
+) -> pb2_v10.TaskStatus:
+    """Convert task status to v1.0 core type."""
+    core_status = pb2_v10.TaskStatus()
+    _populate_core_task_status(core_status, compat_status)
     return core_status
 
 
@@ -214,22 +395,50 @@ def to_compat_task_status(
     return types_v03.TaskStatus(state=state_enum, message=update, timestamp=ts)
 
 
+def _populate_core_artifact(
+    core_artifact: pb2_v10.Artifact, compat_artifact: types_v03.Artifact
+) -> None:
+    """Populate a v1.0 core Artifact protobuf in place."""
+    core_artifact.artifact_id = compat_artifact.artifact_id
+    if compat_artifact.name:
+        core_artifact.name = compat_artifact.name
+    if compat_artifact.description:
+        core_artifact.description = compat_artifact.description
+    parts = core_artifact.parts
+    for p in compat_artifact.parts:
+        _populate_core_part_from_root(parts.add(), p.root)
+    if compat_artifact.metadata:
+        _populate_struct_fields(
+            core_artifact.metadata, compat_artifact.metadata
+        )
+    if compat_artifact.extensions:
+        core_artifact.extensions.extend(compat_artifact.extensions)
+
+
+def _populate_core_task(
+    core_task: pb2_v10.Task, compat_task: types_v03.Task
+) -> None:
+    """Populate a v1.0 core Task protobuf in place."""
+    core_task.id = compat_task.id
+    core_task.context_id = compat_task.context_id
+    if compat_task.status:
+        _populate_core_task_status(core_task.status, compat_task.status)
+    if compat_task.history:
+        history = core_task.history
+        for m in compat_task.history:
+            _populate_core_message(history.add(), m)
+    if compat_task.artifacts:
+        artifacts = core_task.artifacts
+        for a in compat_task.artifacts:
+            _populate_core_artifact(artifacts.add(), a)
+    if compat_task.metadata:
+        _populate_struct_fields(core_task.metadata, compat_task.metadata)
+
+
 def to_core_task(compat_task: types_v03.Task) -> pb2_v10.Task:
     """Convert task to v1.0 core type."""
-    core_task = pb2_v10.Task(
-        id=compat_task.id,
-        context_id=compat_task.context_id,
-    )
-    if compat_task.status:
-        core_task.status.CopyFrom(to_core_task_status(compat_task.status))
-    if compat_task.history:
-        for m in compat_task.history:
-            core_task.history.append(to_core_message(m))
-    if compat_task.artifacts:
-        for a in compat_task.artifacts:
-            core_task.artifacts.append(to_core_artifact(a))
-    if compat_task.metadata:
-        ParseDict(compat_task.metadata, core_task.metadata)
+    core_task = pb2_v10.Task()
+    _populate_core_task(core_task, compat_task)
     return core_task
 
 
@@ -247,10 +456,21 @@ def to_compat_task(core_task: pb2_v10.Task) -> types_v03.Task:
         artifacts=[to_compat_artifact(a) for a in core_task.artifacts]
         if core_task.artifacts
         else None,
-        metadata=MessageToDict(core_task.metadata)
+        metadata=_struct_to_dict(core_task.metadata)
         if core_task.HasField('metadata')
         else None,
     )
+
+
+def _populate_core_authentication_info(
+    core_auth: pb2_v10.AuthenticationInfo,
+    compat_auth: types_v03.PushNotificationAuthenticationInfo,
+) -> None:
+    """Populate a v1.0 core AuthenticationInfo protobuf in place."""
+    if compat_auth.schemes:
+        core_auth.scheme = compat_auth.schemes[0]
+    if compat_auth.credentials:
+        core_auth.credentials = compat_auth.credentials
 
 
 def to_core_authentication_info(
@@ -258,10 +478,7 @@ def to_core_authentication_info(
 ) -> pb2_v10.AuthenticationInfo:
     """Convert authentication info to v1.0 core type."""
     core_auth = pb2_v10.AuthenticationInfo()
-    if compat_auth.schemes:
-        core_auth.scheme = compat_auth.schemes[0]
-    if compat_auth.credentials:
-        core_auth.credentials = compat_auth.credentials
+    _populate_core_authentication_info(core_auth, compat_auth)
     return core_auth
 
 
@@ -275,19 +492,28 @@ def to_compat_authentication_info(
     )
 
 
-def to_core_push_notification_config(
+def _populate_core_push_notification_config(
+    core_config: pb2_v10.TaskPushNotificationConfig,
     compat_config: types_v03.PushNotificationConfig,
-) -> pb2_v10.TaskPushNotificationConfig:
-    """Convert push notification config to v1.0 core type."""
-    core_config = pb2_v10.TaskPushNotificationConfig(url=compat_config.url)
+) -> None:
+    """Populate push notification config fields in place."""
+    core_config.url = compat_config.url
     if compat_config.id:
         core_config.id = compat_config.id
     if compat_config.token:
         core_config.token = compat_config.token
     if compat_config.authentication:
-        core_config.authentication.CopyFrom(
-            to_core_authentication_info(compat_config.authentication)
+        _populate_core_authentication_info(
+            core_config.authentication, compat_config.authentication
         )
+
+
+def to_core_push_notification_config(
+    compat_config: types_v03.PushNotificationConfig,
+) -> pb2_v10.TaskPushNotificationConfig:
+    """Convert push notification config to v1.0 core type."""
+    core_config = pb2_v10.TaskPushNotificationConfig()
+    _populate_core_push_notification_config(core_config, compat_config)
     return core_config
 
 
@@ -351,17 +577,8 @@ def to_compat_send_message_configuration(
 
 def to_core_artifact(compat_artifact: types_v03.Artifact) -> pb2_v10.Artifact:
     """Convert artifact to v1.0 core type."""
-    core_artifact = pb2_v10.Artifact(artifact_id=compat_artifact.artifact_id)
-    if compat_artifact.name:
-        core_artifact.name = compat_artifact.name
-    if compat_artifact.description:
-        core_artifact.description = compat_artifact.description
-    for p in compat_artifact.parts:
-        core_artifact.parts.append(to_core_part(p))
-    if compat_artifact.metadata:
-        ParseDict(compat_artifact.metadata, core_artifact.metadata)
-    if compat_artifact.extensions:
-        core_artifact.extensions.extend(compat_artifact.extensions)
+    core_artifact = pb2_v10.Artifact()
+    _populate_core_artifact(core_artifact, compat_artifact)
     return core_artifact
 
 
@@ -374,7 +591,7 @@ def to_compat_artifact(core_artifact: pb2_v10.Artifact) -> types_v03.Artifact:
         if core_artifact.description
         else None,
         parts=[to_compat_part(p) for p in core_artifact.parts],
-        metadata=MessageToDict(core_artifact.metadata)
+        metadata=_struct_to_dict(core_artifact.metadata)
         if core_artifact.HasField('metadata')
         else None,
         extensions=list(core_artifact.extensions)
@@ -383,17 +600,25 @@ def to_compat_artifact(core_artifact: pb2_v10.Artifact) -> types_v03.Artifact:
     )
 
 
+def _populate_core_task_status_update_event(
+    core_event: pb2_v10.TaskStatusUpdateEvent,
+    compat_event: types_v03.TaskStatusUpdateEvent,
+) -> None:
+    """Populate a v1.0 core TaskStatusUpdateEvent protobuf in place."""
+    core_event.task_id = compat_event.task_id
+    core_event.context_id = compat_event.context_id
+    if compat_event.status:
+        _populate_core_task_status(core_event.status, compat_event.status)
+    if compat_event.metadata:
+        _populate_struct_fields(core_event.metadata, compat_event.metadata)
+
+
 def to_core_task_status_update_event(
     compat_event: types_v03.TaskStatusUpdateEvent,
 ) -> pb2_v10.TaskStatusUpdateEvent:
     """Convert task status update event to v1.0 core type."""
-    core_event = pb2_v10.TaskStatusUpdateEvent(
-        task_id=compat_event.task_id, context_id=compat_event.context_id
-    )
-    if compat_event.status:
-        core_event.status.CopyFrom(to_core_task_status(compat_event.status))
-    if compat_event.metadata:
-        ParseDict(compat_event.metadata, core_event.metadata)
+    core_event = pb2_v10.TaskStatusUpdateEvent()
+    _populate_core_task_status_update_event(core_event, compat_event)
     return core_event
 
 
@@ -416,28 +641,36 @@ def to_compat_task_status_update_event(
         task_id=core_event.task_id,
         context_id=core_event.context_id,
         status=status,
-        metadata=MessageToDict(core_event.metadata)
+        metadata=_struct_to_dict(core_event.metadata)
         if core_event.HasField('metadata')
         else None,
         final=final,
     )
 
 
-def to_core_task_artifact_update_event(
+def _populate_core_task_artifact_update_event(
+    core_event: pb2_v10.TaskArtifactUpdateEvent,
     compat_event: types_v03.TaskArtifactUpdateEvent,
-) -> pb2_v10.TaskArtifactUpdateEvent:
-    """Convert task artifact update event to v1.0 core type."""
-    core_event = pb2_v10.TaskArtifactUpdateEvent(
-        task_id=compat_event.task_id, context_id=compat_event.context_id
-    )
+) -> None:
+    """Populate a v1.0 core TaskArtifactUpdateEvent protobuf in place."""
+    core_event.task_id = compat_event.task_id
+    core_event.context_id = compat_event.context_id
     if compat_event.artifact:
-        core_event.artifact.CopyFrom(to_core_artifact(compat_event.artifact))
+        _populate_core_artifact(core_event.artifact, compat_event.artifact)
     if compat_event.append is not None:
         core_event.append = compat_event.append
     if compat_event.last_chunk is not None:
         core_event.last_chunk = compat_event.last_chunk
     if compat_event.metadata:
-        ParseDict(compat_event.metadata, core_event.metadata)
+        _populate_struct_fields(core_event.metadata, compat_event.metadata)
+
+
+def to_core_task_artifact_update_event(
+    compat_event: types_v03.TaskArtifactUpdateEvent,
+) -> pb2_v10.TaskArtifactUpdateEvent:
+    """Convert task artifact update event to v1.0 core type."""
+    core_event = pb2_v10.TaskArtifactUpdateEvent()
+    _populate_core_task_artifact_update_event(core_event, compat_event)
     return core_event
 
 
@@ -446,10 +679,9 @@ def to_core_security_requirement(
 ) -> pb2_v10.SecurityRequirement:
     """Convert security requirement to v1.0 core type."""
     core_req = pb2_v10.SecurityRequirement()
+    schemes = core_req.schemes
     for scheme_name, scopes in compat_req.items():
-        sl = pb2_v10.StringList()
-        sl.list.extend(scopes)
-        core_req.schemes[scheme_name].CopyFrom(sl)
+        schemes[scheme_name].list.extend(scopes)
     return core_req
 
 
@@ -493,41 +725,37 @@ def to_core_oauth_flows(
     compat_flows = _keep_safest_oauth_flow(compat_flows)
     core_flows = pb2_v10.OAuthFlows()
     if compat_flows.authorization_code:
-        f = pb2_v10.AuthorizationCodeOAuthFlow(
-            authorization_url=compat_flows.authorization_code.authorization_url,
-            token_url=compat_flows.authorization_code.token_url,
-            scopes=compat_flows.authorization_code.scopes,
-        )
-        if compat_flows.authorization_code.refresh_url:
-            f.refresh_url = compat_flows.authorization_code.refresh_url
-        core_flows.authorization_code.CopyFrom(f)
+        src = compat_flows.authorization_code
+        dst = core_flows.authorization_code
+        dst.authorization_url = src.authorization_url
+        dst.token_url = src.token_url
+        dst.scopes.update(src.scopes)
+        if src.refresh_url:
+            dst.refresh_url = src.refresh_url
 
     if compat_flows.client_credentials:
-        f_client = pb2_v10.ClientCredentialsOAuthFlow(
-            token_url=compat_flows.client_credentials.token_url,
-            scopes=compat_flows.client_credentials.scopes,
-        )
-        if compat_flows.client_credentials.refresh_url:
-            f_client.refresh_url = compat_flows.client_credentials.refresh_url
-        core_flows.client_credentials.CopyFrom(f_client)
+        src_cc = compat_flows.client_credentials
+        dst_cc = core_flows.client_credentials
+        dst_cc.token_url = src_cc.token_url
+        dst_cc.scopes.update(src_cc.scopes)
+        if src_cc.refresh_url:
+            dst_cc.refresh_url = src_cc.refresh_url
 
     if compat_flows.implicit:
-        f_impl = pb2_v10.ImplicitOAuthFlow(
-            authorization_url=compat_flows.implicit.authorization_url,
-            scopes=compat_flows.implicit.scopes,
-        )
-        if compat_flows.implicit.refresh_url:
-            f_impl.refresh_url = compat_flows.implicit.refresh_url
-        core_flows.implicit.CopyFrom(f_impl)
+        src_impl = compat_flows.implicit
+        dst_impl = core_flows.implicit
+        dst_impl.authorization_url = src_impl.authorization_url
+        dst_impl.scopes.update(src_impl.scopes)
+        if src_impl.refresh_url:
+            dst_impl.refresh_url = src_impl.refresh_url
 
     if compat_flows.password:
-        f_pass = pb2_v10.PasswordOAuthFlow(
-            token_url=compat_flows.password.token_url,
-            scopes=compat_flows.password.scopes,
-        )
-        if compat_flows.password.refresh_url:
-            f_pass.refresh_url = compat_flows.password.refresh_url
-        core_flows.password.CopyFrom(f_pass)
+        src_pass = compat_flows.password
+        dst_pass = core_flows.password
+        dst_pass.token_url = src_pass.token_url
+        dst_pass.scopes.update(src_pass.scopes)
+        if src_pass.refresh_url:
+            dst_pass.refresh_url = src_pass.refresh_url
 
     return core_flows
 
@@ -733,11 +961,10 @@ def to_compat_agent_provider(
     )
 
 
-def to_core_agent_extension(
-    compat_ext: types_v03.AgentExtension,
-) -> pb2_v10.AgentExtension:
-    """Convert agent extension to v1.0 core type."""
-    core_ext = pb2_v10.AgentExtension()
+def _populate_core_agent_extension(
+    core_ext: pb2_v10.AgentExtension, compat_ext: types_v03.AgentExtension
+) -> None:
+    """Populate a v1.0 core AgentExtension protobuf in place."""
     if compat_ext.uri:
         core_ext.uri = compat_ext.uri
     if compat_ext.description:
@@ -745,7 +972,15 @@ def to_core_agent_extension(
     if compat_ext.required is not None:
         core_ext.required = compat_ext.required
     if compat_ext.params:
-        ParseDict(compat_ext.params, core_ext.params)
+        _populate_struct_fields(core_ext.params, compat_ext.params)
+
+
+def to_core_agent_extension(
+    compat_ext: types_v03.AgentExtension,
+) -> pb2_v10.AgentExtension:
+    """Convert agent extension to v1.0 core type."""
+    core_ext = pb2_v10.AgentExtension()
+    _populate_core_agent_extension(core_ext, compat_ext)
     return core_ext
 
 
@@ -757,10 +992,24 @@ def to_compat_agent_extension(
         uri=core_ext.uri,
         description=core_ext.description if core_ext.description else None,
         required=core_ext.required,
-        params=MessageToDict(core_ext.params)
+        params=_struct_to_dict(core_ext.params)
         if core_ext.HasField('params')
         else None,
     )
+
+
+def _populate_core_agent_capabilities(
+    core_cap: pb2_v10.AgentCapabilities, compat_cap: types_v03.AgentCapabilities
+) -> None:
+    """Populate a v1.0 core AgentCapabilities protobuf in place."""
+    if compat_cap.streaming is not None:
+        core_cap.streaming = compat_cap.streaming
+    if compat_cap.push_notifications is not None:
+        core_cap.push_notifications = compat_cap.push_notifications
+    if compat_cap.extensions:
+        extensions = core_cap.extensions
+        for e in compat_cap.extensions:
+            _populate_core_agent_extension(extensions.add(), e)
 
 
 def to_core_agent_capabilities(
@@ -768,14 +1017,7 @@ def to_core_agent_capabilities(
 ) -> pb2_v10.AgentCapabilities:
     """Convert agent capabilities to v1.0 core type."""
     core_cap = pb2_v10.AgentCapabilities()
-    if compat_cap.streaming is not None:
-        core_cap.streaming = compat_cap.streaming
-    if compat_cap.push_notifications is not None:
-        core_cap.push_notifications = compat_cap.push_notifications
-    if compat_cap.extensions:
-        core_cap.extensions.extend(
-            [to_core_agent_extension(e) for e in compat_cap.extensions]
-        )
+    _populate_core_agent_capabilities(core_cap, compat_cap)
     return core_cap
 
 
@@ -797,15 +1039,13 @@ def to_compat_agent_capabilities(
     )
 
 
-def to_core_agent_skill(
-    compat_skill: types_v03.AgentSkill,
-) -> pb2_v10.AgentSkill:
-    """Convert agent skill to v1.0 core type."""
-    core_skill = pb2_v10.AgentSkill(
-        id=compat_skill.id,
-        name=compat_skill.name,
-        description=compat_skill.description,
-    )
+def _populate_core_agent_skill(
+    core_skill: pb2_v10.AgentSkill, compat_skill: types_v03.AgentSkill
+) -> None:
+    """Populate a v1.0 core AgentSkill protobuf in place."""
+    core_skill.id = compat_skill.id
+    core_skill.name = compat_skill.name
+    core_skill.description = compat_skill.description
     if compat_skill.tags:
         core_skill.tags.extend(compat_skill.tags)
     if compat_skill.examples:
@@ -815,9 +1055,19 @@ def to_core_agent_skill(
     if compat_skill.output_modes:
         core_skill.output_modes.extend(compat_skill.output_modes)
     if compat_skill.security:
-        core_skill.security_requirements.extend(
-            [to_core_security_requirement(r) for r in compat_skill.security]
-        )
+        reqs = core_skill.security_requirements
+        for r in compat_skill.security:
+            dst_req = reqs.add()
+            for scheme_name, scopes in r.items():
+                dst_req.schemes[scheme_name].list.extend(scopes)
+
+
+def to_core_agent_skill(
+    compat_skill: types_v03.AgentSkill,
+) -> pb2_v10.AgentSkill:
+    """Convert agent skill to v1.0 core type."""
+    core_skill = pb2_v10.AgentSkill()
+    _populate_core_agent_skill(core_skill, compat_skill)
     return core_skill
 
 
@@ -846,15 +1096,23 @@ def to_compat_agent_skill(
     )
 
 
+def _populate_core_agent_card_signature(
+    core_sig: pb2_v10.AgentCardSignature,
+    compat_sig: types_v03.AgentCardSignature,
+) -> None:
+    """Populate a v1.0 core AgentCardSignature protobuf in place."""
+    core_sig.protected = compat_sig.protected
+    core_sig.signature = compat_sig.signature
+    if compat_sig.header:
+        _populate_struct_fields(core_sig.header, compat_sig.header)
+
+
 def to_core_agent_card_signature(
     compat_sig: types_v03.AgentCardSignature,
 ) -> pb2_v10.AgentCardSignature:
     """Convert agent card signature to v1.0 core type."""
-    core_sig = pb2_v10.AgentCardSignature(
-        protected=compat_sig.protected, signature=compat_sig.signature
-    )
-    if compat_sig.header:
-        ParseDict(compat_sig.header, core_sig.header)
+    core_sig = pb2_v10.AgentCardSignature()
+    _populate_core_agent_card_signature(core_sig, compat_sig)
     return core_sig
 
 
@@ -865,10 +1123,51 @@ def to_compat_agent_card_signature(
     return types_v03.AgentCardSignature(
         protected=core_sig.protected,
         signature=core_sig.signature,
-        header=MessageToDict(core_sig.header)
+        header=_struct_to_dict(core_sig.header)
         if core_sig.HasField('header')
         else None,
     )
+
+
+def _populate_core_agent_card_skills_and_signatures(
+    core_card: pb2_v10.AgentCard, compat_card: types_v03.AgentCard
+) -> None:
+    """Populate skills and signatures on a v1.0 AgentCard in place."""
+    if compat_card.skills:
+        skills = core_card.skills
+        for skill in compat_card.skills:
+            _populate_core_agent_skill(skills.add(), skill)
+    if compat_card.signatures:
+        signatures = core_card.signatures
+        for sig in compat_card.signatures:
+            _populate_core_agent_card_signature(signatures.add(), sig)
+
+
+def _populate_core_security_requirement(
+    core_req: pb2_v10.SecurityRequirement, compat_req: dict[str, list[str]]
+) -> None:
+    """Populate a v1.0 SecurityRequirement protobuf in place."""
+    for scheme_name, scopes in compat_req.items():
+        core_req.schemes[scheme_name].list.extend(scopes)
+
+
+def _populate_core_agent_card_interfaces(
+    core_card: pb2_v10.AgentCard, compat_card: types_v03.AgentCard
+) -> None:
+    """Populate supported_interfaces on a v1.0 AgentCard in place."""
+    interfaces = core_card.supported_interfaces
+    interfaces.add(
+        url=compat_card.url,
+        protocol_binding=compat_card.preferred_transport or 'JSONRPC',
+        protocol_version=compat_card.protocol_version
+        or constants.PROTOCOL_VERSION_0_3,
+    )
+    if compat_card.additional_interfaces:
+        for iface in compat_card.additional_interfaces:
+            dst_iface = interfaces.add()
+            dst_iface.url = iface.url
+            dst_iface.protocol_binding = iface.transport
+            dst_iface.protocol_version = constants.PROTOCOL_VERSION_0_3
 
 
 def to_core_agent_card(compat_card: types_v03.AgentCard) -> pb2_v10.AgentCard:
@@ -879,27 +1178,11 @@ def to_core_agent_card(compat_card: types_v03.AgentCard) -> pb2_v10.AgentCard:
         version=compat_card.version,
     )
 
-    # Map primary interface
-    primary_interface = pb2_v10.AgentInterface(
-        url=compat_card.url,
-        protocol_binding=compat_card.preferred_transport or 'JSONRPC',
-        protocol_version=compat_card.protocol_version
-        or constants.PROTOCOL_VERSION_0_3,
-    )
-    core_card.supported_interfaces.append(primary_interface)
-
-    if compat_card.additional_interfaces:
-        core_card.supported_interfaces.extend(
-            [
-                to_core_agent_interface(i)
-                for i in compat_card.additional_interfaces
-            ]
-        )
+    _populate_core_agent_card_interfaces(core_card, compat_card)
 
     if compat_card.provider:
-        core_card.provider.CopyFrom(
-            to_core_agent_provider(compat_card.provider)
-        )
+        core_card.provider.url = compat_card.provider.url
+        core_card.provider.organization = compat_card.provider.organization
 
     if compat_card.documentation_url:
         core_card.documentation_url = compat_card.documentation_url
@@ -907,21 +1190,23 @@ def to_core_agent_card(compat_card: types_v03.AgentCard) -> pb2_v10.AgentCard:
     if compat_card.icon_url:
         core_card.icon_url = compat_card.icon_url
 
-    core_cap = to_core_agent_capabilities(compat_card.capabilities)
+    _populate_core_agent_capabilities(
+        core_card.capabilities, compat_card.capabilities
+    )
+    core_card.capabilities.SetInParent()
     if compat_card.supports_authenticated_extended_card is not None:
-        core_cap.extended_agent_card = (
+        core_card.capabilities.extended_agent_card = (
             compat_card.supports_authenticated_extended_card
         )
-    core_card.capabilities.CopyFrom(core_cap)
 
     if compat_card.security_schemes:
         for k, v in compat_card.security_schemes.items():
             core_card.security_schemes[k].CopyFrom(to_core_security_scheme(v))
 
     if compat_card.security:
-        core_card.security_requirements.extend(
-            [to_core_security_requirement(r) for r in compat_card.security]
-        )
+        reqs = core_card.security_requirements
+        for r in compat_card.security:
+            _populate_core_security_requirement(reqs.add(), r)
 
     if compat_card.default_input_modes:
         core_card.default_input_modes.extend(compat_card.default_input_modes)
@@ -929,15 +1214,7 @@ def to_core_agent_card(compat_card: types_v03.AgentCard) -> pb2_v10.AgentCard:
     if compat_card.default_output_modes:
         core_card.default_output_modes.extend(compat_card.default_output_modes)
 
-    if compat_card.skills:
-        core_card.skills.extend(
-            [to_core_agent_skill(s) for s in compat_card.skills]
-        )
-
-    if compat_card.signatures:
-        core_card.signatures.extend(
-            [to_core_agent_card_signature(s) for s in compat_card.signatures]
-        )
+    _populate_core_agent_card_skills_and_signatures(core_card, compat_card)
 
     return core_card
 
@@ -1027,7 +1304,7 @@ def to_compat_task_artifact_update_event(
         artifact=to_compat_artifact(core_event.artifact),
         append=core_event.append,
         last_chunk=core_event.last_chunk,
-        metadata=MessageToDict(core_event.metadata)
+        metadata=_struct_to_dict(core_event.metadata)
         if core_event.HasField('metadata')
         else None,
     )
@@ -1041,10 +1318,8 @@ def to_core_task_push_notification_config(
         task_id=compat_config.task_id
     )
     if compat_config.push_notification_config:
-        core_config.MergeFrom(
-            to_core_push_notification_config(
-                compat_config.push_notification_config
-            )
+        _populate_core_push_notification_config(
+            core_config, compat_config.push_notification_config
         )
     return core_config
 
@@ -1068,20 +1343,19 @@ def to_core_send_message_request(
     core_req = pb2_v10.SendMessageRequest()
     if compat_req.params.message:
         try:
-            core_msg = to_core_message(compat_req.params.message)
+            _populate_core_message(core_req.message, compat_req.params.message)
         except ValueError as e:
             # Raised by base64 decoding of file bytes, which v0.3 model
             # validation does not check.
             raise errors.InvalidParamsError(
                 message=f'Failed to parse message field: {e}.'
             ) from e
-        core_req.message.CopyFrom(core_msg)
     if compat_req.params.configuration:
         core_req.configuration.CopyFrom(
             to_core_send_message_configuration(compat_req.params.configuration)
         )
     if compat_req.params.metadata:
-        ParseDict(compat_req.params.metadata, core_req.metadata)
+        _populate_struct_fields(core_req.metadata, compat_req.params.metadata)
     return core_req
 
 
@@ -1098,7 +1372,7 @@ def to_compat_send_message_request(
             )
             if core_req.HasField('configuration')
             else None,
-            metadata=MessageToDict(core_req.metadata)
+            metadata=_struct_to_dict(core_req.metadata)
             if core_req.HasField('metadata')
             else None,
         ),
@@ -1138,7 +1412,7 @@ def to_core_cancel_task_request(
     """Convert cancel task request to v1.0 core type."""
     core_req = pb2_v10.CancelTaskRequest(id=compat_req.params.id)
     if compat_req.params.metadata:
-        ParseDict(compat_req.params.metadata, core_req.metadata)
+        _populate_struct_fields(core_req.metadata, compat_req.params.metadata)
     return core_req
 
 
@@ -1150,7 +1424,7 @@ def to_compat_cancel_task_request(
         id=request_id,
         params=types_v03.TaskIdParams(
             id=core_req.id,
-            metadata=MessageToDict(core_req.metadata)
+            metadata=_struct_to_dict(core_req.metadata)
             if core_req.HasField('metadata')
             else None,
         ),
@@ -1223,10 +1497,8 @@ def to_core_create_task_push_notification_config_request(
         task_id=compat_req.params.task_id
     )
     if compat_req.params.push_notification_config:
-        core_req.MergeFrom(
-            to_core_push_notification_config(
-                compat_req.params.push_notification_config
-            )
+        _populate_core_push_notification_config(
+            core_req, compat_req.params.push_notification_config
         )
     return core_req
 
@@ -1324,9 +1596,9 @@ def to_core_send_message_response(
     root = compat_res.root
     if isinstance(root, types_v03.SendMessageSuccessResponse):
         if isinstance(root.result, types_v03.Task):
-            core_res.task.CopyFrom(to_core_task(root.result))
+            _populate_core_task(core_res.task, root.result)
         else:
-            core_res.message.CopyFrom(to_core_message(root.result))
+            _populate_core_message(core_res.message, root.result)
     return core_res
 
 
@@ -1356,16 +1628,16 @@ def to_core_stream_response(
     core_res = pb2_v10.StreamResponse()
     root = compat_res.result
 
-    if isinstance(root, types_v03.Message):
-        core_res.message.CopyFrom(to_core_message(root))
-    elif isinstance(root, types_v03.Task):
-        core_res.task.CopyFrom(to_core_task(root))
-    elif isinstance(root, types_v03.TaskStatusUpdateEvent):
-        core_res.status_update.CopyFrom(to_core_task_status_update_event(root))
-    elif isinstance(root, types_v03.TaskArtifactUpdateEvent):
-        core_res.artifact_update.CopyFrom(
-            to_core_task_artifact_update_event(root)
+    if isinstance(root, types_v03.TaskArtifactUpdateEvent):
+        _populate_core_task_artifact_update_event(
+            core_res.artifact_update, root
         )
+    elif isinstance(root, types_v03.TaskStatusUpdateEvent):
+        _populate_core_task_status_update_event(core_res.status_update, root)
+    elif isinstance(root, types_v03.Message):
+        _populate_core_message(core_res.message, root)
+    elif isinstance(root, types_v03.Task):
+        _populate_core_task(core_res.task, root)
 
     return core_res
 
