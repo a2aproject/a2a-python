@@ -122,6 +122,13 @@ class EventConsumer:
         # Set when the producer failed, so a request that failed before any
         # task was created still leaves a FAILED task behind.
         self.producer_failed = False
+        # True while a dequeued event still owes its task_done().
+        self._ack_pending = False
+
+    def _ack_event(self) -> None:
+        if self._ack_pending:
+            self._ack_pending = False
+            self.active_task._event_queue_agent.task_done()
 
     async def run(self) -> None:
         """Consumes events from the agent and updates system state."""
@@ -135,13 +142,19 @@ class EventConsumer:
                 event = (
                     await self.active_task._event_queue_agent.dequeue_event()
                 )
+                self._ack_pending = True
                 logger.debug(
                     'Consumer[%s]: Dequeued event %s',
                     self.active_task._task_id,
                     type(event).__name__,
                 )
 
-                await self._process_event(event)
+                try:
+                    await self._process_event(event)
+                except asyncio.CancelledError:
+                    # A producer in a graceful close is joining this queue.
+                    self._ack_event()
+                    raise
 
         except QueueShutDown:
             logger.debug(
@@ -282,7 +295,7 @@ class EventConsumer:
                         self.active_task._task_id,
                         type(event).__name__,
                     )
-                    self.active_task._event_queue_agent.task_done()
+                    self._ack_event()
                     return
             updated_task = await self._handle_task_event(event)
             handled_event = updated_task if isinstance(event, Task) else event
@@ -463,7 +476,7 @@ class EventConsumer:
             else:
                 await stream.publish(task_id, versioned_event)
 
-        self.active_task._event_queue_agent.task_done()
+        self._ack_event()
 
 
 class ActiveTask:
