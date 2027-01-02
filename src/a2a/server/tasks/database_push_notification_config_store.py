@@ -1,13 +1,15 @@
 # ruff: noqa: PLC0415
+import json
 import logging
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
-from google.protobuf.json_format import MessageToJson, Parse
+from google.protobuf.json_format import MessageToJson, Parse, ParseError
 
 
 try:
-    from sqlalchemy import ColumnElement, Table, and_, delete, select
+    from sqlalchemy import ColumnElement, Table, delete, select
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -24,8 +26,6 @@ except ImportError as e:
         "or 'pip install a2a-sdk[sql]'"
     ) from e
 
-from collections.abc import Callable
-
 from a2a.compat.v0_3.model_conversions import (
     compat_push_notification_config_model_to_core,
 )
@@ -41,13 +41,141 @@ from a2a.server.tasks.push_notification_config_store import (
     PushNotificationConfigStore,
     normalize_push_notification_config,
 )
-from a2a.types.a2a_pb2 import TaskPushNotificationConfig
+from a2a.types.a2a_pb2 import AuthenticationInfo, TaskPushNotificationConfig
 
 
 if TYPE_CHECKING:
     from cryptography.fernet import Fernet
 
 logger = logging.getLogger(__name__)
+
+_CONFIG_STRING_FIELDS = frozenset(
+    {'tenant', 'id', 'taskId', 'task_id', 'url', 'token'}
+)
+_AUTH_STRING_FIELDS = frozenset({'scheme', 'credentials'})
+_EXPECTED_CONFIG_FIELD_COUNT = 6
+_EXPECTED_AUTH_FIELD_COUNT = 2
+_FAST_CONFIG_SCHEMA = (
+    len(TaskPushNotificationConfig.DESCRIPTOR.fields)
+    == _EXPECTED_CONFIG_FIELD_COUNT
+    and len(AuthenticationInfo.DESCRIPTOR.fields) == _EXPECTED_AUTH_FIELD_COUNT
+)
+_encode_json_string: Callable[[str], str] = json.JSONEncoder(
+    ensure_ascii=True
+).encode
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Builds a dict from JSON object pairs, rejecting duplicate keys like Parse."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ParseError(f'Failed to load JSON: duplicate key {key}.')
+        result[key] = value
+    return result
+
+
+def _serialize_push_config_v1(config: TaskPushNotificationConfig) -> str:
+    """Serializes TaskPushNotificationConfig identically to MessageToJson."""
+    parts: list[str] = []
+    if config.tenant:
+        parts.append(f'"tenant": {_encode_json_string(config.tenant)}')
+    if config.id:
+        parts.append(f'"id": {_encode_json_string(config.id)}')
+    if config.task_id:
+        parts.append(f'"taskId": {_encode_json_string(config.task_id)}')
+    if config.url:
+        parts.append(f'"url": {_encode_json_string(config.url)}')
+    if config.token:
+        parts.append(f'"token": {_encode_json_string(config.token)}')
+    if config.HasField('authentication'):
+        auth = config.authentication
+        auth_parts: list[str] = []
+        if auth.scheme:
+            auth_parts.append(f'"scheme": {_encode_json_string(auth.scheme)}')
+        if auth.credentials:
+            auth_parts.append(
+                f'"credentials": {_encode_json_string(auth.credentials)}'
+            )
+        if auth_parts:
+            parts.append(
+                '"authentication": {\n    '
+                + ',\n    '.join(auth_parts)
+                + '\n  }'
+            )
+        else:
+            parts.append('"authentication": {}')
+    if not parts:
+        return '{}'
+    return '{\n  ' + ',\n  '.join(parts) + '\n}'
+
+
+def _assign_string_field(
+    target: Any,
+    attr_name: str,
+    key_name: str,
+    value: Any,
+) -> None:
+    """Assigns a validated string value to a proto field, raising ParseError on failure."""
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ParseError(f'Failed to parse {key_name} field: expected string.')
+    try:
+        setattr(target, attr_name, value)
+    except (TypeError, ValueError, UnicodeEncodeError) as e:
+        raise ParseError(f'Failed to parse {key_name} field: {e}') from e
+
+
+def _populate_authentication(
+    auth: AuthenticationInfo, data: dict[str, Any]
+) -> None:
+    """Populates AuthenticationInfo fields from a decoded JSON object."""
+    for auth_key, auth_val in data.items():
+        if auth_key not in _AUTH_STRING_FIELDS:
+            raise ParseError(
+                'Message type "lf.a2a.v1.AuthenticationInfo" has no '
+                f'field named "{auth_key}".'
+            )
+        _assign_string_field(auth, auth_key, auth_key, auth_val)
+
+
+def _parse_push_config_v1(json_payload: str) -> TaskPushNotificationConfig:
+    """Parses ProtoJSON directly into TaskPushNotificationConfig."""
+    try:
+        data = json.loads(
+            json_payload, object_pairs_hook=_reject_duplicate_keys
+        )
+    except json.JSONDecodeError as e:
+        raise ParseError(f'Failed to load JSON: {e}') from e
+
+    if not isinstance(data, dict):
+        raise ParseError(
+            'Expected a JSON object for TaskPushNotificationConfig, '
+            f'got {type(data).__name__}.'
+        )
+
+    config = TaskPushNotificationConfig()
+    for key, value in data.items():
+        if key == 'authentication':
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ParseError(
+                    'Failed to parse authentication field: expected JSON object.'
+                )
+            config.authentication.SetInParent()
+            _populate_authentication(config.authentication, value)
+        elif key in _CONFIG_STRING_FIELDS:
+            attr_name = 'task_id' if key == 'taskId' else key
+            _assign_string_field(config, attr_name, key, value)
+        else:
+            raise ParseError(
+                'Message type "lf.a2a.v1.TaskPushNotificationConfig" has no '
+                f'field named "{key}".'
+            )
+
+    return config
 
 
 class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
@@ -62,6 +190,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
     _initialized: bool
     config_model: type[PushNotificationConfigModel]
     _fernet: 'Fernet | None'
+    _invalid_token_error: type[Exception] | None
     owner_resolver: OwnerResolver
     core_to_model_conversion: (
         Callable[
@@ -122,6 +251,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             else create_push_notification_config_model(table_name)
         )
         self._fernet = None
+        self._invalid_token_error = None
         self.core_to_model_conversion = core_to_model_conversion
         self.model_to_core_conversion = model_to_core_conversion
 
@@ -129,6 +259,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             try:
                 from cryptography.fernet import (
                     Fernet,
+                    InvalidToken,
                 )
             except ImportError as e:
                 raise ImportError(
@@ -140,6 +271,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             if isinstance(encryption_key, str):
                 encryption_key = encryption_key.encode('utf-8')
             self._fernet = Fernet(encryption_key)
+            self._invalid_token_error = InvalidToken
             logger.debug(
                 'Encryption enabled for push notification config store.'
             )
@@ -184,7 +316,10 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
                 self.config_model,
             )
 
-        json_payload = MessageToJson(config).encode('utf-8')
+        if _FAST_CONFIG_SCHEMA and type(config) is TaskPushNotificationConfig:
+            json_payload = _serialize_push_config_v1(config).encode('utf-8')
+        else:
+            json_payload = MessageToJson(config).encode('utf-8')
 
         if self._fernet:
             data_to_store = self._fernet.encrypt(json_payload)
@@ -212,10 +347,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         payload = model_instance.config_data
 
         if self._fernet:
-            from cryptography.fernet import (
-                InvalidToken,
-            )
-
+            invalid_token_error = self._invalid_token_error
             try:
                 decrypted_payload = self._fernet.decrypt(payload)
                 return self._parse_config(
@@ -224,7 +356,9 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
                     model_instance.protocol_version,
                 )
             except Exception as e:
-                if isinstance(e, InvalidToken):
+                if invalid_token_error is not None and isinstance(
+                    e, invalid_token_error
+                ):
                     # Decryption failed. This could be because the data is not encrypted.
                     # We'll log a warning and try to parse it as plain JSON as a fallback.
                     logger.warning(
@@ -242,7 +376,7 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
                         model_instance.task_id,
                         model_instance.config_id,
                     )
-                    raise ValueError(  # noqa: TRY004
+                    raise ValueError(
                         'Failed to parse decrypted push notification config data'
                     ) from e
 
@@ -313,7 +447,9 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         """Loads configs matching the given predicates and decodes them."""
         await self._ensure_initialized()
         async with self.async_session_maker() as session:
-            stmt = select(self.config_model).where(and_(*predicates))
+            stmt = select(self.config_model)
+            for predicate in predicates:
+                stmt = stmt.where(predicate)
             result = await session.execute(stmt)
             models = result.scalars().all()
 
@@ -372,10 +508,8 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
         owner = self.owner_resolver(context)
         async with self.async_session_maker.begin() as session:
             stmt = delete(self.config_model).where(
-                and_(
-                    self.config_model.task_id == task_id,
-                    self.config_model.owner == owner,
-                )
+                self.config_model.task_id == task_id,
+                self.config_model.owner == owner,
             )
             if config_id is not None:
                 stmt = stmt.where(self.config_model.config_id == config_id)
@@ -412,6 +546,8 @@ class DatabasePushNotificationConfigStore(PushNotificationConfigStore):
             protocol_version: The protocol version used for serialization.
         """
         if protocol_version == '1.0':
+            if _FAST_CONFIG_SCHEMA:
+                return _parse_push_config_v1(json_payload)
             return Parse(json_payload, TaskPushNotificationConfig())
 
         return compat_push_notification_config_model_to_core(
