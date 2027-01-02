@@ -19,6 +19,8 @@ from a2a.utils.telemetry import trace_function
 
 
 if TYPE_CHECKING:
+    from collections.abc import MutableSequence
+
     from a2a.plugins.manager import PluginManager
     from a2a.server.cluster.task_store import VersionedTaskStore
     from a2a.server.cluster.version import TaskVersion
@@ -28,6 +30,80 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_DEBUG = logging.DEBUG
+_EXTENSION_SET_THRESHOLD = 16
+
+
+def _merge_artifact_metadata(
+    existing_artifact: Artifact, new_artifact_data: Artifact
+) -> None:
+    """Shallow-merge metadata entries from ``new_artifact_data`` into ``existing_artifact``."""
+    if not existing_artifact.HasField('metadata'):
+        if new_artifact_data.metadata.fields:
+            existing_artifact.metadata.CopyFrom(new_artifact_data.metadata)
+        return
+    dst_fields = existing_artifact.metadata.fields
+    src_fields = new_artifact_data.metadata.fields
+    for key in src_fields:
+        dst_fields.get_or_create(key).CopyFrom(src_fields[key])
+
+
+def _merge_artifact_extensions(
+    existing: MutableSequence[str], incoming: MutableSequence[str]
+) -> None:
+    """Append unique extension URIs from ``incoming`` while preserving order."""
+    if len(existing) > _EXTENSION_SET_THRESHOLD and len(incoming) > 1:
+        seen = set(existing)
+        to_add: list[str] = []
+        for uri in incoming:
+            if uri not in seen:
+                seen.add(uri)
+                to_add.append(uri)
+        if to_add:
+            existing.extend(to_add)
+        return
+
+    for uri in incoming:
+        if uri not in existing:
+            existing.append(uri)
+
+
+def _find_artifact_index(
+    artifacts: MutableSequence[Artifact], artifact_id: str
+) -> int | None:
+    """Return the index of the first artifact matching ``artifact_id``, or ``None``."""
+    if len(artifacts) == 1:
+        return 0 if artifacts[0].artifact_id == artifact_id else None
+    for i, art in enumerate(artifacts):
+        if art.artifact_id == artifact_id:
+            return i
+    return None
+
+
+def _replace_or_add_artifact(
+    task: Task,
+    artifact_id: str,
+    new_artifact_data: Artifact,
+) -> None:
+    """Replace an existing artifact matching ``artifact_id`` or append a new one."""
+    artifacts = task.artifacts
+    existing_index = _find_artifact_index(artifacts, artifact_id)
+    if existing_index is not None:
+        if logger.isEnabledFor(_DEBUG):
+            logger.debug(
+                'Replacing artifact at id %s for task %s',
+                artifact_id,
+                task.id,
+            )
+        artifacts[existing_index].CopyFrom(new_artifact_data)
+    else:
+        if logger.isEnabledFor(_DEBUG):
+            logger.debug(
+                'Adding new artifact with id %s for task %s',
+                artifact_id,
+                task.id,
+            )
+        artifacts.append(new_artifact_data)
 
 
 @trace_function()
@@ -43,51 +119,24 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
     """
     new_artifact_data: Artifact = event.artifact
     artifact_id: str = new_artifact_data.artifact_id
-    append_parts: bool = event.append
+    artifacts = task.artifacts
+
+    if not event.append:
+        _replace_or_add_artifact(task, artifact_id, new_artifact_data)
+        return
 
     existing_artifact: Artifact | None = None
-    existing_artifact_list_index: int | None = None
-
-    # Find existing artifact by its id
-    for i, art in enumerate(task.artifacts):
-        if art.artifact_id == artifact_id:
-            existing_artifact = art
-            existing_artifact_list_index = i
-            break
-
-    if not append_parts:
-        # This represents the first chunk for this artifact index.
-        if existing_artifact_list_index is not None:
-            # Replace the existing artifact entirely with the new data
-            logger.debug(
-                'Replacing artifact at id %s for task %s', artifact_id, task.id
-            )
-            task.artifacts[existing_artifact_list_index].CopyFrom(
-                new_artifact_data
-            )
-        else:
-            # Append the new artifact since no artifact with this index exists yet
-            logger.debug(
-                'Adding new artifact with id %s for task %s',
-                artifact_id,
-                task.id,
-            )
-            task.artifacts.append(new_artifact_data)
-    elif existing_artifact:
-        # Append new parts to the existing artifact's part list
-        logger.debug(
-            'Appending parts to artifact id %s for task %s',
-            artifact_id,
-            task.id,
-        )
-        existing_artifact.parts.extend(new_artifact_data.parts)
-        existing_artifact.metadata.update(
-            dict(new_artifact_data.metadata.items())
-        )
-        for uri in new_artifact_data.extensions:
-            if uri not in existing_artifact.extensions:
-                existing_artifact.extensions.append(uri)
+    if len(artifacts) == 1:
+        candidate = artifacts[0]
+        if candidate.artifact_id == artifact_id:
+            existing_artifact = candidate
     else:
+        for art in artifacts:
+            if art.artifact_id == artifact_id:
+                existing_artifact = art
+                break
+
+    if existing_artifact is None:
         # A2A spec (Section 4.2.2 TaskArtifactUpdateEvent,
         # https://a2a-protocol.org/v1.0.0/specification/#422-taskartifactupdateevent):
         #   "append — If true, the content of this artifact should be
@@ -99,6 +148,19 @@ def append_artifact_to_task(task: Task, event: TaskArtifactUpdateEvent) -> None:
             f'in task {task.id!r}. The artifact must be created (append=False) '
             f'before appending parts to it.'
         )
+
+    if logger.isEnabledFor(_DEBUG):
+        logger.debug(
+            'Appending parts to artifact id %s for task %s',
+            artifact_id,
+            task.id,
+        )
+    existing_artifact.parts.extend(new_artifact_data.parts)
+    if new_artifact_data.HasField('metadata'):
+        _merge_artifact_metadata(existing_artifact, new_artifact_data)
+    new_extensions = new_artifact_data.extensions
+    if new_extensions:
+        _merge_artifact_extensions(existing_artifact.extensions, new_extensions)
 
 
 class TaskManager:
