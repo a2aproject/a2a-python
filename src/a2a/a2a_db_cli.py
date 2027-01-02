@@ -124,7 +124,8 @@ def run_migrations() -> None:
     cfg.set_main_option('script_location', str(migrations_path))
 
     # Consolidate owner, db_url, tables, verbose and sql values
-    owner = args.owner or getattr(args, 'sub_owner', None)
+    sub_owner = getattr(args, 'sub_owner', None)
+    owner = sub_owner if sub_owner is not None else args.owner
     db_url = args.database_url or getattr(args, 'sub_database_url', None)
     task_table = args.tasks_table or getattr(args, 'sub_tasks_table', None)
     push_notification_configs_table = (
@@ -137,7 +138,7 @@ def run_migrations() -> None:
 
     # Pass custom arguments to the migration context. Alembic options go through
     # ConfigParser interpolation, so a literal '%' has to be written as '%%'.
-    if owner:
+    if owner is not None:
         cfg.set_main_option(
             'add_columns_owner_last_updated_default_owner',
             owner.replace('%', '%%'),

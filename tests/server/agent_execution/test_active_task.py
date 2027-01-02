@@ -11,7 +11,9 @@ from a2a.server.agent_execution.active_task import ActiveTask, EventConsumer
 from a2a.server.agent_execution.agent_executor import AgentExecutor
 from a2a.server.agent_execution.context import RequestContext
 from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue as BaseEventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource as EventQueue
+from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
 from a2a.server.tasks.push_notification_sender import PushNotificationSender
 from a2a.server.tasks.task_manager import TaskManager
 from a2a.types.a2a_pb2 import (
@@ -23,7 +25,11 @@ from a2a.types.a2a_pb2 import (
     TaskStatusUpdateEvent,
 )
 from a2a.utils._async_queue_compat import QueueShutDown, create_async_queue
-from a2a.utils.errors import TaskNotFoundError, UnsupportedOperationError
+from a2a.utils.errors import (
+    TaskNotCancelableError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -365,6 +371,69 @@ class TestActiveTask:
         await active_task.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'declined_error',
+        [
+            UnsupportedOperationError(message='cancel is not supported'),
+            TaskNotCancelableError(message='cannot cancel now'),
+        ],
+        ids=['unsupported-operation', 'task-not-cancelable'],
+    )
+    async def test_active_task_cancel_declined_by_executor_keeps_task_running(
+        self,
+        active_task: ActiveTask,
+        agent_executor: Mock,
+        request_context: Mock,
+        task_manager: Mock,
+        declined_error: Exception,
+    ) -> None:
+        """An executor that declines cancel() must not have its task failed or stopped."""
+        stop_event = asyncio.Event()
+
+        async def execute_mock(req: RequestContext, q: EventQueue) -> None:
+            await stop_event.wait()
+
+        agent_executor.execute = AsyncMock(side_effect=execute_mock)
+        agent_executor.cancel = AsyncMock(side_effect=declined_error)
+        task_manager.get_task = AsyncMock(
+            return_value=Task(
+                id='test-task-id',
+                status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+            )
+        )
+
+        await active_task.enqueue_request(request_context)
+        await active_task.start(
+            call_context=ServerCallContext(), create_task_if_missing=True
+        )
+        await asyncio.sleep(0.1)
+
+        with (
+            patch.object(
+                active_task._event_queue_agent,
+                'enqueue_event',
+                wraps=active_task._event_queue_agent.enqueue_event,
+            ) as enqueue_spy,
+            pytest.raises(type(declined_error)),
+        ):
+            await active_task.cancel(request_context)
+
+        failed_writes = [
+            call.args[0]
+            for call in enqueue_spy.await_args_list
+            if isinstance(call.args[0], TaskStatusUpdateEvent)
+            and call.args[0].status.state == TaskState.TASK_STATE_FAILED
+        ]
+        assert failed_writes == []
+        await asyncio.sleep(0.05)
+        assert active_task._producer_task is not None
+        assert not active_task._producer_task.done()
+        assert not active_task.is_finished
+
+        stop_event.set()
+        await active_task.aclose()
+
+    @pytest.mark.asyncio
     async def test_event_consumer_drops_status_update_for_terminal_task(
         self,
         active_task: ActiveTask,
@@ -389,6 +458,7 @@ class TestActiveTask:
         # Not started: exercising the consumer's guard directly needs no
         # producer/consumer loop.
         consumer = EventConsumer(active_task)
+        consumer._ack_pending = True  # as run() does after a dequeue
         with patch.object(
             active_task._event_queue_subscribers,
             'enqueue_event',
@@ -1549,3 +1619,79 @@ async def test_active_task_start_setup_failure_closes_event_queues(
     assert active_task.is_finished
     assert active_task._event_queue_agent._dispatcher_task.done()
     assert active_task._event_queue_subscribers._dispatcher_task.done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('queued_behind', [0, 1])
+async def test_active_task_teardown_cancel_during_store_save_does_not_hang(
+    queued_behind: int,
+) -> None:
+    """Producer then consumer cancelled while the consumer is in a store save."""
+    in_save = asyncio.Event()
+
+    class BlockingStore(InMemoryTaskStore):
+        async def save(self, task: Task, context: ServerCallContext) -> None:
+            in_save.set()
+            await asyncio.Event().wait()
+
+    class Executor(AgentExecutor):
+        async def execute(
+            self, context: RequestContext, event_queue: BaseEventQueue
+        ) -> None:
+            for _ in range(1 + queued_behind):
+                await event_queue.enqueue_event(
+                    Task(
+                        id=context.task_id,
+                        context_id=context.context_id,
+                        status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+                    )
+                )
+            await asyncio.Event().wait()
+
+        async def cancel(
+            self, context: RequestContext, event_queue: BaseEventQueue
+        ) -> None:
+            return None
+
+    call_context = ServerCallContext()
+    task_manager = TaskManager(
+        task_id='task-id',
+        context_id='context-id',
+        task_store=BlockingStore(),
+        initial_message=None,
+        context=call_context,
+    )
+    active_task = ActiveTask(
+        agent_executor=Executor(),
+        task_id='task-id',
+        task_manager=task_manager,
+        push_sender=Mock(spec=PushNotificationSender),
+    )
+    request_context = Mock(spec=RequestContext)
+    request_context.message = None
+    request_context.task_id = 'task-id'
+    request_context.context_id = 'context-id'
+    await active_task.enqueue_request(request_context)
+    await active_task.start(
+        call_context=call_context, create_task_if_missing=True
+    )
+    await asyncio.wait_for(in_save.wait(), timeout=2)
+
+    producer = active_task._producer_task
+    consumer = active_task._consumer_task
+    assert producer is not None and consumer is not None
+    # The order asyncio.run() teardown can hit: the producer reaches its
+    # graceful close first, then the consumer is cancelled inside the save.
+    producer.cancel()
+    agent_queue = active_task._event_queue_agent
+    for _ in range(100):
+        if agent_queue._default_sink not in agent_queue._sinks:
+            break
+        await asyncio.sleep(0)
+    assert agent_queue._default_sink not in agent_queue._sinks
+    consumer.cancel()
+
+    _, pending = await asyncio.wait({producer, consumer}, timeout=2)
+    for task in pending:
+        task.cancel()
+    assert not pending
