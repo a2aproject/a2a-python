@@ -597,3 +597,137 @@ def test_non_finite_numbers_cannot_reach_the_canonicalizer_through_a_card():
     with pytest.raises(Exception) as excinfo:
         signing._canonicalize_agent_card(card)
     assert 'NaN' in str(excinfo.value)
+
+
+def test_builtin_subclasses_and_tuples_are_canonicalized():
+    """Subclasses of JSON primitives and tuples follow standard JSON serialization."""
+
+    class _StrSub(str):
+        pass
+
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    class _DictSub(dict[str, Any]):
+        pass
+
+    class _ListSub(list[Any]):
+        pass
+
+    payload = _DictSub(
+        {
+            _StrSub('k'): [
+                _StrSub('café'),
+                _IntSub(7),
+                _FloatSub(3.0),
+                _ListSub([True, False, None, (1, 2)]),
+            ],
+            'single': _DictSub({'nested': 'ok'}),
+            'empty_list': [],
+            'empty_dict': {},
+            'empty_tuple': (),
+        }
+    )
+    assert canonicalize(payload) == rfc8785.dumps(payload).decode('utf-8')
+
+
+def test_surrogates_rejected_across_all_container_positions():
+    """Unpaired surrogates are rejected in lists, tuples, values, and single-entry dicts."""
+    for payload in (
+        ['\ud800'],
+        ('\udc00',),
+        {'k': '\ud800'},
+        {'a': 1, 'k': '\ud800'},
+        {'\ud800': 1},
+        {'\ud800': 1, 'é': 2},
+        {'\ud800': 'ok'},
+    ):
+        with pytest.raises(CanonicalizationError):
+            canonicalize(payload)
+
+
+def test_non_string_keys_rejected_in_single_and_multi_key_dicts():
+    """Non-string keys fail uniformly for single-entry, ASCII, and non-ASCII dicts."""
+
+    class _FakeKeyWithEncode:
+        def encode(self, encoding: str) -> bytes:
+            return b'fake'
+
+    for payload in (
+        {1: 'a'},
+        {b'a': 1, b'b': 2},
+        {1: 'a', 'é': 2},
+        {_FakeKeyWithEncode(): 1, 'é': 2},
+    ):
+        with pytest.raises(
+            CanonicalizationError, match='object keys must be strings'
+        ):
+            canonicalize(payload)
+
+
+def test_tuple_and_subclass_depth_bounds():
+    """Tuples and container subclasses enforce MAX_DEPTH identically to dict/list."""
+    at_bound_tuple: Any = 1
+    for _ in range(MAX_DEPTH):
+        at_bound_tuple = (at_bound_tuple,)
+    assert (
+        canonicalize(at_bound_tuple) == '[' * MAX_DEPTH + '1' + ']' * MAX_DEPTH
+    )
+
+    past_bound_tuple: Any = 1
+    for _ in range(MAX_DEPTH + 1):
+        past_bound_tuple = (past_bound_tuple,)
+    with pytest.raises(CanonicalizationError):
+        canonicalize(past_bound_tuple)
+
+    class _DictSub(dict[str, Any]):
+        pass
+
+    at_bound_dict: Any = 1
+    for _ in range(MAX_DEPTH):
+        at_bound_dict = _DictSub({'a': at_bound_dict})
+    assert (
+        canonicalize(at_bound_dict)
+        == '{"a":' * MAX_DEPTH + '1' + '}' * MAX_DEPTH
+    )
+
+    past_bound_dict: Any = 1
+    for _ in range(MAX_DEPTH + 1):
+        past_bound_dict = _DictSub({'a': past_bound_dict})
+    with pytest.raises(CanonicalizationError):
+        canonicalize(past_bound_dict)
+
+
+def test_scalar_root_values_and_negative_floats():
+    """Top-level scalars and signed floats across every exponent regime match RFC 8785."""
+    assert canonicalize(None) == 'null'
+    assert canonicalize(True) == 'true'
+    assert canonicalize(False) == 'false'
+    assert canonicalize(0) == '0'
+    assert canonicalize(-42) == '-42'
+    assert canonicalize('hello') == '"hello"'
+    for num in (
+        -0.0,
+        -1.0,
+        -0.5,
+        -1e-4,
+        -1e-5,
+        -1e-6,
+        -1e-7,
+        -1e-9,
+        -1e-10,
+        -1e16,
+        -1.3355731926399844e19,
+        -1e20,
+        -1e21,
+        1e-10,
+        1e-9,
+        1e-7,
+        1e-5,
+        1e15,
+        1.3355731926399844e19,
+    ):
+        assert canonicalize(num) == rfc8785.dumps(num).decode('utf-8')
