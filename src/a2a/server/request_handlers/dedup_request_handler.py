@@ -69,7 +69,6 @@ class _SendRecord:
     """
 
     digest: bytes
-    accepted_at: float
     # Set, together with `accepted`, once the message reaches the agent.
     task_id: str | None = None
     active_task: weakref.ref[ActiveTask] | None = None
@@ -80,6 +79,8 @@ class _SendRecord:
     ended: asyncio.Future[None] = field(default_factory=_new_event)
     message: Message | None = None
     error: A2AError | None = None
+    # When the agent was done with the message, which starts the window.
+    finished_at: float | None = None
 
     def open_request(self) -> tuple[ActiveTask, RequestContext] | None:
         """Returns where the message is running, or None if it is not."""
@@ -102,11 +103,12 @@ _current_record: ContextVar[_SendRecord | None] = ContextVar(
 class DedupRequestHandler(DefaultRequestHandlerV2):
     """A `DefaultRequestHandlerV2` that makes retries of a send safe.
 
-    For ``dedup_window`` seconds, a repeat of a message (same owner, tenant
-    and ``messageId``) gets the original task or message instead of running
-    the agent again. This covers ``SendMessage`` and ``SendStreamingMessage``,
-    also when the repeat uses the other one. Reusing the ``messageId`` for
-    different content is rejected with `InvalidParamsError`.
+    While the agent works on a message and for ``dedup_window`` seconds after
+    that, a repeat of the message (same owner, tenant and ``messageId``) gets
+    the original task or message instead of running the agent again. This
+    covers ``SendMessage`` and ``SendStreamingMessage``, also when the repeat
+    uses the other one. Reusing the ``messageId`` for different content is
+    rejected with `InvalidParamsError`.
 
     ``owner_resolver`` tells callers apart and must match the one of the task
     store. Callers it maps to an empty owner, which by default are the
@@ -131,7 +133,7 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
         super().__init__(*args, **kwargs)
         self._dedup_window = dedup_window
         self._owner_resolver = owner_resolver
-        # Insertion order is acceptance order, so the oldest come first.
+        # Finished records are in the order in which they finished.
         self._records: dict[tuple[str, str, str], _SendRecord] = {}
         self._sends: set[asyncio.Task[Any]] = set()
 
@@ -223,18 +225,35 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
         send: Coroutine[Any, Any, _T],
     ) -> asyncio.Task[_T]:
         """Runs the first send of a message, even if its caller goes away."""
-        record = _SendRecord(_digest(params.message, context), time.monotonic())
+        record = _SendRecord(_digest(params.message, context))
         self._records[key] = record
         task = asyncio.create_task(self._run_first_send(key, record, send))
-        self._sends.add(task)
-        task.add_done_callback(self._on_first_send_done)
+        self._track(task)
+        self._track(asyncio.create_task(self._finish(key, record)))
         return task
 
-    def _on_first_send_done(self, send: asyncio.Task[Any]) -> None:
-        self._sends.discard(send)
-        if not send.cancelled():
+    def _track(self, task: asyncio.Task[Any]) -> None:
+        self._sends.add(task)
+        task.add_done_callback(self._on_done)
+
+    def _on_done(self, task: asyncio.Task[Any]) -> None:
+        self._sends.discard(task)
+        if not task.cancelled():
             # Mark as retrieved: the caller may be gone.
-            send.exception()
+            task.exception()
+
+    async def _finish(
+        self, key: tuple[str, str, str], record: _SendRecord
+    ) -> None:
+        """Starts the window of a message once the agent is done with it."""
+        await _wait_for_any(record.ended)
+        # The send may have returned while the agent was working.
+        if running := record.open_request():
+            active_task, request = running
+            await active_task.wait_request_closed(request)
+        if self._records.get(key) is record:
+            record.finished_at = time.monotonic()
+            self._records[key] = self._records.pop(key)
 
     async def _run_first_send(
         self,
@@ -409,11 +428,11 @@ class DedupRequestHandler(DefaultRequestHandlerV2):
         oldest_kept = time.monotonic() - self._dedup_window
         expired = []
         for key, record in self._records.items():
-            if record.accepted_at > oldest_kept:
+            if record.finished_at is None:
+                continue
+            if record.finished_at > oldest_kept:
                 break
-            # A repeat must never run next to a send that is still running.
-            if record.ended.done() and record.open_request() is None:
-                expired.append(key)
+            expired.append(key)
         for key in expired:
             del self._records[key]
 

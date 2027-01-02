@@ -265,7 +265,7 @@ class EventConsumer:
             )
             # Before subscribers hear of it, so that a subscriber that taps in
             # either sees the request as completed or receives this event.
-            self.active_task._completed_requests.add(event.request_context)
+            self.active_task._completion(event.request_context).set()
             self.active_task._request_lock.release()
             self.active_task.schedule_idle_release()
         elif isinstance(event, _RequestStarted):
@@ -575,10 +575,10 @@ class ActiveTask:
         # Protected by `_lock`.
         self._reference_count = 0
 
-        # Requests whose events have all been applied.
-        self._completed_requests: weakref.WeakSet[RequestContext] = (
-            weakref.WeakSet()
-        )
+        # Set for the requests whose events have all been applied.
+        self._completions: weakref.WeakKeyDictionary[
+            RequestContext, asyncio.Event
+        ] = weakref.WeakKeyDictionary()
 
         # Queue for incoming requests
         self._request_queue: AsyncQueue[
@@ -597,7 +597,22 @@ class ActiveTask:
 
     def is_request_open(self, request: RequestContext) -> bool:
         """Whether a request sent to this task may still produce events."""
-        return not self.is_finished and request not in self._completed_requests
+        return not (self.is_finished or self._completion(request).is_set())
+
+    async def wait_request_closed(self, request: RequestContext) -> None:
+        """Waits until `is_request_open` is false for a request."""
+        waiters = [
+            asyncio.create_task(event.wait())
+            for event in (self._is_finished, self._completion(request))
+        ]
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+
+    def _completion(self, request: RequestContext) -> asyncio.Event:
+        return self._completions.setdefault(request, asyncio.Event())
 
     async def enqueue_request(
         self, request_context: RequestContext
@@ -900,7 +915,7 @@ class ActiveTask:
                 task = await self.get_task()
                 yield task
 
-            if follow is not None and follow in self._completed_requests:
+            if follow is not None and self._completion(follow).is_set():
                 return
 
             while True:

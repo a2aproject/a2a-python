@@ -496,6 +496,59 @@ async def test_running_message_is_remembered_past_the_window():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('immediately', [True, False])
+async def test_window_starts_when_the_run_ends(monkeypatch, immediately):
+    now = 1000.0
+    monkeypatch.setattr(
+        'a2a.server.request_handlers.dedup_request_handler.time',
+        SimpleNamespace(monotonic=lambda: now),
+    )
+    agent = _CountingAgent()
+    agent.gate.clear()
+    handler = _handler(agent, dedup_window=60)
+    first = asyncio.create_task(
+        handler.on_message_send(_request(immediately=immediately), _context())
+    )
+    await asyncio.wait_for(agent.working.wait(), 5)
+    now += 61  # The run takes longer than the window.
+    agent.gate.set()
+    await asyncio.wait_for(first, 5)
+    await asyncio.wait_for(asyncio.gather(*handler._sends), 5)
+
+    now += 59
+    await handler.on_message_send(_request(), _context())
+    assert agent.runs == 1
+    now += 2
+    await handler.on_message_send(_request(), _context())
+    assert agent.runs == 2
+
+
+@pytest.mark.asyncio
+async def test_records_expire_in_the_order_in_which_they_finished(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(
+        'a2a.server.request_handlers.dedup_request_handler.time',
+        SimpleNamespace(monotonic=lambda: now),
+    )
+    slow = _CountingAgent()
+    slow.gate.clear()
+    handler = _handler(slow, dedup_window=60)
+    await handler.on_message_send(_request(immediately=True), _context())
+    slow.reply = 'message'
+    other = _request()
+    other.message.message_id = 'm2'
+    await handler.on_message_send(other, _context())
+    await asyncio.sleep(0.01)
+    now += 50
+    slow.reply = 'task'
+    slow.gate.set()
+    await asyncio.wait_for(asyncio.gather(*handler._sends), 5)
+    now += 20  # Past the window of the second message only.
+    handler._drop_expired()
+    assert list(handler._records) == [('alice', '', 'm1')]
+
+
+@pytest.mark.asyncio
 async def test_message_runs_again_after_the_window(monkeypatch):
     now = 1000.0
     monkeypatch.setattr(
