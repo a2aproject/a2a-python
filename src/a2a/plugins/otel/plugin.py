@@ -40,7 +40,6 @@ try:
     from opentelemetry import context as otel_context
     from opentelemetry import trace
     from opentelemetry.propagate import extract, inject
-    from opentelemetry.propagators.textmap import Getter
     from opentelemetry.trace import SpanKind, StatusCode, set_span_in_context
 
     _otel_installed = True
@@ -280,13 +279,13 @@ class OpenTelemetryPlugin(CompletePlugin):
 
         method = _semconv.get_method_name(request.method)
         current = trace.get_current_span()
-        grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None
+        grpc_carrier: dict[str, str] | None = None
         if transport := _transport_kind(current):  # Enriching existing span
             state = _CallState(current, is_owned=False)
             if transport == 'http':
                 current.update_name(method)
         else:  # Standalone (creating new span)
-            parent_context, grpc_metadata = _parent_context_and_grpc_metadata(
+            parent_context, grpc_carrier = _parent_context_and_grpc_carrier(
                 request
             )
             state = _CallState(
@@ -301,7 +300,7 @@ class OpenTelemetryPlugin(CompletePlugin):
         span = state.span
         if span.is_recording():
             span.set_attribute(_semconv.A2A_METHOD_NAME, method)
-            _set_server_request_attributes(state, request, grpc_metadata)
+            _set_server_request_attributes(state, request, grpc_carrier)
 
     async def wrap_server_call(
         self, request: ServerRequest, call: Callable[[], Awaitable[Any]]
@@ -366,70 +365,35 @@ def _transport_kind(span: Span) -> str | None:
     return None
 
 
-def _grpc_metadata_get(
-    metadata: Sequence[tuple[str, str | bytes]], key: str
-) -> str | None:
-    """Returns the last valid UTF-8 value for a case-insensitive gRPC key.
+def _grpc_carrier(
+    metadata: Sequence[tuple[str, str | bytes]] | None,
+) -> dict[str, str]:
+    """Returns gRPC metadata as a string carrier the propagator can read.
 
     Metadata may be missing, and binary values may not be UTF-8, so those are
     skipped rather than raised on.
     """
-    target = key.lower()
-    value: str | None = None
-    for meta_key, raw in metadata:
-        if meta_key == target or (
-            not meta_key.islower() and meta_key.lower() == target
-        ):
-            if isinstance(raw, bytes):
-                try:
-                    decoded = raw.decode('utf-8')
-                except UnicodeDecodeError:
-                    continue
-                value = decoded
-            else:
-                value = raw
-    return value
+    carrier: dict[str, str] = {}
+    if not metadata:
+        return carrier
+    for key, raw in metadata:
+        if type(raw) is str:
+            value = raw
+        elif isinstance(raw, bytes):
+            try:
+                value = raw.decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+        else:
+            value = raw
+        carrier[key if key.islower() else key.lower()] = value
+    return carrier
 
 
-if TYPE_CHECKING:
-
-    class _GrpcMetadataGetter(Getter[Sequence[tuple[str, str | bytes]]]):
-        def get(
-            self,
-            carrier: Sequence[tuple[str, str | bytes]],
-            key: str,
-        ) -> list[str] | None: ...
-
-        def keys(
-            self, carrier: Sequence[tuple[str, str | bytes]]
-        ) -> list[str]: ...
-
-else:
-
-    class _GrpcMetadataGetter(Getter):
-        """Reads requested gRPC metadata keys without decoding all entries."""
-
-        __slots__ = ()
-
-        def get(
-            self,
-            carrier: Sequence[tuple[str, str | bytes]],
-            key: str,
-        ) -> list[str] | None:
-            value = _grpc_metadata_get(carrier, key)
-            return [value] if value is not None else None
-
-        def keys(self, carrier: Sequence[tuple[str, str | bytes]]) -> list[str]:
-            return [key.lower() for key, _ in carrier]
-
-
-_GRPC_GETTER = _GrpcMetadataGetter()
-
-
-def _parent_context_and_grpc_metadata(
+def _parent_context_and_grpc_carrier(
     request: ServerRequest,
-) -> tuple[Context | None, Sequence[tuple[str, str | bytes]] | None]:
-    """Returns the caller's trace context and any gRPC metadata already read.
+) -> tuple[Context | None, dict[str, str] | None]:
+    """Returns the caller's trace context and any gRPC carrier already built.
 
     Returns (None, None) when a span is already current, so the new span nests
     under it, or when the request carries no trace context.
@@ -440,15 +404,10 @@ def _parent_context_and_grpc_metadata(
     if headers := state.get('headers'):
         return extract(headers), None
     if grpc_context := state.get('grpc_context'):
-        raw_metadata = grpc_context.invocation_metadata()
-        if not raw_metadata:
+        carrier = _grpc_carrier(grpc_context.invocation_metadata())
+        if not carrier:
             return None, None
-        metadata = (
-            raw_metadata
-            if isinstance(raw_metadata, (tuple, list))
-            else tuple(raw_metadata)
-        )
-        return extract(metadata, getter=_GRPC_GETTER), metadata
+        return extract(carrier), carrier
     return None, None
 
 
@@ -490,35 +449,30 @@ def _set_client_request_attributes(
 def _set_server_request_attributes(
     state: _CallState,
     request: ServerRequest,
-    grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None,
+    grpc_carrier: dict[str, str] | None = None,
 ) -> None:
     """Sets the attributes of an incoming request."""
     span = state.span
     _set_request_attributes(state, request)
     if request.context.tenant:
         span.set_attribute(_semconv.A2A_TENANT, request.context.tenant)
-    if version := _requested_version(request.context.state, grpc_metadata):
+    if version := _requested_version(request.context.state, grpc_carrier):
         span.set_attribute(_semconv.A2A_PROTOCOL_VERSION, version)
 
 
 def _requested_version(
     state: Mapping[str, Any],
-    grpc_metadata: Sequence[tuple[str, str | bytes]] | None = None,
+    grpc_carrier: dict[str, str] | None = None,
 ) -> str | None:
     """Returns the protocol version the caller sent."""
     if headers := state.get('headers'):
         return headers.get(_VERSION_HEADER_LOWER) or headers.get(VERSION_HEADER)
+    if grpc_carrier is not None:
+        return grpc_carrier.get(_VERSION_HEADER_LOWER)
     if grpc_context := state.get('grpc_context'):
-        if grpc_metadata is None:
-            raw_metadata = grpc_context.invocation_metadata()
-            if not raw_metadata:
-                return None
-            grpc_metadata = (
-                raw_metadata
-                if isinstance(raw_metadata, (tuple, list))
-                else tuple(raw_metadata)
-            )
-        return _grpc_metadata_get(grpc_metadata, VERSION_HEADER)
+        return _grpc_carrier(grpc_context.invocation_metadata()).get(
+            _VERSION_HEADER_LOWER
+        )
     return None
 
 

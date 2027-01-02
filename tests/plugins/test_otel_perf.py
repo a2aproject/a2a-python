@@ -42,6 +42,16 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from opentelemetry.trace import SpanKind
 
 
+@pytest.fixture(autouse=True)
+def restore_legacy_tracing(monkeypatch):
+    """Constructing the plugin turns legacy tracing off for the process."""
+    monkeypatch.setattr(
+        otel_plugin.legacy_telemetry,
+        'otel_enabled',
+        otel_plugin.legacy_telemetry.otel_enabled,
+    )
+
+
 _CARD = AgentCard(
     name='Perf Test Agent',
     description='Verifies OTel plugin behavior.',
