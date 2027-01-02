@@ -1010,3 +1010,206 @@ async def test_graceful_close_not_upgraded_to_immediate_by_eviction() -> None:
     await asyncio.wait_for(close_task, timeout=2.0)
 
     await queue.close(immediate=True)
+
+
+@pytest.mark.asyncio
+async def test_fast_and_slow_sinks_exact_once_delivery() -> None:
+    """Ready sinks receive events immediately even when other sinks are full."""
+    queue = EventQueueSource(max_queue_size=16)
+    ready_sink = await queue.tap(max_queue_size=16)
+    evict_sink = await queue.tap(max_queue_size=1, evict_on_full=True)
+    blocking_sink = await queue.tap(max_queue_size=1, evict_on_full=False)
+
+    # Fill evict_sink and blocking_sink with event 0.
+    msg0 = create_sample_message('0')
+    await queue.enqueue_event(msg0)
+    assert await queue.dequeue_event() == msg0
+    queue.task_done()
+    assert await ready_sink.dequeue_event() == msg0
+    ready_sink.task_done()
+    assert await evict_sink.dequeue_event() == msg0
+    evict_sink.task_done()
+    assert await blocking_sink.dequeue_event() == msg0
+    blocking_sink.task_done()
+
+    # Event 1 fills evict_sink (cap 1) and blocking_sink (cap 1); ready_sink drains.
+    msg1 = create_sample_message('1')
+    await queue.enqueue_event(msg1)
+    assert await queue.dequeue_event() == msg1
+    queue.task_done()
+    assert await ready_sink.dequeue_event() == msg1
+    ready_sink.task_done()
+
+    # Event 2: ready_sink must receive it even though evict_sink and blocking_sink are full.
+    msg2 = create_sample_message('2')
+    await queue.enqueue_event(msg2)
+    assert (
+        await asyncio.wait_for(ready_sink.dequeue_event(), timeout=1.0) == msg2
+    )
+    ready_sink.task_done()
+    assert await asyncio.wait_for(queue.dequeue_event(), timeout=1.0) == msg2
+    queue.task_done()
+
+    async def wait_until_closed(sink: EventQueueSink) -> None:
+        while not sink.is_closed():
+            await asyncio.sleep(0)
+
+    # evict_sink was evicted; blocking_sink survived and kept msg1 without duplicates.
+    await asyncio.wait_for(wait_until_closed(evict_sink), timeout=1.0)
+    assert evict_sink.is_closed()
+    assert not blocking_sink.is_closed()
+    assert (
+        await asyncio.wait_for(blocking_sink.dequeue_event(), timeout=1.0)
+        == msg1
+    )
+    blocking_sink.task_done()
+    assert (
+        await asyncio.wait_for(blocking_sink.dequeue_event(), timeout=1.0)
+        == msg2
+    )
+    blocking_sink.task_done()
+
+    await queue.close(immediate=True)
+
+
+@pytest.mark.asyncio
+async def test_multiple_full_blocking_sinks_unblock_independently() -> None:
+    """When multiple sinks are full, draining the later sink first does not deadlock."""
+    queue = EventQueueSource(max_queue_size=16, create_default_sink=False)
+    sink_a = await queue.tap(max_queue_size=1, evict_on_full=False)
+    sink_b = await queue.tap(max_queue_size=1, evict_on_full=False)
+
+    msg0 = create_sample_message('0')
+    msg1 = create_sample_message('1')
+    await queue.enqueue_event(msg0)
+    await queue.enqueue_event(msg1)
+
+    assert await asyncio.wait_for(sink_a.dequeue_event(), timeout=1.0) == msg0
+    sink_a.task_done()
+    assert await asyncio.wait_for(sink_b.dequeue_event(), timeout=1.0) == msg0
+    sink_b.task_done()
+
+    # Both sinks are now full (holding msg1) or awaiting msg1; enqueue msg2 and
+    # ensure draining sink_b then sink_a yields both msg1 and msg2 cleanly.
+    msg2 = create_sample_message('2')
+    await queue.enqueue_event(msg2)
+
+    assert await asyncio.wait_for(sink_b.dequeue_event(), timeout=1.0) == msg1
+    sink_b.task_done()
+    assert await asyncio.wait_for(sink_b.dequeue_event(), timeout=1.0) == msg2
+    sink_b.task_done()
+
+    assert await asyncio.wait_for(sink_a.dequeue_event(), timeout=1.0) == msg1
+    sink_a.task_done()
+    assert await asyncio.wait_for(sink_a.dequeue_event(), timeout=1.0) == msg2
+    sink_a.task_done()
+
+    await queue.close(immediate=True)
+
+
+@pytest.mark.asyncio
+async def test_subclass_put_internal_override_is_invoked() -> None:
+    """A sink subclass overriding _put_internal bypasses the fast path."""
+
+    class RecordingSink(EventQueueSink):
+        def __init__(self, parent: EventQueueSource) -> None:
+            super().__init__(parent)
+            self.recorded: list[Event] = []
+
+        async def _put_internal(self, event: Event) -> None:
+            self.recorded.append(event)
+            await super()._put_internal(event)
+
+    queue = EventQueueSource(create_default_sink=False)
+    sink = RecordingSink(parent=queue)
+    queue._sinks.add(sink)  # noqa: SLF001
+
+    msg = create_sample_message('sub')
+    await queue.enqueue_event(msg)
+    await queue.test_only_join_incoming_queue()
+
+    assert sink.recorded == [msg]
+    assert await sink.dequeue_event() == msg
+    sink.task_done()
+    await queue.close(immediate=True)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_waits_when_source_lock_is_held() -> None:
+    """Fast dispatch respects an externally held source lock."""
+    queue = EventQueueSource()
+    msg = create_sample_message('locked')
+
+    async with queue._lock:  # noqa: SLF001
+        await queue.enqueue_event(msg)
+        await asyncio.sleep(0.02)
+        assert queue.queue.empty()
+
+    assert await asyncio.wait_for(queue.dequeue_event(), timeout=1.0) == msg
+    queue.task_done()
+    await queue.close(immediate=True)
+
+
+@pytest.mark.asyncio
+async def test_graceful_close_drains_buffered_events_on_blocked_sink() -> None:
+    """Graceful close delivers all buffered incoming events once backpressure clears."""
+    queue = EventQueueSource(max_queue_size=16)
+    sink = await queue.tap(max_queue_size=2, evict_on_full=False)
+
+    for i in range(6):
+        await queue.enqueue_event(create_sample_message(str(i)))
+
+    close_task = asyncio.create_task(queue.close(immediate=False))
+
+    received_sink: list[str] = []
+    received_default: list[str] = []
+
+    async def drain_sink() -> None:
+        for _ in range(6):
+            ev = await asyncio.wait_for(sink.dequeue_event(), timeout=1.0)
+            assert isinstance(ev, Message)
+            received_sink.append(ev.message_id)
+            sink.task_done()
+
+    async def drain_default() -> None:
+        for _ in range(6):
+            ev = await asyncio.wait_for(queue.dequeue_event(), timeout=1.0)
+            assert isinstance(ev, Message)
+            received_default.append(ev.message_id)
+            queue.task_done()
+
+    await asyncio.gather(drain_sink(), drain_default())
+    await asyncio.wait_for(close_task, timeout=1.0)
+
+    expected = [str(i) for i in range(6)]
+    assert received_sink == expected
+    assert received_default == expected
+
+
+@pytest.mark.asyncio
+async def test_fast_producer_does_not_evict_active_subscriber() -> None:
+    """A fast producer burst yields so an active evict-on-full subscriber can drain."""
+    queue = EventQueueSource(max_queue_size=64, create_default_sink=False)
+    subscriber = await queue.tap(max_queue_size=4, evict_on_full=True)
+
+    received: list[str] = []
+
+    async def produce_burst() -> None:
+        for i in range(20):
+            await queue.enqueue_event(create_sample_message(str(i)))
+
+    async def consume() -> None:
+        for _ in range(20):
+            ev = await subscriber.dequeue_event()
+            assert isinstance(ev, Message)
+            received.append(ev.message_id)
+            subscriber.task_done()
+
+    consumer_task = asyncio.create_task(consume())
+    await asyncio.wait_for(
+        asyncio.gather(produce_burst(), consumer_task), timeout=2.0
+    )
+
+    assert not subscriber.is_closed()
+    assert received == [str(i) for i in range(20)]
+    await queue.close(immediate=True)
